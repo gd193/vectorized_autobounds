@@ -1,0 +1,395 @@
+# Copyright 2023 The autobound Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""
+A library of Taylor enclosures for various primitive functions.
+For now this only supports elementwise functions.
+"""
+
+import functools
+from typing import Callable
+import jax
+import jax.numpy as jnp
+
+from jnp_bounds import elementwise_functions as elementwise_functions
+from jnp_bounds.utils.numeric import pow_kth_deriv_sign
+from jnp_bounds.types import *
+
+
+
+
+def endpoint(
+        enclosure_if_decreasing: ElementwiseTaylorEnclosure,
+        enclosure_if_increasing: ElementwiseTaylorEnclosure,
+        fallback_enclosure: ElementwiseTaylorEnclosure,
+        decreasing: jax_NDArray,
+        increasing: jax_NDArray,):
+  
+  lower = jnp.where(
+          decreasing,
+          enclosure_if_decreasing[-1].lower,
+          jnp.where(
+              increasing,
+              enclosure_if_increasing[-1].lower,
+              fallback_enclosure[-1].lower
+          )
+      )
+  upper = jnp.where(
+          decreasing,
+          enclosure_if_decreasing[-1].upper,
+          jnp.where(
+              increasing,
+              enclosure_if_increasing[-1].upper,
+              fallback_enclosure[-1].upper
+          )
+      )
+  return Interval(lower, upper)
+
+#@functools.partial(jax.jit, static_argnames=('function_id', 'degree'))
+def get_elementwise_taylor_enclosure(
+    function_id: elementwise_functions.FunctionId,
+    x0: jax_NDArray,
+    trust_region: Interval,
+    degree: int) -> ElementwiseTaylorEnclosure:
+  """Returns ElementwiseTaylorEnclosure for function with given ID.
+
+  Args:
+    function_id: an `elementwise_functions.FunctionId`
+    x0: reference point
+    trust_region: trust region over which enclosure is valid
+    degree: the degree of the returned `ElementwiseTaylorEnclosure`
+
+  Returns:
+    an `ElementwiseTaylorEnclosure` for the elementwise function specified by
+    `function_id`.
+  """
+  f = elementwise_functions.get_function(function_id)
+  deriv_id = function_id.derivative_id(degree)
+  deriv_data = elementwise_functions.get_function_data(deriv_id)
+  taylor_coefficients = functools.partial(
+      elementwise_functions.get_taylor_polynomial_coefficients,
+      function_id, x0=x0)
+  
+  if (deriv_data.monotonically_increasing or deriv_data.monotonically_decreasing):
+    return sharp_enclosure_monotonic_derivative(
+        x0, degree, trust_region, f, taylor_coefficients(degree),
+        deriv_data.monotonically_increasing)
+  
+  elif degree == 2 and deriv_data.even_symmetric:
+    return sharp_quadratic_enclosure_even_symmetric_hessian(
+        x0, trust_region, f, taylor_coefficients(degree))
+  else:
+    # For indices where the derivative is monotonically decreasing or
+    # monotonically increasing over the trust region, we return the sharp
+    # enclosure.  For other indices, we fall back to using the enclosure
+    # based on the range of the derivative.
+    coeffs = taylor_coefficients(degree)
+    enclosure_if_decreasing = sharp_enclosure_monotonic_derivative(
+        x0, degree, trust_region, f, coeffs, False
+    )
+    enclosure_if_increasing = sharp_enclosure_monotonic_derivative(
+        x0, degree, trust_region, f, coeffs, True
+    ) 
+    decreasing, increasing = deriv_data.monotone_over(trust_region)
+    deriv_range = elementwise_functions.get_range(deriv_id, trust_region)
+    fallback = bounded_derivative_enclosure(degree, coeffs[:-1], deriv_range)
+    final_interval = endpoint(
+        enclosure_if_decreasing,
+        enclosure_if_increasing,
+        fallback,
+        decreasing,
+        increasing
+    )
+    return combine_coefficients_and_interval(
+        taylor_coefficents=coeffs[:-1],
+        final_interval_coeff_lower=final_interval.lower,
+        final_interval_coeff_upper=final_interval.upper
+    )
+
+
+abs_enclosure = functools.partial(get_elementwise_taylor_enclosure,
+                                  elementwise_functions.ABS)
+exp_enclosure = functools.partial(get_elementwise_taylor_enclosure,
+                                  elementwise_functions.EXP)
+log_enclosure = functools.partial(get_elementwise_taylor_enclosure,
+                                  elementwise_functions.LOG)
+sigmoid_enclosure = functools.partial(get_elementwise_taylor_enclosure,
+                                      elementwise_functions.SIGMOID)
+softplus_enclosure = functools.partial(get_elementwise_taylor_enclosure,
+                                       elementwise_functions.SOFTPLUS)
+swish_enclosure = functools.partial(get_elementwise_taylor_enclosure,
+                                    elementwise_functions.SWISH)
+
+@functools.partial(jax.jit, static_argnames=('exponent', 'inf_bound', 'comparison_fn'))
+def _interval_endpoint(enc_pos_bound: jax_NDArray,
+                       enc_neg_bound: jax_NDArray,
+                       trust_region: Interval,
+                       exponent: float,
+                       inf_bound: float,
+                       comparison_fn: Callable[[jax_NDArray, jax_NDArray], jax_NDArray]) -> jax_NDArray:
+  endpoint_if_always_positive = enc_pos_bound
+  if int(exponent) != exponent:
+    # If exponent is not an integer, then z**exponent is undefined for z < 0.
+    # We return the interval (-inf, inf) in this case.
+    endpoint_if_always_negative = inf_bound
+    endpoint_if_possibly_zero = endpoint_if_always_negative
+  elif exponent < 0:
+    endpoint_if_always_negative = enc_neg_bound
+    endpoint_if_possibly_zero = inf_bound
+  else:
+    endpoint_if_always_negative = enc_neg_bound
+    endpoint_if_possibly_zero = comparison_fn(
+        endpoint_if_always_positive, endpoint_if_always_negative)
+    
+  return jnp.where(
+    trust_region.lower >= 0,
+    endpoint_if_always_positive,
+    jnp.where(
+      trust_region.upper <= 0,
+      endpoint_if_always_negative,
+      endpoint_if_possibly_zero
+    )
+  )
+
+
+@functools.partial(jax.jit, static_argnames=('exponent', 'i'))
+def interval_endpoint(enc_pos: ElementwiseTaylorEnclosure, 
+                      enc_neg: ElementwiseTaylorEnclosure, 
+                      trust_region: Interval, 
+                      exponent: float,
+                      i: int) -> jax_NDArray:
+  """Returns lower (i == 0) or upper (i == 1) endpoint of interval."""
+  a, b = trust_region.lower, trust_region.upper
+  # For each index i, the interval between a[i] and b[i] either contains zero,
+  # or contains only positive values, or contains only negative values.
+  # Compute the endpoints for all three cases, and combine the results using
+  # jnp.where().
+  def cond0(enc_pos: ElementwiseTaylorEnclosure, enc_neg: ElementwiseTaylorEnclosure, trust_region: Interval) -> jax_NDArray:
+    return _interval_endpoint(
+        enc_pos[-1].lower,
+        enc_neg[-1].lower,
+        trust_region,
+        exponent,
+        -jnp.inf,
+        jnp.minimum
+    )
+  def cond1(enc_pos: ElementwiseTaylorEnclosure, enc_neg: ElementwiseTaylorEnclosure, trust_region: Interval) -> jax_NDArray:
+    return _interval_endpoint(
+        enc_pos[-1].upper,
+        enc_neg[-1].upper,
+        trust_region,
+        exponent,
+        jnp.inf,
+        jnp.maximum
+    )
+  if i == 0:
+    return cond0(enc_pos, enc_neg, trust_region)
+  elif i == 1:
+    return cond1(enc_pos, enc_neg, trust_region)
+  else:
+    raise ValueError(f"Invalid value for i: {i}. Expected 0 or 1.")
+
+# TODO(mstreeter): we could implement pow_enclosure in terms of
+# get_elementwise_taylor_enclosure if we allowed FunctionIds to have parameters
+# (in this case, the exponent).
+def pow_enclosure(exponent: float, x0: jax_NDArray, trust_region: Interval, degree: int) -> ElementwiseTaylorEnclosure:
+  """Returns an ElementwiseTaylorEnclosure for x**exponent in terms of x-x0."""
+  i_s = jnp.arange(0, degree + 1)
+  cs = jnp.cumprod(exponent - i_s)
+  cs = jnp.insert(cs[:-1], 0, 1.)
+  factorials = elementwise_functions.FACTORIALS[:degree + 1]
+  taylor_coefficients_at_x0 = cs * jnp.pow(x0, exponent - i_s) / factorials
+
+  # Compute sharp enclosures of x**exponent for the case x > 0 (enc_pos below),
+  # and the case x < 0 (enc_neg below).
+  #
+  # In each of these cases, the (degree)th derivative of x**exponent will
+  # either be monotonically increasing or monotonically decreasing.  Compute
+  # the sharp enclosures for both cases (increasing or decreasing), then use
+  # the sign of the (degree+1)st derivative to determine which one works for
+  # the cases x > 0 and x < 0.
+  enc_decreasing = sharp_enclosure_monotonic_derivative(
+    x0, degree, trust_region, lambda x: x**exponent, taylor_coefficients_at_x0, False
+  )
+  enc_increasing = sharp_enclosure_monotonic_derivative(
+    x0, degree, trust_region, lambda x: x**exponent, taylor_coefficients_at_x0, True
+  )
+  _deriv_sign_pos = pow_kth_deriv_sign(1, exponent, degree+1)
+  
+  if _deriv_sign_pos >= 0:
+    enc_pos = enc_increasing
+  else:
+    enc_pos = enc_decreasing
+
+  if int(exponent) != exponent:
+    enc_neg = ElementwiseTaylorEnclosure(MixedIntervalPolynomial.create(
+      real_coeffs=jnp.array([]),
+      interval_coeffs=Interval(jnp.full((degree + 1,), -jnp.inf), jnp.full((degree + 1,), jnp.inf)),
+      dim=1
+    ))
+  else:
+    _deriv_sign_neg = pow_kth_deriv_sign(-1, exponent, degree+1)
+    if _deriv_sign_neg >= 0:
+      enc_neg = enc_increasing
+    else:
+      enc_neg = enc_decreasing
+
+  _ = interval_endpoint(enc_pos, enc_neg, trust_region, exponent, 0)
+  final_interval_coeff_lower = interval_endpoint(enc_pos, enc_neg, trust_region, exponent, 0)
+  final_interval_coeff_upper = interval_endpoint(enc_pos, enc_neg, trust_region, exponent, 1)
+
+  return combine_coefficients_and_interval(
+      taylor_coefficents=taylor_coefficients_at_x0[:-1],
+      final_interval_coeff_lower=final_interval_coeff_lower,
+      final_interval_coeff_upper=final_interval_coeff_upper
+  )
+
+
+def bounded_derivative_enclosure(
+    degree: int,
+    taylor_coefficients_at_x0: jax_NDArray,
+    derivative_bound: Interval,
+) -> ElementwiseTaylorEnclosure:
+  if len(taylor_coefficients_at_x0) != degree:
+    raise ValueError()
+  degree_factorial = elementwise_functions.FACTORIALS[degree]
+
+  return combine_coefficients_and_interval(
+      taylor_coefficents=taylor_coefficients_at_x0,
+      final_interval_coeff_lower=derivative_bound.lower / degree_factorial,
+      final_interval_coeff_upper=derivative_bound.upper / degree_factorial
+  )
+
+
+def combine_coefficients_and_interval(taylor_coefficents: jax_NDArray, 
+                                      final_interval_coeff_lower: jax_NDArray, 
+                                      final_interval_coeff_upper: jax_NDArray) -> ElementwiseTaylorEnclosure:
+  """Combines polynomial coefficients and an interval into an enclosure."""
+  if taylor_coefficents.ndim > 1:
+    if taylor_coefficents.shape[1] != 1:
+      raise ValueError(taylor_coefficents)
+  
+  if final_interval_coeff_lower.ndim < taylor_coefficents.ndim:
+    final_interval_coeff_lower = jnp.expand_dims(final_interval_coeff_lower, axis=-1)
+    final_interval_coeff_upper = jnp.expand_dims(final_interval_coeff_upper, axis=-1)
+
+  return ElementwiseTaylorEnclosure(MixedIntervalPolynomial.create(
+    real_coeffs=taylor_coefficents,
+    interval_coeffs=Interval(
+        final_interval_coeff_lower,
+        final_interval_coeff_upper
+    ),
+    dim=1
+  ))
+
+
+def sharp_enclosure_monotonic_derivative(
+    x0: jax_NDArray,
+    degree: int,
+    trust_region: Interval,
+    fun: Callable[[jax_NDArray], jax_NDArray],
+    taylor_coefficients_at_x0: jax_NDArray,
+    increasing: bool,
+) -> ElementwiseTaylorEnclosure:
+  """Returns sharp degree-k enclosure assuming monotone k-th derivative.
+
+  Args:
+    x0: the center point for the Taylor enclosure
+    degree: the degree of the enclosure to return
+    trust_region: the trust region over which to compute an enclosure
+    fun: the function for which to compute a sharp polynomial enclosure
+    taylor_coefficients_at_x0: the first (degree+1) coefficients of the
+      Taylor series expansion of fun at x0.
+    increasing: whether the (degree)th derivative of fun is increasing
+      or decreasing
+
+  Returns:
+    a sharp ElementwiseTaylorEnclosure for fun
+  """
+  if degree < 0:
+    raise ValueError(degree)
+  ratio = functools.partial(taylor_remainder_ratio, x0, degree, fun, taylor_coefficients_at_x0)
+  a, b = trust_region.lower, trust_region.upper
+  if increasing:
+    final_interval_coeff_lower, final_interval_coeff_upper = ratio(a), ratio(b)
+  elif not increasing:
+    final_interval_coeff_lower, final_interval_coeff_upper = ratio(b), ratio(a)
+  else:
+    raise ValueError(increasing)
+
+  return combine_coefficients_and_interval(
+    taylor_coefficents=taylor_coefficients_at_x0[:degree],
+    final_interval_coeff_lower=final_interval_coeff_lower,
+    final_interval_coeff_upper=final_interval_coeff_upper
+  )
+
+
+def sharp_quadratic_enclosure_even_symmetric_hessian(
+    x0: jax_NDArray,
+    trust_region: Interval,
+    fun: Callable[[jax_NDArray], jax_NDArray],
+    taylor_coefficients_at_x0: jax_NDArray,
+) -> ElementwiseTaylorEnclosure:
+  """Returns sharp quadratic enclosure for function with even-symmetric Hessian.
+
+  It's assumed that the Hessian is decreasing at z >= 0.
+
+  Args:
+    x0: the center point for the Taylor enclosure
+    trust_region: the trust region over which to compute an enclosure
+    sigma: an elementwise function for which to compute a Taylor enclosure
+    taylor_coefficients_at_x0: the first two coefficients of the
+      Taylor series expansion of sigma at x0.
+  """
+  ratio = functools.partial(taylor_remainder_ratio, x0, 2, fun, taylor_coefficients_at_x0)
+  max_ratio = ratio(jnp.clip(-x0, trust_region.lower, trust_region.upper))
+  min_ratio = jnp.minimum(ratio(trust_region.lower), ratio(trust_region.upper))
+  return combine_coefficients_and_interval(
+      taylor_coefficents=taylor_coefficients_at_x0[:2],
+      final_interval_coeff_lower=min_ratio,
+      final_interval_coeff_upper=max_ratio
+  )
+
+
+def taylor_remainder_ratio(
+    x0: jax_NDArray,
+    degree: int,
+    fun: Callable[[jax_NDArray], jax_NDArray],
+    taylor_coefficients_at_x0: jax_NDArray,
+    x: jax_NDArray) -> jax_NDArray:
+  """Returns R_{degree - 1}(x; fun, x0) / (x - x0)**degree."""
+  if len(taylor_coefficients_at_x0) != degree + 1:
+    raise ValueError(degree, taylor_coefficients_at_x0)
+  if taylor_coefficients_at_x0.ndim != 1:
+    if taylor_coefficients_at_x0.shape[1] != 1:
+      raise ValueError(taylor_coefficients_at_x0)
+  # Let r_k denote the degree k Taylor series remainder.
+  #
+  # Letting k = degree, we want to return r_{k-1} / (x-x0)**k, but in a way that
+  # is numerically stable when x-x0 is small (and that is well-defined when
+  # x=x0).
+  #
+  # We do so using:
+  #     r_{k-1} / (x-x0)**k = (r_k + c_k*(x-x0)**k) / (x-x0)**k
+  #                         = c_k + r_k / (x-x0)**k.
+  f_of_x = fun(x)
+  exponents = jnp.arange(0, degree + 1)
+  x_minus_x0_to_the_k = jnp.power(x - x0, exponents).reshape(taylor_coefficients_at_x0.shape)
+  taylor_of_x = jnp.sum(taylor_coefficients_at_x0 * x_minus_x0_to_the_k, axis=0)
+  r_k = f_of_x - taylor_of_x
+  denom = jnp.pow(x - x0, degree)
+  # Return r_k * 1 / denom, capping the magnitude of 1 / denom at 1e12.
+  # TODO(mstreeter): this results in an enclosure that's  not strictly valid when denom is very small.
+  return taylor_coefficients_at_x0[degree] +  r_k * jnp.sign(denom) / (jnp.maximum(1e-12, jnp.abs(denom)))
+

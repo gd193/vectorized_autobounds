@@ -1,0 +1,257 @@
+# Copyright 2023 The autobound Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Code for performing arithmetic on Taylor enclosures."""
+from typing import Callable, Optional, Tuple, cast
+import jax
+import jax.numpy as jnp
+
+from jnp_bounds import interval_arithmetic
+from jnp_bounds.types import *
+from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+from jnp_bounds.utils.dim_degree_coefficients import dim_coeff_len_to_degree_cache
+
+
+class TaylorEnclosureArithmetic:
+  """Taylor enclosure arithmetic via jax.numpy backend.
+
+  Given a specified trust region and maximum polynomial degree D, 
+  this class allows you to perform arithmetic operations on
+  TaylorEnclosures, and get back TaylorEnclosures of degree <= D.
+
+  What does it mean to perform arithmetic operations on Taylor enclosures?
+  Let op(arg_0(x), arg_1(x)) be some binary operation (such as addition or
+  multiplication).  Let enclosure_i be a Taylor enclosure for arg_i:
+
+      arg_i(x) in enclosure_i(x)  for x-x0 in trust_region.
+
+  Then, op(enclosure_0, enclosure_1) is a Taylor enclosure f, such that:
+
+      op(arg_0(x), arg_1(x)) in f(x)  for x-x0 in trust_region.
+
+  Example usage:
+    import jax.numpy as jnp
+    trust_region = (jnp.zeros((3,)), jnp.array([1, 2, 3]))
+    arithmetic = TaylorEnclosureArithmetic(2, trust_region)
+    arithmetic.power(
+        TaylorEnclosure((0, 1),
+        4
+    )  # ==> quadratic TaylorEnclosure of x**4, valid for x in trust_region
+  """
+
+  def __init__(self, max_degree: int, trust_region: Interval):
+    """Initializer.
+
+    Args:
+      max_degree: the maximum degree polynomial output by any of the functions
+        in this class
+      trust_region: an interval that contains x-x0 (not x!).
+    """
+    self.max_degree = max_degree
+    self.trust_region = trust_region
+
+  @property
+  def dim(self) -> int:
+    return self.trust_region.shape[-1]
+
+
+  def add(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
+    """Returns the (possibly-truncated) sum of two TaylorEnclosures."""
+    sum_ab = ipoly.add(a, b, self.dim)
+    return self._truncate_if_necessary(sum_ab)
+
+
+  def arbitrary_bilinear(
+      self,
+      a: TaylorEnclosure,
+      b: TaylorEnclosure,
+      pairwise_bilinear: Callable[[IntervalInput, IntervalInput], IntervalInput],
+      output_data_shape: Tuple[int],
+  ) -> TaylorEnclosure:
+    """Applies an arbitrary bilinear operation to two TaylorEnclosures.
+
+    Args:
+      a: a TaylorEnclosure
+      b: a TaylorEnclosure
+      pairwise_batched_bilinear: a callable that takes parameters (u, v, p, q),
+        and returns the result of applying some underlying operation 'bilinear'
+        to various pairs of arguments, where the first argument is indexed by
+        the last p dimensions of u, and the second argument is indexed by the
+        last q dimensions of v.
+
+        In the special case p=q=1,
+
+            pairwise_batched_bilinear(u, v, 1, 1)[..., i, j]
+
+                == bilinear(u[..., i], v[..., j])  for all i, j.
+
+        In the general case, for all tuples I = (i_1, i_2, ..., i_p), and
+        J = (j_1, j_2, ..., j_q),
+
+            pairwise_batched_bilinear(u, v, p, q)[(...,) + I + J]
+
+                == bilinear(u[(...,) + I], v[(...,) + J]) .
+
+    Returns:
+      a TaylorEnclosure c, such that for x-x0 in self.trust_region:
+
+        arg_0 in a(x) and arg_1 in b(x) ==> bilinear(arg0, arg1) in c(x)
+
+      where 'bilinear' is pairwise_batched_bilinear's underlying operation.
+    """
+    # Our goal is to compute a Taylor enclosure for bilinear(a, b), where:
+    #
+    #    a = sum_i <a[i], (x-x0)^i>
+    #    b = sum_j <b[j], (x-x0)^j>
+    #
+    # Here, we use ^ to denote self.set_arithmetic.outer_power, and we use
+    # <u, v> to denote self.set_arithmetic.tensordot(u, v, v.ndim).
+    #
+    # Using bilinearity, we can show:
+    #
+    #    bilinear(a, b)
+    #        == sum_{i, j} bilinear(<a[i], (x-x0)^i>, <b[i], (x-x0)^j>).
+    #
+    # Thus, it suffices to compute a Taylor enclosure for each term, and then
+    # sum those up.
+    #
+    # How do we compute a Taylor enclosure for each term?  It can be shown that:
+    #
+    #     bilinear(<a[i], (x-x0)^i>, <b[j], (x-x0)^j>)
+    #     == bilinear(pairwise_batched_bilinear(a[i], b[j], i*x_ndim, j*x_ndim),
+    #                 (x-x0)^(i+j)) .
+    #
+    # If i + j <= self.max_degree, we use simply use this formula to return
+    # the coefficient for term (i, j).  Otherwise, we make use of the trust
+    # region to enclose the left hand side in terms of (x-x0)^self.max_degree.
+    self._validate_taylor_enclosure(a)
+    self._validate_taylor_enclosure(b)
+    bil_result_polynomial = ipoly.arbitrary_bilinear(a, b, pairwise_bilinear, output_data_shape=output_data_shape, dim=self.dim)
+    return self._truncate_if_necessary(bil_result_polynomial)
+
+
+  def compose_enclosures(self,
+                         elementwise_enclosure: ElementwiseTaylorEnclosure,
+                         arg_enclosure: TaylorEnclosure,
+                         dim_arg_enclosure: int) -> MixedIntervalPolynomial:
+    """
+    Returns composition of two enclosures.
+    Take degree k elementwise_enclosure of function f and compose it with polynomial P - P_0
+    """
+    self._validate_taylor_enclosure(arg_enclosure)
+    return ipoly.compose_polynomials(
+        elementwise_enclosure,
+        arg_enclosure,
+        dim_arg_enclosure,
+    )
+
+
+  def divide(self,
+             a: TaylorEnclosure,
+             b: TaylorEnclosure) -> TaylorEnclosure:
+    raise NotImplementedError( "Division is not yet implemented.")
+
+
+  def get_elementwise_fun(self,
+                          get_elementwise_enclosure: Callable[[jax_NDArray, Interval, int], TaylorEnclosure])\
+                          -> Callable[[TaylorEnclosure, Optional[Interval]], TaylorEnclosure]:
+    """Returns elementwise function that inputs/output TaylorEnclosures."""
+    def func(arg_enclosure: TaylorEnclosure, arg_trust_region: Optional[Interval] = None) -> TaylorEnclosure:
+      self._validate_taylor_enclosure(arg_enclosure)
+      
+      if arg_trust_region is None:
+        degree_0_enclosure = ipoly.enclose_in_trust_region(arg_enclosure, self.trust_region, 0)
+        if degree_0_enclosure.num_real_coeffs != 0 or degree_0_enclosure.num_interval_coeffs != 1:
+          raise ValueError(degree_0_enclosure)
+        arg_trust_region = degree_0_enclosure.interval_coeffs[0]
+      x0 = arg_enclosure[0]
+      if isinstance(x0, Interval):
+        x0 = x0.lower
+      if arg_trust_region.ndim == 0:
+        raise ValueError(arg_trust_region.ndim) # x0 is a scalar, need to implement without vmap
+      else:
+        # axis 0 is the coefficient axis of the polynomial, so we vmap over axis 1 else the coefficents get mixed up
+        elementwise_enclosure = jax.vmap(get_elementwise_enclosure, in_axes=(0, 0, None), out_axes=1)(x0, arg_trust_region, self.max_degree)
+        elementwise_enclosure = cast(ElementwiseTaylorEnclosure, elementwise_enclosure)
+        # compose enclosures handles vmap internally (might change it in the future to be consistent with other functions)
+        composition_enclosure = self.compose_enclosures(elementwise_enclosure, arg_enclosure, self.dim)
+        #composition_enclosure = jax.vmap(self.compose_enclosures, in_axes=(1, 1, None), out_axes=1)(elementwise_enclosure, arg_enclosure, self.dim)
+        return jax.vmap(self._truncate_if_necessary, in_axes=(1,), out_axes=(1))(composition_enclosure)
+    return func
+
+
+  def multiply(self,
+               a: TaylorEnclosure,
+               b: TaylorEnclosure,) -> TaylorEnclosure:
+    """Returns elementwise product of two TaylorEnclosures."""
+    self._validate_taylor_enclosure(a)
+    self._validate_taylor_enclosure(b)
+    product = ipoly.multiply_interval_polynomials(a, b, self.dim)
+    return self._truncate_if_necessary(product)
+
+
+  def negative(self, a: TaylorEnclosure) -> TaylorEnclosure:
+    """Returns the negative of a TaylorEnclosure."""
+    self._validate_taylor_enclosure(a)
+    return TaylorEnclosure(
+        MixedIntervalPolynomial.create(
+          real_coeffs=-a.real_coeffs,
+          interval_coeffs=interval_arithmetic.negative(a.interval_coeffs)
+        )
+      )
+
+
+  def power(self, a: TaylorEnclosure, p: float) -> TaylorEnclosure:
+    """Returns a TaylorEnclosure for a**p, of degree <= self.max_degree."""
+    self._validate_taylor_enclosure(a)
+    if p >= 0 and p == int(p):
+      result = ipoly.integer_power(a, int(p), self.dim)
+      return self._truncate_if_necessary(result)
+    else:
+      raise NotImplementedError("Non-integer powers are not yet implemented.")
+
+
+  def subtract(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
+    self._validate_taylor_enclosure(a)
+    self._validate_taylor_enclosure(b)
+    return self.add(a, self.negative(b))
+
+
+  def _truncate_if_necessary(self, a: MixedIntervalPolynomial) -> TaylorEnclosure:
+    return TaylorEnclosure(
+      ipoly.enclose_in_trust_region(
+        a, self.trust_region, self.max_degree
+      )
+    )
+
+
+  def _validate_taylor_enclosure(self, a: TaylorEnclosure):
+    degree_a = dim_coeff_len_to_degree_cache[(self.dim, a.num_coeffs)]
+    if degree_a > self.max_degree:
+      raise ValueError((degree_a, self.max_degree, a))
+
+
+def map_over_enclosure(
+    a: TaylorEnclosure,
+    fun: Callable[[jnp.ndarray], jnp.ndarray]) -> TaylorEnclosure:
+  """Apply a function to each coefficient in a TaylorEnclosure."""
+  new_real_coeffs = jax.vmap(fun)(a.real_coeffs)
+  new_interval_lower = jax.vmap(fun)(a.interval_coeffs.lower)
+  new_interval_upper = jax.vmap(fun)(a.interval_coeffs.upper)
+  new_interval_coeffs = Interval(new_interval_lower, new_interval_upper)
+  return TaylorEnclosure(MixedIntervalPolynomial.create(
+      real_coeffs=new_real_coeffs,
+      interval_coeffs=new_interval_coeffs
+  ))
+

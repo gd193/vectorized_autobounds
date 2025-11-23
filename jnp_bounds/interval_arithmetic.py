@@ -1,0 +1,354 @@
+import functools
+from typing import Callable, Sequence, Union, Tuple, Any, cast, overload
+import inspect
+
+from jnp_bounds.types import *
+import jax
+import jax.numpy as jnp
+
+
+def unary_interval_operator(unary_op: Callable[..., jax_NDArray], interval_arg: int = 0):
+    def operator_decorator(func: Callable[..., IntervalInput]) -> Callable[..., IntervalInput]:
+        """
+        A decorator to handle automatic promotion of numeric types to Intervals for unary operations.
+        """
+        sig = inspect.signature(func)
+        @functools.wraps(func)
+        def wrapper(*args: IntervalInput, **kwargs: dict[Any, Any]) -> IntervalInput:
+            bound_args = sig.bind(*args, **kwargs)
+            bound_args.apply_defaults()
+
+            a = bound_args.args[interval_arg]
+            if isinstance(a, jnp.ndarray):
+                return unary_op(*args, **kwargs)
+            else:
+                return func(*args, **kwargs)
+        return wrapper
+    return operator_decorator
+
+
+def binary_interval_operator(binary_op: Callable[..., jax_NDArray], interval_args: Tuple[int, int] = (0, 1)):
+    def operator_decorator(func: Callable[..., IntervalInput]) -> Callable[..., IntervalInput]:
+        """
+        A decorator to handle automatic promotion of numeric types to Intervals for binary operations.
+        """
+        sig = inspect.signature(func)
+        param_names = list(sig.parameters)
+
+        @functools.wraps(func)
+        def wrapper(*args: IntervalInput, **kwargs: dict[Any, Any]) -> IntervalInput:
+            bound_args = sig.bind(*args, **kwargs)
+            bound_args.apply_defaults()
+
+            name_a = param_names[interval_args[0]]
+            name_b = param_names[interval_args[1]]
+            a = bound_args.arguments[name_a]
+            b = bound_args.arguments[name_b]
+            if isinstance(a, float) or isinstance(a, int):
+                a = jnp.asarray(a)
+            if isinstance(b, float) or isinstance(b, int):
+                b = jnp.asarray(b)
+
+            if isinstance(a, jnp.ndarray) and isinstance(b, jnp.ndarray):
+                return binary_op(a, b, **kwargs)
+            else:
+                bound_args.arguments[name_a] = to_interval(a)
+                bound_args.arguments[name_b] = to_interval(b)
+                return func(**bound_args.arguments) # type: ignore 
+        return wrapper
+    return operator_decorator
+
+
+@overload
+def add(a: jax_NDArray, b: jax_NDArray) -> jax_NDArray: ...
+@overload
+def add(a: Interval, b: Interval) -> Interval: ...
+@overload
+def add(a: jax_NDArray, b: Interval) -> Interval: ...
+@overload
+def add(a: Interval, b: jax_NDArray) -> Interval: ...
+@binary_interval_operator(binary_op=jnp.add)
+def add(a: IntervalInput, b: IntervalInput) -> IntervalInput:
+    """Interval addition."""
+    a = cast(Interval, a)
+    b = cast(Interval, b)
+
+    if a.shape[0] != 0 and b.shape[0] != 0:
+        return Interval(jnp.add(a.lower, b.lower), jnp.add(a.upper, b.upper))
+    elif a.shape[0] == 0 and b.shape[0] != 0:
+        return b
+    elif a.shape[0] != 0 and b.shape[0] == 0:
+        return a
+    else:
+        return a  # both are empty intervals
+
+@overload
+def negative(a: jax_NDArray) -> jax_NDArray: ...
+@overload
+def negative(a: Interval) -> Interval: ...
+@unary_interval_operator(unary_op=jnp.negative)
+def negative(a: IntervalInput) -> IntervalInput:
+    """Interval negation."""
+    a = cast(Interval, a)
+    return Interval(jnp.negative(a.upper), jnp.negative(a.lower))
+
+
+@overload
+def subtract(a: jax_NDArray, b: jax_NDArray) -> jax_NDArray: ...
+@overload
+def subtract(a: Interval, b: Interval) -> Interval: ...
+@overload
+def subtract(a: jax_NDArray, b: Interval) -> Interval: ...
+@overload
+def subtract(a: Interval, b: jax_NDArray) -> Interval: ...
+@binary_interval_operator(binary_op=jnp.subtract)
+def subtract(a: IntervalInput, b: IntervalInput) -> IntervalInput:
+    """Interval subtraction."""
+    a = cast(Interval, a)
+    b = cast(Interval, b)
+    return Interval(jnp.subtract(a.lower, b.upper), jnp.subtract(a.upper, b.lower))
+
+
+def apply_elementwise_fn(a: IntervalInput, fn: Callable[[jax_NDArray], jax_NDArray]) -> IntervalInput:
+    """Applies a function elementwise to an interval."""
+    if not isinstance(a, Interval):
+        return fn(a)
+    else:
+        return Interval(fn(a.lower), fn(a.upper))
+    
+
+@functools.partial(jax.jit, static_argnames=("bilinear",))
+def arbitrary_product_bilinear(a: IntervalInput, 
+                               b: IntervalInput, 
+                               bilinear: Callable[[jax_NDArray, jax_NDArray], jax_NDArray]) -> IntervalInput:
+
+    @binary_interval_operator(binary_op=bilinear)
+    def bilinear_fn(a: IntervalInput, b: IntervalInput) -> IntervalInput:
+        """Bilinear function."""
+        a = cast(Interval, a)
+        b = cast(Interval, b)
+
+        endpoint_products = jnp.array([
+            bilinear(a.lower, b.lower),
+            bilinear(a.lower, b.upper),
+            bilinear(a.upper, b.lower),
+            bilinear(a.upper, b.upper)
+        ])
+        return Interval(jnp.min(endpoint_products, axis=0), jnp.max(endpoint_products, axis=0))
+
+    return bilinear_fn(a, b)
+
+
+@functools.partial(jax.jit, static_argnames=("bilinear", "assume_product"))
+def arbitrary_bilinear(a: IntervalInput, 
+                       b: IntervalInput, 
+                       bilinear: Callable[[jax_NDArray, jax_NDArray], jax_NDArray], assume_product: bool) -> IntervalInput:
+    """Arbitrary bilinear operation."""
+    if assume_product:
+        return arbitrary_product_bilinear(a, b, bilinear)
+    else:
+        def positive_and_negative_parts(x: jax_NDArray) -> Interval:
+            return Interval(jnp.where(x > 0, x, 0.), jnp.where(x < 0, x, 0.))
+
+        @binary_interval_operator(binary_op=bilinear)
+        def bilinear_fn(a: IntervalInput, b: IntervalInput) -> IntervalInput:
+            """Bilinear function."""
+            a = cast(Interval, a)
+            b = cast(Interval, b)
+            u_pos_neg = positive_and_negative_parts(a.lower)
+            v_pos_neg = positive_and_negative_parts(a.upper)
+            w_pos_neg = positive_and_negative_parts(b.lower)
+            x_pos_neg = positive_and_negative_parts(b.upper)
+
+            #didn't come up with a nicer way to write this...
+            min_val = jnp.array([
+                bilinear(u_pos_neg.lower, w_pos_neg.lower),
+                bilinear(v_pos_neg.lower, w_pos_neg.upper),
+                bilinear(u_pos_neg.upper, x_pos_neg.lower),
+                bilinear(v_pos_neg.upper, x_pos_neg.upper),
+            ]).sum(axis=0)
+
+            max_val = jnp.array([
+                bilinear(v_pos_neg.lower, x_pos_neg.lower),
+                bilinear(v_pos_neg.upper, w_pos_neg.lower),
+                bilinear(u_pos_neg.lower, x_pos_neg.upper),
+                bilinear(u_pos_neg.upper, w_pos_neg.upper),
+            ]).sum(axis=0)
+
+            return Interval(min_val, max_val)
+
+        return bilinear_fn(a, b)
+    
+@overload
+def multiply(a: jax_NDArray, b: Numeric) -> jax_NDArray: ...
+@overload
+def multiply(a: Interval, b: Numeric) -> Interval: ...
+@overload
+def multiply(a: jax_NDArray, b: Interval) -> Interval: ...
+@overload
+def multiply(a: Interval, b: Interval) -> Interval: ...
+@binary_interval_operator(binary_op=jnp.multiply)
+def multiply(a: IntervalInput, b: Union[Number, IntervalInput]) -> IntervalInput:
+    """Interval multiplication."""
+    return arbitrary_bilinear(a, b, jnp.multiply, assume_product=True)
+
+@overload
+def sum(a: jax_NDArray, axis: Axis=None, keepdims: bool=False) -> jax_NDArray: ...
+@overload
+def sum(a: Interval, axis: Axis=None, keepdims: bool=False) -> Interval: ...
+@unary_interval_operator(unary_op=jnp.sum)
+def sum(a: IntervalInput, axis: Axis=None, keepdims: bool=False) -> IntervalInput:
+    """Interval sum."""
+    a = cast(Interval, a)
+    return Interval(jnp.sum(a.lower, axis=axis, keepdims=keepdims), jnp.sum(a.upper, axis=axis, keepdims=keepdims))
+
+
+@unary_interval_operator(unary_op=jnp.ones_like)
+def ones_like(a: IntervalInput) -> jax_NDArray:
+    a = cast(Interval, a)
+    return jnp.ones_like(a.lower)
+
+
+def zeros(shape: Sequence[int]) -> Interval:
+    """Returns an Interval of zeros with the given shape."""
+    return Interval(jnp.zeros(shape), jnp.zeros(shape))
+
+
+@unary_interval_operator(unary_op=jnp.zeros_like)
+def zeros_like(a: IntervalInput) -> jax_NDArray:
+    a = cast(Interval, a)
+    return jnp.zeros_like(a.lower)
+
+
+def zeros_like_interval(a: IntervalInput) -> Interval:
+    """Returns an Interval of zeros with the same shape as a."""
+    return Interval(jnp.zeros(a.shape), jnp.zeros(a.shape))
+
+
+@unary_interval_operator(unary_op=jnp.pad)
+def pad(a: IntervalInput, pad_width: Sequence[int], mode: str = 'constant', **kwargs: Any) -> IntervalInput:
+    """Interval pad."""
+    a = cast(Interval, a)
+    lower_padded = jnp.pad(a.lower, pad_width, mode, **kwargs)
+    upper_padded = jnp.pad(a.upper, pad_width, mode, **kwargs)
+    return Interval(lower_padded, upper_padded)
+
+
+@binary_interval_operator(binary_op=jnp.append)
+def append(a: IntervalInput, b: IntervalInput, axis: int = 0) -> IntervalInput:
+    """Interval append."""
+    a = cast(Interval, a)
+    b = cast(Interval, b)
+    lower_appended = jnp.append(a.lower, b.lower, axis)
+    upper_appended = jnp.append(a.upper, b.upper, axis)
+    return Interval(lower_appended, upper_appended)
+
+
+@binary_interval_operator(binary_op=NotImplementedError()) # type: ignore
+def intersect(a: IntervalInput, b: IntervalInput) -> IntervalInput:
+    """Interval intersection."""
+    a = cast(Interval, a)
+    b = cast(Interval, b)
+    return Interval(jnp.maximum(a.lower, b.lower), jnp.minimum(a.upper, b.upper))
+
+
+@unary_interval_operator(unary_op=jnp.prod)
+@functools.partial(jax.jit, static_argnames=("axis", "unroll"))
+def prod(a: IntervalInput, axis: int = 0, unroll: bool = True) -> IntervalInput:
+    """Interval product along an axis."""
+    a = cast(Interval, a)
+    interval_to_scan = Interval(jnp.moveaxis(a.lower, axis, 0), jnp.moveaxis(a.upper, axis, 0))
+    init = to_interval(jnp.ones(interval_to_scan.shape[1:]))
+    def scan_fn(carry: Interval, x: Interval) -> Tuple[Interval, None]:
+        new_carry = multiply(carry, x)
+        return new_carry, None
+    prod_interval, _ = jax.lax.scan(scan_fn, init, interval_to_scan, unroll=unroll)
+    return prod_interval
+
+@unary_interval_operator(unary_op=jnp.power)
+def power(a: IntervalInput, exponent: jax_NDArray) -> IntervalInput:
+    """Interval exponentiation by a non-negative integer."""
+    a = cast(Interval, a)
+
+    def case0(a: Interval, exp: jax_NDArray):
+        return Interval(jnp.ones_like(a.lower), jnp.ones_like(a.upper))
+    def case_non_zero(a: Interval, exp: jax_NDArray):
+        contains_zero = jnp.logical_and(a.lower < 0., a.upper > 0.)
+        pow_lower = jnp.pow(a.lower, exp)
+        pow_upper = jnp.pow(a.upper, exp)
+        min_vals = jnp.minimum(jnp.minimum(pow_lower, pow_upper), (1-contains_zero)*pow_lower)
+        max_vals = jnp.maximum(pow_lower, pow_upper)
+        return Interval(min_vals, max_vals)
+
+    index = jnp.where(exponent == 0, jnp.zeros_like(exponent), jnp.ones_like(exponent))
+    fn_map = [case0, case_non_zero]
+    return jax.lax.switch(index, fn_map, *(a, exponent))
+
+@unary_interval_operator(unary_op=jax.ops.segment_sum)
+def segment_sum(a: IntervalInput, 
+                segment_ids: jax_IndexArray, 
+                num_segments: int, 
+                indices_are_sorted: bool = False, 
+                unique_indices: bool = False) -> IntervalInput:
+    """Interval segment sum."""
+    a = cast(Interval, a)
+    lower_sum = jax.ops.segment_sum(a.lower, segment_ids, num_segments, indices_are_sorted, unique_indices)
+    upper_sum = jax.ops.segment_sum(a.upper, segment_ids, num_segments, indices_are_sorted, unique_indices)
+    return Interval(lower_sum, upper_sum)
+    
+@overload
+def at_set(a: jax_NDArray, indices: IndexInput, values: Numeric) -> jax_NDArray: ...
+@overload
+def at_set(a: jax_NDArray, indices: IndexInput, values: Interval) -> Interval: ...
+@overload
+def at_set(a: Interval, indices: IndexInput, values: Interval) -> Interval: ...
+@overload
+def at_set(a: Interval, indices: IndexInput, values: Numeric) -> Interval: ...
+
+def at_set(a: IntervalInput, indices: IndexInput, values: Union[Interval, Numeric]) -> IntervalInput:
+    if isinstance(a, jnp.ndarray) and not isinstance(values, Interval):
+        return a.at[indices].set(values)
+    elif isinstance(a, jnp.ndarray) and isinstance(values, Interval):
+        lower_set = a.at[indices].set(values.lower)
+        upper_set = a.at[indices].set(values.upper)
+        return Interval(lower_set, upper_set)
+    elif isinstance(a, Interval) and isinstance(values, Interval):
+        lower_set = a.lower.at[indices].set(values.lower)
+        upper_set = a.upper.at[indices].set(values.upper)
+        return Interval(lower_set, upper_set)
+    elif isinstance(a, Interval) and not isinstance(values, Interval):
+        lower_set = a.lower.at[indices].set(values)
+        upper_set = a.upper.at[indices].set(values)
+        return Interval(lower_set, upper_set)
+    else:
+        raise ValueError("Invalid types for at_set operation.")
+    
+
+
+@overload
+def at_add(a: jax_NDArray, indices: IndexInput, values: Numeric) -> jax_NDArray: ...
+@overload
+def at_add(a: jax_NDArray, indices: IndexInput, values: Interval) -> Interval: ...
+@overload
+def at_add(a: Interval, indices: IndexInput, values: Interval) -> Interval: ...
+@overload
+def at_add(a: Interval, indices: IndexInput, values: Numeric) -> Interval: ...
+
+def at_add(a: IntervalInput, indices: IndexInput, values: Union[Numeric, IntervalInput]) -> IntervalInput:
+
+    if isinstance(a, jnp.ndarray) and not isinstance(values, Interval):
+        return a.at[indices].add(values)
+    elif isinstance(a, jnp.ndarray) and isinstance(values, Interval):
+        lower_add = a.at[indices].add(values.lower)
+        upper_add = a.at[indices].add(values.upper)
+        return Interval(lower_add, upper_add)
+    elif isinstance(a, Interval) and isinstance(values, Interval):
+        lower_add = a.lower.at[indices].add(values.lower)
+        upper_add = a.upper.at[indices].add(values.upper)
+        return Interval(lower_add, upper_add)
+    elif isinstance(a, Interval) and not isinstance(values, Interval):
+        lower_add = a.lower.at[indices].add(values)
+        upper_add = a.upper.at[indices].add(values)
+        return Interval(lower_add, upper_add)
+    else:
+        raise ValueError("Invalid types for at_add operation.")
