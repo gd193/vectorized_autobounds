@@ -14,6 +14,7 @@
 
 """Code for performing arithmetic on Taylor enclosures."""
 from typing import Callable, Optional, Tuple, cast
+from functools import lru_cache
 import jax
 import jax.numpy as jnp
 
@@ -21,6 +22,7 @@ from jnp_bounds import interval_arithmetic
 from jnp_bounds.types import *
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.utils.dim_degree_coefficients import dim_coeff_len_to_degree_cache
+from jnp_bounds.warp_kernels.compose_polynomials.degree2 import kernel_compose_degree2_polynomials
 
 
 class TaylorEnclosureArithmetic:
@@ -50,7 +52,7 @@ class TaylorEnclosureArithmetic:
     )  # ==> quadratic TaylorEnclosure of x**4, valid for x in trust_region
   """
 
-  def __init__(self, max_degree: int, trust_region: Interval):
+  def __init__(self, max_degree: int, trust_region: Interval, use_warp_enclosure: bool = False):
     """Initializer.
 
     Args:
@@ -60,10 +62,13 @@ class TaylorEnclosureArithmetic:
     """
     self.max_degree = max_degree
     self.trust_region = trust_region
+    self.use_warp_enclosure = use_warp_enclosure
 
+    
   @property
   def dim(self) -> int:
-    return self.trust_region.shape[-1]
+    #return self.trust_region.shape[-1]
+    return self.trust_region.shape[0]
 
 
   def add(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
@@ -150,6 +155,22 @@ class TaylorEnclosureArithmetic:
     Take degree k elementwise_enclosure of function f and compose it with polynomial P - P_0
     """
     self._validate_taylor_enclosure(arg_enclosure)
+    if dim_arg_enclosure != self.dim:
+      raise ValueError((dim_arg_enclosure, self.dim))
+
+    if self.use_warp_enclosure:
+      compose_kernel = get_compose_kernel(n_states=arg_enclosure.data_shape, dtype=arg_enclosure.dtype, dim=self.dim, max_degree=self.max_degree)
+      arg_enclosure.real_coeffs, arg_enclosure.interval_coeffs.lower, arg_enclosure.interval_coeffs.upper = compose_kernel(
+        self.trust_region.lower.ravel(),
+        self.trust_region.upper.ravel(),
+        elementwise_enclosure.real_coeffs.ravel(),
+        elementwise_enclosure.interval_coeffs.lower.ravel(),
+        elementwise_enclosure.interval_coeffs.upper.ravel(),
+        arg_enclosure.real_coeffs.ravel(),
+        arg_enclosure.interval_coeffs.lower.ravel(),
+        arg_enclosure.interval_coeffs.upper.ravel(),
+      )
+
     return ipoly.compose_polynomials(
         elementwise_enclosure,
         arg_enclosure,
@@ -254,4 +275,21 @@ def map_over_enclosure(
       real_coeffs=new_real_coeffs,
       interval_coeffs=new_interval_coeffs
   ))
+
+
+@lru_cache(maxsize=None)
+def get_compose_kernel(n_states: int, dtype, dim: int, max_degree: int) -> Callable:
+  if max_degree == 2:
+    return kernel_compose_degree2_polynomials(
+      n_states=n_states,
+      jnp_dtype=dtype,
+      dim=dim,
+      debug_compute_flag=False,
+      debug_kernel_flag=False,
+      debug_read_flag=False,
+      debug_write_flag=False,
+      return_jax_ffi_flag=True
+    )
+  else:
+    raise NotImplementedError(f"Compose kernel not implemented for degree {max_degree}.")
 

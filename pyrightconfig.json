@@ -1,16 +1,26 @@
 {
     "typeCheckingMode": "strict",
     
-    // ✅ Use the diagnosticSeverityOverrides map directly in pyrightconfig.json
     "reportMissingTypeStubs": "none",
-    "reportUnknownMemberType": "none",
-    "reportUnknownVariableType": "none",
-    "reportUnknownArgumentType": "none",
-
     // files to ignore can be added here if needed
     "exclude": [
         "**/jnp_bounds/old_stuff",
         "**/jnp_bounds/jaxpr_editor.py"
+    ],
+
+    "executionEnvironments": [
+        {
+            "root": "jnp_bounds",
+            
+            "reportUnknownMemberType": "none",
+            "reportUnknownVariableType": "none",
+            "reportUnknownArgumentType": "none",
+            "reportInvalidTypeForm": "none",
+        },
+        {
+            "root": "jnp_bounds/warp_kernels",
+            "reportInvalidTypeForm": "none",
+        }
     ]
 
 }

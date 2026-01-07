@@ -157,15 +157,35 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
           **params):
     if len(outvars) != 1:
       raise NotImplementedError("dot_general with multiple outputs not supported")
-
+    
+    # if rhs_intermediate is a simply a vector, i.e. data_shape is (1, N) or (N, 1)
+    # then we can use assume_product=True for better performance (tighter enclosures)
+    def dot_product(a: IntervalInput, b: IntervalInput) -> IntervalInput:
+      bilinear = functools.partial(jax.lax.dot_general, **params)
+      return interval_arithmetic.arbitrary_bilinear(a, b, bilinear, assume_product=True)
+    
     def pairwise_batched_bilinear(a: IntervalInput, b: IntervalInput) -> IntervalInput:
       bilinear = functools.partial(jax.lax.dot_general, **params)
       return interval_arithmetic.arbitrary_bilinear(a, b, bilinear, assume_product=False)
+    
+    #dot prduct case
+    if rhs_intermediate.enclosure.data_shape in ((1, outvars[0].aval.shape[-1]), (outvars[0].aval.shape[-1], 1)):
+      pushforward_fn = dot_product
+    # matrix multiplication with constant rhs matrix case
+    elif params.get('dimension_numbers', None) in (
+      (((0,), (0,)), ((), ())),
+      (((1,), (0,)), ((), ())),
+      (((0,), (1,)), ((), ())),
+      (((1,), (1,)), ((), ())),
+    ) and rhs_intermediate.enclosure.num_coeffs == 1 and rhs_intermediate.enclosure.num_real_coeffs == 1:
+      pushforward_fn = jax.jit(functools.partial(interval_arithmetic.matrix_multiplication, **params))
+    else:
+      pushforward_fn = pairwise_batched_bilinear
 
     return arithmetic.arbitrary_bilinear(
         lhs_intermediate.enclosure,
         rhs_intermediate.enclosure,
-        pairwise_batched_bilinear,
+        pushforward_fn,
         output_data_shape=outvars[0].aval.shape,
     )
   return fun

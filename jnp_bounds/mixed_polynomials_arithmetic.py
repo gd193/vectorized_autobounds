@@ -36,7 +36,7 @@ def eval(poly: MixedIntervalPolynomial, x: IntervalInput) -> IntervalInput:
     return result
 
 
-#@functools.partial(jax.jit, static_argnames=('dim',))
+@functools.partial(jax.jit, static_argnames=('dim',))
 def add_real_coeffs_only(poly_a: MixedIntervalPolynomial, 
                          poly_b: MixedIntervalPolynomial, 
                          dim: int) -> MixedIntervalPolynomial:
@@ -66,7 +66,7 @@ def add_real_coeffs_only(poly_a: MixedIntervalPolynomial,
     )
 
 
-#@functools.partial(jax.jit, static_argnames=('dim',))
+@functools.partial(jax.jit, static_argnames=('dim',))
 def add(poly_a: MixedIntervalPolynomial, 
         poly_b: MixedIntervalPolynomial, 
         dim: int) -> MixedIntervalPolynomial:
@@ -235,7 +235,7 @@ def integer_power(mixed_intv_poly: MixedIntervalPolynomial,
     return new_intv_poly
 
 
-#@functools.partial(jax.jit, static_argnames=('bilinear_form', 'output_data_shape', 'dim'))
+@functools.partial(jax.jit, static_argnames=('bilinear_form', 'output_data_shape', 'dim'))
 def arbitrary_bilinear(poly_a: MixedIntervalPolynomial, 
                        poly_b: MixedIntervalPolynomial, 
                        bilinear_form: Callable[[IntervalInput, IntervalInput], IntervalInput],
@@ -302,7 +302,7 @@ def multiply_interval_polynomials(poly_a: MixedIntervalPolynomial,
     return arbitrary_bilinear(poly_a, poly_b, bilinear_form=interval_arithmetic.multiply, output_data_shape=poly_a.data_shape, dim=dim) # type: ignore
 
 
-#@functools.partial(jax.jit, static_argnames=('max_degree'))
+@functools.partial(jax.jit, static_argnames=('max_degree'))
 def enclose_in_trust_region(poly: MixedIntervalPolynomial, 
                             trust_region: Interval, 
                             max_degree: int) -> MixedIntervalPolynomial:
@@ -382,7 +382,7 @@ def enclose_in_trust_region(poly: MixedIntervalPolynomial,
     )
     
 
-#@functools.partial(jax.jit, static_argnames=('dim_inner',))
+functools.partial(jax.jit, static_argnames=('dim_inner',))
 def compose_polynomials(outer_poly: MixedIntervalPolynomial,
                         inner_poly: MixedIntervalPolynomial,
                         dim_inner: int) -> MixedIntervalPolynomial:

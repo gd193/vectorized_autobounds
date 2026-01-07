@@ -1,5 +1,5 @@
 import functools
-from typing import Callable, Sequence, Union, Tuple, Any, cast, overload
+from typing import Callable, Sequence, Union, Tuple, Any, cast, overload, Dict
 import inspect
 
 from jnp_bounds.types import *
@@ -122,12 +122,17 @@ def arbitrary_product_bilinear(a: IntervalInput,
                                b: IntervalInput, 
                                bilinear: Callable[[jax_NDArray, jax_NDArray], jax_NDArray]) -> IntervalInput:
 
-    @binary_interval_operator(binary_op=bilinear)
-    def bilinear_fn(a: IntervalInput, b: IntervalInput) -> IntervalInput:
-        """Bilinear function."""
-        a = cast(Interval, a)
-        b = cast(Interval, b)
-
+    if not isinstance(a, Interval) and not isinstance(b, Interval):
+        return bilinear(a, b)
+    elif isinstance(a, Interval) and not isinstance(b, Interval):
+        lower_products = bilinear(a.lower, b)
+        upper_products = bilinear(a.upper, b)
+        return Interval(jnp.minimum(lower_products, upper_products), jnp.maximum(lower_products, upper_products))
+    elif not isinstance(a, Interval) and isinstance(b, Interval):
+        lower_products = bilinear(a, b.lower)
+        upper_products = bilinear(a, b.upper)
+        return Interval(jnp.minimum(lower_products, upper_products), jnp.maximum(lower_products, upper_products))
+    elif isinstance(a, Interval) and isinstance(b, Interval):
         endpoint_products = jnp.array([
             bilinear(a.lower, b.lower),
             bilinear(a.lower, b.upper),
@@ -135,8 +140,19 @@ def arbitrary_product_bilinear(a: IntervalInput,
             bilinear(a.upper, b.upper)
         ])
         return Interval(jnp.min(endpoint_products, axis=0), jnp.max(endpoint_products, axis=0))
+    else:
+        raise ValueError("Invalid types for arbitrary_product_bilinear.")
 
-    return bilinear_fn(a, b)
+
+def matrix_multiplication(a: IntervalInput, b: jax_NDMatrix, **params: Dict[Any, Any]) -> IntervalInput:
+    """Interval matrix multiplication."""
+    if not isinstance(a, Interval):
+        return jax.lax.dot_general(a, b, **params) # type: ignore
+    mean_a = (a.lower + a.upper) / 2.
+    radius_a = (a.upper - a.lower) / 2.
+    mean_product = jax.lax.dot_general(mean_a, b, **params) # type: ignore
+    radius_product = jax.lax.dot_general(radius_a, jnp.abs(b), **params) # type: ignore
+    return Interval(mean_product - radius_product, mean_product + radius_product)
 
 
 @functools.partial(jax.jit, static_argnames=("bilinear", "assume_product"))

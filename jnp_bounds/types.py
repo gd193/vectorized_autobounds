@@ -8,6 +8,7 @@ from jaxtyping import Array, Num, UInt
 
 jax_NDArray = Num[Array, "*any"]
 jax_IndexArray = UInt[Array, "*any"]
+jax_NDMatrix = Num[Array, "m n"]
 Number = Union[float, int]
 Numeric = Union[Number, jax_NDArray]
 IntervalInput = Union['Interval', jax_NDArray]
@@ -163,6 +164,14 @@ class MixedIntervalPolynomial:
             return self.real_coeffs[0].shape
         else:
             return self.interval_coeffs[0].shape
+        
+    @property
+    def dtype(self):
+        if self.num_real_coeffs > 0:
+            return self.real_coeffs.dtype
+        else:
+            return self.interval_coeffs.lower.dtype
+        
 
     @classmethod
     def create(cls, real_coeffs: jax_NDArray, interval_coeffs: Interval, dim: Optional[int] = None):

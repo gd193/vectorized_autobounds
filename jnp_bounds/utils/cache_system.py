@@ -122,7 +122,10 @@ class CacheSystem(Generic[Key, ValueNP, ValueJAX, ValueStatic]):
         """
         def extract_static(data: ValueNP) -> ValueStatic:
             if isinstance(data, np.ndarray):
-                return tuple(data.tolist())  # type: ignore Convert NumPy arrays to tuples
+                if data.ndim == 0:
+                    return (data.item())  # type: ignore Return scalar value
+                else:
+                    return tuple(data.tolist())  # type: ignore Convert NumPy arrays to tuples
             elif type(data) is tuple:
                 return tuple(extract_static(item) for item in data)  # type: ignore
             elif type(data) is list:
