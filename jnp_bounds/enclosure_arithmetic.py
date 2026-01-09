@@ -63,6 +63,8 @@ class TaylorEnclosureArithmetic:
     self.max_degree = max_degree
     self.trust_region = trust_region
     self.use_warp_enclosure = use_warp_enclosure
+    if self.use_warp_enclosure:
+      print("Using WARP for Taylor Enclosure Arithmetic")
 
     
   @property
@@ -158,18 +160,19 @@ class TaylorEnclosureArithmetic:
     if dim_arg_enclosure != self.dim:
       raise ValueError((dim_arg_enclosure, self.dim))
 
-    if self.use_warp_enclosure:
-      compose_kernel = get_compose_kernel(n_states=arg_enclosure.data_shape, dtype=arg_enclosure.dtype, dim=self.dim, max_degree=self.max_degree)
+    if self.use_warp_enclosure and arg_enclosure.degree(dim=self.dim) == self.max_degree:
+      compose_kernel = get_compose_kernel(data_shape=arg_enclosure.data_shape, dtype=arg_enclosure.dtype, dim=self.dim, max_degree=self.max_degree)
       arg_enclosure.real_coeffs, arg_enclosure.interval_coeffs.lower, arg_enclosure.interval_coeffs.upper = compose_kernel(
-        self.trust_region.lower.ravel(),
-        self.trust_region.upper.ravel(),
-        elementwise_enclosure.real_coeffs.ravel(),
-        elementwise_enclosure.interval_coeffs.lower.ravel(),
-        elementwise_enclosure.interval_coeffs.upper.ravel(),
-        arg_enclosure.real_coeffs.ravel(),
-        arg_enclosure.interval_coeffs.lower.ravel(),
-        arg_enclosure.interval_coeffs.upper.ravel(),
+        self.trust_region.lower,
+        self.trust_region.upper,
+        elementwise_enclosure.real_coeffs,
+        elementwise_enclosure.interval_coeffs.lower,
+        elementwise_enclosure.interval_coeffs.upper,
+        arg_enclosure.real_coeffs,
+        arg_enclosure.interval_coeffs.lower,
+        arg_enclosure.interval_coeffs.upper,
       )
+      return arg_enclosure
 
     return ipoly.compose_polynomials(
         elementwise_enclosure,
@@ -278,10 +281,10 @@ def map_over_enclosure(
 
 
 @lru_cache(maxsize=None)
-def get_compose_kernel(n_states: int, dtype, dim: int, max_degree: int) -> Callable:
+def get_compose_kernel(data_shape: Tuple[int, ...], dtype, dim: int, max_degree: int) -> Callable:
   if max_degree == 2:
     return kernel_compose_degree2_polynomials(
-      n_states=n_states,
+      data_shape=data_shape,
       jnp_dtype=dtype,
       dim=dim,
       debug_compute_flag=False,

@@ -116,6 +116,11 @@ class MixedIntervalPolynomial:
         self.real_coeffs = real_coeffs
         self.interval_coeffs = interval_coeffs
 
+    def __repr__(self):
+        # Use a context manager to temporarily set numpy print options for clarity
+        with jnp.printoptions(precision=3, suppress=True):
+            return (f"MixedIntervalPolynomial(real_coeffs={self.real_coeffs}, interval_coeffs={self.interval_coeffs})")
+
     # --- JAX PyTree registration methods ---
     def tree_flatten(self):
         """Specifies how to flatten the class for JAX."""

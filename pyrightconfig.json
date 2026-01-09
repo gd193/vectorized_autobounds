@@ -5,12 +5,13 @@
     // files to ignore can be added here if needed
     "exclude": [
         "**/jnp_bounds/old_stuff",
-        "**/jnp_bounds/jaxpr_editor.py"
+        "**/jnp_bounds/jaxpr_editor.py",
+        "**.ipynb"
     ],
 
     "executionEnvironments": [
         {
-            "root": "jnp_bounds",
+            "root": ".",
             
             "reportUnknownMemberType": "none",
             "reportUnknownVariableType": "none",

@@ -136,7 +136,7 @@ def _jaxpr_to_graph(jaxpr: jex.core.Jaxpr,
   ) -> _IntermediateVariable:
     if isinstance(var_or_literal, jex.core.Var):
       var = var_or_literal
-      return (True, var.count + offset, var.suffix, var.aval)
+      return (True, var.count + offset, var.aval)
     elif isinstance(var_or_literal, jex.core.Literal):
       literal = var_or_literal
       return (False, literal.val, literal.aval)
@@ -167,14 +167,13 @@ def _graph_to_jaxpr(h: graph_editor.ComputationGraph) -> jex.core.Jaxpr:
   count_to_var = {}
 
   def vertex_to_var_or_literal(vertex):
+    assert isinstance(vertex, tuple)
     if vertex[0]:
-      _, count, suffix, aval = vertex
+      _, count, aval = vertex
       if count not in count_to_var:
-        if jax.__version__ >= '0.4.25':
-            # count argument was removed in jax 0.4.25: https://github.com/google/jax/pull/10573
-            count_to_var[count] = jex.core.Var(suffix, aval)
-        else:
-            count_to_var[count] = jex.core.Var(count, suffix, aval)
+        v = jex.core.Var(aval=aval)
+        v.count = count
+        count_to_var[count] = v
       return count_to_var[count]
     else:
       _, val, aval = vertex

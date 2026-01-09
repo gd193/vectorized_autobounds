@@ -1,5 +1,6 @@
 from typing import TypeVar, Generic, Callable, Dict, List
 import jax.numpy as jnp
+import jax
 import numpy as np
 
 Key = TypeVar('Key')
@@ -36,7 +37,12 @@ class LazyCache(Generic[Key, Value]):
             The value associated with the key.
         """
         if key not in self._cache:
-            self._cache[key] = self._factory(key)
+            computed_value = self._factory(key)
+            if isinstance(computed_value, jax.core.Tracer):
+                if self.debug:
+                    print(f"[{self.name}] Computed value for key is a JAX Tracer; not caching.")
+                return computed_value  # type: ignore
+            self._cache[key] = computed_value
             if self.debug:
                 print(f"[{self.name}] Computed and cached value for key: {key}")
         return self._cache[key]

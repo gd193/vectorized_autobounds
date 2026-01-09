@@ -64,6 +64,7 @@ def taylor_bounds(
     f: Callable[[jnp.ndarray], jnp.ndarray],
     max_degree: int,
     propagate_trust_regions: bool = False,
+    use_warp: bool = False,
 ) -> Callable[[jnp.ndarray, Interval], TaylorBounds]:
   """Returns version of f that returns a TaylorBounds object.
 
@@ -94,11 +95,11 @@ def taylor_bounds(
   def bound_fun(x0: jax_NDArray, x_trust_region: Interval) -> TaylorBounds:
     trust_region = interval_arithmetic.subtract(x_trust_region, x0)
 
-    arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(max_degree, trust_region)
+    arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(max_degree, trust_region, use_warp_enclosure=use_warp)
     primitive_to_enclosure_fun = intermediate_enclosures.pushforward_funs(arithmetic)
 
-    degree_0_arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(0, trust_region)
-    primitive_to_enclosure_fun0 = intermediate_enclosures.pushforward_funs(degree_0_arithmetic)
+    #degree_0_arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(0, trust_region, use_warp_enclosure=use_warp)
+    #primitive_to_enclosure_fun0 = intermediate_enclosures.pushforward_funs(degree_0_arithmetic)
 
     closed_jaxpr = jaxpr_factory(x0)
     jaxpr = _rewrite_jaxpr(closed_jaxpr.jaxpr)
@@ -110,7 +111,7 @@ def taylor_bounds(
     if x0.ndim == 0:
       identity = jnp.asarray(1.)
     elif x0.ndim == 1:
-      identity = dim_degree_to_exponents_cache.jnp[(x0.shape[0], 1)][0][1:]
+      identity = jnp.asarray(dim_degree_to_exponents_cache.static[(x0.shape[0], 1)][0][1:])
     else:
       raise NotImplementedError(x0.ndim)
     if max_degree > 0:

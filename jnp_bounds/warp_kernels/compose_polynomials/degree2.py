@@ -39,7 +39,7 @@ def kernel_compose_degree2_polynomials(data_shape: Tuple[int, ...], jnp_dtype, d
     wp_dtype = wp.dtype_from_jax(jnp_dtype)
     #stride = get_stride(lauch_dim)
     stride = 1  # assuming contiguous arrays for now
-    ndim_jaxarrays = len(lauch_dim) + 1  # +1 for the polynomial coefficient dimension
+    ndim_jaxarrays = len(data_shape) + 1  # +1 for the polynomial coefficient dimension
 
     ### debug flags
     DEBUG_READ = wp.constant(debug_read_flag)
@@ -223,9 +223,9 @@ def kernel_compose_degree2_polynomials(data_shape: Tuple[int, ...], jnp_dtype, d
         outer_intv_lower_in: wp_ndarray_t,
         outer_intv_upper_in: wp_ndarray_t,
         ### input output arrays
-        inner_real_coeffs_in: wp_ndarray_t,
-        inner_intv_lower_in: wp_ndarray_t,
-        inner_intv_upper_in: wp_ndarray_t,
+        inner_real_coeffs_io: wp_ndarray_t,
+        inner_intv_lower_io: wp_ndarray_t,
+        inner_intv_upper_io: wp_ndarray_t,
         ### output arrays
         #real_coeffs_out: wp.array1d(dtype=wp_dtype),
         #intv_lower_out: wp.array1d(dtype=wp_dtype),
@@ -250,12 +250,13 @@ def kernel_compose_degree2_polynomials(data_shape: Tuple[int, ...], jnp_dtype, d
         r_intv_lower_outer_fn(outer_intv_lower_in, outer_intv_coeffs, tid)
         r_intv_upper_outer_fn(outer_intv_upper_in, outer_intv_coeffs, tid)
 
-        r_real_inner_fn(inner_real_coeffs_in, inner_real_coeffs, tid)
-        r_intv_lower_inner_fn(inner_intv_lower_in, inner_intv_coeffs, tid)
-        r_intv_upper_inner_fn(inner_intv_upper_in, inner_intv_coeffs, tid)
+        r_real_inner_fn(inner_real_coeffs_io, inner_real_coeffs, tid)
+        r_intv_lower_inner_fn(inner_intv_lower_io, inner_intv_coeffs, tid)
+        r_intv_upper_inner_fn(inner_intv_upper_io, inner_intv_coeffs, tid)
         #inner_real_coeffs[0] = wp_dtype(0)  # set degree 0 coeff to 0
         
         if DEBUG_KERNEL:
+            wp.printf("Thread %d:\n", tid)
             wp.printf("Trust region loaded: [")
             for dimension in range(0, wp.static(dim)):
                 wp.printf("[%f, %f], ", trust_region[wp.static(2*dimension)], trust_region[wp.static(2*dimension + 1)])
@@ -301,9 +302,9 @@ def kernel_compose_degree2_polynomials(data_shape: Tuple[int, ...], jnp_dtype, d
             wp.printf("]\n")
 
         # ### write outputs
-        w_real_fn(inner_real_coeffs_in, carry_real_coeffs, tid)
-        w_intv_lower_fn(inner_intv_lower_in, inner_intv_coeffs, tid)
-        w_intv_upper_fn(inner_intv_upper_in, inner_intv_coeffs, tid)
+        w_real_fn(inner_real_coeffs_io, carry_real_coeffs, tid)
+        w_intv_lower_fn(inner_intv_lower_io, inner_intv_coeffs, tid)
+        w_intv_upper_fn(inner_intv_upper_io, inner_intv_coeffs, tid)
     
     if return_jax_ffi_flag:
         return jax_kernel(compose_kernel,
@@ -315,9 +316,9 @@ def kernel_compose_degree2_polynomials(data_shape: Tuple[int, ...], jnp_dtype, d
                         #     'intv_upper_out': stride*N_intv_inner
                         # }
                         in_out_argnames=[
-                            'inner_real_coeffs_in',
-                            'inner_intv_lower_in',
-                            'inner_intv_upper_in'
+                            'inner_real_coeffs_io',
+                            'inner_intv_lower_io',
+                            'inner_intv_upper_io'
                         ]
                     )
     else:
