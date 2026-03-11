@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jnp_bounds"
+version = "0.1.0"
+authors = [
+  { name="Eric Volkmann", email="volkmann@ml.jku.at" },
+]
+description = "A short description of what my package does"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    # List any libraries your code needs, e.g.:
+    # "requests",
+    # "numpy",
+]
+
+[project.urls]
+"Homepage" = "https://github.com/gd193"

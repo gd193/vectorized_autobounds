@@ -4,8 +4,7 @@
     "reportMissingTypeStubs": "none",
     // files to ignore can be added here if needed
     "exclude": [
-        "**/jnp_bounds/old_stuff",
-        "**/jnp_bounds/jaxpr_editor.py",
+        "src/jnp_bounds/jaxpr_editor.py",
         "**.ipynb"
     ],
 
@@ -19,7 +18,7 @@
             "reportInvalidTypeForm": "none",
         },
         {
-            "root": "jnp_bounds/warp_kernels",
+            "root": "src/jnp_bounds/warp_kernels",
             "reportInvalidTypeForm": "none",
         }
     ]

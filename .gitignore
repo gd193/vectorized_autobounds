@@ -3,3 +3,6 @@
 *.ipynb_checkpoints
 **__pycache__
 jnp_bounds/old_stuff/
+*.png
+*.txt
+*.egg-info

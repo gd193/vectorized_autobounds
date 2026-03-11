@@ -24,7 +24,7 @@ def eval(poly: MixedIntervalPolynomial, x: IntervalInput) -> IntervalInput:
     result = jnp.zeros(poly.data_shape)
     dim = x.shape[0] if x.shape != () else 1
     degree = dim_coeff_len_to_degree_cache[(dim, poly.num_coeffs)]
-    exponents = dim_degree_to_exponents_cache.jnp[(dim, degree)][0]
+    exponents = jnp.asarray(dim_degree_to_exponents_cache.static[(dim, degree)][0])
     for i in range(poly.num_real_coeffs):
         x_to_the_exp = jax.vmap(interval_arithmetic.power)(x, exponents[i])
         x_to_the_exp = interval_arithmetic.prod(x_to_the_exp, axis=0)
@@ -331,7 +331,8 @@ def enclose_in_trust_region(poly: MixedIntervalPolynomial,
     if orig_degree <= max_degree:
         return poly
     
-    low_deg_indices, ind_and_exp_list = degree_reduction_cache.jnp[(dim, orig_degree, max_degree)]
+    low_deg_indices, ind_and_exp_list = degree_reduction_cache.static[(dim, orig_degree, max_degree)]
+    low_deg_indices = jnp.array(low_deg_indices)
     new_enclosed_coeff_shape = (len(ind_and_exp_list),) + poly.data_shape
 
     if low_deg_indices.shape[0] == poly.num_real_coeffs:
@@ -365,6 +366,9 @@ def enclose_in_trust_region(poly: MixedIntervalPolynomial,
     # We factor out the max_deg terms and evalute the remaining terms over the trust region.
     for i in range(0, len(ind_and_exp_list)):
         location_of_coeff, indices, exps = ind_and_exp_list[i]
+        location_of_coeff = jnp.array(location_of_coeff)
+        indices = jnp.array(indices)
+        exps = jnp.array(exps)
         z_to_the_i = jax.vmap(jax.vmap(interval_arithmetic.power, in_axes=(0, 0)), in_axes=(None, 0))(trust_region, exps) #to the i where i multiindex
         z_to_the_i = jax.vmap(interval_arithmetic.prod)(z_to_the_i) #product over the multiindex
         terms = jax.vmap(interval_arithmetic.multiply)(coeffs_to_enclose[indices - indices_offset], z_to_the_i) #c_i * z_i

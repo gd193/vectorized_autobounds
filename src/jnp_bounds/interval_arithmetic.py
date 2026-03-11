@@ -6,6 +6,8 @@ from jnp_bounds.types import *
 import jax
 import jax.numpy as jnp
 
+WIDEN_MATMUL = True  # Whether to use the mean-radius method for matmul
+
 
 def unary_interval_operator(unary_op: Callable[..., jax_NDArray], interval_arg: int = 0):
     def operator_decorator(func: Callable[..., IntervalInput]) -> Callable[..., IntervalInput]:
@@ -148,8 +150,13 @@ def matrix_multiplication(a: IntervalInput, b: jax_NDMatrix, **params: Dict[Any,
     """Interval matrix multiplication."""
     if not isinstance(a, Interval):
         return jax.lax.dot_general(a, b, **params) # type: ignore
-    mean_a = (a.lower + a.upper) / 2.
-    radius_a = (a.upper - a.lower) / 2.
+    mean_a = (a.lower + a.upper) * 0.5
+    radius_a = (a.upper - a.lower) * 0.5
+    if WIDEN_MATMUL:
+        dtype = radius_a.dtype
+        eps = jnp.finfo(dtype).eps
+        padding = (jnp.abs(mean_a) + radius_a) * eps * 2
+        radius_a = radius_a + padding
     mean_product = jax.lax.dot_general(mean_a, b, **params) # type: ignore
     radius_product = jax.lax.dot_general(radius_a, jnp.abs(b), **params) # type: ignore
     return Interval(mean_product - radius_product, mean_product + radius_product)

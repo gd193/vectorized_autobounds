@@ -15,7 +15,7 @@
 """Code for computing Taylor enclosures in JAX."""
 
 import dataclasses
-from typing import Callable, Tuple
+from typing import Callable, Tuple, Optional
 
 from jnp_bounds import interval_arithmetic
 from jnp_bounds import enclosure_arithmetic
@@ -35,7 +35,7 @@ from jax import tree_util
 class TaylorBounds:
     """Upper and lower bounds on a function, valid over a trust region."""
     x0: jnp.ndarray
-    x_trust_region: Interval
+    #x_trust_region: Interval
     polynomial_enclosure: TaylorEnclosure
 
     def __call__(self, x: jnp.ndarray) -> IntervalInput:
@@ -46,15 +46,18 @@ class TaylorBounds:
     def tree_flatten(self):
         """Flattens the object into a list of children and auxiliary data."""
         # Children are the dynamic parts (JAX arrays)
-        children = (self.x0, self.x_trust_region, self.polynomial_enclosure)
+        #children = (self.x0, self.x_trust_region, self.polynomial_enclosure)
+        children = (self.x0, self.polynomial_enclosure)
         aux_data = None
         return children, aux_data
 
     @classmethod
-    def tree_unflatten(cls, aux_data: None, children: Tuple[jax_NDArray, Interval, TaylorEnclosure]):
+    def tree_unflatten(cls, aux_data: None, children: Tuple[jax_NDArray, TaylorEnclosure]):
         """Reconstructs the object from auxiliary data and children."""
-        x0, x_trust_region, polynomial_enclosure = children
-        return cls(x0, x_trust_region, polynomial_enclosure)
+        x0, polynomial_enclosure = children
+
+        #return cls(x0, x_trust_region, polynomial_enclosure)
+        return cls(x0, polynomial_enclosure)
 
 # Register the class with JAX's PyTree utility
 tree_util.register_pytree_node_class(TaylorBounds)
@@ -65,7 +68,7 @@ def taylor_bounds(
     max_degree: int,
     propagate_trust_regions: bool = False,
     use_warp: bool = False,
-) -> Callable[[jnp.ndarray, Interval], TaylorBounds]:
+) -> Callable[[jnp.ndarray, Optional[Interval], Optional[jnp.ndarray]], TaylorBounds]:
   """Returns version of f that returns a TaylorBounds object.
 
   Args:
@@ -77,8 +80,8 @@ def taylor_bounds(
       results in tighter bounds at the cost of additional memory.
 
   Returns:
-    a function that takes as input a jnp.ndarray x0, and a trust region
-    Interval(min_vals, max_vals), and return a TaylorBounds object `bound` such that
+    a function that takes as input a jnp.ndarray x0, and either a trust region
+    Interval(min_vals, max_vals) or a trust region size jnp.ndarray, and return a TaylorBounds object `bound` such that
     `bound.polynomial_enclosure` is a TaylorEnclosure g of degree at most max_degree,
     such that:
         f(x) in g(x-x0) for all x with min_vals <= x <= max_vals
@@ -92,8 +95,22 @@ def taylor_bounds(
 
 
 
-  def bound_fun(x0: jax_NDArray, x_trust_region: Interval) -> TaylorBounds:
-    trust_region = interval_arithmetic.subtract(x_trust_region, x0)
+  def bound_fun(x0: jax_NDArray, x_trust_region: Optional[Interval], trust_region_size: Optional[jnp.ndarray]) -> TaylorBounds:
+    """Computes Taylor bounds on f around x0 over the given trust region."""
+  
+    if trust_region_size is not None and x_trust_region is not None:
+        raise ValueError("Only one of x_trust_region or trust_region_size should be provided")
+    elif trust_region_size is not None:
+        assert (trust_region_size.ndim == 0 or trust_region_size.shape == x0.shape)
+        trust_region = Interval(
+            -jnp.ones_like(x0) * trust_region_size/2.,
+            jnp.ones_like(x0) * trust_region_size/2.
+        )
+    elif x_trust_region is not None:
+        assert x_trust_region.lower.shape == x0.shape
+        trust_region = interval_arithmetic.subtract(x_trust_region, x0)
+    else:
+        raise ValueError("Either x_trust_region or trust_region_size must be provided")
 
     arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(max_degree, trust_region, use_warp_enclosure=use_warp)
     primitive_to_enclosure_fun = intermediate_enclosures.pushforward_funs(arithmetic)
@@ -197,7 +214,7 @@ def taylor_bounds(
 
     assert len(jaxpr.outvars) == 1
     output_intermediate = intermediate_enclosures.get_intermediate(jaxpr.outvars[0], var_to_intermediate)
-    return TaylorBounds(x0=x0, x_trust_region=x_trust_region, polynomial_enclosure=output_intermediate.enclosure)
+    return TaylorBounds(x0=x0, polynomial_enclosure=output_intermediate.enclosure)
 
   return bound_fun
 
