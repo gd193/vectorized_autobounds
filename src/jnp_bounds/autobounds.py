@@ -95,7 +95,7 @@ def taylor_bounds(
 
 
 
-  def bound_fun(x0: jax_NDArray, x_trust_region: Optional[Interval], trust_region_size: Optional[jnp.ndarray]) -> TaylorBounds:
+  def bound_fun(x0: jax_NDArray, x_trust_region: Optional[Interval] = None, trust_region_size: Optional[jnp.ndarray] = None) -> TaylorBounds:
     """Computes Taylor bounds on f around x0 over the given trust region."""
   
     if trust_region_size is not None and x_trust_region is not None:

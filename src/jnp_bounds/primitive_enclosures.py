@@ -130,6 +130,14 @@ softplus_enclosure = functools.partial(get_elementwise_taylor_enclosure,
                                        elementwise_functions.SOFTPLUS)
 swish_enclosure = functools.partial(get_elementwise_taylor_enclosure,
                                     elementwise_functions.SWISH)
+relu_enclosure = functools.partial(get_elementwise_taylor_enclosure,
+                                   elementwise_functions.RELU)
+leaky_relu_enclosure = functools.partial(get_elementwise_taylor_enclosure,
+                                         elementwise_functions.LEAKY_RELU)
+gelu_enclosure = functools.partial(get_elementwise_taylor_enclosure,
+                                   elementwise_functions.GELU)
+hard_silu_enclosure = functools.partial(get_elementwise_taylor_enclosure,
+                                        elementwise_functions.HARD_SILU)
 
 @functools.partial(jax.jit, static_argnames=('exponent', 'inf_bound', 'comparison_fn'))
 def _interval_endpoint(enc_pos_bound: jax_NDArray,

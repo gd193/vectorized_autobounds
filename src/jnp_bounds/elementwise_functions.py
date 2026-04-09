@@ -142,6 +142,10 @@ LOG = FunctionId('log', x_min=0.0)
 SIGMOID = FunctionId('sigmoid')
 SOFTPLUS = FunctionId('softplus')
 SWISH = FunctionId('swish')
+RELU = FunctionId('relu')
+LEAKY_RELU = FunctionId('leaky_relu')
+GELU = FunctionId('gelu')
+HARD_SILU = FunctionId('hard_silu')
 
 FUNCTION_NAME_MAP = {
   ABS.name: 0,
@@ -149,7 +153,11 @@ FUNCTION_NAME_MAP = {
   LOG.name: 2,
   SIGMOID.name: 3,
   SOFTPLUS.name: 4,
-  SWISH.name: 5
+  SWISH.name: 5,
+  RELU.name: 6,
+  LEAKY_RELU.name: 7,
+  GELU.name: 8,
+  HARD_SILU.name: 9
 }
 
 MAX_DERIVATIVE_ORDER = 34 # Adjust as needed, 34 is max float32 factorial.
@@ -194,7 +202,11 @@ def get_function(function_id: FunctionId) -> Callable[[jnp.ndarray], jnp.ndarray
     get_log_fn,
     get_sigmoid_fn,
     get_softplus_fn,
-    get_swish_fn
+    get_swish_fn,
+    lambda x: _relu_derivative(function_id.derivative_order, x),
+    lambda x: _leaky_relu_derivative(function_id.derivative_order, x),
+    lambda x: _gelu_derivative(function_id.derivative_order, x),
+    lambda x: _hard_silu_derivative(function_id.derivative_order, x)
   ]
 
   def return_fn(x: jax_NDArray) -> jax_NDArray:
@@ -362,6 +374,62 @@ def _swish_derivative(order: int, x: jnp.ndarray) -> jnp.ndarray:
     return (order * _sigmoid_derivative(order - 1, x) + x * _sigmoid_derivative(order, x))
 
 
+def _relu_derivative(order: int, x: jnp.ndarray) -> jnp.ndarray:
+  if order == 0:
+    return jnp.maximum(0, x)
+  elif order == 1:
+    return jnp.where(x > 0, 1.0, 0.0)
+  else:
+    return jnp.zeros_like(x)
+
+
+def _leaky_relu_derivative(order: int, x: jnp.ndarray, alpha: float = 0.01) -> jnp.ndarray:
+  if order == 0:
+    return jnp.where(x > 0, x, alpha * x)
+  elif order == 1:
+    return jnp.where(x > 0, 1.0, alpha)
+  else:
+    return jnp.zeros_like(x)
+
+
+def _gelu_derivative(order: int, x: jnp.ndarray) -> jnp.ndarray:
+  # GELU(x) = x * Phi(x)
+  # Phi(x) = 0.5 * (1 + erf(x/sqrt(2)))
+  # phi(x) = exp(-x^2/2) / sqrt(2*pi)
+  # f' = Phi(x) + x * phi(x)
+  # f'' = phi(x) * (2 - x^2)
+  # f''' = x * phi(x) * (x^2 - 4)
+  if order == 0:
+    return 0.5 * x * (1 + jax.scipy.special.erf(x / jnp.sqrt(2.0)))
+  elif order == 1:
+    return 0.5 * (1 + jax.scipy.special.erf(x / jnp.sqrt(2.0))) + x * jax.scipy.stats.norm.pdf(x)
+  elif order == 2:
+    return jax.scipy.stats.norm.pdf(x) * (2.0 - x**2)
+  elif order == 3:
+    return x * jax.scipy.stats.norm.pdf(x) * (x**2 - 4.0)
+  else:
+    # Approximate for higher orders if needed or use autodiff
+    return jax.vmap(lambda x_val: jax.derivative(lambda z: _gelu_derivative(order-1, z), x_val))(x)
+
+
+def _hard_silu_derivative(order: int, x: jnp.ndarray) -> jnp.ndarray:
+  # hard_silu(x) = x * clip((x+3)/6, 0, 1)
+  hs = jnp.clip((x + 3.0) / 6.0, 0.0, 1.0)
+  if order == 0:
+    return x * hs
+  elif order == 1:
+    # d/dx (x * clip((x+3)/6, 0, 1))
+    # = clip((x+3)/6, 0, 1) + x * (1/6 if -3 < x < 3 else 0)
+    h_prime = jnp.where(jnp.logical_and(x > -3.0, x < 3.0), 1.0 / 6.0, 0.0)
+    return hs + x * h_prime
+  elif order == 2:
+    # d/dx (hs + x * h_prime)
+    # = h_prime + h_prime + x * h_double_prime (which is 0)
+    return 2.0 * jnp.where(jnp.logical_and(x > -3.0, x < 3.0), 1.0 / 6.0, 0.0)
+  else:
+    return jnp.zeros_like(x)
+
+
 # Dict from FunctionId to FunctionData.
 _FUNCTION_DATA = {
     # ABS
@@ -396,4 +464,22 @@ _FUNCTION_DATA = {
     SWISH.derivative_id(5):
         FunctionData((-0.7177419231466055, 2.5062894864026024),
                      (-2.506289486402605, 0.7177419231466035)),
+    # RELU
+    RELU: FunctionData((), (), monotonically_increasing=True),
+    RELU.derivative_id(1): FunctionData((), (), monotonically_increasing=True),
+    RELU.derivative_id(2): FunctionData((), (), even_symmetric=True),
+    RELU.derivative_id(3): FunctionData((), (), even_symmetric=True),
+    # LEAKY_RELU
+    LEAKY_RELU: FunctionData((), (), monotonically_increasing=True),
+    LEAKY_RELU.derivative_id(1): FunctionData((), (), monotonically_increasing=True),
+    LEAKY_RELU.derivative_id(2): FunctionData((), (), even_symmetric=True),
+    LEAKY_RELU.derivative_id(3): FunctionData((), (), even_symmetric=True),
+    # GELU
+    GELU: FunctionData((-0.751, ), ()), # Approx local min
+    GELU.derivative_id(1): FunctionData((-1.706, ), ()), # Approx local min
+    GELU.derivative_id(2): FunctionData((-2.0, 2.0), (0.0,), even_symmetric=True),
+    # HARD_SILU
+    HARD_SILU: FunctionData((-1.5,), ()),
+    HARD_SILU.derivative_id(1): FunctionData((-3.0,), ()),
+    HARD_SILU.derivative_id(2): FunctionData((), (), even_symmetric=True), # Constant 1/3 on [-3, 3], 0 otherwise
 }

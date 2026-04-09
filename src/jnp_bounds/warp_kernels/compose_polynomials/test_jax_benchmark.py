@@ -4,144 +4,166 @@ import numpy as np
 import time
 import os
 import sys
-from typing import NamedTuple
 
 # Setup path to include src
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../")))
 
+from jnp_bounds.warp_kernels.compose_polynomials.fused_elementwise_compose_degree2 import kernel_fused_elementwise_compose_degree2
 from jnp_bounds.warp_kernels.compose_polynomials.degree2 import kernel_compose_degree2_polynomials
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
-from jnp_bounds.enclosure_arithmetic import TaylorEnclosure
+from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
+from jnp_bounds.types import Interval, MixedIntervalPolynomial
+from jnp_bounds.elementwise_functions import SIGMOID, SOFTPLUS, EXP, SWISH, FUNCTION_NAME_MAP
+from jnp_bounds.primitive_enclosures import get_elementwise_taylor_enclosure
+from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 
-# --- Mimic User's Enclosure Structure ---
-class IntervalCoeffs(NamedTuple):
-    lower: jnp.ndarray
-    upper: jnp.ndarray
-
-class Enclosure(NamedTuple):
-    real_coeffs: jnp.ndarray
-    interval_coeffs: IntervalCoeffs
-
-class TrustRegion(NamedTuple):
-    lower: jnp.ndarray
-    upper: jnp.ndarray
-
-def run_jax_benchmark(dim=3, batch_size=1048576, n_bulk_iters=100):
-    print(f"--- JAX FFI Benchmark Profile (DIM={dim}, BATCH={batch_size}) ---")
+def get_elementwise_fun_deg2_fused_warp(input_poly, trust_region, fused_ffi):
+    # This represents the fully fused Warp-accelerated way
+    r, il, iu = fused_ffi(
+        trust_region.lower, trust_region.upper,
+        input_poly.real_coeffs, input_poly.interval_coeffs.lower, input_poly.interval_coeffs.upper
+    )
     
-    # 1. Setup Data
-    key = jax.random.PRNGKey(0)
-    data_shape = (batch_size,)
+    return MixedIntervalPolynomial(
+        real_coeffs=r,
+        interval_coeffs=Interval(lower=il, upper=iu)
+    )
+
+def get_elementwise_fun_deg2_jax(ea, elemwise_enclosure_fn, input_poly, trust_region, func):
+    # This represents the "old" pure JAX way
+    x0 = input_poly.real_coeffs[0]
+    arg_range_poly = ipoly.enclose_in_trust_region(input_poly, trust_region, max_degree=0)
+    arg_range = arg_range_poly.interval_coeffs[0]
+    
+    elem_enclosure = jax.vmap(elemwise_enclosure_fn, in_axes=(None, 0, 0, None), out_axes=1)(func, x0, arg_range, 2)
+    
+    # pure JAX composition
+    raw_res = ipoly.compose_polynomials(elem_enclosure, input_poly, dim_inner=ea.dim)
+    return ipoly.enclose_in_trust_region(raw_res, trust_region, max_degree=2)
+
+def get_elementwise_fun_deg2_warp(ea, elemwise_enclosure_fn, input_poly, trust_region, compose_ffi, func):
+    # This represents the "new" Warp-accelerated way
+    x0 = input_poly.real_coeffs[0]
+    arg_range_poly = ipoly.enclose_in_trust_region(input_poly, trust_region, max_degree=0)
+    arg_range = arg_range_poly.interval_coeffs[0]
+    
+    elem_enclosure = jax.vmap(elemwise_enclosure_fn, in_axes=(None, 0, 0, None), out_axes=1)(func, x0, arg_range, 2)
+    
+    # Warp FFI composition
+    r, il, iu = compose_ffi(
+        trust_region.lower, trust_region.upper,
+        elem_enclosure.real_coeffs, elem_enclosure.interval_coeffs.lower, elem_enclosure.interval_coeffs.upper,
+        input_poly.real_coeffs, input_poly.interval_coeffs.lower, input_poly.interval_coeffs.upper
+    )
+    
+    return MixedIntervalPolynomial(
+        real_coeffs=r,
+        interval_coeffs=Interval(lower=il, upper=iu)
+    )
+
+def run_benchmark(dim=3, batch_size=100000, n_iters=100):
+    print(f"=== Benchmark: JAX vs Warp (Compose Poly Degree 2) ===")
+    print(f"DIM={dim}, BATCH_SIZE={batch_size}, ITERS={n_iters}")
+    
     dtype = jnp.float32
+    key = jax.random.PRNGKey(0)
     
-    # Pre-calculate sizes
     num_real = dim_degree_to_coeff_len_cache[(dim, 1)]
     num_total = dim_degree_to_coeff_len_cache[(dim, 2)]
     num_intv = num_total - num_real
 
-    # Create Enclosures (Pytrees)
-    tr = TrustRegion(
-        lower=jnp.full((dim,), -1.0, dtype=dtype),
-        upper=jnp.full((dim,), 1.0, dtype=dtype)
+    # Setup Trust Region
+    tr = Interval(
+        lower=jnp.full((dim,), -0.5, dtype=dtype),
+        upper=jnp.full((dim,), 0.5, dtype=dtype)
     )
+    ea = TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
 
-    ea = TaylorEnclosureArithmetic(max_degree=2, trust_region=trust_region)
-    
-    elem_enclosure = Enclosure(
-        real_coeffs=jnp.ones(data_shape + (2,), dtype=dtype),
-        interval_coeffs=IntervalCoeffs(
-            lower=jnp.zeros(data_shape + (1,), dtype=dtype),
-            upper=jnp.ones(data_shape + (1,), dtype=dtype)
-        )
-    )
-    
-    arg_enclosure = Enclosure(
-        real_coeffs=jnp.ones(data_shape + (num_real,), dtype=dtype),
-        interval_coeffs=IntervalCoeffs(
-            lower=jnp.zeros(data_shape + (num_intv,), dtype=dtype),
-            upper=jnp.ones(data_shape + (num_intv,), dtype=dtype)
-        )
-    )
+    # Setup Warp FFI for composition (shared across functions)
+    compose_ffi = kernel_compose_degree2_polynomials((batch_size,), dtype, dim)
 
-    # 2. Get the Warp-JAX FFI Kernel
-    # return_jax_ffi_flag=True is the default
-    compose_ffi = kernel_compose_degree2_polynomials(data_shape, dtype, dim)
+    funcs_to_test = [
+        (SIGMOID, "sigmoid"),
+        (SOFTPLUS, "softplus"),
+        (EXP, "exp"),
+        (SWISH, "swish"),
+    ]
 
-    # 3. Define functions to benchmark
-    @jax.jit
-    def async_throughput_jit(tr, elem, arg):
-        r, il, iu = compose_ffi(
-            tr.lower, tr.upper,
-            elem.real_coeffs, elem.interval_coeffs.lower, elem.interval_coeffs.upper,
-            arg.real_coeffs, arg.interval_coeffs.lower, arg.interval_coeffs.upper
-        )
-        return arg._replace(
-            real_coeffs=r,
-            interval_coeffs=IntervalCoeffs(lower=il, upper=iu)
-        )
-
-    def bulk_throughput_jit_impl(tr, elem, arg, n_iters):
-        def body_fn(current_arg, _):
-            # Call FFI directly to avoid nested JIT overhead if any
-            r, il, iu = compose_ffi(
-                tr.lower, tr.upper,
-                elem.real_coeffs, elem.interval_coeffs.lower, elem.interval_coeffs.upper,
-                current_arg.real_coeffs, current_arg.interval_coeffs.lower, current_arg.interval_coeffs.upper
-            )
-            new_arg = current_arg._replace(
-                real_coeffs=r,
-                interval_coeffs=IntervalCoeffs(lower=il, upper=iu)
-            )
-            return new_arg, None
+    for target_func, func_name in funcs_to_test:
+        print(f"\n--- Testing function: {func_name} ---")
+        key, k1, k2 = jax.random.split(key, 3)
         
-        final_arg, _ = jax.lax.scan(body_fn, arg, None, length=n_iters)
-        return final_arg
-    
-    bulk_throughput_jit = jax.jit(bulk_throughput_jit_impl, static_argnums=(3,))
+        # Setup Input Polynomial
+        real_coeffs = jax.random.normal(k1, shape=(num_real, batch_size)) * 0.1 
+        real_coeffs = real_coeffs.at[0].set(0.0) 
+        
+        intv_mid = jax.random.normal(k2, shape=(num_intv, batch_size)) * 0.1
+        intv_half_width = jax.random.uniform(k2, shape=(num_intv, batch_size)) * 0.01
+        input_poly = MixedIntervalPolynomial(
+            real_coeffs=real_coeffs,
+            interval_coeffs=Interval(intv_mid - intv_half_width, intv_mid + intv_half_width)
+        )
 
-    # --- WARMUP ---
-    print("Warming up JIT...")
-    res = async_throughput_jit(tr, elem_enclosure, arg_enclosure)
-    res.real_coeffs.block_until_ready()
-    
-    # --- BENCHMARK 1: Single Sync-Calls (USER's code) ---
-    print(f"Running {n_bulk_iters} single sync-calls...")
-    t0 = time.perf_counter()
-    for _ in range(n_bulk_iters):
-        res = async_throughput_jit(tr, elem_enclosure, arg_enclosure)
-        res.real_coeffs.block_until_ready()
-    t_single_total = time.perf_counter() - t0
-    t_single_avg = (t_single_total / n_bulk_iters) * 1e6
-    
-    # --- BENCHMARK 2: Async Enqueuing (Proper JAX Throughput) ---
-    print(f"Running {n_bulk_iters} async calls (no sync in loop)...")
-    t0 = time.perf_counter()
-    res_async = arg_enclosure
-    for _ in range(n_bulk_iters):
-        res_async = async_throughput_jit(tr, elem_enclosure, res_async)
-    res_async.real_coeffs.block_until_ready()
-    t_async_total = time.perf_counter() - t0
-    t_async_avg = (t_async_total / n_bulk_iters) * 1e6
+        # Get Fused Warp FFI for this specific function
+        fused_ffi = kernel_fused_elementwise_compose_degree2(
+            (batch_size,), dtype, dim, function_index=FUNCTION_NAME_MAP[func_name]
+        )
 
-    # --- BENCHMARK 3: Bulk Scan (Fused XLA Graph) ---
-    print(f"Running {n_bulk_iters} iterations in one JIT scan...")
-    t0 = time.perf_counter()
-    res_bulk = bulk_throughput_jit(tr, elem_enclosure, arg_enclosure, n_bulk_iters)
-    res_bulk.real_coeffs.block_until_ready()
-    t_bulk_total = time.perf_counter() - t0
-    t_bulk_avg = (t_bulk_total / n_bulk_iters) * 1e6
+        # JIT the functions
+        jax_fn = jax.jit(lambda p: get_elementwise_fun_deg2_jax(ea, get_elementwise_taylor_enclosure, p, tr, func=target_func))
+        warp_fn = jax.jit(lambda p: get_elementwise_fun_deg2_warp(ea, get_elementwise_taylor_enclosure, p, tr, compose_ffi, func=target_func))
+        fused_fn = jax.jit(lambda p: get_elementwise_fun_deg2_fused_warp(p, tr, fused_ffi))
 
-    print("\nResults:")
-    print(f"1. Single Call (sync overhead):  {t_single_avg:8.2f} us")
-    print(f"2. Async Calls (throughput):     {t_async_avg:8.2f} us")
-    print(f"3. Bulk Scan (fused graph):      {t_bulk_avg:8.2f} us")
-    
-    print(f"\nMax Throughput (JAX Async): {batch_size / (t_async_avg*1e-6) / 1e9:5.2f} Billion poly/sec")
-    print(f"Max Throughput (Warp Raw):  ~3.80 Billion poly/sec (for reference)")
+        # Warmup
+        print(f"Warming up {func_name} benchmarks...")
+        res_jax = jax_fn(input_poly)
+        res_jax.real_coeffs.block_until_ready()
+        res_warp = warp_fn(input_poly)
+        res_warp.real_coeffs.block_until_ready()
+        res_fused = fused_fn(input_poly)
+        res_fused.real_coeffs.block_until_ready()
+
+        # Correctness Check
+        print("Checking correctness...")
+        diff_real = jnp.abs(res_jax.real_coeffs - res_warp.real_coeffs).max()
+        diff_intv_l = jnp.abs(res_jax.interval_coeffs.lower - res_warp.interval_coeffs.lower).max()
+        diff_intv_u = jnp.abs(res_jax.interval_coeffs.upper - res_warp.interval_coeffs.upper).max()
+        
+        diff_real_fused = jnp.abs(res_jax.real_coeffs - res_fused.real_coeffs).max()
+        diff_intv_l_fused = jnp.abs(res_jax.interval_coeffs.lower - res_fused.interval_coeffs.lower).max()
+        diff_intv_u_fused = jnp.abs(res_jax.interval_coeffs.upper - res_fused.interval_coeffs.upper).max()
+        
+        print(f"  Warp FFI vs JAX:  Max Diff Real={diff_real:.2e}, Intv=[{diff_intv_l:.2e}, {diff_intv_u:.2e}]")
+        print(f"  Fused Warp vs JAX: Max Diff Real={diff_real_fused:.2e}, Intv=[{diff_intv_l_fused:.2e}, {diff_intv_u_fused:.2e}]")
+
+        # Benchmark
+        t0 = time.perf_counter()
+        for _ in range(n_iters):
+            res = jax_fn(input_poly)
+            res.real_coeffs.block_until_ready()
+        t_jax = (time.perf_counter() - t0) / n_iters
+
+        t0 = time.perf_counter()
+        for _ in range(n_iters):
+            res = warp_fn(input_poly)
+            res.real_coeffs.block_until_ready()
+        t_warp = (time.perf_counter() - t0) / n_iters
+
+        t0 = time.perf_counter()
+        for _ in range(n_iters):
+            res = fused_fn(input_poly)
+            res.real_coeffs.block_until_ready()
+        t_fused = (time.perf_counter() - t0) / n_iters
+
+        print(f"  JAX Time:        {t_jax*1000:8.3f} ms")
+        print(f"  Warp FFI Time:   {t_warp*1000:8.3f} ms (Speedup: {t_jax/t_warp:5.2f}x)")
+        print(f"  Fused Warp Time: {t_fused*1000:8.3f} ms (Speedup: {t_jax/t_fused:5.2f}x)")
+        
+        throughput_warp = batch_size / t_warp / 1e6
+        throughput_fused = batch_size / t_fused / 1e6
+        print(f"  Warp Throughput:       {throughput_warp:8.2f} M/sec")
+        print(f"  Fused Warp Throughput: {throughput_fused:8.2f} M/sec")
+
 
 if __name__ == "__main__":
-    run_jax_benchmark(dim=3, batch_size=1048576, n_bulk_iters=100)
-
-if __name__ == "__main__":
-    # Use smaller batch for quick testing if needed, or stick to 1M
-    run_jax_benchmark(dim=3, batch_size=1048576, n_bulk_iters=100)
+    run_benchmark(dim=3, batch_size=100000, n_iters=20)

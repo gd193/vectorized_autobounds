@@ -340,7 +340,7 @@ def enclose_in_trust_region(poly: MixedIntervalPolynomial,
         enclosed_intv_coeffs_lower = jnp.zeros(new_enclosed_coeff_shape)
         enclosed_intv_coeffs_upper = jnp.zeros(new_enclosed_coeff_shape)
         coeffs_to_enclose = poly.interval_coeffs
-        indices_offset = low_deg_indices.shape[0]
+        reduction_start_index = low_deg_indices.shape[0]
 
     elif low_deg_indices.shape[0] < poly.num_real_coeffs:
         enclosed_real_coeffs = poly.real_coeffs[low_deg_indices]
@@ -350,20 +350,22 @@ def enclose_in_trust_region(poly: MixedIntervalPolynomial,
         )
         enclosed_intv_coeffs_lower = jnp.zeros(new_enclosed_coeff_shape)
         enclosed_intv_coeffs_upper = jnp.zeros(new_enclosed_coeff_shape)
-        indices_offset = low_deg_indices.shape[0]
+        reduction_start_index = low_deg_indices.shape[0]
         
-    else: #low_deg_indices.shape[0] > poly.num_real_coeffs mz
+    else: #low_deg_indices.shape[0] > poly.num_real_coeffs
         enclosed_real_coeffs = poly.real_coeffs
+        offset_in_intv = len(low_deg_indices) - poly.num_real_coeffs
         coeffs_to_enclose = Interval(
-            poly.interval_coeffs.lower[len(low_deg_indices) - poly.num_real_coeffs:],
-            poly.interval_coeffs.upper[len(low_deg_indices) - poly.num_real_coeffs:],
+            poly.interval_coeffs.lower[offset_in_intv:],
+            poly.interval_coeffs.upper[offset_in_intv:],
         )
         enclosed_intv_coeffs_lower = jnp.concatenate([poly.interval_coeffs.lower[low_deg_indices - poly.num_real_coeffs], jnp.zeros(new_enclosed_coeff_shape)], axis=0)
         enclosed_intv_coeffs_upper = jnp.concatenate([poly.interval_coeffs.upper[low_deg_indices - poly.num_real_coeffs], jnp.zeros(new_enclosed_coeff_shape)], axis=0)
-        indices_offset = low_deg_indices.shape[0] - poly.num_real_coeffs
+        reduction_start_index = low_deg_indices.shape[0]
 
     # Now compute the new coefficients using (2.15) from the autobound paper.
     # We factor out the max_deg terms and evalute the remaining terms over the trust region.
+    num_new_real = enclosed_real_coeffs.shape[0]
     for i in range(0, len(ind_and_exp_list)):
         location_of_coeff, indices, exps = ind_and_exp_list[i]
         location_of_coeff = jnp.array(location_of_coeff)
@@ -371,10 +373,10 @@ def enclose_in_trust_region(poly: MixedIntervalPolynomial,
         exps = jnp.array(exps)
         z_to_the_i = jax.vmap(jax.vmap(interval_arithmetic.power, in_axes=(0, 0)), in_axes=(None, 0))(trust_region, exps) #to the i where i multiindex
         z_to_the_i = jax.vmap(interval_arithmetic.prod)(z_to_the_i) #product over the multiindex
-        terms = jax.vmap(interval_arithmetic.multiply)(coeffs_to_enclose[indices - indices_offset], z_to_the_i) #c_i * z_i
-        coeff_new = interval_arithmetic.sum(terms)
-        enclosed_intv_coeffs_lower = enclosed_intv_coeffs_lower.at[location_of_coeff - indices_offset].set(coeff_new.lower)
-        enclosed_intv_coeffs_upper = enclosed_intv_coeffs_upper.at[location_of_coeff - indices_offset].set(coeff_new.upper)
+        terms = jax.vmap(interval_arithmetic.multiply)(coeffs_to_enclose[indices - reduction_start_index], z_to_the_i) #c_i * z_i
+        coeff_new = interval_arithmetic.sum(terms, axis=0)
+        enclosed_intv_coeffs_lower = enclosed_intv_coeffs_lower.at[location_of_coeff - num_new_real].set(coeff_new.lower)
+        enclosed_intv_coeffs_upper = enclosed_intv_coeffs_upper.at[location_of_coeff - num_new_real].set(coeff_new.upper)
 
     return MixedIntervalPolynomial.create(
         real_coeffs=enclosed_real_coeffs,
