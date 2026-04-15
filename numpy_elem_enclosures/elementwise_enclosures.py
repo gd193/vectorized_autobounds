@@ -12,7 +12,10 @@ def get_elementwise_enclosures(degree):
     INV_SQRT_2PI = 1.0 / np.sqrt(2.0 * np.pi)
     SQRT_2 = np.sqrt(2.0)
     SIGMOID_HESSIAN_EXTREMA = np.arccosh(2.0)
-    SWISH_HESSIAN_EXTREMA = 3.435841
+    SWISH_D1_EXTREMA = 2.399357        # zeros of swish_d2 (extrema of swish_d1)
+    SWISH_HESSIAN_EXTREMA = 3.435841   # zeros of swish_d3 (extrema of swish_d2)
+    SWISH_D3_EXTREMA_A = 1.031958      # zeros of swish_d4 (extrema of swish_d3)
+    SWISH_D3_EXTREMA_B = 4.429235
     GELU_HESSIAN_EXTREMA = 2.0
     HARD_SILU_KINK = 3.0
     HARD_SILU_WIDTH = 6.0
@@ -113,131 +116,286 @@ def get_elementwise_enclosures(degree):
                 res = 0.0
         return np.where(np.abs(delta) < EPS_RATIO, r0, res)
 
-    # --- Sigmoid ---
+# --- Sigmoid ---
     def enclosure_sigmoid(x0, arg_l, arg_u):
+        """Lagrange/MVT for all degrees: r_k(x) = σ^(k)(ξ)/k! for ξ in the interval.
+        deg1: σ' unimodal, max 0.25 at x=0. deg2: σ'' extrema at ±arccosh(2)≈±1.317.
+        deg3: σ''' extrema at x=0 and ±2.292."""
+        # Taylor coefficients at x0
         p0 = sigmoid(x0)
-        p1 = sigmoid_d1(x0) if degree >= 2 else np.zeros_like(x0)
-        p2 = sigmoid_d2(x0) * 0.5 if degree >= 3 else np.zeros_like(x0)
+        p1 = sigmoid_d1(x0)        # σ'(x0)
+        p2 = sigmoid_d2(x0) * 0.5  # σ''(x0)/2
 
-        r_l = ratio_logic(sigmoid, sigmoid_d1, sigmoid_d2, sigmoid_d3, arg_l, x0, p0, p1, p2)
-        r_u = ratio_logic(sigmoid, sigmoid_d1, sigmoid_d2, sigmoid_d3, arg_u, x0, p0, p1, p2)
-        r_0 = sigmoid_d1(x0) if degree == 1 else (sigmoid_d2(x0) * 0.5 if degree == 2 else sigmoid_d3(x0) * (1.0/6.0))
-
-        hp_l = 0.0; hp_u = 0.0
         if degree == 1:
-            h_l = sigmoid_d1(arg_l); h_u = sigmoid_d1(arg_u)
-            hp_l = np.minimum(h_l, h_u); hp_u = np.maximum(h_l, h_u)
-            mask = (0.0 > arg_l) & (0.0 < arg_u)
-            hp_l = np.where(mask, np.minimum(hp_l, sigmoid_d1(0.0)), hp_l)
-            hp_u = np.where(mask, np.maximum(hp_u, sigmoid_d1(0.0)), hp_u)
+            # r1(x) = σ'(c) for some c between x and x0  (Lagrange MVT)
+            # Bound r1 via range of σ' over [arg_l, arg_u].
+            # σ' is unimodal with max at x=0.
+            d1_l = sigmoid_d1(arg_l)
+            d1_u = sigmoid_d1(arg_u)
+            pk_l = np.minimum(np.minimum(d1_l, d1_u), p1)
+            pk_u = np.maximum(np.maximum(d1_l, d1_u), p1)
+            # x=0 is the global max of σ'; include it if 0 ∈ [arg_l, arg_u]
+            is_inside_0 = (arg_l <= 0.0) & (arg_u >= 0.0)
+            pk_u = np.where(is_inside_0, np.maximum(pk_u, 0.25), pk_u)
+            return np.column_stack([p0, pk_l, pk_u])
+
         elif degree == 2:
-            h_l = sigmoid_d2(arg_l) * 0.5; h_u = sigmoid_d2(arg_u) * 0.5
-            hp_l = np.minimum(h_l, h_u); hp_u = np.maximum(h_l, h_u)
-            c2 = -SIGMOID_HESSIAN_EXTREMA; mask2 = (c2 > arg_l) & (c2 < arg_u)
-            hp_l = np.where(mask2, np.minimum(hp_l, sigmoid_d2(c2) * 0.5), hp_l)
-            hp_u = np.where(mask2, np.maximum(hp_u, sigmoid_d2(c2) * 0.5), hp_u)
-            c3 = SIGMOID_HESSIAN_EXTREMA; mask3 = (c3 > arg_l) & (c3 < arg_u)
-            hp_l = np.where(mask3, np.minimum(hp_l, sigmoid_d2(c3) * 0.5), hp_l)
-            hp_u = np.where(mask3, np.maximum(hp_u, sigmoid_d2(c3) * 0.5), hp_u)
-        elif degree == 3:
-            h_l = sigmoid_d3(arg_l) * (1.0/6.0); h_u = sigmoid_d3(arg_u) * (1.0/6.0)
-            hp_l = np.minimum(h_l, h_u); hp_u = np.maximum(h_l, h_u)
-            for cp in [0.0, -2.5, 2.5]:
-                mask = (cp > arg_l) & (cp < arg_u)
-                hp_l = np.where(mask, np.minimum(hp_l, sigmoid_d3(cp) * (1.0/6.0)), hp_l)
-                hp_u = np.where(mask, np.maximum(hp_u, sigmoid_d3(cp) * (1.0/6.0)), hp_u)
+            # r2(x) = σ''(c)/2 for some c  (Lagrange)
+            # σ'' has extrema at ±arcosh(2) ≈ ±1.317; include x0 derivative too.
+            d2_l = sigmoid_d2(arg_l)
+            d2_u = sigmoid_d2(arg_u)
+            d2_x0 = sigmoid_d2(x0)
+            pk_l = np.minimum(np.minimum(d2_l, d2_u), d2_x0)
+            pk_u = np.maximum(np.maximum(d2_l, d2_u), d2_x0)
+            for cp_val in [-SIGMOID_HESSIAN_EXTREMA, SIGMOID_HESSIAN_EXTREMA]:
+                is_inside = (arg_l <= cp_val) & (arg_u >= cp_val)
+                d2_cp = sigmoid_d2(np.full_like(x0, cp_val))
+                pk_l = np.where(is_inside, np.minimum(pk_l, d2_cp), pk_l)
+                pk_u = np.where(is_inside, np.maximum(pk_u, d2_cp), pk_u)
+            pk_l = pk_l * 0.5
+            pk_u = pk_u * 0.5
+            return np.column_stack([p0, p1, pk_l, pk_u])
 
-        d1_val = sigmoid_d1(x0)
-        x_osu = np.clip((x0 * (1.0 + d1_val) - 2.0 * p0) / np.where(np.abs(d1_val - 1.0) < EPS_OS, EPS_OS, d1_val - 1.0), arg_l, arg_u)
-        x_osl = np.clip((x0 * d1_val - 2.0 * p0) / np.where(np.abs(d1_val) < EPS_OS, EPS_OS, d1_val), arg_l, arg_u)
-        r_osu = ratio_logic(sigmoid, sigmoid_d1, sigmoid_d2, sigmoid_d3, x_osu, x0, p0, p1, p2)
-        r_osl = ratio_logic(sigmoid, sigmoid_d1, sigmoid_d2, sigmoid_d3, x_osl, x0, p0, p1, p2)
+        else:  # degree == 3
+            # r3(x) = σ'''(c)/6 for some c  (Lagrange)
+            # σ''' has extrema at 0 and ±2.292431; include x0 derivative too.
+            d3_l = sigmoid_d3(arg_l)
+            d3_u = sigmoid_d3(arg_u)
+            d3_x0 = sigmoid_d3(x0)
+            pk_l = np.minimum(np.minimum(d3_l, d3_u), d3_x0)
+            pk_u = np.maximum(np.maximum(d3_l, d3_u), d3_x0)
+            for cp_val in [-2.292431, 0.0, 2.292431]:
+                is_inside = (arg_l <= cp_val) & (arg_u >= cp_val)
+                d3_cp = sigmoid_d3(np.full_like(x0, cp_val))
+                pk_l = np.where(is_inside, np.minimum(pk_l, d3_cp), pk_l)
+                pk_u = np.where(is_inside, np.maximum(pk_u, d3_cp), pk_u)
+            pk_l = pk_l / 6.0
+            pk_u = pk_u / 6.0
+            return np.column_stack([p0, p1, p2, pk_l, pk_u])
 
-        pk_l = np.minimum(np.minimum(np.minimum(r_l, r_u), r_0), np.minimum(hp_l, np.minimum(r_osu, r_osl)))
-        pk_u = np.maximum(np.maximum(np.maximum(r_l, r_u), r_0), np.maximum(hp_u, np.maximum(r_osu, r_osl)))
-
-        if degree == 1: return np.column_stack([p0, pk_l, pk_u])
-        if degree == 2: return np.column_stack([p0, p1, pk_l, pk_u])
-        return np.column_stack([p0, p1, p2, pk_l, pk_u])
 
     # --- Softplus ---
     def enclosure_softplus(x0, arg_l, arg_u):
+        """deg1: direct ratio sampling at endpoints and clamp(-x0), plus σ (=softplus') bounds.
+        deg2: Theorem 2 — pk_u = r2(clamp(-x0)), pk_l = min(r2(endpoints)); float32 upcasted.
+        deg3: Lagrange/MVT — r3 = σ''(ξ)/6, extrema of σ'' at ±arccosh(2)."""
         p0 = softplus(x0)
-        p1 = sigmoid(x0) if degree >= 2 else np.zeros_like(x0)
-        p2 = sigmoid_d1(x0) * 0.5 if degree >= 3 else np.zeros_like(x0)
-        if degree == 2:
+        p1 = sigmoid(x0)
+        p2 = sigmoid_d1(x0) * 0.5
+
+        if degree == 1:
+            def safe_ratio_d1(x):
+                dx = x - x0
+                fx = softplus(x)
+                ratio = (fx - p0) / dx
+                return np.where(np.abs(dx) < EPS_RATIO, p1, ratio)
+
+            r_l = safe_ratio_d1(arg_l)
+            r_u = safe_ratio_d1(arg_u)
+            
+            pk_l = np.minimum(r_l, r_u)
+            pk_u = np.maximum(r_l, r_u)
+            
             c = np.clip(-x0, arg_l, arg_u)
-            r_l = ratio_logic(softplus, sigmoid, sigmoid_d1, sigmoid_d2, arg_l, x0, p0, p1, p2)
-            r_u = ratio_logic(softplus, sigmoid, sigmoid_d1, sigmoid_d2, arg_u, x0, p0, p1, p2)
-            pk_l = np.minimum(r_l, r_u); pk_u = ratio_logic(softplus, sigmoid, sigmoid_d1, sigmoid_d2, c, x0, p0, p1, p2)
-            return np.column_stack([p0, p1, pk_l, pk_u])
+            r_c = safe_ratio_d1(c)
+            pk_l = np.minimum(pk_l, r_c)
+            pk_u = np.maximum(pk_u, r_c)
+            
+            sig_l = sigmoid(arg_l)
+            sig_u = sigmoid(arg_u)
+            pk_l = np.minimum(pk_l, np.minimum(sig_l, sig_u))
+            pk_u = np.maximum(pk_u, np.maximum(sig_l, sig_u))
+
+            return np.column_stack([p0, pk_l, pk_u])
+
+        elif degree == 2:
+            # For float32 inputs, upcast to float64 to avoid cancellation errors for small dx
+            is_f32 = (x0.dtype == np.float32)
+            x0_c = x0.astype(np.float64) if is_f32 else x0
+            al_c = arg_l.astype(np.float64) if is_f32 else arg_l
+            au_c = arg_u.astype(np.float64) if is_f32 else arg_u
+            p0_c = softplus(x0_c)
+            p1_c = sigmoid(x0_c)
+            limit_c = sigmoid_d1(x0_c) * 0.5
+
+            def safe_r2_c(x):
+                xc = np.asarray(x, dtype=np.float64) if is_f32 else np.asarray(x, dtype=x0.dtype)
+                dx = xc - x0_c
+                fx = softplus(xc)
+                P = p0_c + p1_c * dx
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    ratio = (fx - P) / (dx * dx)
+                return np.where(np.abs(dx) < EPS_RATIO, limit_c, ratio)
+
+            # Theorem 2: pk_u = r2(clamp(-x0)), pk_l = min(r2(arg_l), r2(arg_u))
+            r_l = safe_r2_c(al_c)
+            r_u = safe_r2_c(au_c)
+            pk_l = np.minimum(r_l, r_u)
+
+            c_c = np.clip(-x0_c, al_c, au_c)
+            pk_u = safe_r2_c(c_c)
+
+            return np.column_stack([p0_c, p1_c, pk_l, pk_u])
+
         else:
-            r_l = ratio_logic(softplus, sigmoid, sigmoid_d1, sigmoid_d2, arg_l, x0, p0, p1, p2)
-            r_u = ratio_logic(softplus, sigmoid, sigmoid_d1, sigmoid_d2, arg_u, x0, p0, p1, p2)
-            r_c = ratio_logic(softplus, sigmoid, sigmoid_d1, sigmoid_d2, np.clip(-x0, arg_l, arg_u), x0, p0, p1, p2)
-            r_0 = sigmoid(x0) if degree == 1 else sigmoid_d2(x0) * (1.0/6.0)
-            hp_l = np.minimum(r_l, r_u); hp_u = np.maximum(r_l, r_u)
-            if degree == 3:
-                for cp in [-SIGMOID_HESSIAN_EXTREMA, SIGMOID_HESSIAN_EXTREMA]:
-                    mask = (cp > arg_l) & (cp < arg_u)
-                    hp_l = np.where(mask, np.minimum(hp_l, sigmoid_d2(cp) * (1.0/6.0)), hp_l)
-                    hp_u = np.where(mask, np.maximum(hp_u, sigmoid_d2(cp) * (1.0/6.0)), hp_u)
-            pk_l = np.minimum(np.minimum(r_l, r_u), np.minimum(r_0, r_c))
-            pk_u = np.maximum(np.maximum(r_l, r_u), np.maximum(r_0, r_c))
-            if degree == 1: return np.column_stack([p0, pk_l, pk_u])
+            # Lagrange/MVT: r3(x) = softplus'''(c)/3! = sigmoid_d2(c)/6 for some c in interval
+            # Bound sigmoid_d2/6 over [arg_l, arg_u] ∪ {x0}, including interior extrema at ±SIGMOID_HESSIAN_EXTREMA
+            d3_l = sigmoid_d2(arg_l) / 6.0
+            d3_u = sigmoid_d2(arg_u) / 6.0
+            d3_x0 = sigmoid_d2(x0) / 6.0
+            pk_l = np.minimum(np.minimum(d3_l, d3_u), d3_x0)
+            pk_u = np.maximum(np.maximum(d3_l, d3_u), d3_x0)
+            for cp_val in [-SIGMOID_HESSIAN_EXTREMA, SIGMOID_HESSIAN_EXTREMA]:
+                is_inside = (arg_l <= cp_val) & (arg_u >= cp_val)
+                d3_cp = sigmoid_d2(np.full_like(x0, cp_val)) / 6.0
+                pk_l = np.where(is_inside, np.minimum(pk_l, d3_cp), pk_l)
+                pk_u = np.where(is_inside, np.maximum(pk_u, d3_cp), pk_u)
+
             return np.column_stack([p0, p1, p2, pk_l, pk_u])
 
     # --- Exp ---
     def enclosure_exp(x0, arg_l, arg_u):
-        p0 = np.exp(x0)
-        p1 = np.exp(x0) if degree >= 2 else np.zeros_like(x0)
-        p2 = np.exp(x0) * 0.5 if degree >= 3 else np.zeros_like(x0)
-        r_l = ratio_logic(np.exp, np.exp, np.exp, np.exp, arg_l, x0, p0, p1, p2)
-        r_u = ratio_logic(np.exp, np.exp, np.exp, np.exp, arg_u, x0, p0, p1, p2)
-        r_0 = np.exp(x0) * (1.0 if degree == 1 else (0.5 if degree == 2 else 1/6.0))
-        pk_l = np.minimum(np.minimum(r_l, r_u), r_0)
-        pk_u = np.maximum(np.maximum(r_l, r_u), r_0)
-        # For degree 3, add safety margin for numerical precision (float32 needs larger margin)
-        if degree == 3:
-            eps_factor = np.where(pk_u > 0, 3e-3, 1e-10)
-            pk_u = pk_u + pk_u * eps_factor
+        """Lagrange/MVT for all degrees: r_k = exp(ξ)/k! for ξ in [arg_l, arg_u].
+        exp is its own derivative and monotone, so pk_l/pk_u = min/max(exp) over interval / k!.
+        Float32 upcasted to float64; pk_u = inf when arg_u > 709 (overflow region)."""
+        # For exp, r_k(x) = exp(c)/(k+1)! for some c between x and x0
+        # Upcast float32 to float64 to avoid cancellation errors from large exp() values
+        is_f32 = (x0.dtype == np.float32)
+        x0_c = x0.astype(np.float64) if is_f32 else x0
+        al_c = arg_l.astype(np.float64) if is_f32 else arg_l
+        au_c = arg_u.astype(np.float64) if is_f32 else arg_u
+
+        max_exp_arg = 700.0  # Safe upper bound for float64
+        overflow_threshold = 709.0  # Where exp actually overflows
+
+        # Check if interval includes overflow region
+        causes_overflow = au_c > overflow_threshold
+
+        x0_safe = np.clip(x0_c, -max_exp_arg, max_exp_arg)
+        p0 = np.exp(x0_safe)
+        p1 = np.exp(x0_safe) if degree >= 2 else np.zeros_like(x0_c)
+        p2 = np.exp(x0_safe) * 0.5 if degree >= 3 else np.zeros_like(x0_c)
+
+        # For valid (non-overflow) cases, compute bounds normally
+        arg_l_safe = np.clip(al_c, -max_exp_arg, max_exp_arg)
+        arg_u_safe = np.clip(au_c, -max_exp_arg, max_exp_arg)
+        exp_l = np.exp(arg_l_safe)
+        exp_u = np.exp(arg_u_safe)
+
+        if degree == 1:
+            pk_l = np.minimum(np.minimum(exp_l, exp_u), p0)
+            pk_u = np.maximum(np.maximum(exp_l, exp_u), p0)
+        elif degree == 2:
+            pk_l = np.minimum(np.minimum(exp_l, exp_u), p0) * 0.5
+            pk_u = np.maximum(np.maximum(exp_l, exp_u), p0) * 0.5
+        else:  # degree == 3
+            pk_l = np.minimum(np.minimum(exp_l, exp_u), p0) / 6.0
+            pk_u = np.maximum(np.maximum(exp_l, exp_u), p0) / 6.0
+
+        # When overflow occurs, pk_u must be inf to bound inf
+        pk_u = np.where(causes_overflow, np.inf, pk_u)
+
         if degree == 1: return np.column_stack([p0, pk_l, pk_u])
         if degree == 2: return np.column_stack([p0, p1, pk_l, pk_u])
         return np.column_stack([p0, p1, p2, pk_l, pk_u])
 
     # --- Swish ---
     def enclosure_swish(x0, arg_l, arg_u):
-        p0 = swish(x0)
-        p1 = swish_d1(x0) if degree >= 2 else np.zeros_like(x0)
-        p2 = swish_d2(x0) * 0.5 if degree >= 3 else np.zeros_like(x0)
-        if degree == 2:
-            c = np.clip(-x0, arg_l, arg_u)
-            r_l = ratio_logic(swish, swish_d1, swish_d2, swish_d3, arg_l, x0, p0, p1, p2)
-            r_u = ratio_logic(swish, swish_d1, swish_d2, swish_d3, arg_u, x0, p0, p1, p2)
-            pk_l = np.minimum(r_l, r_u); pk_u = ratio_logic(swish, swish_d1, swish_d2, swish_d3, c, x0, p0, p1, p2)
-            return np.column_stack([p0, p1, pk_l, pk_u])
+        """Lagrange/MVT for all degrees: r_k = swish^(k)(ξ)/k! for ξ in the interval.
+        deg1: extrema of swish' at ±2.399. deg2: Theorem 2 pk_u; Lagrange pk_l via swish''/2, extrema at ±3.436.
+        deg3: extrema of swish''' at ±1.032 and ±4.429. Float32 upcasted at deg2."""
+        if degree == 1:
+            # Lagrange/MVT: r1(x) = swish'(c) for some c in interval
+            # swish_d1 extrema at ±SWISH_D1_EXTREMA (zeros of swish_d2)
+            p0 = swish(x0)
+            d1_l = swish_d1(arg_l)
+            d1_u = swish_d1(arg_u)
+            d1_x0 = swish_d1(x0)
+            pk_l = np.minimum(np.minimum(d1_l, d1_u), d1_x0)
+            pk_u = np.maximum(np.maximum(d1_l, d1_u), d1_x0)
+            for cp_val in [-SWISH_D1_EXTREMA, SWISH_D1_EXTREMA]:
+                is_inside = (arg_l <= cp_val) & (arg_u >= cp_val)
+                d1_cp = swish_d1(np.full_like(x0, cp_val))
+                pk_l = np.where(is_inside, np.minimum(pk_l, d1_cp), pk_l)
+                pk_u = np.where(is_inside, np.maximum(pk_u, d1_cp), pk_u)
+            return np.column_stack([p0, pk_l, pk_u])
+
+        elif degree == 2:
+            # Upper bound: Theorem 2 — pk_u = r2(clamp(-x0))
+            # Lower bound: Lagrange — min(swish_d2/2) over interval
+            #   swish_d2 extrema at ±SWISH_HESSIAN_EXTREMA (zeros of swish_d3)
+            # Upcast to float64 for float32 inputs to avoid cancellation errors
+            is_f32 = (x0.dtype == np.float32)
+            x0_c = x0.astype(np.float64) if is_f32 else x0
+            al_c = arg_l.astype(np.float64) if is_f32 else arg_l
+            au_c = arg_u.astype(np.float64) if is_f32 else arg_u
+            p0_c = swish(x0_c)
+            p1_c = swish_d1(x0_c)
+            limit_c = swish_d2(x0_c) * 0.5
+
+            def safe_r2_c(x):
+                xc = np.asarray(x, dtype=np.float64) if is_f32 else np.asarray(x, dtype=x0.dtype)
+                dx = xc - x0_c
+                fx = swish(xc)
+                P = p0_c + p1_c * dx
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    ratio = (fx - P) / (dx * dx)
+                return np.where(np.abs(dx) < EPS_RATIO, limit_c, ratio)
+
+            # pk_u = max(r2(arg_l), r2(arg_u), r2(clamp(-x0)))
+            # Pure Theorem 2 uses only r2(clamp(-x0)), which is the maximum
+            # when swish'' is monotone decreasing for x>=0.  swish'' has a
+            # local minimum at x~3.44 and then increases back toward 0, so for
+            # intervals entirely in the far-negative tail with -x0 outside the
+            # interval, the far endpoint can carry a higher r2.  Taking the max
+            # over all three canonical points handles both cases at no extra cost
+            # (arg_l and arg_u are already evaluated for pk_l below).
+            c_c = np.clip(-x0_c, al_c, au_c)
+            r_c = safe_r2_c(c_c)
+            r_l = safe_r2_c(al_c)
+            r_u = safe_r2_c(au_c)
+            pk_u = np.maximum(np.maximum(r_c, r_l), r_u)
+
+            # pk_l = Lagrange lower bound on r2
+            d2_l = swish_d2(al_c) * 0.5
+            d2_u = swish_d2(au_c) * 0.5
+            d2_x0 = swish_d2(x0_c) * 0.5
+            pk_l = np.minimum(np.minimum(d2_l, d2_u), d2_x0)
+            for cp_val in [-SWISH_HESSIAN_EXTREMA, SWISH_HESSIAN_EXTREMA]:
+                is_inside = (al_c <= cp_val) & (au_c >= cp_val)
+                d2_cp = swish_d2(np.full_like(x0_c, cp_val)) * 0.5
+                pk_l = np.where(is_inside, np.minimum(pk_l, d2_cp), pk_l)
+
+            return np.column_stack([p0_c, p1_c, pk_l, pk_u])
+
         else:
-            r_l = ratio_logic(swish, swish_d1, swish_d2, swish_d3, arg_l, x0, p0, p1, p2)
-            r_u = ratio_logic(swish, swish_d1, swish_d2, swish_d3, arg_u, x0, p0, p1, p2)
-            r_refl = ratio_logic(swish, swish_d1, swish_d2, swish_d3, np.clip(-x0, arg_l, arg_u), x0, p0, p1, p2)
-            r_0 = swish_d1(x0) if degree == 1 else swish_d3(x0) * (1.0/6.0)
-            hp_l = np.minimum(r_l, r_u); hp_u = np.maximum(r_l, r_u)
-            if degree == 3:
-                mask = (0.0 > arg_l) & (0.0 < arg_u)
-                hp_l = np.where(mask, np.minimum(hp_l, swish_d3(0.0) * (1.0/6.0)), hp_l)
-                hp_u = np.where(mask, np.maximum(hp_u, swish_d3(0.0) * (1.0/6.0)), hp_u)
-            d1_val = swish_d1(x0)
-            x_osu = np.clip((x0 * (1.0 + d1_val) - 2.0 * p0) / np.where(np.abs(d1_val - 1.0) < EPS_OS, EPS_OS, d1_val - 1.0), arg_l, arg_u)
-            x_osl = np.clip((x0 * d1_val - 2.0 * p0) / np.where(np.abs(d1_val) < EPS_OS, EPS_OS, d1_val), arg_l, arg_u)
-            r_osu = ratio_logic(swish, swish_d1, swish_d2, swish_d3, x_osu, x0, p0, p1, p2)
-            r_osl = ratio_logic(swish, swish_d1, swish_d2, swish_d3, x_osl, x0, p0, p1, p2)
-            pk_l = np.minimum(np.minimum(np.minimum(r_l, r_u), np.minimum(r_0, r_refl)), np.minimum(hp_l, np.minimum(r_osu, r_osl)))
-            pk_u = np.maximum(np.maximum(np.maximum(r_l, r_u), np.maximum(r_0, r_refl)), np.maximum(hp_u, np.maximum(r_osu, r_osl)))
-            if degree == 1: return np.column_stack([p0, pk_l, pk_u])
+            # Lagrange/MVT: r3(x) = swish'''(c)/6 for some c in interval
+            # swish_d3 extrema at ±SWISH_D3_EXTREMA_A, ±SWISH_D3_EXTREMA_B (zeros of swish_d4)
+            p0 = swish(x0)
+            p1 = swish_d1(x0)
+            p2 = swish_d2(x0) * 0.5
+            d3_l = swish_d3(arg_l) / 6.0
+            d3_u = swish_d3(arg_u) / 6.0
+            d3_x0 = swish_d3(x0) / 6.0
+            pk_l = np.minimum(np.minimum(d3_l, d3_u), d3_x0)
+            pk_u = np.maximum(np.maximum(d3_l, d3_u), d3_x0)
+            for cp_val in [-SWISH_D3_EXTREMA_B, -SWISH_D3_EXTREMA_A,
+                           SWISH_D3_EXTREMA_A, SWISH_D3_EXTREMA_B]:
+                is_inside = (arg_l <= cp_val) & (arg_u >= cp_val)
+                d3_cp = swish_d3(np.full_like(x0, cp_val)) / 6.0
+                pk_l = np.where(is_inside, np.minimum(pk_l, d3_cp), pk_l)
+                pk_u = np.where(is_inside, np.maximum(pk_u, d3_cp), pk_u)
             return np.column_stack([p0, p1, p2, pk_l, pk_u])
 
     # --- Abs ---
-    def enclosure_abs(x0, arg_l, arg_u):
+    def enclosure_abs(x0_in, arg_l_in, arg_u_in):
+        """Direct ratio sampling at analytically-derived critical points; Lagrange inapplicable (kink at x=0).
+        deg1: endpoints + kink + reflection (-x0). deg2: adds ±EPS near kink when straddled.
+        deg3: adds -x0/2 (analytical extremum of r3 for x<0). Float32 upcasted."""
+        is_f32 = (x0_in.dtype == np.float32)
+        x0 = x0_in.astype(np.float64) if is_f32 else x0_in
+        arg_l = arg_l_in.astype(np.float64) if is_f32 else arg_l_in
+        arg_u = arg_u_in.astype(np.float64) if is_f32 else arg_u_in
         p0 = np.abs(x0)
         p1 = np.where(x0 > 0, 1.0, np.where(x0 < 0, -1.0, 0.0)) if degree >= 2 else np.zeros_like(x0)
         p2 = np.zeros_like(x0)
@@ -254,14 +412,27 @@ def get_elementwise_enclosures(degree):
         is_kink = (arg_l < 0.0) & (arg_u > 0.0)
         r_near_pos = np.where(is_kink, ratio_logic(abs_func, abs_d1, abs_d2, abs_d3, np.clip(EPS_RATIO, arg_l, arg_u), x0, p0, p1, p2), r_0)
         r_near_neg = np.where(is_kink, ratio_logic(abs_func, abs_d1, abs_d2, abs_d3, np.clip(-EPS_RATIO, arg_l, arg_u), x0, p0, p1, p2), r_0)
-        pk_l = np.minimum(np.minimum(np.minimum(np.minimum(r_l, r_u), r_k), np.minimum(r_0, r_refl)), np.minimum(r_near_pos, r_near_neg))
-        pk_u = np.maximum(np.maximum(np.maximum(np.maximum(r_l, r_u), r_k), np.maximum(r_0, r_refl)), np.maximum(r_near_pos, r_near_neg))
+        
+        cp3 = np.clip(-0.5 * x0, arg_l, arg_u)
+        r_cp3 = ratio_logic(abs_func, abs_d1, abs_d2, abs_d3, cp3, x0, p0, p1, p2)
+        r_cp3 = np.where(degree == 3, r_cp3, r_0)
+        
+        pk_l = np.minimum(np.minimum(np.minimum(np.minimum(np.minimum(r_l, r_u), r_k), np.minimum(r_0, r_refl)), np.minimum(r_near_pos, r_near_neg)), r_cp3)
+        pk_u = np.maximum(np.maximum(np.maximum(np.maximum(np.maximum(r_l, r_u), r_k), np.maximum(r_0, r_refl)), np.maximum(r_near_pos, r_near_neg)), r_cp3)
+        
         if degree == 1: return np.column_stack([p0, pk_l, pk_u])
         if degree == 2: return np.column_stack([p0, p1, pk_l, pk_u])
         return np.column_stack([p0, p1, p2, pk_l, pk_u])
 
     # --- Log ---
-    def enclosure_log(x0, arg_l, arg_u):
+    def enclosure_log(x0_in, arg_l_in, arg_u_in):
+        """Direct ratio sampling at endpoints; log derivatives (1/x, -1/x², 2/x³) are monotone so endpoints suffice.
+        Small additive pad applied to pk_l/pk_u to cover floating-point rounding. Float32 upcasted."""
+        is_f32 = (x0_in.dtype == np.float32)
+        x0 = x0_in.astype(np.float64) if is_f32 else x0_in
+        arg_l = arg_l_in.astype(np.float64) if is_f32 else arg_l_in
+        arg_u = arg_u_in.astype(np.float64) if is_f32 else arg_u_in
+
         safe_x0 = np.maximum(x0, 1e-9)
         p0 = np.log(safe_x0)
         p1 = 1.0 / safe_x0 if degree >= 2 else np.zeros_like(x0)
@@ -275,12 +446,24 @@ def get_elementwise_enclosures(degree):
         r_0 = (1.0/safe_x0 if degree == 1 else (-0.5/(safe_x0*safe_x0) if degree == 2 else (1.0/3.0)/(safe_x0**3)))
         pk_l = np.minimum(np.minimum(r_l, r_u), r_0)
         pk_u = np.maximum(np.maximum(r_l, r_u), r_0)
+        
+        pad = 1e-10 * (np.abs(p1) + np.abs(p2)) + 1e-13
+        pk_l = pk_l - pad
+        pk_u = pk_u + pad
+        
         if degree == 1: return np.column_stack([p0, pk_l, pk_u])
         if degree == 2: return np.column_stack([p0, p1, pk_l, pk_u])
         return np.column_stack([p0, p1, p2, pk_l, pk_u])
 
     # --- ReLU ---
-    def enclosure_relu(x0, arg_l, arg_u):
+    def enclosure_relu(x0_in, arg_l_in, arg_u_in):
+        """Direct ratio sampling at analytically-derived critical points; kink at x=0 non-differentiable.
+        deg1: endpoints + kink + reflection (-x0). deg2: adds ±EPS near kink when straddled.
+        deg3: adds -x0/2 (analytical extremum of r3 for x<0 via calculus). Float32 upcasted."""
+        is_f32 = (x0_in.dtype == np.float32)
+        x0 = x0_in.astype(np.float64) if is_f32 else x0_in
+        arg_l = arg_l_in.astype(np.float64) if is_f32 else arg_l_in
+        arg_u = arg_u_in.astype(np.float64) if is_f32 else arg_u_in
         p0 = np.maximum(0.0, x0)
         p1 = np.where(x0 > 0, 1.0, 0.0) if degree >= 2 else np.zeros_like(x0)
         p2 = np.zeros_like(x0)
@@ -296,14 +479,27 @@ def get_elementwise_enclosures(degree):
         is_kink = (arg_l < 0.0) & (arg_u > 0.0)
         r_near = np.where(is_kink, ratio_logic(f, d1, d2, d3, np.clip(0.0, arg_l, arg_u) + np.where(x0>0, -EPS_RATIO, EPS_RATIO), x0, p0, p1, p2), r_0)
         r_refl = ratio_logic(f, d1, d2, d3, np.clip(-x0, arg_l, arg_u), x0, p0, p1, p2)
-        pk_l = np.minimum(np.minimum(np.minimum(np.minimum(r_l, r_u), r_k), r_near), r_refl)
-        pk_u = np.maximum(np.maximum(np.maximum(np.maximum(r_l, r_u), r_k), r_near), r_refl)
+        
+        cp3 = np.clip(-0.5 * x0, arg_l, arg_u)
+        r_cp3 = ratio_logic(f, d1, d2, d3, cp3, x0, p0, p1, p2)
+        r_cp3 = np.where(degree == 3, r_cp3, r_0)
+        
+        pk_l = np.minimum(np.minimum(np.minimum(np.minimum(np.minimum(r_l, r_u), r_k), r_near), r_refl), r_cp3)
+        pk_u = np.maximum(np.maximum(np.maximum(np.maximum(np.maximum(r_l, r_u), r_k), r_near), r_refl), r_cp3)
         if degree == 1: return np.column_stack([p0, pk_l, pk_u])
         if degree == 2: return np.column_stack([p0, p1, pk_l, pk_u])
         return np.column_stack([p0, p1, p2, pk_l, pk_u])
 
     # --- LeakyReLU ---
-    def enclosure_leaky_relu(x0, arg_l, arg_u):
+    def enclosure_leaky_relu(x0_in, arg_l_in, arg_u_in):
+        """Identical structure to enclosure_relu with left-side slope LEAKY_ALPHA (0.01) instead of 0.
+        deg3 critical point at -x0/2 derived from the same kink-reflection calculus as relu.
+        Float32 upcasted."""
+        is_f32 = (x0_in.dtype == np.float32)
+        x0 = x0_in.astype(np.float64) if is_f32 else x0_in
+        arg_l = arg_l_in.astype(np.float64) if is_f32 else arg_l_in
+        arg_u = arg_u_in.astype(np.float64) if is_f32 else arg_u_in
+
         p0 = np.where(x0 > 0, x0, LEAKY_ALPHA * x0)
         p1 = np.where(x0 > 0, 1.0, LEAKY_ALPHA) if degree >= 2 else np.zeros_like(x0)
         p2 = np.zeros_like(x0)
@@ -318,76 +514,287 @@ def get_elementwise_enclosures(degree):
         is_kink = (arg_l < 0.0) & (arg_u > 0.0)
         r_near = np.where(is_kink, ratio_logic(f, d1, d2, d3, np.clip(0.0, arg_l, arg_u) + np.where(x0>0, -EPS_RATIO, EPS_RATIO), x0, p0, p1, p2), r_0)
         r_refl = ratio_logic(f, d1, d2, d3, np.clip(-x0, arg_l, arg_u), x0, p0, p1, p2)
-        pk_l = np.minimum(np.minimum(np.minimum(np.minimum(r_l, r_u), r_k), r_near), r_refl)
-        pk_u = np.maximum(np.maximum(np.maximum(np.maximum(r_l, r_u), r_k), r_near), r_refl)
+        
+        cp3 = np.clip(-0.5 * x0, arg_l, arg_u)
+        r_cp3 = ratio_logic(f, d1, d2, d3, cp3, x0, p0, p1, p2)
+        r_cp3 = np.where(degree == 3, r_cp3, r_0)
+        
+        pk_l = np.minimum(np.minimum(np.minimum(np.minimum(np.minimum(r_l, r_u), r_k), r_near), r_refl), r_cp3)
+        pk_u = np.maximum(np.maximum(np.maximum(np.maximum(np.maximum(r_l, r_u), r_k), r_near), r_refl), r_cp3)
         if degree == 1: return np.column_stack([p0, pk_l, pk_u])
         if degree == 2: return np.column_stack([p0, p1, pk_l, pk_u])
         return np.column_stack([p0, p1, p2, pk_l, pk_u])
 
     # --- GELU ---
     def enclosure_gelu(x0, arg_l, arg_u):
+        """deg1: mixed — direct ratio sampling at endpoints/clamp(-x0) plus Lagrange on gelu_d1, critical points at ±√2.
+        deg2: Theorem 2 pk_u; Lagrange pk_l via gelu_d2/2, critical points at 0 and ±2 (only minima of gelu_d2).
+        deg3: Lagrange/MVT — r3 = gelu_d3(ξ)/6, critical points at 0, ±2, ±0.792, ±2.524."""
         p0 = gelu(x0)
-        p1 = gelu_d1(x0) if degree >= 2 else np.zeros_like(x0)
-        p2 = gelu_d2(x0) * 0.5 if degree >= 3 else np.zeros_like(x0)
-        if degree == 2:
+        p1 = gelu_d1(x0)
+        p2 = gelu_d2(x0) * 0.5
+        
+        if degree == 1:
+            def safe_ratio_d1(x):
+                dx = x - x0
+                fx = gelu(x)
+                ratio = (fx - p0) / dx
+                return np.where(np.abs(dx) < EPS_RATIO, p1, ratio)
+            
+            r_l = safe_ratio_d1(arg_l)
+            r_u = safe_ratio_d1(arg_u)
+            pk_l = np.minimum(r_l, r_u)
+            pk_u = np.maximum(r_l, r_u)
+            
             c = np.clip(-x0, arg_l, arg_u)
-            r_l = ratio_logic(gelu, gelu_d1, gelu_d2, gelu_d3, arg_l, x0, p0, p1, p2)
-            r_u = ratio_logic(gelu, gelu_d1, gelu_d2, gelu_d3, arg_u, x0, p0, p1, p2)
-            pk_l = np.minimum(r_l, r_u); pk_u = ratio_logic(gelu, gelu_d1, gelu_d2, gelu_d3, c, x0, p0, p1, p2)
+            r_c = safe_ratio_d1(c)
+            pk_l = np.minimum(pk_l, r_c)
+            pk_u = np.maximum(pk_u, r_c)
+            
+            d1_l = gelu_d1(arg_l)
+            d1_u = gelu_d1(arg_u)
+            d1_c = gelu_d1(c)
+            pk_l = np.minimum(pk_l, np.minimum(np.minimum(d1_l, d1_u), d1_c))
+            pk_u = np.maximum(pk_u, np.maximum(np.maximum(d1_l, d1_u), d1_c))
+            
+            SQRT2 = np.sqrt(2.0)
+            for cp in [-SQRT2, 0.0, SQRT2]:
+                is_inside = (arg_l <= cp) & (arg_u >= cp)
+                d1_cp = gelu_d1(cp)
+                pk_l = np.where(is_inside, np.minimum(pk_l, d1_cp), pk_l)
+                pk_u = np.where(is_inside, np.maximum(pk_u, d1_cp), pk_u)
+            
+            return np.column_stack([p0, pk_l, pk_u])
+        
+        elif degree == 2:
+            def safe_r2(x):
+                dx = x - x0
+                fx = gelu(x)
+                P = p0 + p1 * dx
+                ratio = (fx - P) / (dx * dx)
+                limit_val = gelu_d2(x0) * 0.5
+                return np.where(np.abs(dx) < EPS_RATIO, limit_val, ratio)
+
+            # pk_u: Theorem 2 formula — max of r2 at endpoints and clamp(-x0)
+            c = np.clip(-x0, arg_l, arg_u)
+            pk_u = np.maximum(np.maximum(safe_r2(arg_l), safe_r2(arg_u)), safe_r2(c))
+
+            # pk_l: Lagrange/MVT lower bound via min of gelu_d2/2 over the interval.
+            # By Taylor's remainder theorem, r2(x) = gelu_d2(xi)/2 for some xi in
+            # [min(x0,x), max(x0,x)] ⊆ [arg_l, arg_u], so min(gelu_d2/2) over
+            # [arg_l, arg_u] is always a valid lower bound regardless of interval width.
+            # gelu_d2(x) = phi(x)*(2-x^2); its only local minima are at x=±2 (≈ -0.108).
+            pk_l = np.minimum(gelu_d2(arg_l), gelu_d2(arg_u)) * 0.5
+            for cp in [0.0, 2.0, -2.0]:
+                is_inside = (arg_l <= cp) & (arg_u >= cp)
+                val = gelu_d2(np.full_like(x0, cp)) * 0.5
+                pk_l = np.where(is_inside, np.minimum(pk_l, val), pk_l)
+
             return np.column_stack([p0, p1, pk_l, pk_u])
+
         else:
-            r_l = ratio_logic(gelu, gelu_d1, gelu_d2, gelu_d3, arg_l, x0, p0, p1, p2)
-            r_u = ratio_logic(gelu, gelu_d1, gelu_d2, gelu_d3, arg_u, x0, p0, p1, p2)
-            r_0 = gelu_d1(x0) if degree == 1 else gelu_d3(x0) * (1.0/6.0)
-            hp_l = np.minimum(r_l, r_u); hp_u = np.maximum(r_l, r_u)
-            if degree == 3:
-                mask = (0.0 > arg_l) & (0.0 < arg_u)
-                hp_l = np.where(mask, np.minimum(hp_l, gelu_d3(0.0) * (1.0/6.0)), hp_l)
-                hp_u = np.where(mask, np.maximum(hp_u, gelu_d3(0.0) * (1.0/6.0)), hp_u)
-            d1_val = gelu_d1(x0)
-            x_osu = np.clip((x0 * (1.0 + d1_val) - 2.0 * p0) / np.where(np.abs(d1_val - 1.0) < EPS_OS, EPS_OS, d1_val - 1.0), arg_l, arg_u)
-            x_osl = np.clip((x0 * d1_val - 2.0 * p0) / np.where(np.abs(d1_val) < EPS_OS, EPS_OS, d1_val), arg_l, arg_u)
-            r_osu = ratio_logic(gelu, gelu_d1, gelu_d2, gelu_d3, x_osu, x0, p0, p1, p2)
-            r_osl = ratio_logic(gelu, gelu_d1, gelu_d2, gelu_d3, x_osl, x0, p0, p1, p2)
-            pk_l = np.minimum(np.minimum(np.minimum(r_l, r_u), r_0), np.minimum(hp_l, np.minimum(r_osu, r_osl)))
-            pk_u = np.maximum(np.maximum(np.maximum(r_l, r_u), r_0), np.maximum(hp_u, np.maximum(r_osu, r_osl)))
-            if degree == 1: return np.column_stack([p0, pk_l, pk_u])
+            # pk_l and pk_u: Lagrange/MVT bounds via min/max of gelu_d3/6 over the interval.
+            # By Taylor's remainder theorem, r3(x) = gelu_d3(xi)/6 for some xi in
+            # [min(x0,x), max(x0,x)] ⊆ [arg_l, arg_u], so the range of gelu_d3/6 over
+            # [arg_l, arg_u] provably encloses all r3(x) values.
+            # gelu_d3(x) = x*phi(x)*(x^2-4); extrema at x=±sqrt((7±sqrt(33))/2)
+            # ≈ ±0.7923 (global min/max ≈ ∓0.782) and ±2.5244 (local min/max ≈ ±0.109).
+            _u1 = (7.0 - np.sqrt(33.0)) / 2.0
+            _u2 = (7.0 + np.sqrt(33.0)) / 2.0
+            _x1 = float(np.sqrt(_u1))   # ≈ 0.7923
+            _x2 = float(np.sqrt(_u2))   # ≈ 2.5244
+            _d3_crit = [0.0, 2.0, -2.0, _x1, -_x1, _x2, -_x2]
+
+            pk_l = np.minimum(gelu_d3(arg_l), gelu_d3(arg_u)) * (1.0 / 6.0)
+            pk_u = np.maximum(gelu_d3(arg_l), gelu_d3(arg_u)) * (1.0 / 6.0)
+            for cp in _d3_crit:
+                is_inside = (arg_l <= cp) & (arg_u >= cp)
+                val = gelu_d3(np.full_like(x0, cp)) * (1.0 / 6.0)
+                pk_l = np.where(is_inside, np.minimum(pk_l, val), pk_l)
+                pk_u = np.where(is_inside, np.maximum(pk_u, val), pk_u)
+
             return np.column_stack([p0, p1, p2, pk_l, pk_u])
 
     # --- Hard SiLU ---
-    def enclosure_hard_silu(x0, arg_l, arg_u):
+    def enclosure_hard_silu(x0_in, arg_l_in, arg_u_in):
+        """Piecewise: 0 for x<-3, x(x+3)/6 for |x|≤3, x for x>3. Direct ratio sampling at kink boundaries (±3±ε).
+        Critical points solved analytically per region via quadratic formula (d/dx r_k = 0).
+        deg1 also bounds via hard_silu_d1 at endpoints. Float32 upcasted."""
+        is_f32 = (x0_in.dtype == np.float32)
+        x0 = x0_in.astype(np.float64) if is_f32 else x0_in
+        arg_l = arg_l_in.astype(np.float64) if is_f32 else arg_l_in
+        arg_u = arg_u_in.astype(np.float64) if is_f32 else arg_u_in
+
         p0 = hard_silu(x0)
-        p1 = hard_silu_d1(x0) if degree >= 2 else np.zeros_like(x0)
-        p2 = hard_silu_d2(x0) * 0.5 if degree >= 3 else np.zeros_like(x0)
-        h_d3 = lambda x: 0.0
-        if degree == 2:
+        p1 = hard_silu_d1(x0)
+        p2 = hard_silu_d2(x0) * 0.5
+        
+        if degree == 1:
+            def safe_ratio_d1(x):
+                dx = x - x0
+                fx = hard_silu(x)
+                ratio = (fx - p0) / dx
+                return np.where(np.abs(dx) < EPS_RATIO, p1, ratio)
+            
+            r_l = safe_ratio_d1(arg_l)
+            r_u = safe_ratio_d1(arg_u)
+            pk_l = np.minimum(r_l, r_u)
+            pk_u = np.maximum(r_l, r_u)
+            
+            for cp in [-3.0, 3.0]:
+                is_inside = (arg_l <= cp) & (arg_u >= cp)
+                r_cp = safe_ratio_d1(cp)
+                pk_l = np.where(is_inside, np.minimum(pk_l, r_cp), pk_l)
+                pk_u = np.where(is_inside, np.maximum(pk_u, r_cp), pk_u)
+            
             c = np.clip(-x0, arg_l, arg_u)
-            r_l = ratio_logic(hard_silu, hard_silu_d1, hard_silu_d2, h_d3, arg_l, x0, p0, p1, p2)
-            r_u = ratio_logic(hard_silu, hard_silu_d1, hard_silu_d2, h_d3, arg_u, x0, p0, p1, p2)
-            pk_l = np.minimum(r_l, r_u); pk_u = ratio_logic(hard_silu, hard_silu_d1, hard_silu_d2, h_d3, c, x0, p0, p1, p2)
+            r_c = safe_ratio_d1(c)
+            pk_l = np.minimum(pk_l, r_c)
+            pk_u = np.maximum(pk_u, r_c)
+            
+            d1_l = hard_silu_d1(arg_l)
+            d1_u = hard_silu_d1(arg_u)
+            d1_c = hard_silu_d1(c)
+            pk_l = np.minimum(pk_l, np.minimum(np.minimum(d1_l, d1_u), d1_c))
+            pk_u = np.maximum(pk_u, np.maximum(np.maximum(d1_l, d1_u), d1_c))
+            
+            for cp in [-5.0, -3.0 - 1e-6, -3.0 + 1e-6, -1.0, 0.0, 1.0, 3.0 - 1e-6, 3.0 + 1e-6, 5.0]:
+                is_inside = (arg_l <= cp) & (arg_u >= cp)
+                r_cp = safe_ratio_d1(cp)
+                pk_l = np.where(is_inside, np.minimum(pk_l, r_cp), pk_l)
+                pk_u = np.where(is_inside, np.maximum(pk_u, r_cp), pk_u)
+            
+            det1_d1 = x0*x0 + 3.0*x0 - 6.0*p0
+            has_roots1_d1 = det1_d1 >= 0
+            sqrt_det1_d1 = np.sqrt(np.where(has_roots1_d1, det1_d1, 0.0))
+            cp1_a_d1 = x0 + sqrt_det1_d1
+            cp1_b_d1 = x0 - sqrt_det1_d1
+            for cp in [cp1_a_d1, cp1_b_d1]:
+                is_inside_cp = (arg_l <= cp) & (arg_u >= cp) & (cp >= -3.0) & (cp <= 3.0) & has_roots1_d1
+                r_cp = safe_ratio_d1(cp)
+                pk_l = np.where(is_inside_cp, np.minimum(pk_l, r_cp), pk_l)
+                pk_u = np.where(is_inside_cp, np.maximum(pk_u, r_cp), pk_u)
+            
+            return np.column_stack([p0, pk_l, pk_u])
+        
+        elif degree == 2:
+            def safe_ratio_d2(x):
+                dx = x - x0
+                fx = hard_silu(x)
+                P = p0 + p1 * dx
+                ratio = (fx - P) / (dx * dx)
+                limit_val = hard_silu_d2(x0) * 0.5
+                return np.where(np.abs(dx) < EPS_RATIO, limit_val, ratio)
+            
+            r_l = safe_ratio_d2(arg_l)
+            r_u = safe_ratio_d2(arg_u)
+            pk_l = np.minimum(r_l, r_u)
+            pk_u = np.maximum(r_l, r_u)
+            
+            c = np.clip(-x0, arg_l, arg_u)
+            r_c = safe_ratio_d2(c)
+            pk_l = np.minimum(pk_l, r_c)
+            pk_u = np.maximum(pk_u, r_c)
+            
+            for cp in [-3.0 - 1e-6, -3.0 + 1e-6, 3.0 - 1e-6, 3.0 + 1e-6]:
+                is_inside = (arg_l <= cp) & (arg_u >= cp)
+                r_cp = safe_ratio_d2(cp)
+                pk_l = np.where(is_inside, np.minimum(pk_l, r_cp), pk_l)
+                pk_u = np.where(is_inside, np.maximum(pk_u, r_cp), pk_u)
+            
+            cp1 = x0 - 2.0 * p0 / np.where(np.abs(p1) > 1e-12, p1, 1e-12)
+            is_inside_cp1 = (arg_l <= cp1) & (arg_u >= cp1) & (cp1 < -3.0)
+            r_cp1 = safe_ratio_d2(cp1)
+            pk_l = np.where(is_inside_cp1, np.minimum(pk_l, r_cp1), pk_l)
+            pk_u = np.where(is_inside_cp1, np.maximum(pk_u, r_cp1), pk_u)
+            
+            cp2 = x0 + 2.0 * (x0 - p0) / np.where(np.abs(p1 - 1.0) > 1e-12, p1 - 1.0, -1e-12)
+            is_inside_cp2 = (arg_l <= cp2) & (arg_u >= cp2) & (cp2 > 3.0)
+            r_cp2 = safe_ratio_d2(cp2)
+            pk_l = np.where(is_inside_cp2, np.minimum(pk_l, r_cp2), pk_l)
+            pk_u = np.where(is_inside_cp2, np.maximum(pk_u, r_cp2), pk_u)
+            
+            cp3_num = 0.5 * x0 + p1 * x0 - 2.0 * p0
+            cp3_den = p1 - 0.5 - x0 / 3.0
+            cp3 = np.where(np.abs(cp3_den) > 1e-12, cp3_num / np.where(np.abs(cp3_den) > 1e-12, cp3_den, 1.0), 0.0)
+            is_inside_cp3 = (arg_l <= cp3) & (arg_u >= cp3) & (cp3 >= -3.0) & (cp3 <= 3.0)
+            r_cp3 = safe_ratio_d2(cp3)
+            pk_l = np.where(is_inside_cp3, np.minimum(pk_l, r_cp3), pk_l)
+            pk_u = np.where(is_inside_cp3, np.maximum(pk_u, r_cp3), pk_u)
+
+            
             return np.column_stack([p0, p1, pk_l, pk_u])
+        
         else:
-            r_l = ratio_logic(hard_silu, hard_silu_d1, hard_silu_d2, h_d3, arg_l, x0, p0, p1, p2)
-            r_u = ratio_logic(hard_silu, hard_silu_d1, hard_silu_d2, h_d3, arg_u, x0, p0, p1, p2)
-            r_0 = hard_silu_d1(x0) if degree == 1 else 0.0
-            r_k1 = ratio_logic(hard_silu, hard_silu_d1, hard_silu_d2, h_d3, np.clip(-3.0, arg_l, arg_u), x0, p0, p1, p2)
-            r_k2 = ratio_logic(hard_silu, hard_silu_d1, hard_silu_d2, h_d3, np.clip(3.0, arg_l, arg_u), x0, p0, p1, p2)
-            hp_l = np.minimum(r_l, r_u); hp_u = np.maximum(r_l, r_u)
-            if degree == 1:
-                hp_l = np.minimum(hp_l, np.minimum(hard_silu_d1(arg_l), hard_silu_d1(arg_u)))
-                hp_u = np.maximum(hp_u, np.maximum(hard_silu_d1(arg_l), hard_silu_d1(arg_u)))
-                for cp in [-3.0, 3.0]:
-                    mask = (cp > arg_l) & (cp < arg_u)
-                    hp_l = np.where(mask, np.minimum(hp_l, hard_silu_d1(cp)), hp_l)
-                    hp_u = np.where(mask, np.maximum(hp_u, hard_silu_d1(cp)), hp_u)
-            d1_val = hard_silu_d1(x0)
-            x_osu = np.clip((x0 * (1.0 + d1_val) - 2.0 * p0) / np.where(np.abs(d1_val - 1.0) < EPS_OS, EPS_OS, d1_val - 1.0), arg_l, arg_u)
-            x_osl = np.clip((x0 * d1_val - 2.0 * p0) / np.where(np.abs(d1_val) < EPS_OS, EPS_OS, d1_val), arg_l, arg_u)
-            r_osu = ratio_logic(hard_silu, hard_silu_d1, hard_silu_d2, h_d3, x_osu, x0, p0, p1, p2)
-            r_osl = ratio_logic(hard_silu, hard_silu_d1, hard_silu_d2, h_d3, x_osl, x0, p0, p1, p2)
-            pk_l = np.minimum(np.minimum(np.minimum(r_l, r_u), np.minimum(r_0, np.minimum(r_k1, r_k2))), np.minimum(hp_l, np.minimum(r_osu, r_osl)))
-            pk_u = np.maximum(np.maximum(np.maximum(r_l, r_u), np.maximum(r_0, np.maximum(r_k1, r_k2))), np.maximum(hp_u, np.maximum(r_osu, r_osl)))
-            if degree == 1: return np.column_stack([p0, pk_l, pk_u])
+            def safe_ratio_d3(x):
+                dx = x - x0
+                fx = hard_silu(x)
+                P = p0 + p1 * dx + p2 * (dx * dx)
+                ratio = (fx - P) / (dx * dx * dx)
+                limit_val = 0.0
+                return np.where(np.abs(dx) < EPS_RATIO, limit_val, ratio)
+            
+            r_l = safe_ratio_d3(arg_l)
+            r_u = safe_ratio_d3(arg_u)
+            pk_l = np.minimum(r_l, r_u)
+            pk_u = np.maximum(r_l, r_u)
+            
+            for cp in [-3.0 - 1e-6, -3.0 + 1e-6, 3.0 - 1e-6, 3.0 + 1e-6]:
+                is_inside = (arg_l <= cp) & (arg_u >= cp)
+                r_cp = safe_ratio_d3(cp)
+                pk_l = np.where(is_inside, np.minimum(pk_l, r_cp), pk_l)
+                pk_u = np.where(is_inside, np.maximum(pk_u, r_cp), pk_u)
+            
+            # Roots for x < -3: a=p2, b=2*p1, c=3*p0
+            det1 = 4.0 * p1*p1 - 12.0 * p2 * p0
+            has_roots1 = det1 >= 0
+            sqrt_det1 = np.sqrt(np.where(has_roots1, det1, 0.0))
+            safe_p2 = np.where(np.abs(p2) > 1e-12, p2, 1.0)
+            dx1_a = np.where(np.abs(p2) > 1e-12, (-2.0*p1 + sqrt_det1) / (2.0*safe_p2), -1.5*p0/np.where(np.abs(p1)>1e-12, p1, 1e-12))
+            dx1_b = np.where(np.abs(p2) > 1e-12, (-2.0*p1 - sqrt_det1) / (2.0*safe_p2), dx1_a)
+            for dx in [dx1_a, dx1_b]:
+                cp = x0 + dx
+                valid_cp = (arg_l <= cp) & (arg_u >= cp) & (cp < -3.0) & has_roots1
+                pk_l = np.where(valid_cp, np.minimum(pk_l, safe_ratio_d3(cp)), pk_l)
+                pk_u = np.where(valid_cp, np.maximum(pk_u, safe_ratio_d3(cp)), pk_u)
+            
+            # Roots for x > 3: a=p2, b=2*(p1-1), c=3*(p0-x0)
+            det2 = 4.0 * (p1-1.0)**2 - 12.0 * p2 * (p0 - x0)
+            has_roots2 = det2 >= 0
+            sqrt_det2 = np.sqrt(np.where(has_roots2, det2, 0.0))
+            b2 = 2.0*(p1-1.0)
+            safe_b2 = np.where(np.abs(b2) > 1e-12, b2, 1e-12)
+            dx2_a = np.where(np.abs(p2) > 1e-12, (-b2 + sqrt_det2) / (2.0*safe_p2), -3.0*(p0-x0)/safe_b2)
+            dx2_b = np.where(np.abs(p2) > 1e-12, (-b2 - sqrt_det2) / (2.0*safe_p2), dx2_a)
+            for dx in [dx2_a, dx2_b]:
+                cp = x0 + dx
+                valid_cp = (arg_l <= cp) & (arg_u >= cp) & (cp > 3.0) & has_roots2
+                pk_l = np.where(valid_cp, np.minimum(pk_l, safe_ratio_d3(cp)), pk_l)
+                pk_u = np.where(valid_cp, np.maximum(pk_u, safe_ratio_d3(cp)), pk_u)
+            
+            A_3 = 1.0/6.0 - p2
+            B_3 = 0.5 - p1 + 2.0*p2*x0
+            C_3 = -p0 + p1*x0 - p2*x0**2
+            aq = -A_3
+            bq = -(2.0*A_3*x0 + 2.0*B_3)
+            cq = -(B_3*x0 + 3.0*C_3)
+            det3 = bq**2 - 4.0*aq*cq
+            has_roots3 = det3 >= 0
+            sqrt_det3 = np.sqrt(np.where(has_roots3, det3, 0.0))
+            safe_aq = np.where(np.abs(aq) > 1e-12, aq, 1.0)
+            cp3_a = np.where(np.abs(aq) > 1e-12, (-bq + sqrt_det3) / (2.0*safe_aq), -cq / np.where(np.abs(bq) > 1e-12, bq, 1e-12))
+            cp3_b = np.where(np.abs(aq) > 1e-12, (-bq - sqrt_det3) / (2.0*safe_aq), cp3_a)
+            for cp in [cp3_a, cp3_b]:
+                valid_cp = (arg_l <= cp) & (arg_u >= cp) & (cp >= -3.0) & (cp <= 3.0) & has_roots3
+                pk_l = np.where(valid_cp, np.minimum(pk_l, safe_ratio_d3(cp)), pk_l)
+                pk_u = np.where(valid_cp, np.maximum(pk_u, safe_ratio_d3(cp)), pk_u)
+
+            
+            c = np.clip(-x0, arg_l, arg_u)
+            r_c = safe_ratio_d3(c)
+            pk_l = np.minimum(pk_l, r_c)
+            pk_u = np.maximum(pk_u, r_c)
+            
             return np.column_stack([p0, p1, p2, pk_l, pk_u])
 
     return {

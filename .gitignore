@@ -5,4 +5,5 @@
 jnp_bounds/old_stuff/
 *.png
 *.txt
+*.json
 *.egg-info
