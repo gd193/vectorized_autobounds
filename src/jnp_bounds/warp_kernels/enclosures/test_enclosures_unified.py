@@ -282,6 +282,59 @@ def check_validity(func_name, x0, arg_l, arg_u, coeffs, degree, n_samples=200):
         )
     return max_viol, worst
 
+
+def check_validity_per_case(func_name, x0, arg_l, arg_u, coeffs, degree, n_samples=200):
+    """
+    Returns per-case max violation array of shape (n,).
+    """
+    f   = _NP_FUNCS[func_name]
+    n   = x0.shape[0]
+    ts  = np.linspace(0.0, 1.0, n_samples)
+    xs  = arg_l[:, None] + ts[None, :] * (arg_u - arg_l)[:, None]
+    dx  = xs - x0[:, None]
+    fv  = f(xs)
+
+    p0 = coeffs[:, 0:1]
+    if degree == 2:
+        base = p0 + coeffs[:, 1:2] * dx
+        b1   = base + coeffs[:, 2:3] * dx**2
+        b2   = base + coeffs[:, 3:4] * dx**2
+    else:
+        raise ValueError("per-case validity only implemented for degree 2")
+
+    lower = np.minimum(b1, b2)
+    upper = np.maximum(b1, b2)
+    viol_l = np.maximum(0.0, lower - fv)
+    viol_u = np.maximum(0.0, fv    - upper)
+    viol   = np.maximum(viol_l, viol_u)
+    return viol.max(axis=1)  # (n,)
+
+
+def _sharp_path_mask(func_name, x0, arg_l, arg_u):
+    """Return boolean mask: True where warp uses the sharp (Theorem 2) path.
+
+    For gelu deg2, sharp bounds require gelu_d2 to be monotone over the
+    interval. gelu_d2 has extrema at -2, 0, +2, so it is monotone on each of
+    (-inf,-2), (-2,0), (0,2), (2,inf).
+    """
+    if func_name == "gelu":
+        GHE = 2.0  # GELU_HESSIAN_EXTREMA
+        return ((arg_u <= -GHE)
+                | ((arg_l >= -GHE) & (arg_u <= 0.0))
+                | ((arg_l >= 0.0) & (arg_u <= GHE))
+                | (arg_l >= GHE))
+    elif func_name == "hard_silu":
+        # Sharp when x0 and interval are entirely in the same smooth region
+        K = 3.0
+        same_quad  = (arg_l >= -K) & (arg_u <= K) & (x0 >= -K) & (x0 <= K)
+        same_left  = (arg_u <= -K) & (x0 <= -K)
+        same_right = (arg_l >= K) & (x0 >= K)
+        return same_quad | same_left | same_right
+    else:
+        # All other functions: sharp path everywhere
+        return np.ones(len(x0), dtype=bool)
+
+
 # ---------------------------------------------------------------------------
 # Per-combination test runner
 # ---------------------------------------------------------------------------
@@ -336,18 +389,53 @@ def run_one(func_id, func_name, jnp_dtype, wp_dtype, np_dtype, dtype_str, degree
         jax_w    = jax_rand[:, 3]  - jax_rand[:, 2]
         diff_w   = warp_w - jax_w
         mean_w   = float(np.mean(diff_w))
-        looser   = int(np.sum(diff_w > thresh))
-        tight_ok = looser <= int(0.01 * n_random)  # allow 1% loose
 
+        # Determine which cases use the sharp (Theorem 2) path vs Lagrange fallback.
+        # Tightness is only checked on the sharp path — Lagrange cases are wider by
+        # design (correctness requirement) and logged as info.
+        # Additionally, among sharp-path cases, only count those where JAX is valid.
+        sharp_mask = _sharp_path_mask(func_name, x0, arg_l, arg_u)
+        n_sharp = int(np.sum(sharp_mask))
+        n_fallback = n_random - n_sharp
+
+        # JAX validity check over ALL cases
+        jax_padded = np.column_stack([jax_rand, np.zeros((len(x0), 1))])
+        jax_viol_per = check_validity_per_case(func_name, x0, arg_l, arg_u,
+                                                jax_padded, degree)
+        jax_valid = jax_viol_per <= thresh
+        n_jax_invalid = int(np.sum(~jax_valid))
+        jax_max_viol = float(np.max(jax_viol_per))
+
+        # Tightness: sharp path AND JAX valid
+        compare_mask = sharp_mask & jax_valid
+        n_compare = int(np.sum(compare_mask))
+        diff_w_compare = diff_w[compare_mask]
         max_p0 = float(np.max(np.abs(warp_rand[:, 0] - jax_rand[:, 0])))
+        # Width threshold accounts for implementation precision (e.g. warp erf vs JAX erf)
+        width_tol = max(thresh, 1e-6, max_p0 * 4)
+        looser = int(np.sum(diff_w_compare > width_tol))
+        tight_ok = looser <= int(0.01 * max(n_compare, 1))
+
+        # Info: fallback cases where warp is wider
+        fallback_wider = int(np.sum(diff_w[~sharp_mask] > width_tol))
+
         max_p1 = float(np.max(np.abs(warp_rand[:, 1] - jax_rand[:, 1])))
         jax_lines.append(
             f"  Coeff diff   P0={max_p0:.2e}  P1={max_p1:.2e}"
         )
+        if n_jax_invalid > 0:
+            jax_lines.append(
+                f"  !! JAX INVALID: {n_jax_invalid}/{n_random} cases,"
+                f" max_violation={jax_max_viol:.2e}"
+            )
         jax_lines.append(
-            f"  Width(W-JAX) mean={mean_w:+.2e}  looser={looser}/{n_random}"
+            f"  Width(W-JAX) sharp: looser={looser}/{n_compare}"
             + ("" if tight_ok else "  !! LOOSE")
         )
+        if n_fallback > 0:
+            jax_lines.append(
+                f"  Fallback(Lagrange): {n_fallback} cases, wider={fallback_wider}"
+            )
     else:
         tight_ok = True
 
@@ -393,6 +481,7 @@ def main():
 
     for dtype_str, jnp_dtype, wp_dtype, np_dtype in dtype_configs:
         jax.config.update("jax_enable_x64", dtype_str == "float64")
+        jax.clear_caches()
 
         print(f"\n{'='*62}")
         print(f"  DTYPE: {dtype_str}")

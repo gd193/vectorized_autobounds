@@ -140,20 +140,44 @@ def get_elementwise_enclosures(degree):
             return np.column_stack([p0, pk_l, pk_u])
 
         elif degree == 2:
-            # r2(x) = σ''(c)/2 for some c  (Lagrange)
-            # σ'' has extrema at ±arcosh(2) ≈ ±1.317; include x0 derivative too.
-            d2_l = sigmoid_d2(arg_l)
-            d2_u = sigmoid_d2(arg_u)
-            d2_x0 = sigmoid_d2(x0)
-            pk_l = np.minimum(np.minimum(d2_l, d2_u), d2_x0)
-            pk_u = np.maximum(np.maximum(d2_l, d2_u), d2_x0)
-            for cp_val in [-SIGMOID_HESSIAN_EXTREMA, SIGMOID_HESSIAN_EXTREMA]:
+            # σ'' has extrema at ±arccosh(2) ≈ ±1.317 (zeros of σ''').
+            # σ'' is monotone on each of (-∞,-C), (-C,+C), (+C,+∞).
+            # Use sharp ratio bounds where monotone, Lagrange fallback otherwise.
+            C = SIGMOID_HESSIAN_EXTREMA
+
+            def safe_r2_sigmoid(x):
+                dx = x - x0
+                fx = sigmoid(x)
+                P = p0 + p1 * dx
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    ratio = (fx - P) / (dx * dx)
+                limit = sigmoid_d2(x0) * 0.5
+                return np.where(np.abs(dx) < EPS_RATIO, limit, ratio)
+
+            r_l = safe_r2_sigmoid(arg_l)
+            r_u = safe_r2_sigmoid(arg_u)
+
+            # Sharp bounds (valid when σ'' monotone over [arg_l, arg_u])
+            sharp_l = np.minimum(r_l, r_u)
+            sharp_u = np.maximum(r_l, r_u)
+
+            # Lagrange fallback (always valid)
+            d2_l = sigmoid_d2(arg_l) * 0.5
+            d2_u = sigmoid_d2(arg_u) * 0.5
+            d2_x0 = sigmoid_d2(x0) * 0.5
+            lag_l = np.minimum(np.minimum(d2_l, d2_u), d2_x0)
+            lag_u = np.maximum(np.maximum(d2_l, d2_u), d2_x0)
+            for cp_val in [-C, C]:
                 is_inside = (arg_l <= cp_val) & (arg_u >= cp_val)
-                d2_cp = sigmoid_d2(np.full_like(x0, cp_val))
-                pk_l = np.where(is_inside, np.minimum(pk_l, d2_cp), pk_l)
-                pk_u = np.where(is_inside, np.maximum(pk_u, d2_cp), pk_u)
-            pk_l = pk_l * 0.5
-            pk_u = pk_u * 0.5
+                d2_cp = sigmoid_d2(np.full_like(x0, cp_val)) * 0.5
+                lag_l = np.where(is_inside, np.minimum(lag_l, d2_cp), lag_l)
+                lag_u = np.where(is_inside, np.maximum(lag_u, d2_cp), lag_u)
+
+            # σ'' monotone iff interval doesn't straddle any extremum of σ''
+            is_monotone = ((arg_u <= -C) | (arg_l >= C) |
+                           ((arg_l >= -C) & (arg_u <= C)))
+            pk_l = np.where(is_monotone, sharp_l, lag_l)
+            pk_u = np.where(is_monotone, sharp_u, lag_u)
             return np.column_stack([p0, p1, pk_l, pk_u])
 
         else:  # degree == 3
@@ -286,8 +310,25 @@ def get_elementwise_enclosures(degree):
             pk_l = np.minimum(np.minimum(exp_l, exp_u), p0)
             pk_u = np.maximum(np.maximum(exp_l, exp_u), p0)
         elif degree == 2:
-            pk_l = np.minimum(np.minimum(exp_l, exp_u), p0) * 0.5
-            pk_u = np.maximum(np.maximum(exp_l, exp_u), p0) * 0.5
+            # exp'' = exp is monotonically increasing, so use sharp ratio bounds.
+            limit_c = p0 * 0.5
+            def safe_r2_exp(x):
+                xs = np.clip(x, -max_exp_arg, max_exp_arg)
+                dx = xs - x0_safe
+                fx = np.exp(xs)
+                P = p0 + p1 * dx
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    ratio = (fx - P) / (dx * dx)
+                return np.where(np.abs(dx) < EPS_RATIO, limit_c, ratio)
+            r_l = safe_r2_exp(arg_l_safe)
+            r_u = safe_r2_exp(arg_u_safe)
+            pk_l = np.minimum(r_l, r_u)
+            pk_u = np.maximum(r_l, r_u)
+            # Guard against floating-point reconstruction error: (num/dx²)·dx² ≠ num
+            # in IEEE 754. Bump bounds outward by a few ULPs of the ratio magnitude.
+            pad = np.spacing(np.maximum(np.abs(pk_l), np.abs(pk_u))) * 8
+            pk_l = pk_l - pad
+            pk_u = pk_u + pad
         else:  # degree == 3
             pk_l = np.minimum(np.minimum(exp_l, exp_u), p0) / 6.0
             pk_u = np.maximum(np.maximum(exp_l, exp_u), p0) / 6.0
@@ -321,10 +362,12 @@ def get_elementwise_enclosures(degree):
             return np.column_stack([p0, pk_l, pk_u])
 
         elif degree == 2:
-            # Upper bound: Theorem 2 — pk_u = r2(clamp(-x0))
-            # Lower bound: Lagrange — min(swish_d2/2) over interval
-            #   swish_d2 extrema at ±SWISH_HESSIAN_EXTREMA (zeros of swish_d3)
-            # Upcast to float64 for float32 inputs to avoid cancellation errors
+            # Per-index monotonicity: swish'' has extrema at -C, 0, +C
+            # where C = SWISH_HESSIAN_EXTREMA ≈ 3.436 (zeros of swish''').
+            # swish'' is monotone on each of (-∞,-C), (-C,0), (0,C), (C,+∞).
+            # Where monotone: sharp ratio bounds at endpoints.
+            # Where not: Lagrange fallback.
+            # pk_u always includes r2(clamp(-x0)) for Theorem 2 sharpness.
             is_f32 = (x0.dtype == np.float32)
             x0_c = x0.astype(np.float64) if is_f32 else x0
             al_c = arg_l.astype(np.float64) if is_f32 else arg_l
@@ -342,29 +385,36 @@ def get_elementwise_enclosures(degree):
                     ratio = (fx - P) / (dx * dx)
                 return np.where(np.abs(dx) < EPS_RATIO, limit_c, ratio)
 
-            # pk_u = max(r2(arg_l), r2(arg_u), r2(clamp(-x0)))
-            # Pure Theorem 2 uses only r2(clamp(-x0)), which is the maximum
-            # when swish'' is monotone decreasing for x>=0.  swish'' has a
-            # local minimum at x~3.44 and then increases back toward 0, so for
-            # intervals entirely in the far-negative tail with -x0 outside the
-            # interval, the far endpoint can carry a higher r2.  Taking the max
-            # over all three canonical points handles both cases at no extra cost
-            # (arg_l and arg_u are already evaluated for pk_l below).
-            c_c = np.clip(-x0_c, al_c, au_c)
-            r_c = safe_r2_c(c_c)
             r_l = safe_r2_c(al_c)
             r_u = safe_r2_c(au_c)
-            pk_u = np.maximum(np.maximum(r_c, r_l), r_u)
+            c_c = np.clip(-x0_c, al_c, au_c)
+            r_c = safe_r2_c(c_c)
 
-            # pk_l = Lagrange lower bound on r2
+            # Sharp bounds (valid when swish'' monotone over [arg_l, arg_u])
+            sharp_l = np.minimum(r_l, r_u)
+            sharp_u = np.maximum(np.maximum(r_l, r_u), r_c)
+
+            # Lagrange fallback (always valid)
             d2_l = swish_d2(al_c) * 0.5
             d2_u = swish_d2(au_c) * 0.5
             d2_x0 = swish_d2(x0_c) * 0.5
-            pk_l = np.minimum(np.minimum(d2_l, d2_u), d2_x0)
-            for cp_val in [-SWISH_HESSIAN_EXTREMA, SWISH_HESSIAN_EXTREMA]:
+            lag_l = np.minimum(np.minimum(d2_l, d2_u), d2_x0)
+            lag_u = np.maximum(np.maximum(d2_l, d2_u), d2_x0)
+            C = SWISH_HESSIAN_EXTREMA
+            for cp_val in [-C, 0.0, C]:
                 is_inside = (al_c <= cp_val) & (au_c >= cp_val)
                 d2_cp = swish_d2(np.full_like(x0_c, cp_val)) * 0.5
-                pk_l = np.where(is_inside, np.minimum(pk_l, d2_cp), pk_l)
+                lag_l = np.where(is_inside, np.minimum(lag_l, d2_cp), lag_l)
+                lag_u = np.where(is_inside, np.maximum(lag_u, d2_cp), lag_u)
+
+            # Monotonicity check: swish'' monotone iff interval within one region
+            is_monotone = ((au_c <= -C) |
+                           ((al_c >= -C) & (au_c <= 0.0)) |
+                           ((al_c >= 0.0) & (au_c <= C)) |
+                           (al_c >= C))
+            pk_l = np.where(is_monotone, sharp_l, lag_l)
+            # pk_u: always max(r_l, r_u, r_c) for Theorem 2 sharpness
+            pk_u = np.maximum(np.maximum(r_l, r_u), r_c)
 
             return np.column_stack([p0_c, p1_c, pk_l, pk_u])
 
@@ -567,28 +617,51 @@ def get_elementwise_enclosures(degree):
             return np.column_stack([p0, pk_l, pk_u])
         
         elif degree == 2:
+            # Per-index monotonicity: gelu'' has extrema at -2, 0, +2
+            # (zeros of gelu''' = xφ(x)(x²-4)).
+            # gelu'' is monotone on each of (-∞,-2), (-2,0), (0,2), (2,+∞).
+            # Where monotone: sharp ratio bounds at endpoints.
+            # Where not: Lagrange fallback.
+            # pk_u always includes r2(clamp(-x0)) for Theorem 2 sharpness.
             def safe_r2(x):
                 dx = x - x0
                 fx = gelu(x)
                 P = p0 + p1 * dx
-                ratio = (fx - P) / (dx * dx)
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    ratio = (fx - P) / (dx * dx)
                 limit_val = gelu_d2(x0) * 0.5
                 return np.where(np.abs(dx) < EPS_RATIO, limit_val, ratio)
 
-            # pk_u: Theorem 2 formula — max of r2 at endpoints and clamp(-x0)
+            r_l = safe_r2(arg_l)
+            r_u = safe_r2(arg_u)
             c = np.clip(-x0, arg_l, arg_u)
-            pk_u = np.maximum(np.maximum(safe_r2(arg_l), safe_r2(arg_u)), safe_r2(c))
+            r_c = safe_r2(c)
 
-            # pk_l: Lagrange/MVT lower bound via min of gelu_d2/2 over the interval.
-            # By Taylor's remainder theorem, r2(x) = gelu_d2(xi)/2 for some xi in
-            # [min(x0,x), max(x0,x)] ⊆ [arg_l, arg_u], so min(gelu_d2/2) over
-            # [arg_l, arg_u] is always a valid lower bound regardless of interval width.
-            # gelu_d2(x) = phi(x)*(2-x^2); its only local minima are at x=±2 (≈ -0.108).
-            pk_l = np.minimum(gelu_d2(arg_l), gelu_d2(arg_u)) * 0.5
-            for cp in [0.0, 2.0, -2.0]:
+            # Sharp bounds (valid when gelu'' monotone over [arg_l, arg_u])
+            sharp_l = np.minimum(r_l, r_u)
+            sharp_u = np.maximum(np.maximum(r_l, r_u), r_c)
+
+            # Lagrange fallback (always valid)
+            d2_l = gelu_d2(arg_l) * 0.5
+            d2_u = gelu_d2(arg_u) * 0.5
+            d2_x0 = gelu_d2(x0) * 0.5
+            lag_l = np.minimum(np.minimum(d2_l, d2_u), d2_x0)
+            lag_u = np.maximum(np.maximum(d2_l, d2_u), d2_x0)
+            GHE = GELU_HESSIAN_EXTREMA  # = 2.0
+            for cp in [-GHE, 0.0, GHE]:
                 is_inside = (arg_l <= cp) & (arg_u >= cp)
                 val = gelu_d2(np.full_like(x0, cp)) * 0.5
-                pk_l = np.where(is_inside, np.minimum(pk_l, val), pk_l)
+                lag_l = np.where(is_inside, np.minimum(lag_l, val), lag_l)
+                lag_u = np.where(is_inside, np.maximum(lag_u, val), lag_u)
+
+            # gelu'' monotone iff interval within one monotone region
+            is_monotone = ((arg_u <= -GHE) |
+                           ((arg_l >= -GHE) & (arg_u <= 0.0)) |
+                           ((arg_l >= 0.0) & (arg_u <= GHE)) |
+                           (arg_l >= GHE))
+            pk_l = np.where(is_monotone, sharp_l, lag_l)
+            # pk_u: always max(r_l, r_u, r_c) for Theorem 2 sharpness
+            pk_u = np.maximum(np.maximum(r_l, r_u), r_c)
 
             return np.column_stack([p0, p1, pk_l, pk_u])
 
@@ -678,51 +751,68 @@ def get_elementwise_enclosures(degree):
             return np.column_stack([p0, pk_l, pk_u])
         
         elif degree == 2:
+            # hard_silu is piecewise: f(x) = 0 for x<-3, x(x+3)/6 for |x|≤3, x for x>3.
+            # Not C² at ±3, so Lagrange MVT doesn't apply across kinks.
+            # pk_u = max(r2(arg_l), r2(arg_u), r2(clamp(-x0))) — Theorem 2 sharpness.
+            # pk_l = min over endpoints + analytical critical points in each region.
+            # In the quadratic region (-3,3): r2 = 1/6 (exact constant).
+            # In x<-3 region (f=0): r2(x) = (-p0-p1*dx)/dx², critical at dx=-2p0/p1.
+            # In x>3 region (f=x): r2(x) = ((1-p1)*dx+(x0-p0))/dx², critical at dx=2(x0-p0)/(p1-1).
             def safe_ratio_d2(x):
                 dx = x - x0
                 fx = hard_silu(x)
                 P = p0 + p1 * dx
-                ratio = (fx - P) / (dx * dx)
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    ratio = (fx - P) / (dx * dx)
                 limit_val = hard_silu_d2(x0) * 0.5
                 return np.where(np.abs(dx) < EPS_RATIO, limit_val, ratio)
-            
+
             r_l = safe_ratio_d2(arg_l)
             r_u = safe_ratio_d2(arg_u)
-            pk_l = np.minimum(r_l, r_u)
-            pk_u = np.maximum(r_l, r_u)
-            
             c = np.clip(-x0, arg_l, arg_u)
             r_c = safe_ratio_d2(c)
-            pk_l = np.minimum(pk_l, r_c)
-            pk_u = np.maximum(pk_u, r_c)
-            
-            for cp in [-3.0 - 1e-6, -3.0 + 1e-6, 3.0 - 1e-6, 3.0 + 1e-6]:
-                is_inside = (arg_l <= cp) & (arg_u >= cp)
-                r_cp = safe_ratio_d2(cp)
-                pk_l = np.where(is_inside, np.minimum(pk_l, r_cp), pk_l)
-                pk_u = np.where(is_inside, np.maximum(pk_u, r_cp), pk_u)
-            
-            cp1 = x0 - 2.0 * p0 / np.where(np.abs(p1) > 1e-12, p1, 1e-12)
-            is_inside_cp1 = (arg_l <= cp1) & (arg_u >= cp1) & (cp1 < -3.0)
-            r_cp1 = safe_ratio_d2(cp1)
-            pk_l = np.where(is_inside_cp1, np.minimum(pk_l, r_cp1), pk_l)
-            pk_u = np.where(is_inside_cp1, np.maximum(pk_u, r_cp1), pk_u)
-            
-            cp2 = x0 + 2.0 * (x0 - p0) / np.where(np.abs(p1 - 1.0) > 1e-12, p1 - 1.0, -1e-12)
-            is_inside_cp2 = (arg_l <= cp2) & (arg_u >= cp2) & (cp2 > 3.0)
-            r_cp2 = safe_ratio_d2(cp2)
-            pk_l = np.where(is_inside_cp2, np.minimum(pk_l, r_cp2), pk_l)
-            pk_u = np.where(is_inside_cp2, np.maximum(pk_u, r_cp2), pk_u)
-            
+
+            # pk_u: Theorem 2 sharpness
+            pk_u = np.maximum(np.maximum(r_l, r_u), r_c)
+            # pk_l: min over endpoints
+            pk_l = np.minimum(r_l, r_u)
+
+            # Sample just inside the quadratic-region boundaries.
+            # r2 can be very negative near ±3 when x0 is on the linear side
+            # of the kink (e.g. x0 < -3, test point just above -3).
+            # These evaluations capture the steep r2 regardless of x0 position.
+            K = HARD_SILU_KINK  # 3.0
+            quad_eps = 1e-4  # small offset into the quadratic region
+            for boundary_pt in [np.maximum(arg_l, -K + quad_eps),
+                                np.minimum(arg_u,  K - quad_eps)]:
+                is_inside = (arg_l <= boundary_pt) & (arg_u >= boundary_pt)
+                r_bp = safe_ratio_d2(boundary_pt)
+                pk_l = np.where(is_inside, np.minimum(pk_l, r_bp), pk_l)
+
+            # Analytical critical point in x<-3 region: x_cp = x0 - 2*p0/p1
+            safe_p1 = np.where(np.abs(p1) > 1e-12, p1, 1e-12)
+            cp_left = x0 - 2.0 * p0 / safe_p1
+            in_left = (arg_l <= cp_left) & (cp_left <= arg_u) & (cp_left < -3.0) & (np.abs(p1) > 1e-12)
+            r_cp_left = safe_ratio_d2(np.clip(cp_left, arg_l, arg_u))
+            pk_l = np.where(in_left, np.minimum(pk_l, r_cp_left), pk_l)
+
+            # Analytical critical point in x>3 region: x_cp = x0 + 2*(x0-p0)/(p1-1)
+            denom_right = np.where(np.abs(p1 - 1.0) > 1e-12, p1 - 1.0, -1e-12)
+            cp_right = x0 + 2.0 * (x0 - p0) / denom_right
+            in_right = (arg_l <= cp_right) & (cp_right <= arg_u) & (cp_right > 3.0) & (np.abs(p1 - 1.0) > 1e-12)
+            r_cp_right = safe_ratio_d2(np.clip(cp_right, arg_l, arg_u))
+            pk_l = np.where(in_right, np.minimum(pk_l, r_cp_right), pk_l)
+
+            # Analytical critical point in quadratic region (-3, 3):
+            # d/dx r2 = 0 gives x = (0.5*x0 + p1*x0 - 2*p0) / (p1 - 0.5 - x0/3)
             cp3_num = 0.5 * x0 + p1 * x0 - 2.0 * p0
             cp3_den = p1 - 0.5 - x0 / 3.0
-            cp3 = np.where(np.abs(cp3_den) > 1e-12, cp3_num / np.where(np.abs(cp3_den) > 1e-12, cp3_den, 1.0), 0.0)
-            is_inside_cp3 = (arg_l <= cp3) & (arg_u >= cp3) & (cp3 >= -3.0) & (cp3 <= 3.0)
-            r_cp3 = safe_ratio_d2(cp3)
-            pk_l = np.where(is_inside_cp3, np.minimum(pk_l, r_cp3), pk_l)
-            pk_u = np.where(is_inside_cp3, np.maximum(pk_u, r_cp3), pk_u)
+            safe_cp3_den = np.where(np.abs(cp3_den) > 1e-12, cp3_den, 1.0)
+            cp_mid = np.where(np.abs(cp3_den) > 1e-12, cp3_num / safe_cp3_den, 0.0)
+            in_mid = (arg_l <= cp_mid) & (cp_mid <= arg_u) & (cp_mid >= -3.0) & (cp_mid <= 3.0) & (np.abs(cp3_den) > 1e-12)
+            r_cp_mid = safe_ratio_d2(np.clip(cp_mid, arg_l, arg_u))
+            pk_l = np.where(in_mid, np.minimum(pk_l, r_cp_mid), pk_l)
 
-            
             return np.column_stack([p0, p1, pk_l, pk_u])
         
         else:

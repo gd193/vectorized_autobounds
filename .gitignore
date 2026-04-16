@@ -7,3 +7,5 @@ jnp_bounds/old_stuff/
 *.txt
 *.json
 *.egg-info
+*.claude
+*.csv
