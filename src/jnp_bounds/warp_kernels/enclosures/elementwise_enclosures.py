@@ -1,6 +1,7 @@
 import warp as wp
 import math
 from jnp_bounds.warp_kernels.interval_arithmetic import IntervalArithmetic
+from jnp_bounds.warp_kernels.utils.types import get_enclosure_types
 from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
 
 
@@ -42,23 +43,16 @@ def get_elementwise_enclosures(wp_dtype, degree):
     _machine_eps = 2.220446049250313e-16 if wp_dtype == wp.float64 else 1.1920928955078125e-07
     MACHINE_EPS_X8 = wp_dtype(_machine_eps * 8.0)
 
-    vec3_t = wp.types.vector(length=3, dtype=wp_dtype)
-    vec4_t = wp.types.vector(length=4, dtype=wp_dtype)
     vec9_t = wp.types.vector(length=9, dtype=wp_dtype)
     vec4_probe_t = wp.types.vector(length=4, dtype=wp_dtype)
     
-    @wp.struct
-    class CubicEnclosure:
-        p0: wp_dtype
-        p1: wp_dtype
-        p2: wp_dtype
-        p3_l: wp_dtype
-        p3_u: wp_dtype
-    
-    enc_res_t = vec4_t
+    LinearEnclosure, QuadraticEnclosure, CubicEnclosure = get_enclosure_types(wp_dtype)
+
     if degree == 1:
-        enc_res_t = vec3_t
-    elif degree == 3:
+        enc_res_t = LinearEnclosure
+    elif degree == 2:
+        enc_res_t = QuadraticEnclosure
+    else:
         enc_res_t = CubicEnclosure
 
     # --- Sigmoid ---
@@ -137,7 +131,12 @@ def get_elementwise_enclosures(wp_dtype, degree):
             pk_l = wp.where(is_monotone, sharp_l, lag_l)
             pk_u = wp.where(is_monotone, sharp_u, lag_u)
 
-            return vec4_t(p0, p1, pk_l, pk_u)
+            res = QuadraticEnclosure()
+            res.p0 = p0
+            res.p1 = p1
+            res.p2_l = pk_l
+            res.p2_u = pk_u
+            return res
         else:
             # deg1 and deg3: Lagrange/MVT
             r_l = taylor_remainder_ratio_sigmoid(arg_l, x0, p0, p1, p2)
@@ -184,7 +183,11 @@ def get_elementwise_enclosures(wp_dtype, degree):
             pk_u = hp_u
 
             if wp.static(degree == 1):
-                return vec3_t(p0, pk_l, pk_u)
+                res = LinearEnclosure()
+                res.p0 = p0
+                res.p1_l = pk_l
+                res.p1_u = pk_u
+                return res
             else:
                 res = CubicEnclosure()
                 res.p0 = p0
@@ -237,7 +240,12 @@ def get_elementwise_enclosures(wp_dtype, degree):
             c_c = wp.clamp(-x0, arg_l, arg_u)
             pk_u = softplus_r2(c_c, x0, p0_c, p1_c, limit_c)
 
-            return vec4_t(p0_c, p1_c, pk_l, pk_u)
+            res = QuadraticEnclosure()
+            res.p0 = p0_c
+            res.p1 = p1_c
+            res.p2_l = pk_l
+            res.p2_u = pk_u
+            return res
         else:
             p0 = softplus(x0)
             p1 = wp_dtype(0)
@@ -283,7 +291,11 @@ def get_elementwise_enclosures(wp_dtype, degree):
             pk_u = wp.max(wp.max(wp.max(r_l, r_u), r_0), hp_u)
 
             if wp.static(degree == 1):
-                return vec3_t(p0, pk_l, pk_u)
+                res = LinearEnclosure()
+                res.p0 = p0
+                res.p1_l = pk_l
+                res.p1_u = pk_u
+                return res
             else:
                 res = CubicEnclosure()
                 res.p0 = p0
@@ -349,9 +361,18 @@ def get_elementwise_enclosures(wp_dtype, degree):
         pk_u = wp.where(causes_overflow, wp_dtype(wp.inf), pk_u)
 
         if wp.static(degree == 1):
-            return vec3_t(p0, pk_l, pk_u)
+            res = LinearEnclosure()
+            res.p0 = p0
+            res.p1_l = pk_l
+            res.p1_u = pk_u
+            return res
         elif wp.static(degree == 2):
-            return vec4_t(p0, p1, pk_l, pk_u)
+            res = QuadraticEnclosure()
+            res.p0 = p0
+            res.p1 = p1
+            res.p2_l = pk_l
+            res.p2_u = pk_u
+            return res
         else:
             res = CubicEnclosure()
             res.p0 = p0
@@ -428,7 +449,11 @@ def get_elementwise_enclosures(wp_dtype, degree):
                 pk_l = wp.min(pk_l, v)
                 pk_u = wp.max(pk_u, v)
             
-            return vec3_t(p0, pk_l, pk_u)
+            res = LinearEnclosure()
+            res.p0 = p0
+            res.p1_l = pk_l
+            res.p1_u = pk_u
+            return res
 
         elif wp.static(degree == 2):
             p0_c = swish(x0)
@@ -467,7 +492,12 @@ def get_elementwise_enclosures(wp_dtype, degree):
             is_monotone = (arg_u <= -C) or ((arg_l >= -C) and (arg_u <= wp_dtype(0))) or ((arg_l >= wp_dtype(0)) and (arg_u <= C)) or (arg_l >= C)
             pk_l = wp.where(is_monotone, sharp_l, lag_l)
 
-            return vec4_t(p0_c, p1_c, pk_l, pk_u)
+            res = QuadraticEnclosure()
+            res.p0 = p0_c
+            res.p1 = p1_c
+            res.p2_l = pk_l
+            res.p2_u = pk_u
+            return res
 
         else:
             p0 = swish(x0)
@@ -546,9 +576,18 @@ def get_elementwise_enclosures(wp_dtype, degree):
         pk_u = wp.max(wp.max(wp.max(wp.max(wp.max(wp.max(wp.max(r_l, r_u), r_k), r_0), r_refl), r_near_pos), r_near_neg), r_cp3)
         
         if wp.static(degree == 1):
-            return vec3_t(p0, pk_l, pk_u)
+            res = LinearEnclosure()
+            res.p0 = p0
+            res.p1_l = pk_l
+            res.p1_u = pk_u
+            return res
         elif wp.static(degree == 2):
-            return vec4_t(p0, p1, pk_l, pk_u)
+            res = QuadraticEnclosure()
+            res.p0 = p0
+            res.p1 = p1
+            res.p2_l = pk_l
+            res.p2_u = pk_u
+            return res
         else:
             res = CubicEnclosure()
             res.p0 = p0
@@ -603,9 +642,18 @@ def get_elementwise_enclosures(wp_dtype, degree):
         pk_u = pk_u + pad
         
         if wp.static(degree == 1):
-            return vec3_t(p0, pk_l, pk_u)
+            res = LinearEnclosure()
+            res.p0 = p0
+            res.p1_l = pk_l
+            res.p1_u = pk_u
+            return res
         elif wp.static(degree == 2):
-            return vec4_t(p0, p1, pk_l, pk_u)
+            res = QuadraticEnclosure()
+            res.p0 = p0
+            res.p1 = p1
+            res.p2_l = pk_l
+            res.p2_u = pk_u
+            return res
         else:
             res = CubicEnclosure()
             res.p0 = p0
@@ -665,9 +713,18 @@ def get_elementwise_enclosures(wp_dtype, degree):
         pk_u = wp.max(wp.max(wp.max(wp.max(wp.max(r_l, r_u), r_k), r_near), r_refl), r_cp3)
         
         if wp.static(degree == 1):
-            return vec3_t(p0, pk_l, pk_u)
+            res = LinearEnclosure()
+            res.p0 = p0
+            res.p1_l = pk_l
+            res.p1_u = pk_u
+            return res
         elif wp.static(degree == 2):
-            return vec4_t(p0, p1, pk_l, pk_u)
+            res = QuadraticEnclosure()
+            res.p0 = p0
+            res.p1 = p1
+            res.p2_l = pk_l
+            res.p2_u = pk_u
+            return res
         else:
             res = CubicEnclosure()
             res.p0 = p0
@@ -727,9 +784,18 @@ def get_elementwise_enclosures(wp_dtype, degree):
         pk_u = wp.max(wp.max(wp.max(wp.max(wp.max(r_l, r_u), r_k), r_near), r_refl), r_cp3)
         
         if wp.static(degree == 1):
-            return vec3_t(p0, pk_l, pk_u)
+            res = LinearEnclosure()
+            res.p0 = p0
+            res.p1_l = pk_l
+            res.p1_u = pk_u
+            return res
         elif wp.static(degree == 2):
-            return vec4_t(p0, p1, pk_l, pk_u)
+            res = QuadraticEnclosure()
+            res.p0 = p0
+            res.p1 = p1
+            res.p2_l = pk_l
+            res.p2_u = pk_u
+            return res
         else:
             res = CubicEnclosure()
             res.p0 = p0
@@ -829,7 +895,11 @@ def get_elementwise_enclosures(wp_dtype, degree):
                 pk_l = wp.min(pk_l, d1_cp)
                 pk_u = wp.max(pk_u, d1_cp)
             
-            return vec3_t(p0, pk_l, pk_u)
+            res = LinearEnclosure()
+            res.p0 = p0
+            res.p1_l = pk_l
+            res.p1_u = pk_u
+            return res
         
         elif wp.static(degree == 2):
             # Theorem 2: gelu'' is even-symmetric and decreasing on [0, GHE].
@@ -866,7 +936,12 @@ def get_elementwise_enclosures(wp_dtype, degree):
                            or (arg_l >= GHE))
             pk_l = wp.where(is_monotone, sharp_l, lag_l)
 
-            return vec4_t(p0, p1, pk_l, pk_u)
+            res = QuadraticEnclosure()
+            res.p0 = p0
+            res.p1 = p1
+            res.p2_l = pk_l
+            res.p2_u = pk_u
+            return res
 
         else:
             pk_l = wp.min(gelu_d3(arg_l), gelu_d3(arg_u)) * wp_dtype(1.0 / 6.0)
@@ -1032,7 +1107,11 @@ def get_elementwise_enclosures(wp_dtype, degree):
             pk_l = wp.where(valid, wp.min(pk_l, r_cp), pk_l)
             pk_u = wp.where(valid, wp.max(pk_u, r_cp), pk_u)
 
-            return vec3_t(p0, pk_l, pk_u)
+            res = LinearEnclosure()
+            res.p0 = p0
+            res.p1_l = pk_l
+            res.p1_u = pk_u
+            return res
         
         elif wp.static(degree == 2):
             # hard_silu is piecewise: f(x) = 0 for x<-3, x(x+3)/6 for |x|<=3, x for x>3.
@@ -1085,7 +1164,12 @@ def get_elementwise_enclosures(wp_dtype, degree):
             is_same_region = same_quad or same_left or same_right
             pk_l = wp.where(is_same_region, sharp_l, safe_l)
 
-            return vec4_t(p0, p1, pk_l, pk_u)
+            res = QuadraticEnclosure()
+            res.p0 = p0
+            res.p1 = p1
+            res.p2_l = pk_l
+            res.p2_u = pk_u
+            return res
 
         else:
             limit_val = wp_dtype(0)

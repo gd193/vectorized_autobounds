@@ -40,6 +40,39 @@ dtype_to_vec3_map : Dict[Type[wp_dtype], Type[wp_vec3_t]]= {
     wp.float64: wp.vec3d,
 }
 
+_enclosure_type_cache: Dict = {}
+
+def get_enclosure_types(wp_dtype_key):
+    """Return (LinearEnclosure, QuadraticEnclosure, CubicEnclosure) Warp struct types for the given wp_dtype."""
+    if wp_dtype_key in _enclosure_type_cache:
+        return _enclosure_type_cache[wp_dtype_key]
+
+    @wp.struct
+    class LinearEnclosure:
+        p0: wp_dtype_key
+        p1_l: wp_dtype_key
+        p1_u: wp_dtype_key
+
+    @wp.struct
+    class QuadraticEnclosure:
+        p0: wp_dtype_key
+        p1: wp_dtype_key
+        p2_l: wp_dtype_key
+        p2_u: wp_dtype_key
+
+    @wp.struct
+    class CubicEnclosure:
+        p0: wp_dtype_key
+        p1: wp_dtype_key
+        p2: wp_dtype_key
+        p3_l: wp_dtype_key
+        p3_u: wp_dtype_key
+
+    result = (LinearEnclosure, QuadraticEnclosure, CubicEnclosure)
+    _enclosure_type_cache[wp_dtype_key] = result
+    return result
+
+
 dtype_and_dim_to_tr_map : Dict[tuple[Type[wp_dtype], int], Type[Union[wp_tr1_t, wp_tr2_t, wp_tr3_t]]] = {
     (wp.float16, 1): wp.vec2h,
     (wp.float32, 1): wp.vec2f,

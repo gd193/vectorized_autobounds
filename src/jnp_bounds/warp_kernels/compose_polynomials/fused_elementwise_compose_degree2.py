@@ -1,19 +1,16 @@
-import jax
 import jax.numpy as jnp
-import numpy as np
-import time
 import warp as wp
-from warp.jax_experimental.ffi import jax_kernel
-from typing import Union, Tuple, Any
+from typing import Tuple
 
 from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map
-from jnp_bounds.warp_kernels.utils.misc import ndim_array_from_shape_dtype
-from jnp_bounds.warp_kernels.utils.array_io import ArrayAccessor
+from jnp_bounds.warp_kernels.utils.misc import ndim_array_from_shape_dtype, wrap_ffi
+from jnp_bounds.warp_kernels.utils.coeff_io import create_mixed_coeff_io
 from jnp_bounds.warp_kernels.interval_arithmetic import IntervalArithmetic
 
 from jnp_bounds.utils.degree_reduction import degree_reduction_cache
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache, dim_degree_to_exponents_cache
 from jnp_bounds.utils.integer_power import integer_power_helper_cache
+from jnp_bounds.warp_kernels.utils.task_metadata import build_grouped_tasks
 from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
 
 def kernel_fused_elementwise_compose_degree2(
@@ -41,69 +38,30 @@ def kernel_fused_elementwise_compose_degree2(
     total_batch_size = 1
     for s in data_shape: total_batch_size *= s
 
-    # Metadata Preparation
-    k_vec_all, _, inner_prod_target_indices, multinomial_coeffs_all = integer_power_helper_cache.static[(dim, 2, 2)]
-    _, trust_region_expansion_rules = degree_reduction_cache.static[(dim, 4, 2)]
-    
+    # --- Metadata Preparation (Grouped Execution Graph) ---
+    k_vec_all, _, inv_idx, mc_all = integer_power_helper_cache.static[(dim, 2, 2)]
+    _, factored_rules = degree_reduction_cache.static[(dim, 4, 2)]
+
     is_integer_target = jnp.issubdtype(jnp_dtype, jnp.integer)
     py_cast = int if is_integer_target else float
 
-    active_multinomial_indices = [i for i, k in enumerate(k_vec_all) if k[0] == 0]
-    prod_to_active_map = {c: [i for i, v in enumerate([inner_prod_target_indices[j] for j in active_multinomial_indices]) if v == c] 
-                         for c in set([inner_prod_target_indices[j] for j in active_multinomial_indices])}
-
-    grouped_tasks = {}
-    for rule in trust_region_expansion_rules:
-        target_id = int(rule[0] - num_real_inner_coeffs)
-        for i in range(len(rule[1])):
-            rule_prod_id = rule[1][i]
-            trust_region_z_exponents = tuple(int(x) for x in rule[2][i])
-            task_key = (target_id, trust_region_z_exponents)
-            
-            if task_key not in grouped_tasks:
-                grouped_tasks[task_key] = []
-            
-            for k_idx in prod_to_active_map.get(rule_prod_id, []):
-                grouped_tasks[task_key].append({
-                    "inner_exponents": k_vec_all[active_multinomial_indices[k_idx]], 
-                    "coeff": py_cast(multinomial_coeffs_all[active_multinomial_indices[k_idx]])
-                })
-
-    task_target_indices = []
-    task_tr_exponents_flat = []
-    task_multinomial_coeffs = []
-    task_inner_exponents_flat = []
-    task_start_offsets = [0]
-    
-    for (target, z_exps), terms in grouped_tasks.items():
-        if not terms: continue
-        task_target_indices.append(target)
-        task_tr_exponents_flat.extend(z_exps)
-        for term in terms: 
-            task_multinomial_coeffs.append(term["coeff"])
-            task_inner_exponents_flat.extend(term["inner_exponents"][1:])
-        task_start_offsets.append(len(task_multinomial_coeffs))
+    (task_target_indices, task_tr_exponents_flat, task_multinomial_coeffs,
+     task_inner_exponents_flat, task_start_offsets
+     ) = build_grouped_tasks(k_vec_all, inv_idx, mc_all, factored_rules,
+                             num_real_inner_coeffs, num_total_inner_coeffs, dim, py_cast)
 
     NUM_TASKS = len(task_target_indices)
     INNER_COEFF_LEN_MINUS_1 = num_total_inner_coeffs - 1
 
-    # Standardized IO Setup
-    accessor_real_inner = ArrayAccessor(ndim_jaxarrays, num_real_inner_coeffs, (num_real_inner_coeffs,), wp_dtype, data_shape, print_debug=debug_read_flag or debug_write_flag)
-    accessor_intv_inner = ArrayAccessor(ndim_jaxarrays, num_interval_inner_coeffs, (num_interval_inner_coeffs*2,), wp_dtype, data_shape, print_debug=debug_read_flag or debug_write_flag)
-    
-    read_real_inner = accessor_real_inner.reader(1, 0, 1, 0)
-    read_intv_lower = accessor_intv_inner.reader(1, 0, 2, 0)
-    read_intv_upper = accessor_intv_inner.reader(1, 0, 2, 1)
-    write_real_inner = accessor_real_inner.writer(1, 0, 1, 0)
-    write_intv_lower = accessor_intv_inner.writer(1, 0, 2, 0)
-    write_intv_upper = accessor_intv_inner.writer(1, 0, 2, 1)
+    # --- IO + Register types ---
+    inner_io = create_mixed_coeff_io(ndim_jaxarrays, num_real_inner_coeffs, num_interval_inner_coeffs, wp_dtype, data_shape, print_debug=debug_read_flag or debug_write_flag)
 
-    # Thread-Local Types (Registers)
+    read_real_inner, read_intv_lower, read_intv_upper = inner_io.read_real, inner_io.read_intv_l, inner_io.read_intv_u
+    write_real_inner, write_intv_lower, write_intv_upper = inner_io.write_real, inner_io.write_intv_l, inner_io.write_intv_u
+
     tr_vector_t = wp.types.vector(length=2*dim, dtype=wp_dtype)
-    inner_coeffs_real_t = wp.types.vector(length=num_real_inner_coeffs, dtype=wp_dtype)
-    inner_coeffs_intv_t = wp.types.vector(length=num_interval_inner_coeffs * 2, dtype=wp_dtype)
-    result_real_t = wp.types.vector(length=num_real_inner_coeffs, dtype=wp_dtype)
-    result_intv_t = wp.types.vector(length=num_interval_inner_coeffs * 2, dtype=wp_dtype)
+    inner_coeffs_real_t, inner_coeffs_intv_t = inner_io.real_t, inner_io.intv_t
+    result_real_t, result_intv_t = inner_io.real_t, inner_io.intv_t
 
     ia = IntervalArithmetic(wp_dtype)
     interval_mul_si = ia.mul_si
@@ -115,7 +73,7 @@ def kernel_fused_elementwise_compose_degree2(
     deg2_exponents = exponents_raw[num_real_inner_coeffs:]
 
     from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import get_elementwise_enclosures
-    enclosure_registry = get_elementwise_enclosures(wp_dtype)
+    enclosure_registry = get_elementwise_enclosures(wp_dtype, degree=2)
     
     # Select enclosure function
     if function_index not in enclosure_registry:
@@ -184,9 +142,9 @@ def kernel_fused_elementwise_compose_degree2(
         x0 = inner_coeffs_real[0]
 
         enc = target_fn(x0, arg_l, arg_u)
-        p0_outer, p1_outer, p2_l, p2_u = enc[0], enc[1], enc[2], enc[3]
-
-        p2_outer = interval_t(p2_l, p2_u)
+        p0_outer = enc.p0
+        p1_outer = enc.p1
+        p2_outer = interval_t(enc.p2_l, enc.p2_u)
         inner_coeffs_real[0] = wp_dtype(0)
 
         result_real = result_real_t()
@@ -244,7 +202,6 @@ def kernel_fused_elementwise_compose_degree2(
         write_intv_lower(inner_intv_lower_io, result_intv, tid)
         write_intv_upper(inner_intv_upper_io, result_intv, tid)
 
-    if return_jax_ffi_flag:
-        return jax_kernel(fused_compose_kernel, launch_dims=data_shape, vmap_method='broadcast_all', 
-                          num_outputs=3, in_out_argnames=['inner_real_coeffs_io','inner_intv_lower_io','inner_intv_upper_io'])
-    return fused_compose_kernel
+    return wrap_ffi(fused_compose_kernel, data_shape,
+                    ['inner_real_coeffs_io', 'inner_intv_lower_io', 'inner_intv_upper_io'],
+                    return_jax_ffi_flag)

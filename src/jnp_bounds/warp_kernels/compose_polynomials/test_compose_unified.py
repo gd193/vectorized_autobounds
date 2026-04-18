@@ -1,21 +1,23 @@
 """
-Unified test for degree-2 polynomial composition kernels.
+Unified tests for polynomial composition kernels.
 
-Coverage:
-  1. Warp kernel correctness vs Python reference (float32, int32)
-  2. Multi-shape smoke test: (), (4,), (4,4)
-  3. JAX vs Warp vs Fused-Warp correctness (sigmoid, softplus, exp, swish)
-  4. Optional benchmarks (--bench flag)
+Groups:
+  A: inner=1 x outer={2,3} -- exact, no reduction
+  B: inner=outer=N for N in {1,2,3}
+
+Coverage per group:
+  1. Warp kernel correctness vs Python reference
+  2. Multi-shape smoke test
+  3. JAX vs Warp vs Fused-Warp (Group B N=2)
+  4. Optional benchmarks (--bench)
 
 Usage:
   python test_compose_unified.py          # correctness only
-  python test_compose_unified.py --bench  # correctness + benchmarks
+  python test_compose_unified.py --bench  # + benchmarks
 """
 
-import os
-import sys
-import time
-import argparse
+import os, sys, time, argparse
+from math import factorial
 import numpy as np
 
 import jax
@@ -24,27 +26,165 @@ import warp as wp
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../")))
 
-from jnp_bounds.warp_kernels.compose_polynomials.degree2 import kernel_compose_degree2_polynomials
-from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
+from jnp_bounds.utils.dim_degree_coefficients import (
+    dim_degree_to_coeff_len_cache,
+    dim_degree_to_exponents_cache,
+)
 from jnp_bounds.utils.integer_power import integer_power_helper_cache
 from jnp_bounds.utils.degree_reduction import degree_reduction_cache
 
 
-# ---------------------------------------------------------------------------
-# Python reference implementation for polynomial composition
-# ---------------------------------------------------------------------------
+# ===================================================================
+# Helpers
+# ===================================================================
 
-def _build_composition_metadata(dim):
-    """Build metadata dict used by both the Python reference and the Warp kernel."""
-    N_r_inner = dim_degree_to_coeff_len_cache[(dim, 1)]
-    N_total = dim_degree_to_coeff_len_cache[(dim, 2)]
-    k_vec_all, _, inv_idx, m_coeff_all = integer_power_helper_cache.static[(dim, 2, 2)]
+def _try_import(module_name, attr_name):
+    """Try to import a function, return None if not available."""
+    try:
+        mod = __import__(module_name, fromlist=[attr_name])
+        return getattr(mod, attr_name, None)
+    except (ImportError, ModuleNotFoundError):
+        return None
+
+
+def _mul_ii(a, b, cast=float):
+    """Interval x interval multiplication."""
+    v = [a[0]*b[0], a[0]*b[1], a[1]*b[0], a[1]*b[1]]
+    return [cast(min(v)), cast(max(v))]
+
+
+def _mul_si(s, a, cast=float):
+    """Scalar x interval multiplication."""
+    v = [a[0]*s, a[1]*s]
+    return [cast(min(v)), cast(max(v))]
+
+
+def _sq_i(a, cast=float):
+    """Interval squared (tight)."""
+    sq = [a[0]**2, a[1]**2]
+    m = 0 if (a[0] < 0 and a[1] > 0) else min(sq)
+    return [cast(m), cast(max(sq))]
+
+
+def _pow_i(a, n, cast=float):
+    """Interval raised to integer power (matching kernel cascaded-squaring strategy)."""
+    if n == 0:
+        return [cast(1), cast(1)]
+    if n == 1:
+        return [cast(a[0]), cast(a[1])]
+    if n == 2:
+        return _sq_i(a, cast)
+    if n == 3:
+        return _mul_ii(_sq_i(a, cast), a, cast)
+    if n == 4:
+        sq = _sq_i(a, cast)
+        return _sq_i(sq, cast)
+    if n == 5:
+        sq = _sq_i(a, cast)
+        return _mul_ii(_sq_i(sq, cast), a, cast)
+    if n == 6:
+        cube = _mul_ii(_sq_i(a, cast), a, cast)
+        return _sq_i(cube, cast)
+    raise ValueError(f"Unsupported exponent {n} in _pow_i")
+
+
+# ===================================================================
+# Python references: Group A (inner deg1 x outer deg{2,3})
+# ===================================================================
+
+def python_compose_inner_deg1(outer_real, outer_intv, inner_real, dim, outer_degree):
+    """
+    Group A: linear inner x degree-N outer -> degree-N result (exact).
+
+    outer_real: [p0, ..., p_{N-1}] (N = outer_degree values)
+    outer_intv: [pN_l, pN_u]
+    inner_real: [c0, c1_1, ..., c1_dim] (c0 forced to 0)
+
+    Returns: (result_real, result_intv_flat)
+      result_real: list of real coefficients for degrees 0..N-1
+      result_intv_flat: flat [lower, upper, lower, upper, ...] for degree-N monomials
+    """
+    c = list(inner_real)
+    c[0] = 0.0
+
+    exps_all = dim_degree_to_exponents_cache.static[(dim, outer_degree)][0]
+    num_real_out = dim_degree_to_coeff_len_cache[(dim, outer_degree - 1)]
+    num_total_out = dim_degree_to_coeff_len_cache[(dim, outer_degree)]
+    num_intv_out = num_total_out - num_real_out
+
+    result_real = [0.0] * num_real_out
+    result_intv = [0.0] * (num_intv_out * 2)
+
+    for idx in range(num_total_out):
+        exp_vec = exps_all[idx]
+        deg = int(sum(exp_vec))
+
+        if deg == 0:
+            result_real[0] = outer_real[0]
+            continue
+
+        # Multinomial coefficient: deg! / product(e_j!)
+        mc = factorial(deg)
+        for e in exp_vec:
+            mc //= factorial(int(e))
+
+        # Product of c1_j^e_j
+        prod = 1.0
+        for j in range(dim):
+            if exp_vec[j] > 0:
+                prod *= c[j + 1] ** int(exp_vec[j])
+
+        scalar = mc * prod
+
+        if deg < outer_degree:
+            result_real[idx] = outer_real[deg] * scalar
+        else:
+            intv_idx = idx - num_real_out
+            if scalar >= 0:
+                result_intv[2 * intv_idx] = outer_intv[0] * scalar
+                result_intv[2 * intv_idx + 1] = outer_intv[1] * scalar
+            else:
+                result_intv[2 * intv_idx] = outer_intv[1] * scalar
+                result_intv[2 * intv_idx + 1] = outer_intv[0] * scalar
+
+    return result_real, result_intv
+
+
+# ===================================================================
+# Python references: Group B (inner=outer=N)
+# ===================================================================
+
+def python_compose_degree1_ref(outer_real, outer_intv, inner_intv_flat, dim):
+    """
+    Group B N=1: deg1 inner x deg1 outer -> deg1 result (exact).
+
+    outer_real: [p0]
+    outer_intv: [p1_l, p1_u]
+    inner_intv_flat: [c1_0_l, c1_0_u, c1_1_l, c1_1_u, ...] (dim intervals, c0 forced to 0)
+
+    Returns: (result_real, result_intv_flat)
+    """
+    result_real = [outer_real[0]]
+    result_intv = []
+    p1 = [outer_intv[0], outer_intv[1]]
+    for i in range(dim):
+        c1_i = [inner_intv_flat[2 * i], inner_intv_flat[2 * i + 1]]
+        result_intv.extend(_mul_ii(p1, c1_i))
+    return result_real, result_intv
+
+
+def _build_power_metadata(dim, N, power):
+    """Build grouped-task metadata for inner^power with degree-N reduction."""
+    N_r_inner = dim_degree_to_coeff_len_cache[(dim, N - 1)]
+    N_total = dim_degree_to_coeff_len_cache[(dim, N)]
+    k_vec_all, _, inv_idx, m_coeff_all = integer_power_helper_cache.static[(dim, N, power)]
+
     active = [i for i, k in enumerate(k_vec_all) if k[0] == 0]
     contribs = {
         c: [i for i, v in enumerate([inv_idx[j] for j in active]) if v == c]
         for c in set(inv_idx[j] for j in active)
     }
-    _, ind_exp_list = degree_reduction_cache.static[(dim, 4, 2)]
+    _, ind_exp_list = degree_reduction_cache.static[(dim, N * power, N)]
 
     grouped = {}
     for rule in ind_exp_list:
@@ -68,36 +208,30 @@ def _build_composition_metadata(dim):
             meta["k_flat"].extend(term["k"][1:])
         meta["starts"].append(len(meta["m"]))
 
-    return meta, N_r_inner, N_total
+    return meta
 
 
-def python_compose_reference(o_r, o_i_v, i_r, i_i_flat, tr_flat, meta,
-                             N_r_inner, dim, N_total, use_int=False):
-    """Pure-Python interval arithmetic composition (works for float and int)."""
-    cast = int if use_int else float
+def _build_composition_metadata(dim, N=2):
+    """Build grouped-task metadata dict for all powers k=2..N in the composition."""
+    N_r_inner = dim_degree_to_coeff_len_cache[(dim, N - 1)]
+    N_total = dim_degree_to_coeff_len_cache[(dim, N)]
+    meta_dict = {}
+    for k in range(2, N + 1):
+        meta_dict[k] = _build_power_metadata(dim, N, k)
+    return meta_dict, N_r_inner, N_total
 
-    def mul_i(a, b):
-        v = [a[0]*b[0], a[0]*b[1], a[1]*b[0], a[1]*b[1]]
-        return [cast(min(v)), cast(max(v))]
 
-    def sq_i(a):
-        sq = [a[0]**2, a[1]**2]
-        m_sq = 0 if (a[0] < 0 and a[1] > 0) else min(sq)
-        return [cast(m_sq), cast(max(sq))]
+def _apply_grouped_tasks(meta, outer_coeff, is_interval, i_r, i_i_flat, tr_flat,
+                         N_r_inner, N_total, dim, res_i, cast):
+    """Apply grouped task contributions to result interval coefficients.
 
-    def mul_s(a, s):
-        v = [a[0]*s, a[1]*s]
-        return [cast(min(v)), cast(max(v))]
-
-    res_r = [cast(o_r[0])] + [cast(o_r[1] * x) for x in i_r[1:]]
-    res_i = []
-    for i in range(len(i_i_flat) // 2):
-        res_i.extend(mul_s([i_i_flat[2*i], i_i_flat[2*i+1]], o_r[1]))
-
+    If is_interval, outer_coeff is [l, u] and uses _mul_ii.
+    Otherwise, outer_coeff is a scalar and uses _mul_si.
+    """
     for t in range(len(meta["targets"])):
         target = meta["targets"][t]
         acc = [cast(0), cast(0)]
-        for i in range(meta["starts"][t], meta["starts"][t+1]):
+        for i in range(meta["starts"][t], meta["starts"][t + 1]):
             m = meta["m"][i]
             p = [cast(1), cast(1)]
             for j in range(N_total - 1):
@@ -105,37 +239,252 @@ def python_compose_reference(o_r, o_i_v, i_r, i_i_flat, tr_flat, meta,
                 if exp > 0:
                     idx = j + 1
                     if idx < N_r_inner:
-                        p = mul_s(p, cast(i_r[idx]**exp))
+                        val = cast(i_r[idx] ** exp)
+                        p = _mul_si(val, p, cast)
                     else:
                         j_adj = idx - N_r_inner
-                        bv = [i_i_flat[2*j_adj], i_i_flat[2*j_adj+1]]
-                        p = mul_i(p, bv if exp == 1 else sq_i(bv))
-            term = mul_s(p, cast(m))
+                        bv = [i_i_flat[2 * j_adj], i_i_flat[2 * j_adj + 1]]
+                        p = _mul_ii(p, _pow_i(bv, exp, cast), cast)
+            term = _mul_si(cast(m), p, cast)
             acc = [acc[0] + term[0], acc[1] + term[1]]
-        carry = mul_i(o_i_v, acc)
+
+        if is_interval:
+            carry = _mul_ii(outer_coeff, acc, cast)
+        else:
+            carry = _mul_si(outer_coeff, acc, cast)
+
         for d in range(dim):
             exp = meta["z_flat"][t * dim + d]
-            if exp == 1:
-                carry = mul_i(carry, [tr_flat[2*d], tr_flat[2*d+1]])
-            elif exp == 2:
-                carry = mul_i(carry, sq_i([tr_flat[2*d], tr_flat[2*d+1]]))
-        res_i[target*2] += carry[0]
-        res_i[target*2+1] += carry[1]
+            if exp >= 1:
+                z_intv = [tr_flat[2 * d], tr_flat[2 * d + 1]]
+                carry = _mul_ii(carry, _pow_i(z_intv, exp, cast), cast)
+        res_i[target * 2] += carry[0]
+        res_i[target * 2 + 1] += carry[1]
+
+
+def python_compose_degN_ref(o_r, o_i_v, i_r, i_i_flat, tr_flat, meta_dict,
+                            N_r_inner, dim, N_total, N, use_int=False):
+    """
+    Group B N={2,3} reference: composition with trust region reduction.
+
+    Handles all powers:
+      p0 + p1*inner + p2*inner^2 + ... + [pN]*inner^N
+
+    meta_dict: {k: grouped_task_meta} for k=2..N from _build_composition_metadata.
+    N: degree of the composition.
+    """
+    cast = int if use_int else float
+    exps = dim_degree_to_exponents_cache.static[(dim, N)][0]
+
+    # Degree 0 and 1: p0 + p1 * inner
+    res_r = [cast(o_r[0])] + [cast(o_r[1] * x) for x in i_r[1:]]
+    res_i = []
+    for i in range(len(i_i_flat) // 2):
+        v = _mul_si(o_r[1], [i_i_flat[2 * i], i_i_flat[2 * i + 1]], cast)
+        res_i.extend(v)
+
+    # Intermediate powers k = 2..N-1: p_k (real scalar) * inner^k
+    for k in range(2, N):
+        # Low-degree contributions (degree k < N): products of degree-1 real coeffs
+        for m_idx in range(N_r_inner):
+            exp_vec = exps[m_idx]
+            total_deg = sum(int(e) for e in exp_vec)
+            if total_deg != k:
+                continue
+            mc = factorial(k)
+            for e in exp_vec:
+                mc //= factorial(int(e))
+            prod = 1.0
+            for j in range(dim):
+                if exp_vec[j] > 0:
+                    prod *= i_r[j + 1] ** int(exp_vec[j])
+            res_r[m_idx] += cast(o_r[k] * mc * prod)
+
+        # High-degree contributions (degree >= N): via grouped tasks
+        _apply_grouped_tasks(meta_dict[k], o_r[k], False, i_r, i_i_flat, tr_flat,
+                             N_r_inner, N_total, dim, res_i, cast)
+
+    # Highest power k = N: [p_N] (interval) * inner^N via grouped tasks
+    _apply_grouped_tasks(meta_dict[N], o_i_v, True, i_r, i_i_flat, tr_flat,
+                         N_r_inner, N_total, dim, res_i, cast)
 
     return res_r, res_i
 
 
-# ---------------------------------------------------------------------------
-# Test: Warp kernel vs Python reference
-# ---------------------------------------------------------------------------
+# ===================================================================
+# Test: Group A — inner deg1 x outer deg{2,3}
+# ===================================================================
 
-def test_compose_correctness(dim, np_dtype, wp_dtype, jnp_dtype, batch, bench=False):
-    """Verify Warp compose kernel against Python reference."""
-    use_int = np.issubdtype(np_dtype, np.integer)
-    tag = f"dim={dim} {np_dtype.__name__} batch={batch}"
+def test_group_a_correctness(dim, outer_degree, batch=1024, bench=False):
+    """Verify Group A Warp kernel against Python reference."""
+    tag = f"GroupA inner=1 outer={outer_degree} dim={dim}"
     device = "cuda:0"
 
-    meta, N_r_inner, N_total = _build_composition_metadata(dim)
+    kernel_fn = _try_import(
+        "jnp_bounds.warp_kernels.compose_polynomials.compose_inner_deg1",
+        "kernel_compose_inner_deg1_polynomials",
+    )
+
+    # Test data
+    np.random.seed(42 + dim + outer_degree)
+    inner_real = np.zeros(1 + dim, dtype=np.float64)
+    inner_real[1:] = np.random.uniform(-2, 2, dim)
+
+    outer_real = np.random.uniform(0.5, 3.0, outer_degree).astype(np.float64)
+    outer_intv = np.sort(np.random.uniform(0.1, 2.0, 2)).astype(np.float64)
+
+    # Python reference
+    ref_r, ref_i = python_compose_inner_deg1(
+        list(outer_real), list(outer_intv), list(inner_real), dim, outer_degree)
+
+    if kernel_fn is None:
+        print(f"[SKIP] {tag} -- kernel not implemented")
+        return None
+
+    # Warp kernel
+    num_real_out = dim_degree_to_coeff_len_cache[(dim, outer_degree - 1)]
+    num_total_out = dim_degree_to_coeff_len_cache[(dim, outer_degree)]
+    num_intv_out = num_total_out - num_real_out
+    wp_dtype = wp.float64
+
+    kernel = kernel_fn((batch,), jnp.float64, dim, outer_degree, return_jax_ffi_flag=False)
+
+    args = [
+        wp.array(np.repeat(outer_real[:, None], batch, 1), dtype=wp_dtype, device=device),
+        wp.array(np.repeat(np.array([outer_intv[0]])[:, None], batch, 1), dtype=wp_dtype, device=device),
+        wp.array(np.repeat(np.array([outer_intv[1]])[:, None], batch, 1), dtype=wp_dtype, device=device),
+        wp.array(np.repeat(inner_real[:, None], batch, 1), dtype=wp_dtype, device=device),
+        wp.zeros((num_real_out, batch), dtype=wp_dtype, device=device),
+        wp.zeros((num_intv_out, batch), dtype=wp_dtype, device=device),
+        wp.zeros((num_intv_out, batch), dtype=wp_dtype, device=device),
+    ]
+
+    wp.launch(kernel, dim=batch, inputs=args, device=device)
+    wp.synchronize()
+
+    gpu_r = args[4].numpy()[:, 0]
+    gpu_il = args[5].numpy()[:, 0]
+    gpu_iu = args[6].numpy()[:, 0]
+    gpu_i = []
+    for k in range(len(gpu_il)):
+        gpu_i.extend([gpu_il[k], gpu_iu[k]])
+
+    real_ok = np.allclose(gpu_r, ref_r, atol=1e-10)
+    intv_ok = np.allclose(gpu_i, ref_i, atol=1e-10)
+    passed = real_ok and intv_ok
+    print(f"[{'PASS' if passed else 'FAIL'}] {tag}")
+    if not passed:
+        print(f"  Ref Real:  {ref_r}")
+        print(f"  GPU Real:  {list(gpu_r)}")
+        print(f"  Ref Intv:  {ref_i}")
+        print(f"  GPU Intv:  {gpu_i}")
+
+    if bench and passed:
+        iters = 100
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            wp.launch(kernel, dim=batch, inputs=args, device=device)
+        wp.synchronize()
+        dur = (time.perf_counter() - t0) / iters
+        print(f"  Throughput: {batch / dur / 1e9:.2f} B poly/sec  ({dur * 1e6:.0f} us)")
+
+    return passed
+
+
+# ===================================================================
+# Test: Group B N=1 — inner deg1 x outer deg1
+# ===================================================================
+
+def test_group_b_n1_correctness(dim, batch=1024, bench=False):
+    """Verify Group B N=1 Warp kernel against Python reference."""
+    tag = f"GroupB N=1 dim={dim}"
+    device = "cuda:0"
+
+    kernel_fn = _try_import(
+        "jnp_bounds.warp_kernels.compose_polynomials.degree1",
+        "kernel_compose_degree1_polynomials",
+    )
+
+    np.random.seed(100 + dim)
+    outer_real = np.random.uniform(1.0, 3.0, 1).astype(np.float64)
+    outer_intv_l = np.random.uniform(0.5, 1.5, 1).astype(np.float64)
+    outer_intv_u = outer_intv_l + np.random.uniform(0.5, 2.0, 1).astype(np.float64)
+    inner_intv_l = np.random.uniform(-2.0, 0.0, dim).astype(np.float64)
+    inner_intv_u = inner_intv_l + np.random.uniform(0.1, 2.0, dim).astype(np.float64)
+    tr_l = np.full(dim, -1.0, dtype=np.float64)
+    tr_u = np.full(dim, 1.0, dtype=np.float64)
+
+    # Flat inner interval for reference
+    inner_intv_flat = []
+    for i in range(dim):
+        inner_intv_flat.extend([inner_intv_l[i], inner_intv_u[i]])
+
+    ref_r, ref_i = python_compose_degree1_ref(
+        list(outer_real), [outer_intv_l[0], outer_intv_u[0]], inner_intv_flat, dim)
+
+    if kernel_fn is None:
+        print(f"[SKIP] {tag} -- kernel not implemented")
+        return None
+
+    wp_dtype = wp.float64
+    kernel = kernel_fn((batch,), jnp.float64, dim, return_jax_ffi_flag=False)
+
+    args = [
+        wp.array(tr_l, dtype=wp_dtype, device=device),
+        wp.array(tr_u, dtype=wp_dtype, device=device),
+        wp.array(np.repeat(outer_real[:, None], batch, 1), dtype=wp_dtype, device=device),
+        wp.array(np.repeat(outer_intv_l[:, None], batch, 1), dtype=wp_dtype, device=device),
+        wp.array(np.repeat(outer_intv_u[:, None], batch, 1), dtype=wp_dtype, device=device),
+        wp.array(np.repeat(np.zeros((1,), dtype=np.float64)[:, None], batch, 1), dtype=wp_dtype, device=device),
+        wp.array(np.repeat(inner_intv_l[:, None], batch, 1), dtype=wp_dtype, device=device),
+        wp.array(np.repeat(inner_intv_u[:, None], batch, 1), dtype=wp_dtype, device=device),
+    ]
+
+    wp.launch(kernel, dim=batch, inputs=args, device=device)
+    wp.synchronize()
+
+    gpu_r = args[5].numpy()[:, 0]
+    gpu_il = args[6].numpy()[:, 0]
+    gpu_iu = args[7].numpy()[:, 0]
+    gpu_i = []
+    for k in range(len(gpu_il)):
+        gpu_i.extend([gpu_il[k], gpu_iu[k]])
+
+    real_ok = np.allclose(gpu_r, ref_r, atol=1e-10)
+    intv_ok = np.allclose(gpu_i, ref_i, atol=1e-10)
+    passed = real_ok and intv_ok
+    print(f"[{'PASS' if passed else 'FAIL'}] {tag}")
+    if not passed:
+        print(f"  Ref Real:  {ref_r}")
+        print(f"  GPU Real:  {list(gpu_r)}")
+        print(f"  Ref Intv:  {ref_i}")
+        print(f"  GPU Intv:  {gpu_i}")
+
+    if bench and passed:
+        iters = 100
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            wp.launch(kernel, dim=batch, inputs=args, device=device)
+        wp.synchronize()
+        dur = (time.perf_counter() - t0) / iters
+        print(f"  Throughput: {batch / dur / 1e9:.2f} B poly/sec  ({dur * 1e6:.0f} us)")
+
+    return passed
+
+
+# ===================================================================
+# Test: Group B N=2 — existing degree2 kernel
+# ===================================================================
+
+def test_group_b_n2_correctness(dim, np_dtype, wp_dtype, jnp_dtype, batch, bench=False):
+    """Verify Group B N=2 Warp compose kernel against Python reference."""
+    from jnp_bounds.warp_kernels.compose_polynomials.degree2 import kernel_compose_degree2_polynomials
+
+    use_int = np.issubdtype(np_dtype, np.integer)
+    tag = f"GroupB N=2 dim={dim} {np_dtype.__name__} batch={batch}"
+    device = "cuda:0"
+
+    meta, N_r_inner, N_total = _build_composition_metadata(dim, N=2)
     num_intv_inner = N_total - N_r_inner
 
     if use_int:
@@ -149,10 +498,8 @@ def test_compose_correctness(dim, np_dtype, wp_dtype, jnp_dtype, batch, bench=Fa
         o_i_v = [4.0, 5.0]
         tr_l, tr_u = [-2.0] * dim, [2.0] * dim
         i_r_v = [1.0, 2.0, 3.0, 4.0][:N_r_inner]
-        i_i_v = list(range(10, 10 + num_intv_inner))
-        i_i_v = [float(x) for x in i_i_v]
+        i_i_v = [float(x) for x in range(10, 10 + num_intv_inner)]
 
-    # Build flat representations for reference
     i_i_flat = []
     for x in i_i_v:
         i_i_flat.extend([x, x])
@@ -160,11 +507,10 @@ def test_compose_correctness(dim, np_dtype, wp_dtype, jnp_dtype, batch, bench=Fa
     for d in range(dim):
         tr_flat.extend([tr_l[d], tr_u[d]])
 
-    ref_r, ref_i = python_compose_reference(
+    ref_r, ref_i = python_compose_degN_ref(
         o_r_v, o_i_v, i_r_v, i_i_flat, tr_flat, meta,
-        N_r_inner, dim, N_total, use_int=use_int)
+        N_r_inner, dim, N_total, N=2, use_int=use_int)
 
-    # Warp kernel
     args = [
         wp.array(np.array(tr_l, dtype=np_dtype), dtype=wp_dtype, device=device),
         wp.array(np.array(tr_u, dtype=np_dtype), dtype=wp_dtype, device=device),
@@ -197,8 +543,7 @@ def test_compose_correctness(dim, np_dtype, wp_dtype, jnp_dtype, batch, bench=Fa
     real_ok = cmp(gpu_r, ref_r)
     intv_ok = cmp(gpu_i, ref_i)
     passed = real_ok and intv_ok
-    status = "PASS" if passed else "FAIL"
-    print(f"[{status}] compose {tag}")
+    print(f"[{'PASS' if passed else 'FAIL'}] {tag}")
     if not passed:
         print(f"  GPU Real: {gpu_r}")
         print(f"  Ref Real: {ref_r}")
@@ -212,17 +557,115 @@ def test_compose_correctness(dim, np_dtype, wp_dtype, jnp_dtype, batch, bench=Fa
             wp.launch(kernel, dim=batch, inputs=args, device=device)
         wp.synchronize()
         dur = (time.perf_counter() - t0) / iters
-        print(f"  Throughput: {batch/dur/1e9:.2f} B poly/sec  ({dur*1e6:.0f} us)")
+        print(f"  Throughput: {batch / dur / 1e9:.2f} B poly/sec  ({dur * 1e6:.0f} us)")
 
     return passed
 
 
-# ---------------------------------------------------------------------------
-# Test: multi-shape smoke test
-# ---------------------------------------------------------------------------
+# ===================================================================
+# Test: Group B N=3 — degree3 kernel
+# ===================================================================
 
-def test_multi_shape(dim=2):
-    """Verify kernel compiles and launches for various batch shapes."""
+def test_group_b_n3_correctness(dim, batch=1024, bench=False):
+    """Verify Group B N=3 Warp kernel against Python reference."""
+    tag = f"GroupB N=3 dim={dim}"
+    device = "cuda:0"
+
+    kernel_fn = _try_import(
+        "jnp_bounds.warp_kernels.compose_polynomials.degree3",
+        "kernel_compose_degree3_polynomials",
+    )
+
+    meta, N_r_inner, N_total = _build_composition_metadata(dim, N=3)
+    num_intv_inner = N_total - N_r_inner
+
+    np.random.seed(200 + dim)
+    o_r_v = list(np.random.uniform(0.5, 3.0, 3).astype(np.float64))
+    o_i_v = sorted(np.random.uniform(0.1, 2.0, 2).astype(np.float64).tolist())
+    tr_l = [-1.0] * dim
+    tr_u = [1.0] * dim
+    i_r_v = [0.0] + list(np.random.uniform(-1.0, 1.0, N_r_inner - 1).astype(np.float64))
+    i_i_mid = np.random.uniform(-1.0, 1.0, num_intv_inner).astype(np.float64)
+    i_i_hw = np.random.uniform(0.01, 0.3, num_intv_inner).astype(np.float64)
+    i_i_l = (i_i_mid - i_i_hw).tolist()
+    i_i_u = (i_i_mid + i_i_hw).tolist()
+
+    i_i_flat = []
+    for k in range(num_intv_inner):
+        i_i_flat.extend([i_i_l[k], i_i_u[k]])
+    tr_flat = []
+    for d in range(dim):
+        tr_flat.extend([tr_l[d], tr_u[d]])
+
+    ref_r, ref_i = python_compose_degN_ref(
+        o_r_v, o_i_v, i_r_v, i_i_flat, tr_flat, meta,
+        N_r_inner, dim, N_total, N=3)
+
+    if kernel_fn is None:
+        print(f"[SKIP] {tag} -- kernel not implemented")
+        # Still print reference sanity check
+        print(f"  Reference computed: {len(ref_r)} real, {len(ref_i)//2} interval coeffs")
+        return None
+
+    wp_dtype = wp.float64
+    kernel = kernel_fn((batch,), jnp.float64, dim, return_jax_ffi_flag=False)
+
+    args = [
+        wp.array(np.array(tr_l, dtype=np.float64), dtype=wp_dtype, device=device),
+        wp.array(np.array(tr_u, dtype=np.float64), dtype=wp_dtype, device=device),
+        wp.array(np.repeat(np.array(o_r_v, dtype=np.float64)[:, None], batch, 1),
+                 dtype=wp_dtype, device=device),
+        wp.array(np.repeat(np.array([o_i_v[0]], dtype=np.float64)[:, None], batch, 1),
+                 dtype=wp_dtype, device=device),
+        wp.array(np.repeat(np.array([o_i_v[1]], dtype=np.float64)[:, None], batch, 1),
+                 dtype=wp_dtype, device=device),
+        wp.array(np.repeat(np.array(i_r_v, dtype=np.float64)[:, None], batch, 1),
+                 dtype=wp_dtype, device=device),
+        wp.array(np.repeat(np.array(i_i_l, dtype=np.float64)[:, None], batch, 1),
+                 dtype=wp_dtype, device=device),
+        wp.array(np.repeat(np.array(i_i_u, dtype=np.float64)[:, None], batch, 1),
+                 dtype=wp_dtype, device=device),
+    ]
+
+    wp.launch(kernel, dim=batch, inputs=args, device=device)
+    wp.synchronize()
+
+    gpu_r = args[5].numpy()[:, 0]
+    gpu_il = args[6].numpy()[:, 0]
+    gpu_iu = args[7].numpy()[:, 0]
+    gpu_i = []
+    for k in range(len(gpu_il)):
+        gpu_i.extend([gpu_il[k], gpu_iu[k]])
+
+    real_ok = np.allclose(gpu_r, ref_r, atol=1e-10)
+    intv_ok = np.allclose(gpu_i, ref_i, atol=1e-10)
+    passed = real_ok and intv_ok
+    print(f"[{'PASS' if passed else 'FAIL'}] {tag}")
+    if not passed:
+        print(f"  Ref Real:  {ref_r[:6]}")
+        print(f"  GPU Real:  {list(gpu_r[:6])}")
+        print(f"  Ref Intv:  {ref_i[:12]}")
+        print(f"  GPU Intv:  {gpu_i[:12]}")
+
+    if bench and passed:
+        iters = 100
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            wp.launch(kernel, dim=batch, inputs=args, device=device)
+        wp.synchronize()
+        dur = (time.perf_counter() - t0) / iters
+        print(f"  Throughput: {batch / dur / 1e9:.2f} B poly/sec  ({dur * 1e6:.0f} us)")
+
+    return passed
+
+
+# ===================================================================
+# Test: Multi-shape smoke test
+# ===================================================================
+
+def test_multi_shape_n2(dim=2):
+    """Verify Group B N=2 kernel for various batch shapes."""
+    from jnp_bounds.warp_kernels.compose_polynomials.degree2 import kernel_compose_degree2_polynomials
     device = "cuda:0"
     all_ok = True
 
@@ -247,20 +690,21 @@ def test_multi_shape(dim=2):
                 data_shape, jnp.float32, dim, return_jax_ffi_flag=False)
             wp.launch(kernel, dim=max(total, 1), inputs=args, device=device)
             wp.synchronize()
-            print(f"[PASS] multi-shape {data_shape}")
+            print(f"[PASS] multi-shape N=2 {data_shape}")
         except Exception as e:
-            print(f"[FAIL] multi-shape {data_shape}: {e}")
+            print(f"[FAIL] multi-shape N=2 {data_shape}: {e}")
             all_ok = False
 
     return all_ok
 
 
-# ---------------------------------------------------------------------------
-# Test: JAX vs Warp vs Fused-Warp end-to-end
-# ---------------------------------------------------------------------------
+# ===================================================================
+# Test: JAX vs Warp vs Fused-Warp (Group B N=2)
+# ===================================================================
 
 def test_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
-    """Compare JAX, Warp-compose, and Fused-Warp pipelines."""
+    """Compare JAX, Warp-compose, and Fused-Warp pipelines for N=2."""
+    from jnp_bounds.warp_kernels.compose_polynomials.degree2 import kernel_compose_degree2_polynomials
     from jnp_bounds.warp_kernels.compose_polynomials.fused_elementwise_compose_degree2 import (
         kernel_fused_elementwise_compose_degree2,
     )
@@ -328,17 +772,16 @@ def test_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
         warp_fn = jax.jit(lambda p: _warp_pipeline(ea, get_elementwise_taylor_enclosure, p, tr, compose_ffi, func=target_func))
         fused_fn = jax.jit(lambda p: _fused_pipeline(p, tr, fused_ffi))
 
-        # Warmup + correctness
         res_jax = jax_fn(input_poly);  res_jax.real_coeffs.block_until_ready()
         res_warp = warp_fn(input_poly); res_warp.real_coeffs.block_until_ready()
         res_fused = fused_fn(input_poly); res_fused.real_coeffs.block_until_ready()
 
         d_real = float(jnp.abs(res_jax.real_coeffs - res_warp.real_coeffs).max())
-        d_il   = float(jnp.abs(res_jax.interval_coeffs.lower - res_warp.interval_coeffs.lower).max())
-        d_iu   = float(jnp.abs(res_jax.interval_coeffs.upper - res_warp.interval_coeffs.upper).max())
+        d_il = float(jnp.abs(res_jax.interval_coeffs.lower - res_warp.interval_coeffs.lower).max())
+        d_iu = float(jnp.abs(res_jax.interval_coeffs.upper - res_warp.interval_coeffs.upper).max())
         d_real_f = float(jnp.abs(res_jax.real_coeffs - res_fused.real_coeffs).max())
-        d_il_f   = float(jnp.abs(res_jax.interval_coeffs.lower - res_fused.interval_coeffs.lower).max())
-        d_iu_f   = float(jnp.abs(res_jax.interval_coeffs.upper - res_fused.interval_coeffs.upper).max())
+        d_il_f = float(jnp.abs(res_jax.interval_coeffs.lower - res_fused.interval_coeffs.lower).max())
+        d_iu_f = float(jnp.abs(res_jax.interval_coeffs.upper - res_fused.interval_coeffs.upper).max())
 
         tol = 1e-4
         warp_ok = d_real < tol and d_il < tol and d_iu < tol
@@ -346,8 +789,7 @@ def test_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
         ok = warp_ok and fused_ok
         if not ok:
             all_ok = False
-        status = "PASS" if ok else "FAIL"
-        print(f"[{status}] jax-vs-warp {func_name:10s}"
+        print(f"[{'PASS' if ok else 'FAIL'}] jax-vs-warp {func_name:10s}"
               f"  compose=[{d_real:.1e},{d_il:.1e},{d_iu:.1e}]"
               f"  fused=[{d_real_f:.1e},{d_il_f:.1e},{d_iu_f:.1e}]")
 
@@ -357,14 +799,251 @@ def test_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
                 for _ in range(n_bench_iters):
                     r = fn(input_poly); r.real_coeffs.block_until_ready()
                 dur = (time.perf_counter() - t0) / n_bench_iters
-                print(f"    {label:6s}: {dur*1000:.3f} ms  ({batch_size/dur/1e6:.1f} M/sec)")
+                print(f"    {label:6s}: {dur * 1000:.3f} ms  ({batch_size / dur / 1e6:.1f} M/sec)")
 
     return all_ok
 
 
-# ---------------------------------------------------------------------------
+# ===================================================================
+# Test: Fused smoke tests — all variants
+# ===================================================================
+
+def test_fused_b1(dim, batch=64, bench=False):
+    """Smoke test for fused Group B N=1 kernel (zero-input correctness)."""
+    from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
+    tag = f"Fused B1 dim={dim}"
+    device = "cuda:0"
+
+    try:
+        from jnp_bounds.warp_kernels.compose_polynomials.fused_elementwise_compose_degree1 import (
+            kernel_fused_elementwise_compose_degree1,
+        )
+    except ImportError:
+        print(f"[SKIP] {tag} -- not implemented")
+        return None
+
+    wp_dtype = wp.float64
+    tr_l = np.full(dim, -1.0, dtype=np.float64)
+    tr_u = np.full(dim, 1.0, dtype=np.float64)
+
+    test_cases = [
+        ("exp", 0.0, 1.0),
+        ("exp", 1.0, np.exp(1.0)),
+        ("sigmoid", 0.0, 0.5),
+        ("softplus", 0.0, np.log(2.0)),
+    ]
+
+    all_ok = True
+    for func_name, x0, expected_p0 in test_cases:
+        func_idx = FUNCTION_NAME_MAP[func_name]
+        kernel = kernel_fused_elementwise_compose_degree1(
+            (batch,), jnp.float64, dim, function_index=func_idx,
+            return_jax_ffi_flag=False,
+        )
+
+        inner_real = np.full((1, batch), x0, dtype=np.float64)
+        inner_intv_l = np.zeros((dim, batch), dtype=np.float64)
+        inner_intv_u = np.zeros((dim, batch), dtype=np.float64)
+
+        args = [
+            wp.array(tr_l, dtype=wp_dtype, device=device),
+            wp.array(tr_u, dtype=wp_dtype, device=device),
+            wp.array(inner_real, dtype=wp_dtype, device=device),
+            wp.array(inner_intv_l, dtype=wp_dtype, device=device),
+            wp.array(inner_intv_u, dtype=wp_dtype, device=device),
+        ]
+
+        wp.launch(kernel, dim=batch, inputs=args, device=device)
+        wp.synchronize()
+
+        result_real = args[2].numpy()
+        result_intv_l = args[3].numpy()
+        result_intv_u = args[4].numpy()
+
+        p0 = result_real[0, 0]
+        p0_ok = np.isclose(p0, expected_p0, atol=1e-10)
+        intv_zero = (
+            np.allclose(result_intv_l[:, 0], 0, atol=1e-10)
+            and np.allclose(result_intv_u[:, 0], 0, atol=1e-10)
+        )
+        finite = (
+            np.all(np.isfinite(result_real))
+            and np.all(np.isfinite(result_intv_l))
+            and np.all(np.isfinite(result_intv_u))
+        )
+
+        if not (p0_ok and intv_zero and finite):
+            all_ok = False
+            print(f"  {func_name}(x0={x0}): p0={p0:.10f} expected={expected_p0:.10f}"
+                  f" intv_zero={intv_zero} finite={finite}")
+
+    print(f"[{'PASS' if all_ok else 'FAIL'}] {tag}")
+    return all_ok
+
+
+def test_fused_b3(dim, batch=64, bench=False):
+    """Smoke test for fused Group B N=3 kernel (zero-input correctness)."""
+    from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
+    tag = f"Fused B3 dim={dim}"
+    device = "cuda:0"
+
+    try:
+        from jnp_bounds.warp_kernels.compose_polynomials.fused_elementwise_compose_degree3 import (
+            kernel_fused_elementwise_compose_degree3,
+        )
+    except ImportError:
+        print(f"[SKIP] {tag} -- not implemented")
+        return None
+
+    wp_dtype = wp.float64
+    num_real = dim_degree_to_coeff_len_cache[(dim, 2)]
+    num_intv = dim_degree_to_coeff_len_cache[(dim, 3)] - num_real
+
+    tr_l = np.full(dim, -1.0, dtype=np.float64)
+    tr_u = np.full(dim, 1.0, dtype=np.float64)
+
+    test_cases = [
+        ("exp", 0.0, 1.0),
+        ("sigmoid", 0.0, 0.5),
+        ("softplus", 0.0, np.log(2.0)),
+    ]
+
+    all_ok = True
+    for func_name, x0, expected_p0 in test_cases:
+        func_idx = FUNCTION_NAME_MAP[func_name]
+        kernel = kernel_fused_elementwise_compose_degree3(
+            (batch,), jnp.float64, dim, function_index=func_idx,
+            return_jax_ffi_flag=False,
+        )
+
+        inner_real = np.zeros((num_real, batch), dtype=np.float64)
+        inner_real[0, :] = x0
+        inner_intv_l = np.zeros((num_intv, batch), dtype=np.float64)
+        inner_intv_u = np.zeros((num_intv, batch), dtype=np.float64)
+
+        args = [
+            wp.array(tr_l, dtype=wp_dtype, device=device),
+            wp.array(tr_u, dtype=wp_dtype, device=device),
+            wp.array(inner_real, dtype=wp_dtype, device=device),
+            wp.array(inner_intv_l, dtype=wp_dtype, device=device),
+            wp.array(inner_intv_u, dtype=wp_dtype, device=device),
+        ]
+
+        wp.launch(kernel, dim=batch, inputs=args, device=device)
+        wp.synchronize()
+
+        result_real = args[2].numpy()
+        result_intv_l = args[3].numpy()
+        result_intv_u = args[4].numpy()
+
+        p0 = result_real[0, 0]
+        p0_ok = np.isclose(p0, expected_p0, atol=1e-10)
+        other_real_zero = np.allclose(result_real[1:, 0], 0, atol=1e-10)
+        intv_zero = (
+            np.allclose(result_intv_l[:, 0], 0, atol=1e-10)
+            and np.allclose(result_intv_u[:, 0], 0, atol=1e-10)
+        )
+        finite = (
+            np.all(np.isfinite(result_real))
+            and np.all(np.isfinite(result_intv_l))
+            and np.all(np.isfinite(result_intv_u))
+        )
+
+        if not (p0_ok and other_real_zero and intv_zero and finite):
+            all_ok = False
+            print(f"  {func_name}(x0={x0}): p0={p0:.10f} expected={expected_p0:.10f}"
+                  f" real0={other_real_zero} intv0={intv_zero}")
+
+    print(f"[{'PASS' if all_ok else 'FAIL'}] {tag}")
+    return all_ok
+
+
+def test_fused_a(dim, outer_degree, batch=64, bench=False):
+    """Smoke test for fused Group A kernel (zero-input correctness)."""
+    from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
+    tag = f"Fused A outer={outer_degree} dim={dim}"
+    device = "cuda:0"
+
+    try:
+        from jnp_bounds.warp_kernels.compose_polynomials.fused_compose_inner_deg1 import (
+            kernel_fused_elementwise_compose_inner_deg1,
+        )
+    except ImportError:
+        print(f"[SKIP] {tag} -- not implemented")
+        return None
+
+    wp_dtype = wp.float64
+    num_inner = 1 + dim
+    num_real_out = dim_degree_to_coeff_len_cache[(dim, outer_degree - 1)]
+    num_total_out = dim_degree_to_coeff_len_cache[(dim, outer_degree)]
+    num_intv_out = num_total_out - num_real_out
+
+    tr_l = np.full(dim, -1.0, dtype=np.float64)
+    tr_u = np.full(dim, 1.0, dtype=np.float64)
+
+    test_cases = [
+        ("exp", 0.0, 1.0),
+        ("sigmoid", 0.0, 0.5),
+        ("softplus", 0.0, np.log(2.0)),
+    ]
+
+    all_ok = True
+    for func_name, x0, expected_p0 in test_cases:
+        func_idx = FUNCTION_NAME_MAP[func_name]
+        kernel = kernel_fused_elementwise_compose_inner_deg1(
+            (batch,), jnp.float64, dim, outer_degree=outer_degree,
+            function_index=func_idx, return_jax_ffi_flag=False,
+        )
+
+        inner_real = np.zeros((num_inner, batch), dtype=np.float64)
+        inner_real[0, :] = x0
+        result_real = np.zeros((num_real_out, batch), dtype=np.float64)
+        result_intv_l = np.zeros((num_intv_out, batch), dtype=np.float64)
+        result_intv_u = np.zeros((num_intv_out, batch), dtype=np.float64)
+
+        args = [
+            wp.array(tr_l, dtype=wp_dtype, device=device),
+            wp.array(tr_u, dtype=wp_dtype, device=device),
+            wp.array(inner_real, dtype=wp_dtype, device=device),
+            wp.array(result_real, dtype=wp_dtype, device=device),
+            wp.array(result_intv_l, dtype=wp_dtype, device=device),
+            wp.array(result_intv_u, dtype=wp_dtype, device=device),
+        ]
+
+        wp.launch(kernel, dim=batch, inputs=args, device=device)
+        wp.synchronize()
+
+        out_real = args[3].numpy()
+        out_intv_l = args[4].numpy()
+        out_intv_u = args[5].numpy()
+
+        p0 = out_real[0, 0]
+        p0_ok = np.isclose(p0, expected_p0, atol=1e-10)
+        other_real_zero = (
+            np.allclose(out_real[1:, 0], 0, atol=1e-10) if num_real_out > 1 else True
+        )
+        intv_zero = (
+            np.allclose(out_intv_l[:, 0], 0, atol=1e-10)
+            and np.allclose(out_intv_u[:, 0], 0, atol=1e-10)
+        )
+        finite = (
+            np.all(np.isfinite(out_real))
+            and np.all(np.isfinite(out_intv_l))
+            and np.all(np.isfinite(out_intv_u))
+        )
+
+        if not (p0_ok and other_real_zero and intv_zero and finite):
+            all_ok = False
+            print(f"  {func_name}(x0={x0}): p0={p0:.10f} expected={expected_p0:.10f}"
+                  f" real0={other_real_zero} intv0={intv_zero}")
+
+    print(f"[{'PASS' if all_ok else 'FAIL'}] {tag}")
+    return all_ok
+
+
+# ===================================================================
 # Entry point
-# ---------------------------------------------------------------------------
+# ===================================================================
 
 def main():
     parser = argparse.ArgumentParser(description="Unified compose-polynomial tests")
@@ -374,37 +1053,93 @@ def main():
     wp.init()
     results = {}
 
-    print("\n" + "=" * 50)
-    print("  Compose correctness (Warp vs Python reference)")
-    print("=" * 50)
+    # --- Group A: inner=1, outer={2,3} ---
+    print("\n" + "=" * 60)
+    print("  Group A: inner deg1 x outer deg{2,3} (exact)")
+    print("=" * 60)
+    for outer_deg in [2, 3]:
+        for dim in [1, 2, 3]:
+            results[("A", outer_deg, dim)] = test_group_a_correctness(
+                dim, outer_deg, batch=1024, bench=args.bench)
+
+    # --- Group B N=1 ---
+    print("\n" + "=" * 60)
+    print("  Group B N=1: inner=outer=deg1")
+    print("=" * 60)
+    for dim in [1, 2, 3]:
+        results[("B1", dim)] = test_group_b_n1_correctness(
+            dim, batch=1024, bench=args.bench)
+
+    # --- Group B N=2 (existing) ---
+    print("\n" + "=" * 60)
+    print("  Group B N=2: inner=outer=deg2 (existing)")
+    print("=" * 60)
     for dim in [2, 3]:
-        results[("f32", dim)] = test_compose_correctness(
+        results[("B2", "f32", dim)] = test_group_b_n2_correctness(
             dim, np.float32, wp.float32, jnp.float32, batch=1024, bench=args.bench)
-        results[("i32", dim)] = test_compose_correctness(
+        results[("B2", "i32", dim)] = test_group_b_n2_correctness(
             dim, np.int32, wp.int32, jnp.int32, batch=1024, bench=args.bench)
 
-    print("\n" + "=" * 50)
-    print("  Multi-shape smoke test")
-    print("=" * 50)
-    results[("shapes",)] = test_multi_shape(dim=2)
+    # --- Group B N=3 ---
+    print("\n" + "=" * 60)
+    print("  Group B N=3: inner=outer=deg3")
+    print("=" * 60)
+    for dim in [2, 3]:
+        results[("B3", dim)] = test_group_b_n3_correctness(
+            dim, batch=1024, bench=args.bench)
 
-    print("\n" + "=" * 50)
-    print("  JAX vs Warp vs Fused-Warp (end-to-end)")
-    print("=" * 50)
+    # --- Multi-shape ---
+    print("\n" + "=" * 60)
+    print("  Multi-shape smoke test (N=2)")
+    print("=" * 60)
+    results[("shapes",)] = test_multi_shape_n2(dim=2)
+
+    # --- JAX vs Warp vs Fused ---
+    print("\n" + "=" * 60)
+    print("  JAX vs Warp vs Fused-Warp (N=2)")
+    print("=" * 60)
     results[("jax-vs-warp",)] = test_jax_vs_warp(
         dim=3, batch_size=10000, bench=args.bench)
 
-    # Summary
-    n_pass = sum(results.values())
+    # --- Fused Group B N=1 ---
+    print("\n" + "=" * 60)
+    print("  Fused Group B N=1 (smoke)")
+    print("=" * 60)
+    for dim in [1, 2, 3]:
+        results[("fused_B1", dim)] = test_fused_b1(dim, bench=args.bench)
+
+    # --- Fused Group B N=3 ---
+    print("\n" + "=" * 60)
+    print("  Fused Group B N=3 (smoke)")
+    print("=" * 60)
+    for dim in [2]:
+        results[("fused_B3", dim)] = test_fused_b3(dim, bench=args.bench)
+
+    # --- Fused Group A ---
+    print("\n" + "=" * 60)
+    print("  Fused Group A (smoke)")
+    print("=" * 60)
+    for outer_deg in [2, 3]:
+        for dim in [1, 2, 3]:
+            results[("fused_A", outer_deg, dim)] = test_fused_a(
+                dim, outer_deg, bench=args.bench)
+
+    # --- Summary ---
+    n_pass = sum(1 for v in results.values() if v is True)
+    n_fail = sum(1 for v in results.values() if v is False)
+    n_skip = sum(1 for v in results.values() if v is None)
     n_total = len(results)
-    print(f"\n{'=' * 50}")
-    print(f"SUMMARY  {n_pass}/{n_total} passed")
-    print("=" * 50)
+    print(f"\n{'=' * 60}")
+    print(f"SUMMARY  {n_pass} passed / {n_fail} failed / {n_skip} skipped  (of {n_total})")
+    print("=" * 60)
     for k, v in results.items():
-        if not v:
+        if v is False:
             print(f"  FAILED: {k}")
-    if n_pass == n_total:
-        print("All tests passed.")
+    for k, v in results.items():
+        if v is None:
+            print(f"  SKIPPED: {k}")
+    if n_fail == 0:
+        print("All implemented tests passed.")
 
 
 if __name__ == "__main__":

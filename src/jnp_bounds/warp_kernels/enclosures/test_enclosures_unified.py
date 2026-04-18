@@ -127,46 +127,65 @@ def make_warp_kernel(wp_dtype, degree, enc_fn):
       deg 2: [p0, p1,   p2_l,  p2_u, 0   ]
       deg 3: [p0, p1,   p2,    p3_l, p3_u]
     """
-    vec3_t = wp.types.vector(length=3, dtype=wp_dtype)
-    vec4_t = wp.types.vector(length=4, dtype=wp_dtype)
+    # (vec3_t/vec4_t no longer needed — enclosures use named structs)
 
     if degree == 1:
         @wp.kernel
-        def kern(x0:    wp.array(dtype=wp_dtype),
-                 arg_l: wp.array(dtype=wp_dtype),
-                 arg_u: wp.array(dtype=wp_dtype),
-                 out:   wp.array(dtype=vec3_t)):
+        def kern(x0:      wp.array(dtype=wp_dtype),
+                 arg_l:   wp.array(dtype=wp_dtype),
+                 arg_u:   wp.array(dtype=wp_dtype),
+                 out_p0:  wp.array(dtype=wp_dtype),
+                 out_p1l: wp.array(dtype=wp_dtype),
+                 out_p1u: wp.array(dtype=wp_dtype)):
             tid = wp.tid()
-            out[tid] = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
+            res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
+            out_p0[tid]  = res.p0
+            out_p1l[tid] = res.p1_l
+            out_p1u[tid] = res.p1_u
 
         def launch(n, x0_np, l_np, u_np):
-            wp_x0 = wp.from_numpy(x0_np, dtype=wp_dtype)
-            wp_l  = wp.from_numpy(l_np,  dtype=wp_dtype)
-            wp_u  = wp.from_numpy(u_np,  dtype=wp_dtype)
-            out   = wp.zeros(n, dtype=vec3_t)
-            wp.launch(kern, dim=n, inputs=[wp_x0, wp_l, wp_u, out])
+            wp_x0  = wp.from_numpy(x0_np, dtype=wp_dtype)
+            wp_l   = wp.from_numpy(l_np,  dtype=wp_dtype)
+            wp_u   = wp.from_numpy(u_np,  dtype=wp_dtype)
+            p0_out  = wp.zeros(n, dtype=wp_dtype)
+            p1l_out = wp.zeros(n, dtype=wp_dtype)
+            p1u_out = wp.zeros(n, dtype=wp_dtype)
+            wp.launch(kern, dim=n, inputs=[wp_x0, wp_l, wp_u,
+                                           p0_out, p1l_out, p1u_out])
             wp.synchronize()
-            raw = out.numpy()  # (n, 3)
-            return np.column_stack([raw, np.zeros((n, 2), dtype=raw.dtype)])
+            return np.column_stack([p0_out.numpy(), p1l_out.numpy(), p1u_out.numpy(),
+                                    np.zeros((n, 2), dtype=p0_out.numpy().dtype)])
 
     elif degree == 2:
         @wp.kernel
-        def kern(x0:    wp.array(dtype=wp_dtype),
-                 arg_l: wp.array(dtype=wp_dtype),
-                 arg_u: wp.array(dtype=wp_dtype),
-                 out:   wp.array(dtype=vec4_t)):
+        def kern(x0:      wp.array(dtype=wp_dtype),
+                 arg_l:   wp.array(dtype=wp_dtype),
+                 arg_u:   wp.array(dtype=wp_dtype),
+                 out_p0:  wp.array(dtype=wp_dtype),
+                 out_p1:  wp.array(dtype=wp_dtype),
+                 out_p2l: wp.array(dtype=wp_dtype),
+                 out_p2u: wp.array(dtype=wp_dtype)):
             tid = wp.tid()
-            out[tid] = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
+            res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
+            out_p0[tid]  = res.p0
+            out_p1[tid]  = res.p1
+            out_p2l[tid] = res.p2_l
+            out_p2u[tid] = res.p2_u
 
         def launch(n, x0_np, l_np, u_np):
-            wp_x0 = wp.from_numpy(x0_np, dtype=wp_dtype)
-            wp_l  = wp.from_numpy(l_np,  dtype=wp_dtype)
-            wp_u  = wp.from_numpy(u_np,  dtype=wp_dtype)
-            out   = wp.zeros(n, dtype=vec4_t)
-            wp.launch(kern, dim=n, inputs=[wp_x0, wp_l, wp_u, out])
+            wp_x0  = wp.from_numpy(x0_np, dtype=wp_dtype)
+            wp_l   = wp.from_numpy(l_np,  dtype=wp_dtype)
+            wp_u   = wp.from_numpy(u_np,  dtype=wp_dtype)
+            p0_out  = wp.zeros(n, dtype=wp_dtype)
+            p1_out  = wp.zeros(n, dtype=wp_dtype)
+            p2l_out = wp.zeros(n, dtype=wp_dtype)
+            p2u_out = wp.zeros(n, dtype=wp_dtype)
+            wp.launch(kern, dim=n, inputs=[wp_x0, wp_l, wp_u,
+                                           p0_out, p1_out, p2l_out, p2u_out])
             wp.synchronize()
-            raw = out.numpy()  # (n, 4)
-            return np.column_stack([raw, np.zeros((n, 1), dtype=raw.dtype)])
+            return np.column_stack([p0_out.numpy(), p1_out.numpy(),
+                                    p2l_out.numpy(), p2u_out.numpy(),
+                                    np.zeros((n, 1), dtype=p0_out.numpy().dtype)])
 
     else:  # degree 3
         @wp.kernel
