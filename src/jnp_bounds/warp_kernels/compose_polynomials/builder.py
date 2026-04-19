@@ -1,0 +1,165 @@
+"""
+Unified kernel builder for polynomial composition.
+
+Single entry point that dispatches to the correct kernel factory based on
+(inner_degree, outer_degree, fused). Replaces direct imports of individual
+kernel files.
+
+Usage:
+    from jnp_bounds.warp_kernels.compose_polynomials.builder import build_compose_kernel
+
+    # Standalone Group B N=2:
+    kernel = build_compose_kernel(data_shape, jnp_dtype, dim,
+                                  inner_degree=2, outer_degree=2)
+
+    # Fused Group B N=2 (sigmoid):
+    kernel = build_compose_kernel(data_shape, jnp_dtype, dim,
+                                  inner_degree=2, outer_degree=2, function_index=3)
+
+    # Standalone Group A (inner=1, outer=3):
+    kernel = build_compose_kernel(data_shape, jnp_dtype, dim,
+                                  inner_degree=1, outer_degree=3)
+
+    # Fused Group A (inner=1, outer=2, exp):
+    kernel = build_compose_kernel(data_shape, jnp_dtype, dim,
+                                  inner_degree=1, outer_degree=2, function_index=1)
+"""
+
+from typing import Tuple, Optional
+
+
+def build_compose_kernel(
+    data_shape: Tuple[int, ...],
+    jnp_dtype,
+    dim: int,
+    inner_degree: int,
+    outer_degree: int,
+    function_index: Optional[int] = None,
+    return_jax_ffi_flag: bool = True,
+    **kwargs,
+):
+    """
+    Build a polynomial composition kernel.
+
+    Dispatches to the correct kernel factory based on the degree combination
+    and whether an elementwise function index is provided (fused vs standalone).
+
+    Supported combinations:
+      Group A (inner=1, outer>1): exact composition, no degree reduction
+      Group B (inner==outer==N): composition with degree reduction via trust region
+
+    Args:
+        data_shape: Batch dimensions (e.g., (), (1024,), (32, 32)).
+        jnp_dtype: JAX data type (e.g., jnp.float32, jnp.float64).
+        dim: Dimension of the polynomial input space.
+        inner_degree: Degree of the inner polynomial (1, 2, or 3).
+        outer_degree: Degree of the outer enclosure (1, 2, or 3).
+        function_index: If provided, builds a fused kernel that computes the
+            elementwise enclosure internally. If None, builds a standalone
+            compose kernel that takes pre-computed outer coefficients.
+        return_jax_ffi_flag: If True, returns JAX FFI wrapper.
+        **kwargs: Passed to the underlying kernel factory (debug flags, etc.).
+
+    Returns:
+        Kernel or JAX FFI wrapper.
+    """
+    fused = function_index is not None
+
+    # Group A: inner=1, outer>1
+    if inner_degree == 1 and outer_degree > 1:
+        if fused:
+            from jnp_bounds.warp_kernels.compose_polynomials.fused_compose_inner_deg1 import (
+                kernel_fused_elementwise_compose_inner_deg1,
+            )
+            return kernel_fused_elementwise_compose_inner_deg1(
+                data_shape, jnp_dtype, dim,
+                outer_degree=outer_degree,
+                function_index=function_index,
+                return_jax_ffi_flag=return_jax_ffi_flag,
+                **kwargs,
+            )
+        else:
+            from jnp_bounds.warp_kernels.compose_polynomials.compose_inner_deg1 import (
+                kernel_compose_inner_deg1_polynomials,
+            )
+            return kernel_compose_inner_deg1_polynomials(
+                data_shape, jnp_dtype, dim,
+                outer_degree=outer_degree,
+                return_jax_ffi_flag=return_jax_ffi_flag,
+                **kwargs,
+            )
+
+    # Group B: inner==outer
+    if inner_degree != outer_degree:
+        raise ValueError(
+            f"Unsupported (inner_degree={inner_degree}, outer_degree={outer_degree}). "
+            f"Only inner=1 with outer>1 (Group A) or inner==outer (Group B) are supported."
+        )
+
+    N = inner_degree
+
+    if N == 1:
+        if fused:
+            from jnp_bounds.warp_kernels.compose_polynomials.fused_elementwise_compose_degree1 import (
+                kernel_fused_elementwise_compose_degree1,
+            )
+            return kernel_fused_elementwise_compose_degree1(
+                data_shape, jnp_dtype, dim,
+                function_index=function_index,
+                return_jax_ffi_flag=return_jax_ffi_flag,
+                **kwargs,
+            )
+        else:
+            from jnp_bounds.warp_kernels.compose_polynomials.degree1 import (
+                kernel_compose_degree1_polynomials,
+            )
+            return kernel_compose_degree1_polynomials(
+                data_shape, jnp_dtype, dim,
+                return_jax_ffi_flag=return_jax_ffi_flag,
+                **kwargs,
+            )
+
+    elif N == 2:
+        if fused:
+            from jnp_bounds.warp_kernels.compose_polynomials.fused_elementwise_compose_degree2 import (
+                kernel_fused_elementwise_compose_degree2,
+            )
+            return kernel_fused_elementwise_compose_degree2(
+                data_shape, jnp_dtype, dim,
+                function_index=function_index,
+                return_jax_ffi_flag=return_jax_ffi_flag,
+                **kwargs,
+            )
+        else:
+            from jnp_bounds.warp_kernels.compose_polynomials.degree2 import (
+                kernel_compose_degree2_polynomials,
+            )
+            return kernel_compose_degree2_polynomials(
+                data_shape, jnp_dtype, dim,
+                return_jax_ffi_flag=return_jax_ffi_flag,
+                **kwargs,
+            )
+
+    elif N == 3:
+        if fused:
+            from jnp_bounds.warp_kernels.compose_polynomials.fused_elementwise_compose_degree3 import (
+                kernel_fused_elementwise_compose_degree3,
+            )
+            return kernel_fused_elementwise_compose_degree3(
+                data_shape, jnp_dtype, dim,
+                function_index=function_index,
+                return_jax_ffi_flag=return_jax_ffi_flag,
+                **kwargs,
+            )
+        else:
+            from jnp_bounds.warp_kernels.compose_polynomials.degree3 import (
+                kernel_compose_degree3_polynomials,
+            )
+            return kernel_compose_degree3_polynomials(
+                data_shape, jnp_dtype, dim,
+                return_jax_ffi_flag=return_jax_ffi_flag,
+                **kwargs,
+            )
+
+    else:
+        raise ValueError(f"Unsupported degree N={N}. Only N=1, 2, 3 are implemented.")

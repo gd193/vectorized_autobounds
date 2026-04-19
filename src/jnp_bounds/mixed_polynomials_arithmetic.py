@@ -174,16 +174,34 @@ def scalar_multiply_nonzero_coeffs(poly: MixedIntervalPolynomial,
     if non_zero_degree > degree:
         raise ValueError("non_zero_degree cannot be greater than the polynomial degree.")
     n_zero_indices = dim_degree_leq_degree_cache[(dim, degree, non_zero_degree)]
-    if poly.num_real_coeffs < n_zero_indices:
-        raise ValueError("The number of real coefficients is less than the number of zero coefficients.")
+    n_zero_real = min(n_zero_indices, poly.num_real_coeffs)
+    n_zero_intv = n_zero_indices - n_zero_real
     if isinstance(scalar, jnp.ndarray):
-        new_real_coeffs = poly.real_coeffs.at[n_zero_indices:].multiply(scalar)
-        new_intv_coeffs = interval_arithmetic.multiply(poly.interval_coeffs, scalar)
+        new_real_coeffs = poly.real_coeffs.at[n_zero_real:].multiply(scalar)
+        if n_zero_intv > 0:
+            nonzero_intv = Interval(poly.interval_coeffs.lower[n_zero_intv:],
+                                    poly.interval_coeffs.upper[n_zero_intv:])
+            scaled_intv = interval_arithmetic.multiply(nonzero_intv, scalar)
+            new_intv_coeffs = Interval(
+                jnp.concat([poly.interval_coeffs.lower[:n_zero_intv], scaled_intv.lower], axis=0),
+                jnp.concat([poly.interval_coeffs.upper[:n_zero_intv], scaled_intv.upper], axis=0))
+        else:
+            new_intv_coeffs = interval_arithmetic.multiply(poly.interval_coeffs, scalar)
     else:
-        new_real_coeffs = poly.real_coeffs[:n_zero_indices]
-        new_intv_coeffs = Interval(jnp.concat([poly.real_coeffs[n_zero_indices:], poly.interval_coeffs.lower], axis=0),
-                                   jnp.concat([poly.real_coeffs[n_zero_indices:], poly.interval_coeffs.upper], axis=0))
-        new_intv_coeffs = interval_arithmetic.multiply(new_intv_coeffs, scalar)
+        new_real_coeffs = poly.real_coeffs[:n_zero_real]
+        remaining_real = poly.real_coeffs[n_zero_real:]
+        remaining_intv_l = poly.interval_coeffs.lower[n_zero_intv:]
+        remaining_intv_u = poly.interval_coeffs.upper[n_zero_intv:]
+        nonzero_intv = Interval(
+            jnp.concat([remaining_real, remaining_intv_l], axis=0),
+            jnp.concat([remaining_real, remaining_intv_u], axis=0))
+        scaled_intv = interval_arithmetic.multiply(nonzero_intv, scalar)
+        if n_zero_intv > 0:
+            new_intv_coeffs = Interval(
+                jnp.concat([poly.interval_coeffs.lower[:n_zero_intv], scaled_intv.lower], axis=0),
+                jnp.concat([poly.interval_coeffs.upper[:n_zero_intv], scaled_intv.upper], axis=0))
+        else:
+            new_intv_coeffs = scaled_intv
 
     return MixedIntervalPolynomial.create(
         real_coeffs=new_real_coeffs,

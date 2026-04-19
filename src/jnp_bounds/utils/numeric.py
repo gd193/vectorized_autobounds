@@ -1,20 +1,5 @@
 import numpy as np
 from numpy.typing import NDArray as np_NDArray
-import math
-
-def dim_degree_to_exponents(key: tuple[int, int]) -> tuple[np_NDArray[np.integer], ]:
-    dim, degree = key
-    exps = np.zeros((math.comb(degree + dim, dim), dim), dtype=np.int64)
-    accum_idx = 1
-    for deg in range(1, degree + 1):
-        sub_exps = np.indices((deg+1, )*dim).reshape(dim, -1).T
-        filter = np.sum(sub_exps, axis=1) == deg
-        sub_exps = sub_exps[filter]
-        #index_sort = np.argsort(np.sum(sub_exps, axis=1))
-        #sub_exps = sub_exps[index_sort]
-        exps[accum_idx:accum_idx+len(sub_exps)] = sub_exps
-        accum_idx += len(sub_exps)
-    return (exps, )
 
 
 def split_inverse_indices(min_num_real_coeffs: int, 

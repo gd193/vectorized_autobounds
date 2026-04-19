@@ -8,7 +8,13 @@ def dim_degree_to_exponents(key: DimDegreeCacheKey) -> DimDegreeExponentsCacheVa
     dim, degree = key
     exps = np.indices((degree+1,)*dim).reshape(dim, -1).T
     exps = exps[np.sum(exps, axis=1) <= degree]
-    index_sort = np.argsort(np.sum(exps, axis=1))
+    # Graded lexicographic order: primary sort by total degree, secondary by
+    # lexicographic order of exponent vector.  This guarantees that the first K
+    # entries for max_degree=M are identical to those for max_degree=N (N>M),
+    # which is required by add() and compose_polynomials().
+    total_degrees = np.sum(exps, axis=1)
+    sort_keys = tuple(exps[:, i] for i in range(dim-1, -1, -1)) + (total_degrees,)
+    index_sort = np.lexsort(sort_keys)
     exps = exps[index_sort]
     return (exps, )
 

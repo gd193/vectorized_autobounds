@@ -1,4 +1,5 @@
-from jnp_bounds.utils.numeric import dim_degree_to_exponents, get_indices_void_view
+from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents
+from jnp_bounds.utils.numeric import get_indices_void_view
 from jnp_bounds.utils.types import BilinearExponentsCacheKey, BilinearExponentsCacheValueJNP, BilinearExponentsCacheValueNP, BilinearExponentsCacheValueStatic
 from jnp_bounds.utils.cache_system import CacheSystem
 import numpy as np

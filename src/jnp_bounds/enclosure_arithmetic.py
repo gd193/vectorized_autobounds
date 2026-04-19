@@ -21,8 +21,8 @@ import jax.numpy as jnp
 from jnp_bounds import interval_arithmetic
 from jnp_bounds.types import *
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.utils.dim_degree_coefficients import dim_coeff_len_to_degree_cache
-from jnp_bounds.warp_kernels.compose_polynomials.degree2 import kernel_compose_degree2_polynomials
+from jnp_bounds.utils.dim_degree_coefficients import dim_coeff_len_to_degree_cache, dim_degree_to_coeff_len_cache
+from jnp_bounds.warp_kernels.compose_polynomials.builder import build_compose_kernel
 
 
 class TaylorEnclosureArithmetic:
@@ -174,6 +174,38 @@ class TaylorEnclosureArithmetic:
       )
       return arg_enclosure
 
+    if self.use_warp_enclosure and arg_enclosure.degree(dim=self.dim) == 1 and self.max_degree > 1:
+      kernel = get_group_a_kernel(
+          data_shape=arg_enclosure.data_shape, dtype=arg_enclosure.dtype,
+          dim=self.dim, outer_degree=self.max_degree)
+      # Pack inner as all-real: [c0, c1_1, ..., c1_dim]
+      # Degree-1 inner has real constant + interval linear terms that are
+      # degenerate (lower == upper) by construction (identity polynomial).
+      # The polynomial stores degree-1 monomials in reverse-lex order
+      # (z_dim, z_{dim-1}, ..., z_1), but the kernel expects variable-index
+      # order (z_1, z_2, ..., z_dim), so we flip the linear coefficients.
+      inner_real = jnp.concatenate([
+          arg_enclosure.real_coeffs,
+          jnp.flip(arg_enclosure.interval_coeffs.lower, axis=0),
+      ], axis=0)
+      # Allocate result buffers
+      num_real_out = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree - 1)]
+      num_intv_out = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree)] - num_real_out
+      data_shape = arg_enclosure.data_shape
+      dtype = arg_enclosure.dtype
+      result_r = jnp.zeros((num_real_out,) + data_shape, dtype=dtype)
+      result_il = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
+      result_iu = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
+      result_r, result_il, result_iu = kernel(
+          elementwise_enclosure.real_coeffs,
+          elementwise_enclosure.interval_coeffs.lower,
+          elementwise_enclosure.interval_coeffs.upper,
+          inner_real,
+          result_r, result_il, result_iu)
+      return MixedIntervalPolynomial(
+          real_coeffs=result_r,
+          interval_coeffs=Interval(lower=result_il, upper=result_iu))
+
     return ipoly.compose_polynomials(
         elementwise_enclosure,
         arg_enclosure,
@@ -281,18 +313,23 @@ def map_over_enclosure(
 
 
 @lru_cache(maxsize=None)
+def get_group_a_kernel(data_shape: Tuple[int, ...], dtype, dim: int, outer_degree: int) -> Callable:
+  return build_compose_kernel(
+    data_shape=data_shape,
+    jnp_dtype=dtype,
+    dim=dim,
+    inner_degree=1,
+    outer_degree=outer_degree,
+  )
+
+
+@lru_cache(maxsize=None)
 def get_compose_kernel(data_shape: Tuple[int, ...], dtype, dim: int, max_degree: int) -> Callable:
-  if max_degree == 2:
-    return kernel_compose_degree2_polynomials(
-      data_shape=data_shape,
-      jnp_dtype=dtype,
-      dim=dim,
-      debug_compute_flag=False,
-      debug_kernel_flag=False,
-      debug_read_flag=False,
-      debug_write_flag=False,
-      return_jax_ffi_flag=True
-    )
-  else:
-    raise NotImplementedError(f"Compose kernel not implemented for degree {max_degree}.")
+  return build_compose_kernel(
+    data_shape=data_shape,
+    jnp_dtype=dtype,
+    dim=dim,
+    inner_degree=max_degree,
+    outer_degree=max_degree,
+  )
 

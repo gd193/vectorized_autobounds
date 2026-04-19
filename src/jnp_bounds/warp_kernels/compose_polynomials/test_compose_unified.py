@@ -32,19 +32,7 @@ from jnp_bounds.utils.dim_degree_coefficients import (
 )
 from jnp_bounds.utils.integer_power import integer_power_helper_cache
 from jnp_bounds.utils.degree_reduction import degree_reduction_cache
-
-
-# ===================================================================
-# Helpers
-# ===================================================================
-
-def _try_import(module_name, attr_name):
-    """Try to import a function, return None if not available."""
-    try:
-        mod = __import__(module_name, fromlist=[attr_name])
-        return getattr(mod, attr_name, None)
-    except (ImportError, ModuleNotFoundError):
-        return None
+from jnp_bounds.warp_kernels.compose_polynomials.builder import build_compose_kernel
 
 
 def _mul_ii(a, b, cast=float):
@@ -320,11 +308,6 @@ def test_group_a_correctness(dim, outer_degree, batch=1024, bench=False):
     tag = f"GroupA inner=1 outer={outer_degree} dim={dim}"
     device = "cuda:0"
 
-    kernel_fn = _try_import(
-        "jnp_bounds.warp_kernels.compose_polynomials.compose_inner_deg1",
-        "kernel_compose_inner_deg1_polynomials",
-    )
-
     # Test data
     np.random.seed(42 + dim + outer_degree)
     inner_real = np.zeros(1 + dim, dtype=np.float64)
@@ -337,17 +320,15 @@ def test_group_a_correctness(dim, outer_degree, batch=1024, bench=False):
     ref_r, ref_i = python_compose_inner_deg1(
         list(outer_real), list(outer_intv), list(inner_real), dim, outer_degree)
 
-    if kernel_fn is None:
-        print(f"[SKIP] {tag} -- kernel not implemented")
-        return None
-
     # Warp kernel
     num_real_out = dim_degree_to_coeff_len_cache[(dim, outer_degree - 1)]
     num_total_out = dim_degree_to_coeff_len_cache[(dim, outer_degree)]
     num_intv_out = num_total_out - num_real_out
     wp_dtype = wp.float64
 
-    kernel = kernel_fn((batch,), jnp.float64, dim, outer_degree, return_jax_ffi_flag=False)
+    kernel = build_compose_kernel(
+        (batch,), jnp.float64, dim, inner_degree=1, outer_degree=outer_degree,
+        return_jax_ffi_flag=False)
 
     args = [
         wp.array(np.repeat(outer_real[:, None], batch, 1), dtype=wp_dtype, device=device),
@@ -400,11 +381,6 @@ def test_group_b_n1_correctness(dim, batch=1024, bench=False):
     tag = f"GroupB N=1 dim={dim}"
     device = "cuda:0"
 
-    kernel_fn = _try_import(
-        "jnp_bounds.warp_kernels.compose_polynomials.degree1",
-        "kernel_compose_degree1_polynomials",
-    )
-
     np.random.seed(100 + dim)
     outer_real = np.random.uniform(1.0, 3.0, 1).astype(np.float64)
     outer_intv_l = np.random.uniform(0.5, 1.5, 1).astype(np.float64)
@@ -422,12 +398,10 @@ def test_group_b_n1_correctness(dim, batch=1024, bench=False):
     ref_r, ref_i = python_compose_degree1_ref(
         list(outer_real), [outer_intv_l[0], outer_intv_u[0]], inner_intv_flat, dim)
 
-    if kernel_fn is None:
-        print(f"[SKIP] {tag} -- kernel not implemented")
-        return None
-
     wp_dtype = wp.float64
-    kernel = kernel_fn((batch,), jnp.float64, dim, return_jax_ffi_flag=False)
+    kernel = build_compose_kernel(
+        (batch,), jnp.float64, dim, inner_degree=1, outer_degree=1,
+        return_jax_ffi_flag=False)
 
     args = [
         wp.array(tr_l, dtype=wp_dtype, device=device),
@@ -478,8 +452,6 @@ def test_group_b_n1_correctness(dim, batch=1024, bench=False):
 
 def test_group_b_n2_correctness(dim, np_dtype, wp_dtype, jnp_dtype, batch, bench=False):
     """Verify Group B N=2 Warp compose kernel against Python reference."""
-    from jnp_bounds.warp_kernels.compose_polynomials.degree2 import kernel_compose_degree2_polynomials
-
     use_int = np.issubdtype(np_dtype, np.integer)
     tag = f"GroupB N=2 dim={dim} {np_dtype.__name__} batch={batch}"
     device = "cuda:0"
@@ -528,8 +500,9 @@ def test_group_b_n2_correctness(dim, np_dtype, wp_dtype, jnp_dtype, batch, bench
                  dtype=wp_dtype, device=device),
     ]
 
-    kernel = kernel_compose_degree2_polynomials(
-        (batch,), jnp_dtype, dim, return_jax_ffi_flag=False)
+    kernel = build_compose_kernel(
+        (batch,), jnp_dtype, dim, inner_degree=2, outer_degree=2,
+        return_jax_ffi_flag=False)
     wp.launch(kernel, dim=batch, inputs=args, device=device)
     wp.synchronize()
 
@@ -571,11 +544,6 @@ def test_group_b_n3_correctness(dim, batch=1024, bench=False):
     tag = f"GroupB N=3 dim={dim}"
     device = "cuda:0"
 
-    kernel_fn = _try_import(
-        "jnp_bounds.warp_kernels.compose_polynomials.degree3",
-        "kernel_compose_degree3_polynomials",
-    )
-
     meta, N_r_inner, N_total = _build_composition_metadata(dim, N=3)
     num_intv_inner = N_total - N_r_inner
 
@@ -601,14 +569,10 @@ def test_group_b_n3_correctness(dim, batch=1024, bench=False):
         o_r_v, o_i_v, i_r_v, i_i_flat, tr_flat, meta,
         N_r_inner, dim, N_total, N=3)
 
-    if kernel_fn is None:
-        print(f"[SKIP] {tag} -- kernel not implemented")
-        # Still print reference sanity check
-        print(f"  Reference computed: {len(ref_r)} real, {len(ref_i)//2} interval coeffs")
-        return None
-
     wp_dtype = wp.float64
-    kernel = kernel_fn((batch,), jnp.float64, dim, return_jax_ffi_flag=False)
+    kernel = build_compose_kernel(
+        (batch,), jnp.float64, dim, inner_degree=3, outer_degree=3,
+        return_jax_ffi_flag=False)
 
     args = [
         wp.array(np.array(tr_l, dtype=np.float64), dtype=wp_dtype, device=device),
@@ -665,7 +629,6 @@ def test_group_b_n3_correctness(dim, batch=1024, bench=False):
 
 def test_multi_shape_n2(dim=2):
     """Verify Group B N=2 kernel for various batch shapes."""
-    from jnp_bounds.warp_kernels.compose_polynomials.degree2 import kernel_compose_degree2_polynomials
     device = "cuda:0"
     all_ok = True
 
@@ -686,8 +649,9 @@ def test_multi_shape_n2(dim=2):
             mk(2), mk(1), mk(1), mk(N_r), mk(N_i), mk(N_i),
         ]
         try:
-            kernel = kernel_compose_degree2_polynomials(
-                data_shape, jnp.float32, dim, return_jax_ffi_flag=False)
+            kernel = build_compose_kernel(
+                data_shape, jnp.float32, dim, inner_degree=2, outer_degree=2,
+                return_jax_ffi_flag=False)
             wp.launch(kernel, dim=max(total, 1), inputs=args, device=device)
             wp.synchronize()
             print(f"[PASS] multi-shape N=2 {data_shape}")
@@ -704,10 +668,6 @@ def test_multi_shape_n2(dim=2):
 
 def test_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
     """Compare JAX, Warp-compose, and Fused-Warp pipelines for N=2."""
-    from jnp_bounds.warp_kernels.compose_polynomials.degree2 import kernel_compose_degree2_polynomials
-    from jnp_bounds.warp_kernels.compose_polynomials.fused_elementwise_compose_degree2 import (
-        kernel_fused_elementwise_compose_degree2,
-    )
     from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
     from jnp_bounds.types import Interval, MixedIntervalPolynomial
     from jnp_bounds.elementwise_functions import (
@@ -726,7 +686,8 @@ def test_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
         upper=jnp.full((dim,), 0.5, dtype=dtype),
     )
     ea = TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
-    compose_ffi = kernel_compose_degree2_polynomials((batch_size,), dtype, dim)
+    compose_ffi = build_compose_kernel(
+        (batch_size,), dtype, dim, inner_degree=2, outer_degree=2)
 
     def _jax_pipeline(ea, encl_fn, poly, tr, func):
         x0 = poly.real_coeffs[0]
@@ -765,8 +726,9 @@ def test_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
             real_coeffs=real_coeffs,
             interval_coeffs=Interval(intv_mid - intv_hw, intv_mid + intv_hw))
 
-        fused_ffi = kernel_fused_elementwise_compose_degree2(
-            (batch_size,), dtype, dim, function_index=FUNCTION_NAME_MAP[func_name])
+        fused_ffi = build_compose_kernel(
+            (batch_size,), dtype, dim, inner_degree=2, outer_degree=2,
+            function_index=FUNCTION_NAME_MAP[func_name])
 
         jax_fn = jax.jit(lambda p: _jax_pipeline(ea, get_elementwise_taylor_enclosure, p, tr, func=target_func))
         warp_fn = jax.jit(lambda p: _warp_pipeline(ea, get_elementwise_taylor_enclosure, p, tr, compose_ffi, func=target_func))
@@ -814,14 +776,6 @@ def test_fused_b1(dim, batch=64, bench=False):
     tag = f"Fused B1 dim={dim}"
     device = "cuda:0"
 
-    try:
-        from jnp_bounds.warp_kernels.compose_polynomials.fused_elementwise_compose_degree1 import (
-            kernel_fused_elementwise_compose_degree1,
-        )
-    except ImportError:
-        print(f"[SKIP] {tag} -- not implemented")
-        return None
-
     wp_dtype = wp.float64
     tr_l = np.full(dim, -1.0, dtype=np.float64)
     tr_u = np.full(dim, 1.0, dtype=np.float64)
@@ -836,10 +790,9 @@ def test_fused_b1(dim, batch=64, bench=False):
     all_ok = True
     for func_name, x0, expected_p0 in test_cases:
         func_idx = FUNCTION_NAME_MAP[func_name]
-        kernel = kernel_fused_elementwise_compose_degree1(
-            (batch,), jnp.float64, dim, function_index=func_idx,
-            return_jax_ffi_flag=False,
-        )
+        kernel = build_compose_kernel(
+            (batch,), jnp.float64, dim, inner_degree=1, outer_degree=1,
+            function_index=func_idx, return_jax_ffi_flag=False)
 
         inner_real = np.full((1, batch), x0, dtype=np.float64)
         inner_intv_l = np.zeros((dim, batch), dtype=np.float64)
@@ -887,14 +840,6 @@ def test_fused_b3(dim, batch=64, bench=False):
     tag = f"Fused B3 dim={dim}"
     device = "cuda:0"
 
-    try:
-        from jnp_bounds.warp_kernels.compose_polynomials.fused_elementwise_compose_degree3 import (
-            kernel_fused_elementwise_compose_degree3,
-        )
-    except ImportError:
-        print(f"[SKIP] {tag} -- not implemented")
-        return None
-
     wp_dtype = wp.float64
     num_real = dim_degree_to_coeff_len_cache[(dim, 2)]
     num_intv = dim_degree_to_coeff_len_cache[(dim, 3)] - num_real
@@ -911,10 +856,9 @@ def test_fused_b3(dim, batch=64, bench=False):
     all_ok = True
     for func_name, x0, expected_p0 in test_cases:
         func_idx = FUNCTION_NAME_MAP[func_name]
-        kernel = kernel_fused_elementwise_compose_degree3(
-            (batch,), jnp.float64, dim, function_index=func_idx,
-            return_jax_ffi_flag=False,
-        )
+        kernel = build_compose_kernel(
+            (batch,), jnp.float64, dim, inner_degree=3, outer_degree=3,
+            function_index=func_idx, return_jax_ffi_flag=False)
 
         inner_real = np.zeros((num_real, batch), dtype=np.float64)
         inner_real[0, :] = x0
@@ -964,14 +908,6 @@ def test_fused_a(dim, outer_degree, batch=64, bench=False):
     tag = f"Fused A outer={outer_degree} dim={dim}"
     device = "cuda:0"
 
-    try:
-        from jnp_bounds.warp_kernels.compose_polynomials.fused_compose_inner_deg1 import (
-            kernel_fused_elementwise_compose_inner_deg1,
-        )
-    except ImportError:
-        print(f"[SKIP] {tag} -- not implemented")
-        return None
-
     wp_dtype = wp.float64
     num_inner = 1 + dim
     num_real_out = dim_degree_to_coeff_len_cache[(dim, outer_degree - 1)]
@@ -990,10 +926,9 @@ def test_fused_a(dim, outer_degree, batch=64, bench=False):
     all_ok = True
     for func_name, x0, expected_p0 in test_cases:
         func_idx = FUNCTION_NAME_MAP[func_name]
-        kernel = kernel_fused_elementwise_compose_inner_deg1(
-            (batch,), jnp.float64, dim, outer_degree=outer_degree,
-            function_index=func_idx, return_jax_ffi_flag=False,
-        )
+        kernel = build_compose_kernel(
+            (batch,), jnp.float64, dim, inner_degree=1, outer_degree=outer_degree,
+            function_index=func_idx, return_jax_ffi_flag=False)
 
         inner_real = np.zeros((num_inner, batch), dtype=np.float64)
         inner_real[0, :] = x0

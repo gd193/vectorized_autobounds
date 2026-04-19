@@ -5,7 +5,7 @@ from numpy.typing import NDArray as np_NDArray
 from typing import Any, TypeAlias
 import scipy
 from jnp_bounds.utils.cache_system import CacheSystem
-from jnp_bounds.utils.numeric import dim_degree_to_exponents
+from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 from jnp_bounds.utils.types import PowerHelperCacheKey, PowerHelperCacheValueJNP, PowerHelperCacheValueNP, PowerHelperCacheValueStatic
 
