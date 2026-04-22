@@ -1,0 +1,190 @@
+"""Direct speedup of the compose-polynomial primitive (Warp vs pure JAX).
+
+This isolates the inner hotspot — ``ipoly.compose_polynomials`` vs the
+``build_compose_kernel`` FFI kernel — without the JAX tracing, pushforward
+machinery, or surrounding autobound pipeline.  Compare against the neural
+field benchmark (``benchmark_neural_field.py``) to separate kernel-level
+speedup from end-to-end speedup.
+
+Problem setup matches the neural field test (``dim=3``, ``max_degree=2``),
+swept over the effective data shape the kernel sees after ``jax.vmap`` —
+``(batch, d_hidden)`` with ``d_hidden=256`` by default.
+
+Usage:
+    python benchmark_compose_kernel.py
+    python benchmark_compose_kernel.py --batch-sizes 1,100,10000
+    python benchmark_compose_kernel.py --d-hidden 128
+"""
+
+import argparse
+import os
+import time
+from typing import Callable
+
+os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.9")
+
+import jax
+import jax.numpy as jnp
+
+from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+from jnp_bounds.interval_arithmetic import Interval
+from jnp_bounds.types import MixedIntervalPolynomial
+from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
+from jnp_bounds.warp_kernels.compose_polynomials.builder import build_compose_kernel
+
+DIM = 3
+MAX_DEGREE = 2
+
+
+def _make_inputs(batch: int, d_hidden: int, key: jax.Array, dtype=jnp.float32):
+    """Build outer (univariate deg-2) and inner (dim=3 deg-2) polynomials at
+    data_shape=(batch, d_hidden).  Values roughly match what the neural field
+    produces: small real coefficients, tight interval coefficients."""
+    data_shape = (batch, d_hidden)
+    num_real_inner = dim_degree_to_coeff_len_cache[(DIM, 1)]   # 4
+    num_intv_inner = dim_degree_to_coeff_len_cache[(DIM, 2)] - num_real_inner  # 6
+    num_real_outer = dim_degree_to_coeff_len_cache[(1, 1)]     # 2
+    num_intv_outer = dim_degree_to_coeff_len_cache[(1, 2)] - num_real_outer    # 1
+
+    k1, k2, k3, k4, k5, k6 = jax.random.split(key, 6)
+    inner_real = jax.random.normal(k1, (num_real_inner,) + data_shape, dtype) * 0.1
+    # zero constant term (compose_polynomials re-centers anyway)
+    inner_real = inner_real.at[0].set(0.0)
+    inner_mid = jax.random.normal(k2, (num_intv_inner,) + data_shape, dtype) * 0.1
+    inner_hw = jax.random.uniform(k3, (num_intv_inner,) + data_shape, dtype) * 0.01
+
+    outer_real = jax.random.normal(k4, (num_real_outer,) + data_shape, dtype) * 0.1
+    outer_mid = jax.random.normal(k5, (num_intv_outer,) + data_shape, dtype) * 0.1
+    outer_hw = jax.random.uniform(k6, (num_intv_outer,) + data_shape, dtype) * 0.01
+
+    inner = MixedIntervalPolynomial(
+        real_coeffs=inner_real,
+        interval_coeffs=Interval(inner_mid - inner_hw, inner_mid + inner_hw))
+    outer = MixedIntervalPolynomial(
+        real_coeffs=outer_real,
+        interval_coeffs=Interval(outer_mid - outer_hw, outer_mid + outer_hw))
+
+    trust_region = Interval(
+        lower=jnp.full((DIM,), -0.5, dtype=dtype),
+        upper=jnp.full((DIM,), 0.5, dtype=dtype),
+    )
+    return outer, inner, trust_region
+
+
+def _time(fn: Callable[[], object], warmup: int, iters: int) -> float:
+    for _ in range(warmup):
+        jax.block_until_ready(fn())
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        r = fn()
+    jax.block_until_ready(r)
+    return (time.perf_counter() - t0) / iters
+
+
+def _bytes_accessed(fn, *args) -> int:
+    try:
+        a = jax.jit(fn).lower(*args).compile().cost_analysis()
+        if isinstance(a, list):
+            a = a[0] if a else {}
+        return int(a.get("bytes accessed", 0))
+    except Exception:
+        return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument(
+        "--batch-sizes", type=str, default="1,10,100,1000,5000,10000")
+    parser.add_argument("--d-hidden", type=int, default=256)
+    parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument("--iters", type=int, default=20)
+    args = parser.parse_args()
+
+    batch_sizes = [int(b) for b in args.batch_sizes.split(",") if b]
+    print(f"Device: {jax.devices()[0]}")
+    print(f"dim={DIM}  max_degree={MAX_DEGREE}  d_hidden={args.d_hidden}  "
+          f"warmup={args.warmup}  iters={args.iters}")
+    print()
+
+    cols = ["Batch", "N_elem",
+            "jax ms", "warp ms", "speedup",
+            "jax accMB", "warp accMB"]
+    widths = [6, 10, 9, 9, 9, 11, 11]
+    print(" | ".join(f"{c:<{w}}" for c, w in zip(cols, widths)))
+    print("-" * (sum(widths) + 3 * (len(widths) - 1)))
+
+    key = jax.random.PRNGKey(0)
+
+    for batch in batch_sizes:
+        outer, inner, tr = _make_inputs(batch, args.d_hidden, key)
+
+        # Build fresh kernel for this data_shape (lru-cached in real usage).
+        kernel = build_compose_kernel(
+            data_shape=(batch, args.d_hidden),
+            jnp_dtype=jnp.float32,
+            dim=DIM, inner_degree=MAX_DEGREE, outer_degree=MAX_DEGREE,
+        )
+
+        # Both paths are jitted so we compare steady-state kernel cost, not
+        # the per-call Python overhead of the Warp FFI wrapper (which is
+        # absorbed by XLA when the whole call is jitted — the realistic
+        # usage via ``taylor_bounds``).
+        def _jax_inner(o_r, o_il, o_iu, i_r, i_il, i_iu):
+            return ipoly.compose_polynomials(
+                MixedIntervalPolynomial(
+                    real_coeffs=o_r,
+                    interval_coeffs=Interval(o_il, o_iu)),
+                MixedIntervalPolynomial(
+                    real_coeffs=i_r,
+                    interval_coeffs=Interval(i_il, i_iu)),
+                dim_inner=DIM)
+
+        def _warp_inner(lo, up, o_r, o_il, o_iu, i_r, i_il, i_iu):
+            return kernel(lo, up, o_r, o_il, o_iu, i_r, i_il, i_iu)
+
+        jit_jax = jax.jit(_jax_inner)
+        jit_warp = jax.jit(_warp_inner)
+
+        def jax_call():
+            return jit_jax(
+                outer.real_coeffs, outer.interval_coeffs.lower, outer.interval_coeffs.upper,
+                inner.real_coeffs, inner.interval_coeffs.lower, inner.interval_coeffs.upper)
+
+        def warp_call():
+            return jit_warp(
+                tr.lower, tr.upper,
+                outer.real_coeffs, outer.interval_coeffs.lower, outer.interval_coeffs.upper,
+                inner.real_coeffs, inner.interval_coeffs.lower, inner.interval_coeffs.upper,
+            )
+
+        t_jax = _time(jax_call, args.warmup, args.iters)
+        t_warp = _time(warp_call, args.warmup, args.iters)
+
+        jax_acc = _bytes_accessed(
+            _jax_inner,
+            outer.real_coeffs, outer.interval_coeffs.lower, outer.interval_coeffs.upper,
+            inner.real_coeffs, inner.interval_coeffs.lower, inner.interval_coeffs.upper,
+        )
+        warp_acc = _bytes_accessed(
+            _warp_inner,
+            tr.lower, tr.upper,
+            outer.real_coeffs, outer.interval_coeffs.lower, outer.interval_coeffs.upper,
+            inner.real_coeffs, inner.interval_coeffs.lower, inner.interval_coeffs.upper,
+        )
+
+        n_elem = batch * args.d_hidden
+        row = [
+            f"{batch}",
+            f"{n_elem}",
+            f"{t_jax * 1e3:.3f}",
+            f"{t_warp * 1e3:.3f}",
+            f"{t_jax / t_warp:.2f}x",
+            f"{jax_acc / (1024 ** 2):.2f}",
+            f"{warp_acc / (1024 ** 2):.2f}",
+        ]
+        print(" | ".join(f"{c:<{w}}" for c, w in zip(row, widths)))
+
+
+if __name__ == "__main__":
+    main()
