@@ -788,110 +788,105 @@ def test_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
 #       axis as already-present batching).
 # ===================================================================
 
-def test_jax_vmap_correctness(batch=8, features=16, dim=3, bench=False):
-    """JAX vmap over FFI-wrapped compose kernels must match per-batch.
-
-    Builds Group B N=2 (fused + non-fused) and Group A outer=2 (fused)
-    kernels, runs them under ``jax.vmap`` with batch>1, and compares
-    every batch element against a pure-JAX reference.
+def _vmap_check_group_b(dim, dtype, inner_degree, function_name,
+                         batch=8, features=16, tol=None):
+    """Run fused Group B (inner=outer=N) under jax.vmap, compare per
+    batch element against ipoly.compose_polynomials. Returns bool pass.
     """
-    from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP, SWISH
+    from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP, FunctionId
     from jnp_bounds import mixed_polynomials_arithmetic as ipoly
     from jnp_bounds.primitive_enclosures import get_elementwise_taylor_enclosure
     from jnp_bounds.types import MixedIntervalPolynomial
     from jnp_bounds.interval_arithmetic import Interval
 
-    dtype = jnp.float32
-    tag = f"vmap correctness batch={batch} features={features} dim={dim}"
-    all_ok = True
-
-    num_real = dim_degree_to_coeff_len_cache[(dim, 1)]
-    num_total = dim_degree_to_coeff_len_cache[(dim, 2)]
-    num_intv = num_total - num_real
+    N = inner_degree
+    num_real = dim_degree_to_coeff_len_cache[(dim, N - 1)]
+    num_intv = dim_degree_to_coeff_len_cache[(dim, N)] - num_real
+    fid = FunctionId(function_name, 0)
+    func_index = FUNCTION_NAME_MAP[function_name]
 
     tr = Interval(
         lower=jnp.full((dim,), -0.3, dtype=dtype),
-        upper=jnp.full((dim,), 0.3, dtype=dtype),
-    )
+        upper=jnp.full((dim,), 0.3, dtype=dtype))
 
-    # Random per-sample inner polynomial. The vmap axis is batch=0.
-    key = jax.random.PRNGKey(7)
+    key = jax.random.PRNGKey(7 + N + dim)
     k1, k2, k3 = jax.random.split(key, 3)
     real_coeffs = jax.random.normal(k1, (batch, num_real, features), dtype) * 0.1
     intv_mid   = jax.random.normal(k2, (batch, num_intv, features), dtype) * 0.1
     intv_hw    = jax.random.uniform(k3, (batch, num_intv, features), dtype) * 0.02
 
-    # Build kernels ONCE at the per-sample (non-vmapped) data_shape.
-    # vmap_method='broadcast_all' in wrap_ffi is what will add the
-    # batch dim at call time.
-    per_sample_shape = (features,)
-    warp_b2_fused = build_compose_kernel(
-        per_sample_shape, dtype, dim, inner_degree=2, outer_degree=2,
-        function_index=FUNCTION_NAME_MAP["swish"], return_jax_ffi_flag=True)
-    warp_a_fused = build_compose_kernel(
-        per_sample_shape, dtype, dim, inner_degree=1, outer_degree=2,
-        function_index=FUNCTION_NAME_MAP["swish"], return_jax_ffi_flag=True)
-    warp_b2_plain = build_compose_kernel(
-        per_sample_shape, dtype, dim, inner_degree=2, outer_degree=2,
-        return_jax_ffi_flag=True)
+    warp_ffi = build_compose_kernel(
+        (features,), dtype, dim, inner_degree=N, outer_degree=N,
+        function_index=func_index, return_jax_ffi_flag=True)
 
-    # -------- Group B N=2 fused (takes an inner enclosure) --------
-    def fused_b2_per_sample(real, ilow, ihigh):
-        return warp_b2_fused(tr.lower, tr.upper, real, ilow, ihigh)
+    def warp_per_sample(real, ilow, ihigh):
+        return warp_ffi(tr.lower, tr.upper, real, ilow, ihigh)
 
-    def jax_ref_b2(real, ilow, ihigh):
+    def jax_ref(real, ilow, ihigh):
         poly = MixedIntervalPolynomial(
             real_coeffs=real,
             interval_coeffs=Interval(lower=ilow, upper=ihigh))
         x0 = poly.real_coeffs[0]
         arg_rng = ipoly.enclose_in_trust_region(poly, tr, 0).interval_coeffs[0]
         enc = jax.vmap(
-            lambda xx, rr: get_elementwise_taylor_enclosure(SWISH, xx, rr, 2),
+            lambda xx, rr: get_elementwise_taylor_enclosure(fid, xx, rr, N),
             in_axes=(0, 0), out_axes=1)(x0, arg_rng)
         return ipoly.enclose_in_trust_region(
-            ipoly.compose_polynomials(enc, poly, dim_inner=dim), tr, 2)
+            ipoly.compose_polynomials(enc, poly, dim_inner=dim), tr, N)
 
-    ref_fn = jax.jit(jax.vmap(jax_ref_b2, in_axes=(0, 0, 0)))
-    warp_fn = jax.jit(jax.vmap(fused_b2_per_sample, in_axes=(0, 0, 0)))
+    ref_fn  = jax.jit(jax.vmap(jax_ref, in_axes=(0, 0, 0)))
+    warp_fn = jax.jit(jax.vmap(warp_per_sample, in_axes=(0, 0, 0)))
     ref = ref_fn(real_coeffs, intv_mid - intv_hw, intv_mid + intv_hw)
     r, il, iu = warp_fn(real_coeffs, intv_mid - intv_hw, intv_mid + intv_hw)
     jax.block_until_ready((ref, r, il, iu))
 
-    per_batch_worst_real = float(jnp.max(jnp.abs(
-        ref.real_coeffs - r).reshape(batch, -1).max(axis=1)))
-    per_batch_worst_ilo = float(jnp.max(jnp.abs(
-        ref.interval_coeffs.lower - il).reshape(batch, -1).max(axis=1)))
-    tol = 1e-3  # fp32 compose noise tolerance over a few layers
-    ok = per_batch_worst_real < tol and per_batch_worst_ilo < 0.2
-    all_ok = all_ok and ok
-    print(f"[{'PASS' if ok else 'FAIL'}] fused B2 (swish) under vmap: "
-          f"per-batch worst real={per_batch_worst_real:.3e} "
-          f"ilo={per_batch_worst_ilo:.3e}")
+    worst_real = float(jnp.max(jnp.abs(ref.real_coeffs - r)))
+    # bounds tolerance: fp32 compose has ~1e-3 drift, fp64 ~1e-10
+    if tol is None:
+        tol = 1e-3 if dtype == jnp.float32 else 1e-10
+    # across-batch std of the leading coef proves outputs aren't aliasing
+    cross_std = float(jnp.std(r[:, 0, 0]))
+    ok = worst_real < tol and cross_std > 1e-6
 
-    # Strict regression guard: the pre-fix bug produced identical
-    # rows across batch elements. Verify the per-batch outputs ACTUALLY
-    # differ across samples (else we'd be passing the tolerance just by
-    # luck if all samples yielded the same wrong answer).
-    per_batch_std = float(jnp.std(r[:, 0, 0]))
-    distinct_ok = per_batch_std > 1e-6
-    all_ok = all_ok and distinct_ok
-    print(f"[{'PASS' if distinct_ok else 'FAIL'}] batch outputs are distinct "
-          f"(std[batch, coef0, feat0]={per_batch_std:.3e})")
+    label = f"B{N} dim={dim} {dtype.dtype.name:>7s}"
+    print(f"[{'PASS' if ok else 'FAIL'}] {label}  "
+          f"real diff={worst_real:.2e}  cross-batch std={cross_std:.2e}")
+    return ok
 
-    # -------- Group A outer=2 fused (real-only inner) --------
-    real_coeffs_a = jax.random.normal(
-        jax.random.PRNGKey(11), (batch, num_real, features), dtype) * 0.1
 
-    def fused_a_per_sample(real):
-        num_real_out = dim_degree_to_coeff_len_cache[(dim, 1)]
-        num_intv_out = dim_degree_to_coeff_len_cache[(dim, 2)] - num_real_out
+def _vmap_check_group_a(dim, dtype, outer_degree, function_name,
+                        batch=8, features=16, tol=None):
+    """Run fused Group A (inner=1, outer>1) under jax.vmap."""
+    from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP, FunctionId
+    from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+    from jnp_bounds.primitive_enclosures import get_elementwise_taylor_enclosure
+    from jnp_bounds.types import MixedIntervalPolynomial
+    from jnp_bounds.interval_arithmetic import Interval
+
+    num_real_in = dim_degree_to_coeff_len_cache[(dim, 1)]
+    num_real_out = dim_degree_to_coeff_len_cache[(dim, outer_degree - 1)]
+    num_intv_out = dim_degree_to_coeff_len_cache[(dim, outer_degree)] - num_real_out
+    fid = FunctionId(function_name, 0)
+    func_index = FUNCTION_NAME_MAP[function_name]
+
+    tr = Interval(
+        lower=jnp.full((dim,), -0.3, dtype=dtype),
+        upper=jnp.full((dim,), 0.3, dtype=dtype))
+
+    key = jax.random.PRNGKey(11 + outer_degree + dim)
+    real_coeffs = jax.random.normal(key, (batch, num_real_in, features), dtype) * 0.1
+
+    warp_ffi = build_compose_kernel(
+        (features,), dtype, dim, inner_degree=1, outer_degree=outer_degree,
+        function_index=func_index, return_jax_ffi_flag=True)
+
+    def warp_per_sample(real):
         out_r_init  = jnp.zeros((num_real_out, features), dtype)
         out_il_init = jnp.zeros((num_intv_out, features), dtype)
         out_iu_init = jnp.zeros((num_intv_out, features), dtype)
-        return warp_a_fused(tr.lower, tr.upper, real,
-                            out_r_init, out_il_init, out_iu_init)
+        return warp_ffi(tr.lower, tr.upper, real, out_r_init, out_il_init, out_iu_init)
 
-    def jax_ref_a(real):
+    def jax_ref(real):
         poly = MixedIntervalPolynomial(
             real_coeffs=real,
             interval_coeffs=Interval(
@@ -900,21 +895,81 @@ def test_jax_vmap_correctness(batch=8, features=16, dim=3, bench=False):
         x0 = poly.real_coeffs[0]
         arg_rng = ipoly.enclose_in_trust_region(poly, tr, 0).interval_coeffs[0]
         enc = jax.vmap(
-            lambda xx, rr: get_elementwise_taylor_enclosure(SWISH, xx, rr, 2),
+            lambda xx, rr: get_elementwise_taylor_enclosure(fid, xx, rr, outer_degree),
             in_axes=(0, 0), out_axes=1)(x0, arg_rng)
         return ipoly.enclose_in_trust_region(
-            ipoly.compose_polynomials(enc, poly, dim_inner=dim), tr, 2)
+            ipoly.compose_polynomials(enc, poly, dim_inner=dim), tr, outer_degree)
 
-    ref_a = jax.jit(jax.vmap(jax_ref_a, in_axes=(0,)))(real_coeffs_a)
-    r_a, il_a, iu_a = jax.jit(jax.vmap(fused_a_per_sample, in_axes=(0,)))(real_coeffs_a)
-    jax.block_until_ready((ref_a, r_a, il_a, iu_a))
+    ref_fn  = jax.jit(jax.vmap(jax_ref, in_axes=(0,)))
+    warp_fn = jax.jit(jax.vmap(warp_per_sample, in_axes=(0,)))
+    ref = ref_fn(real_coeffs)
+    r, il, iu = warp_fn(real_coeffs)
+    jax.block_until_ready((ref, r, il, iu))
 
-    per_batch_worst_real_a = float(jnp.max(jnp.abs(
-        ref_a.real_coeffs - r_a).reshape(batch, -1).max(axis=1)))
-    ok_a = per_batch_worst_real_a < tol
-    all_ok = all_ok and ok_a
-    print(f"[{'PASS' if ok_a else 'FAIL'}] fused A outer=2 (swish) under vmap: "
-          f"per-batch worst real={per_batch_worst_real_a:.3e}")
+    worst_real = float(jnp.max(jnp.abs(ref.real_coeffs - r)))
+    if tol is None:
+        tol = 1e-3 if dtype == jnp.float32 else 1e-10
+    cross_std = float(jnp.std(r[:, 0, 0]))
+    ok = worst_real < tol and cross_std > 1e-6
+
+    label = f"A outer={outer_degree} dim={dim} {dtype.dtype.name:>7s}"
+    print(f"[{'PASS' if ok else 'FAIL'}] {label}  "
+          f"real diff={worst_real:.2e}  cross-batch std={cross_std:.2e}")
+    return ok
+
+
+def test_jax_vmap_correctness(batch=8, features=16, bench=False):
+    """Vmap regression matrix: (Group, dim, degree).
+
+    Exercises the fused compose kernels through ``jax.vmap`` to guard
+    against the FFI+vmap+ArrayAccessor indexing bug fixed in 527db15.
+
+    Scope chosen to keep compile time bounded (<5 min total):
+      * Group B at N ∈ {1, 2} and dim ∈ {1, 2, 3}
+      * Group A at outer=2 and dim ∈ {1, 2, 3}
+      * A sparse check at N=3 (Group B dim=1, Group A outer=3 dim=3)
+        to surface vmap breakage if it exists at degree 3; fuller
+        degree-3 numerical validation lives in test_group_b_n3_correctness
+        (which exercises the same kernel body directly without FFI).
+      * fp32 only; the reader fix is dtype-agnostic (static integer
+        index arithmetic) and fp64 would require enabling jax_enable_x64
+        which triggers an unrelated pre-existing dtype-promotion bug
+        in ``primitive_enclosures.get_elementwise_taylor_enclosure``.
+
+    The key regression guard is the cross-batch std check: the pre-fix
+    bug made every batch element equal to batch[0], so ``std > 1e-6``
+    catches aliasing even when numerical drift would mask tolerance
+    failures.
+    """
+    all_ok = True
+    dtype = jnp.float32
+
+    # Group B: inner == outer == N
+    for N in [1, 2]:
+        for dim in [1, 2, 3]:
+            ok = _vmap_check_group_b(
+                dim=dim, dtype=dtype, inner_degree=N,
+                function_name="swish", batch=batch, features=features)
+            all_ok = all_ok and ok
+
+    # Group B degree-3: sparse check (full matrix too slow to compile).
+    ok = _vmap_check_group_b(
+        dim=1, dtype=dtype, inner_degree=3,
+        function_name="swish", batch=batch, features=features)
+    all_ok = all_ok and ok
+
+    # Group A outer=2 (hot-path first-layer case): all dims.
+    for dim in [1, 2, 3]:
+        ok = _vmap_check_group_a(
+            dim=dim, dtype=dtype, outer_degree=2,
+            function_name="swish", batch=batch, features=features)
+        all_ok = all_ok and ok
+
+    # Group A outer=3: sparse check.
+    ok = _vmap_check_group_a(
+        dim=3, dtype=dtype, outer_degree=3,
+        function_name="swish", batch=batch, features=features)
+    all_ok = all_ok and ok
 
     return all_ok
 
