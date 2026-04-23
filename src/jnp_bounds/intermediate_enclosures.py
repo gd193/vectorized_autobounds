@@ -92,6 +92,8 @@ _register_elementwise_function(jax.nn.softplus,
                                primitive_enclosures.softplus_enclosure)
 _register_elementwise_function(jax.nn.swish,
                                primitive_enclosures.swish_enclosure)
+_register_elementwise_function(jax.nn.relu,
+                               primitive_enclosures.relu_enclosure)
 
 
 def _broadcast_in_dim_pushforward_fun(intermediate: IntermediateEnclosure, 

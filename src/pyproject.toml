@@ -8,14 +8,22 @@ version = "0.1.0"
 authors = [
   { name="Eric Volkmann", email="volkmann@ml.jku.at" },
 ]
-description = "A short description of what my package does"
-readme = "README.md"
-requires-python = ">=3.14"
+description = "Vectorized auto-differentiable Taylor enclosures (jax + warp)."
+requires-python = ">=3.10"
 dependencies = [
-    # List any libraries your code needs, e.g.:
-    # "requests",
-    # "numpy",
+    "jax",
+    "jaxtyping",
+    "numpy",
+    "scipy",
+    "warp-lang",
 ]
+
+[project.optional-dependencies]
+extras = ["numba", "optax"]
 
 [project.urls]
 "Homepage" = "https://github.com/gd193"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["jnp_bounds*"]

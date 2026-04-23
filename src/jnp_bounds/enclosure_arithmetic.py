@@ -162,7 +162,14 @@ class TaylorEnclosureArithmetic:
     if dim_arg_enclosure != self.dim:
       raise ValueError((dim_arg_enclosure, self.dim))
 
-    if self.use_warp_enclosure and arg_enclosure.degree(dim=self.dim) == self.max_degree:
+    # Skip the Warp path at max_degree == 1: the non-fused degree1.py
+    # wrapper uses warp.jax_experimental.ffi.jax_kernel, which triggers
+    # "Command executor can be recorded into the command buffer at most
+    # once" (size=14) under JAX 0.9's persistent command-buffer capture
+    # when called inside a jit'd function. Group B fused (max_degree >= 2)
+    # is unaffected; Group A fast path (below) already gates on
+    # max_degree > 1.
+    if self.use_warp_enclosure and arg_enclosure.degree(dim=self.dim) == self.max_degree and self.max_degree >= 2:
       compose_kernel = get_compose_kernel(data_shape=arg_enclosure.data_shape, dtype=arg_enclosure.dtype, dim=self.dim, max_degree=self.max_degree)
       arg_enclosure.real_coeffs, arg_enclosure.interval_coeffs.lower, arg_enclosure.interval_coeffs.upper = compose_kernel(
         self.trust_region.lower,
