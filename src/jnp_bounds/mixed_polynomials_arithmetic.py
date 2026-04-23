@@ -287,20 +287,59 @@ def arbitrary_bilinear(poly_a: MixedIntervalPolynomial,
     inverse_indices_real, inverse_indices_intv = split_inverse_indices(min_num_real_coeffs, inverse_indices_tuple)
 
 
-    result_real_coeffs = jnp.zeros((min_num_real_coeffs, ) + output_data_shape)
-    result_intv_coeffs = interval_arithmetic.zeros((len(result_exponents) - min_num_real_coeffs, ) + output_data_shape)
+    # Build per-slot contribution lists so we can assemble the result
+    # with a single stack per output tensor instead of a scatter-add
+    # cascade.  Each (i, j) bilinear pair maps to exactly one output
+    # slot (real or interval); multiple pairs can map to the same slot
+    # and must be summed.
+    num_intv_slots = len(result_exponents) - min_num_real_coeffs
+    real_slot_contribs: list[list] = [[] for _ in range(min_num_real_coeffs)]
+    intv_slot_contribs: list[list] = [[] for _ in range(num_intv_slots)]
 
+    n_inv_real = len(inverse_indices_real)
     for i in range(poly_a.num_coeffs):
         for j in range(poly_b.num_coeffs):
-            to_aggregate_coeff = bilinear_form(poly_a[i], poly_b[j])
-            flattend_indx = (i * poly_b.num_coeffs) + j
-            if flattend_indx < min_num_real_coeffs:
-                result_real_coeffs = result_real_coeffs.at[inverse_indices_real[flattend_indx]].add(to_aggregate_coeff)
+            val = bilinear_form(poly_a[i], poly_b[j])
+            flat = (i * poly_b.num_coeffs) + j
+            if flat < min_num_real_coeffs:
+                real_slot_contribs[int(inverse_indices_real[flat])].append(val)
             else:
-                result_intv_coeffs = interval_arithmetic.at_add(result_intv_coeffs, 
-                                                                inverse_indices_intv[flattend_indx - len(inverse_indices_real)],
-                                                                to_aggregate_coeff)
-                
+                intv_slot_contribs[int(inverse_indices_intv[flat - n_inv_real])].append(val)
+
+    def _sum_real(vals):
+        if not vals:
+            return jnp.zeros(output_data_shape)
+        acc = vals[0]
+        for v in vals[1:]:
+            acc = acc + v
+        return acc
+
+    if min_num_real_coeffs > 0:
+        result_real_coeffs = jnp.stack(
+            [_sum_real(c) for c in real_slot_contribs], axis=0)
+    else:
+        result_real_coeffs = jnp.zeros((0,) + output_data_shape)
+
+    def _sum_intv(vals):
+        if not vals:
+            zero = jnp.zeros(output_data_shape)
+            return Interval(zero, zero)
+        acc = vals[0]
+        for v in vals[1:]:
+            acc = interval_arithmetic.add(acc, v)
+        if not isinstance(acc, Interval):
+            acc = Interval(acc, acc)
+        return acc
+
+    if num_intv_slots > 0:
+        intv_sums = [_sum_intv(c) for c in intv_slot_contribs]
+        result_intv_coeffs = Interval(
+            jnp.stack([s.lower for s in intv_sums], axis=0),
+            jnp.stack([s.upper for s in intv_sums], axis=0),
+        )
+    else:
+        zero = jnp.zeros((0,) + output_data_shape)
+        result_intv_coeffs = Interval(zero, zero)
 
     mixed_intv_poly_result = MixedIntervalPolynomial.create(
         real_coeffs=result_real_coeffs,
