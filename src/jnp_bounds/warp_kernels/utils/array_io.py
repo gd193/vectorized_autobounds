@@ -61,6 +61,16 @@ class ArrayAccessor:
         NDIM = self.ndim
         DEBUG = self.print_debug
         B2 = self.batch_shape[1] if len(self.batch_shape) > 1 else 1
+        # For NDIM==2 we also need to know the "features" dim (batch_shape[0])
+        # so we can decompose `tid` into (vmap_batch, feature). The JAX FFI's
+        # ``vmap_method='broadcast_all'`` collapses a vmapped batch axis into
+        # the leading array dim, so under vmap the input array has shape
+        # ``(vmap_batch * LENGTH, features)`` and the launch ranges over
+        # ``vmap_batch * features`` threads. Without this adjustment the
+        # 2D reader would only touch the first-batch's rows; verified
+        # bug across deg=1/2 compose kernels where every batch element
+        # past the first received garbage.
+        FEATURES = self.batch_shape[0] if len(self.batch_shape) >= 1 else 1
         is_int = (self.dtype in [wp.int8, wp.uint8, wp.int16, wp.uint16, wp.int32, wp.uint32, wp.int64, wp.uint64])
 
         if NDIM == 1:
@@ -81,10 +91,15 @@ class ArrayAccessor:
         elif NDIM == 2:
             @wp.func
             def read_fn(input: wp.array2d(dtype=self.dtype), local_buffer: Any, tid: wp.int32) -> Any:
+                # tid = vmap_batch * FEATURES + feature_idx under JAX vmap;
+                # without vmap, vmap_batch == 0 and tid == feature_idx.
+                vmap_batch = tid / wp.int32(wp.static(FEATURES))
+                feature_idx = tid % wp.int32(wp.static(FEATURES))
+                row_offset = vmap_batch * wp.int32(wp.static(LENGTH))
                 for i in range(wp.static(LENGTH)):
-                    coeff_idx = wp.int32(wp.static(i + input_start_index))
+                    coeff_idx = wp.int32(wp.static(i * input_stride + input_start_index))
                     buffer_index = wp.static(i * buffer_stride + buffer_offset)
-                    local_buffer[buffer_index] = input[coeff_idx, tid]
+                    local_buffer[buffer_index] = input[row_offset + coeff_idx, feature_idx]
                     if wp.static(DEBUG):
                         if wp.static(is_int):
                             wp.printf("Read2D: tid %d, coeff %d -> buff %d, val %d\n", tid, coeff_idx, buffer_index, int(local_buffer[buffer_index]))
@@ -117,6 +132,7 @@ class ArrayAccessor:
         NDIM = self.ndim
         DEBUG = self.print_debug
         B2 = self.batch_shape[1] if len(self.batch_shape) > 1 else 1
+        FEATURES = self.batch_shape[0] if len(self.batch_shape) >= 1 else 1
         is_int = (self.dtype in [wp.int8, wp.uint8, wp.int16, wp.uint16, wp.int32, wp.uint32, wp.int64, wp.uint64])
 
         if NDIM == 1:
@@ -136,10 +152,13 @@ class ArrayAccessor:
         elif NDIM == 2:
             @wp.func
             def write_fn(output: wp.array2d(dtype=self.dtype), local_buffer: Any, tid: wp.int32) -> None:
+                vmap_batch = tid / wp.int32(wp.static(FEATURES))
+                feature_idx = tid % wp.int32(wp.static(FEATURES))
+                row_offset = vmap_batch * wp.int32(wp.static(LENGTH))
                 for i in range(wp.static(LENGTH)):
-                    coeff_idx = wp.int32(wp.static(i + output_start_index))
+                    coeff_idx = wp.int32(wp.static(i * output_stride + output_start_index))
                     buffer_index = wp.static(i * buffer_stride + buffer_offset)
-                    output[coeff_idx, tid] = local_buffer[buffer_index]
+                    output[row_offset + coeff_idx, feature_idx] = local_buffer[buffer_index]
                     if wp.static(DEBUG):
                         if wp.static(is_int):
                             wp.printf("Write2D: tid %d, coeff %d <- buff %d, val %d\n", tid, coeff_idx, buffer_index, int(local_buffer[buffer_index]))

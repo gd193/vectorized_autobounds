@@ -162,26 +162,54 @@ class TaylorEnclosureArithmetic:
     if dim_arg_enclosure != self.dim:
       raise ValueError((dim_arg_enclosure, self.dim))
 
-    # Skip the Warp path at max_degree == 1: the non-fused degree1.py
-    # wrapper uses warp.jax_experimental.ffi.jax_kernel, which triggers
-    # "Command executor can be recorded into the command buffer at most
-    # once" (size=14) under JAX 0.9's persistent command-buffer capture
-    # when called inside a jit'd function. Group B fused (max_degree >= 2)
-    # is unaffected; Group A fast path (below) already gates on
-    # max_degree > 1.
-    if self.use_warp_enclosure and arg_enclosure.degree(dim=self.dim) == self.max_degree and self.max_degree >= 2:
+    if self.use_warp_enclosure and arg_enclosure.degree(dim=self.dim) == self.max_degree:
+      # The compose kernel at degree N is built expecting the inner in
+      # its canonical mixed form:
+      #   real_coeffs   — degrees 0..N-1 (= coeffs(dim, N-1) entries)
+      #   intv_coeffs   — degree-N monomials (= coeffs(dim, N)-coeffs(dim, N-1))
+      # An enclosure that hasn't yet accumulated degree-N uncertainty
+      # (e.g. the identity polynomial, or after only affine + constant
+      # ops) stores ALL coefficients in real_coeffs and has an empty
+      # interval_coeffs tensor. The Group A branch below handles this
+      # for max_degree >= 2 by doing a real→(real + flipped-intv)
+      # packing; we do the analogous conversion here for the general
+      # case so the kernel's input shape contract is met even when the
+      # top-degree interval part is empty. This also fixes the
+      # Warp-FFI `buffer.data is None` crash observed at max_degree=1.
+      inner_real = arg_enclosure.real_coeffs
+      inner_intv_lo = arg_enclosure.interval_coeffs.lower
+      inner_intv_hi = arg_enclosure.interval_coeffs.upper
+      if arg_enclosure.num_interval_coeffs == 0:
+        num_real_kept = dim_degree_to_coeff_len_cache[
+            (self.dim, self.max_degree - 1)]
+        # Split the flat real-only storage into (kept-real, promoted-
+        # interval-lo=hi) pieces.  The Warp compose kernel takes the
+        # interval arrays as in/out-aliased buffers: the FFI writes the
+        # compose result into the same backing storage. Share-nothing
+        # JAX slices of one source array can confuse that aliasing under
+        # vmap's broadcast_all dispatch, so materialize each sub-array
+        # into its own buffer with jnp.array(...).
+        kept = jnp.array(inner_real[:num_real_kept])
+        promoted_lo = jnp.array(inner_real[num_real_kept:])
+        promoted_hi = jnp.array(inner_real[num_real_kept:])
+        inner_real = kept
+        inner_intv_lo = promoted_lo
+        inner_intv_hi = promoted_hi
       compose_kernel = get_compose_kernel(data_shape=arg_enclosure.data_shape, dtype=arg_enclosure.dtype, dim=self.dim, max_degree=self.max_degree)
-      arg_enclosure.real_coeffs, arg_enclosure.interval_coeffs.lower, arg_enclosure.interval_coeffs.upper = compose_kernel(
+      new_real, new_lo, new_hi = compose_kernel(
         self.trust_region.lower,
         self.trust_region.upper,
         elementwise_enclosure.real_coeffs,
         elementwise_enclosure.interval_coeffs.lower,
         elementwise_enclosure.interval_coeffs.upper,
-        arg_enclosure.real_coeffs,
-        arg_enclosure.interval_coeffs.lower,
-        arg_enclosure.interval_coeffs.upper,
+        inner_real,
+        inner_intv_lo,
+        inner_intv_hi,
       )
-      return arg_enclosure
+      return MixedIntervalPolynomial(
+          real_coeffs=new_real,
+          interval_coeffs=Interval(lower=new_lo, upper=new_hi),
+      )
 
     if self.use_warp_enclosure and arg_enclosure.degree(dim=self.dim) == 1 and self.max_degree > 1:
       kernel = get_group_a_kernel(
