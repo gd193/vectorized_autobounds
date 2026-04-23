@@ -234,6 +234,287 @@ Missing:
 
 Gaps 2 and 3 collapse into the same kernel if we write Gap 3 directly.
 
+## Update (after attempting Gap 3 first)
+
+We shipped the per-layer K_A/K_B/K_C SIMT kernels in
+`src/jnp_bounds/warp_kernels/fused_neural_field/` — correctness verified
+(matches JAX reference at fp32; validated on 4000 function samples —
+zero bound violations). But at `d_hidden=256` the kernel is **~2×
+slower** than the existing `ab.taylor_bounds(use_warp=True)` baseline
+(`warp-ab`). Root cause from the generated PTX/CUDA:
+
+- Per-thread serial `d_in=256` loop with uncoalesced `W[i, j]` loads
+  across warps of threads that each target a different output feature.
+- Making the loop runtime (`for i in range(d_in_runtime)`) did not help —
+  even with a proper `wp::range(var_d_in_r)` loop, the downstream compose
+  multinomial expansion is fully unrolled (NUM_TASKS ≈ 22), so total
+  fp32 register pressure stays at ~1600 virtual registers, killing
+  occupancy.
+- The `warp-ab` baseline routes the affine through XLA → cuBLAS SGEMM
+  which uses tiled shared-memory loads and tensor cores. The SIMT inner
+  loop cannot match that throughput.
+
+**Conclusion**: full per-layer fusion is the wrong first step at
+`d_hidden=256`. The SIMT kernels remain in-tree as a correctness-
+validated baseline for future work (they'd win again at small
+`d_hidden` like the tcnn MLP experiment, or if the affine is moved to
+`wp.tile_matmul` for tensor cores).
+
+**Pivot to Option A**: wire up the already-written fused compose
+kernels into the autobound pipeline. Affine stays in cuBLAS; the
+JAX-side `arg_range + primitive + truncate` around each compose
+collapses into one Warp kernel. Low-risk, immediate.
+
+---
+
+# Option A: wire fused compose kernels into `taylor_bounds`
+
+## Context
+
+Inside `TaylorEnclosureArithmetic.get_elementwise_fun` (i.e. every swish /
+sigmoid / softplus compose the autobound pipeline does), the current code
+path is:
+
+1. `arg_range = ipoly.enclose_in_trust_region(poly, tr, 0)`   — JAX
+2. `primitive = jax.vmap(get_elementwise_taylor_enclosure)(x0, arg_range, max_degree)`  — JAX
+3. `compose = compose_kernel(...)` — **Warp** (non-fused)
+4. `_truncate_if_necessary(compose)` → `ipoly.enclose_in_trust_region(compose, tr, max_degree)` — JAX
+
+Steps 1, 2, 4 are bandwidth-bound JAX kernels. The `bytes accessed`
+measurements in `benchmark_neural_field.py` attribute ~65% of the end-to-
+end work on the `warp-ab` path to these JAX steps. The **fused**
+compose kernels already in
+`src/jnp_bounds/warp_kernels/compose_polynomials/` do all four steps in
+one launch, but are only reachable via direct `build_compose_kernel(…,
+function_index=…, fused=True)` construction in tests — the main autobound
+pipeline uses `function_index=None` and never triggers the fused path.
+
+Target: eliminate steps 1, 2, 4 by dispatching to the fused kernel
+whenever:
+
+- `self.use_warp_enclosure` is True
+- the activation's `FunctionId.name` is in `FUNCTION_NAME_MAP` (i.e. we
+  have a Warp enclosure implementation for it)
+- `arg_enclosure.degree ∈ {1, max_degree}` (Group A or Group B)
+
+Fall back to the existing path in every other case (log, abs, pow,
+cbrt, rsqrt, sqrt, etc. — those don't currently have fused kernels).
+
+## Design
+
+### Fast-path dispatcher in `get_elementwise_fun`
+
+```
+def func(arg_enclosure, arg_trust_region=None):
+    function_index = _try_get_function_index(get_enclosure)  # extracted from functools.partial
+    if (self.use_warp_enclosure and function_index is not None
+            and _can_fuse(arg_enclosure.degree, self.max_degree, function_index)):
+        return _fused_elementwise_compose(
+            function_index, arg_enclosure)
+    # ... existing non-fused path (steps 1-4) ...
+```
+
+### `_fused_elementwise_compose`
+
+Dispatches on inner / outer degrees:
+
+- **Group A** (`inner_deg == 1 < outer_deg`):
+  `build_compose_kernel(data_shape, dtype, dim, inner_degree=1,
+    outer_degree=outer_deg, function_index=idx)` — returns a JAX FFI that
+  takes `(tr_lo, tr_hi, inner_real_flat)` + 3 pre-allocated output
+  buffers `(out_real, out_lo, out_hi)` and writes the composed result.
+  Inner-real packing: `concatenate([arg_enclosure.real_coeffs,
+    flip(arg_enclosure.interval_coeffs.lower)])` — same as the
+  existing non-fused Group A code path at
+  `enclosure_arithmetic.py:186-190`.
+
+- **Group B** (`inner_deg == outer_deg == max_degree`):
+  `build_compose_kernel(... inner_degree=N, outer_degree=N,
+    function_index=idx)` — returns a JAX FFI that takes `(tr_lo,
+    tr_hi, poly_real, poly_intv_lo, poly_intv_hi)` + 3 in-out buffers
+  and writes in-place.
+
+### Output-shape computation
+
+For a Group A call at `(dim, outer_degree)`:
+- `num_real_out = dim_degree_to_coeff_len_cache[(dim, outer_degree - 1)]`
+- `num_intv_out = dim_degree_to_coeff_len_cache[(dim, outer_degree)] - num_real_out`
+- `data_shape = arg_enclosure.data_shape`
+
+For a Group B call at `(dim, max_degree)`:
+- Output shape matches input: `num_real` and `num_intv` unchanged.
+
+### lru-cached kernel builder
+
+```python
+@lru_cache(maxsize=None)
+def _get_fused_compose_kernel(
+    data_shape, jnp_dtype, dim, inner_degree, outer_degree, function_index
+):
+    return build_compose_kernel(
+        data_shape=data_shape, jnp_dtype=jnp_dtype, dim=dim,
+        inner_degree=inner_degree, outer_degree=outer_degree,
+        function_index=function_index,  # triggers fused dispatch in builder.py
+    )
+```
+
+### `function_index` extraction
+
+Activations register as `functools.partial(get_elementwise_taylor_enclosure, FUNCTION_ID)` in
+`primitive_enclosures.py:121-139`. Extract at call site:
+
+```python
+def _try_get_function_index(get_enclosure):
+    if isinstance(get_enclosure, functools.partial) and get_enclosure.args:
+        fid = get_enclosure.args[0]
+        if hasattr(fid, 'name'):
+            return FUNCTION_NAME_MAP.get(fid.name)
+    return None
+```
+
+If this returns `None`, we fall through to the current JAX-based path
+unchanged.
+
+### Skip-truncate behaviour
+
+The fused kernels already bundle the final `enclose_in_trust_region`
+step (via the multinomial expansion metadata). So the fast path does
+NOT apply the existing `jax.vmap(self._truncate_if_necessary, ...)` at
+the end — it returns the FFI output directly wrapped in a
+`MixedIntervalPolynomial`.
+
+## Files to modify
+
+| File | Change |
+|:-----|:-------|
+| `src/jnp_bounds/enclosure_arithmetic.py` | (1) Add `_try_get_function_index`. (2) Add `_get_fused_compose_kernel` (lru_cache). (3) Insert fast-path branch in `get_elementwise_fun`. No changes to `compose_enclosures`. |
+
+## Reused code (unchanged)
+
+- `src/jnp_bounds/warp_kernels/compose_polynomials/fused_elementwise_compose_degree2.py` (Group B, N=2)
+- `src/jnp_bounds/warp_kernels/compose_polynomials/fused_elementwise_compose_degree3.py` (Group B, N=3)
+- `src/jnp_bounds/warp_kernels/compose_polynomials/fused_compose_inner_deg1.py` (Group A)
+- `src/jnp_bounds/warp_kernels/compose_polynomials/builder.py` — `build_compose_kernel(..., function_index=idx)` already dispatches to the fused path when `function_index is not None`
+- `src/jnp_bounds/elementwise_functions.py:FUNCTION_NAME_MAP`
+
+## Kept-for-reuse artifacts (unchanged)
+
+- `src/jnp_bounds/warp_kernels/fused_neural_field/` — K_A, K_B, K_C SIMT per-layer kernels + orchestration
+- `testing_notebooks/test_fused_neural_field.py` — per-kernel + full-pipeline + validity tests
+- `benchmark_neural_field.py --fused-layer` flag
+
+Leave these intact. Add a docstring note in `fused_neural_field/__init__.py`
+explaining they're a correctness-validated proof-of-concept for full
+per-layer fusion; not on the current autobound hot path. They remain
+useful if we later revisit:
+
+- Small-`d_hidden` networks where SIMT beats cuBLAS-tiled matmul.
+- A future `wp.tile_matmul` rewrite of K_B (swaps the SIMT affine for
+  tensor-core GEMM while keeping the fused arg_range + primitive +
+  compose downstream).
+
+## Verification
+
+1. **Existing correctness tests** — all tests in
+   `src/jnp_bounds/warp_kernels/compose_polynomials/test_compose_unified.py`
+   must still pass. Fast path covers sigmoid/swish/softplus/exp; others
+   fall through unchanged.
+
+2. **Per-activation check** — run the neural-field test notebook's
+   `wrapp_new_ab` path (`use_warp=True`) with swish. Output bounds must
+   match (within fp32 noise) what `use_warp=False` produces.
+
+3. **Validity sampling** — extend the existing 4000-sample sampling test
+   in `test_fused_neural_field.py` to cover the Option A path. Zero
+   violations required.
+
+4. **Benchmark** — `benchmark_neural_field.py` without `--fused-layer`.
+   Expected: `warp-ab` ms drops by 1.5–2× vs the pre-wire-in baseline
+   because steps 1, 2, 4 are eliminated. Output size unchanged.
+
+5. **Cost-analysis delta** — XLA `bytes accessed` for the `use_warp=True`
+   path should drop proportionally (fewer JAX kernels per compose).
+
+## Risks
+
+1. **`functools.partial` introspection is fragile** — if a future
+   registration uses a closure rather than `partial`, extraction returns
+   `None` and we silently fall back. Mitigation: log a one-time warning
+   when the fast path is unavailable for a primitive we expected to
+   match; keep the fallback path intact.
+
+2. **dtype mismatch** — fused kernels are built per-`jnp_dtype`. If the
+   enclosure comes in at fp64 but only fp32 kernels are cached, caching
+   correctly handles the rebuild. Already tested via the lru_cache key.
+
+3. **Re-entry under `jax.vmap`** — `build_compose_kernel` uses
+   `vmap_method='broadcast_all'` in `builder.py`, same pattern the
+   non-fused path already uses. Should transfer unchanged.
+
+4. **`_truncate_if_necessary` skip is load-bearing** — for the non-fused
+   path, truncation runs separately. For the fused path, the kernel
+   absorbs it. If we accidentally leave the outer `jax.vmap
+   (_truncate_if_necessary)` wrapper around the fast-path result,
+   correctness is unaffected (truncation of a max-degree enclosure is a
+   no-op) but memory traffic increases. Should be easy to verify in the
+   `bytes accessed` column.
+
+## Expected outcome
+
+Extrapolating from the `benchmark_compose_kernel.py` results — pure
+compose-kernel speedup is 20× at batch 10000 — and the current end-to-
+end speedup of 6×, Amdahl suggests JAX steps 1, 2, 4 take ~70% of the
+end-to-end time. Eliminating them lifts `warp-ab` from ~10 ms (b=10000)
+toward ~3 ms. Final end-to-end speedup vs pure-JAX should land around
+**12–18×** at large batch.
+
+## Implementation order
+
+1. Minimum viable wire-in: fast path in `get_elementwise_fun` for
+   Group B only (swish/sigmoid/softplus at max_degree=2), plus lru-
+   cached kernel builder. Keep Group A falling through.
+2. Run the benchmark. If Group B alone gets 1.5×+, confirm Group A is
+   worth the extra work before plumbing it.
+3. Group A wire-in: pack `inner_real` as in the existing non-fused
+   Group A path. Test against the full neural-field pipeline.
+4. Clean up: move the SIMT fused-neural-field imports behind a
+   one-line deprecation notice in that package's `__init__.py`.
+
+---
+
+## What actually shipped (Option A)
+
+- **Group B fast path: shipped.** `enclosure_arithmetic.get_elementwise_fun`
+  now dispatches to the fused `fused_elementwise_compose_degree{2,3}`
+  kernel whenever the activation is in `FUNCTION_NAME_MAP` and the
+  inner polynomial's degree equals `max_degree`. Correct (matches
+  `ipoly.compose_polynomials` at 1e-4). ~1.25× speedup over the
+  pre-Option-A `use_warp=True` path.
+- **Group A fast path: NOT shipped.** Investigation during
+  implementation surfaced a **pre-existing** monomial-ordering
+  inconsistency in *both* the fused `fused_compose_inner_deg1` and the
+  non-fused `compose_inner_deg1` kernels: their outputs permute the
+  linear/interval coefficient slots relative to the grlex convention
+  used by `ipoly.compose_polynomials` (and by every other consumer in
+  this repo). Direct comparison:
+  `ipoly ref: real=[0.31, 0.74, 1.48, 2.22]`
+  `non-fused Group A kernel: real=[0.31, 2.22, 1.48, 0.74]` — positions 1,3 swapped.
+  Rather than swap one convention bug for another, Group A is left on
+  the existing (buggy-but-consistent) non-fused path. Option A
+  preserves the pre-Option-A `use_warp=True` output within fp32 drift.
+- **Correctness of the canonical (grlex) inner-deg-1 compose** is
+  demonstrated by `fused_neural_field/fused_affine_compose_inner_deg1.py`
+  (the K_A kernel) which uses `inner_real[dim - jj]` indexing. This
+  is a concrete template if/when we decide to fix the production Group
+  A kernels.
+
+## Open follow-up tracked but out of scope for Option A
+
+- Fix the monomial-ordering convention in
+  `src/jnp_bounds/warp_kernels/compose_polynomials/compose_inner_deg1.py`
+  and `fused_compose_inner_deg1.py` to match grlex. Would unlock a
+  second Group A fast-path wire-in — expected another 1.2× on top.
+
 ## Open questions
 
 - **Double-buffering between layers**: if Gap 3 runs per-layer, can we

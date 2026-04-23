@@ -148,6 +148,9 @@ def main():
                         help="Skip the pure-JAX enclosure-arithmetic variant.")
     parser.add_argument("--no-forward", action="store_true",
                         help="Skip the plain-forward baseline.")
+    parser.add_argument("--fused-layer", action="store_true",
+                        help="Also run the fused per-layer Warp kernels "
+                             "(fully fused autobound neural field).")
     parser.add_argument("--seed", type=int, default=2)
     args = parser.parse_args()
 
@@ -181,6 +184,30 @@ def main():
     jax_vmap = jax.jit(jax.vmap(wrap_jax))
     warp_vmap = jax.jit(jax.vmap(wrap_warp)) if bound_fn_warp is not None else None
 
+    # Fully-fused per-layer Warp pipeline (K_A → K_B → K_B → K_C).
+    # JIT-compile a fresh wrapper per batch size (the kernels are shape-
+    # specialized) and cache it in a dict.
+    fused_layer_call = None
+    if args.fused_layer:
+        from jnp_bounds.warp_kernels.fused_neural_field import (
+            fused_taylor_bounds_neural_field,
+        )
+
+        _jitted_by_bsize = {}
+
+        def _get_fused_layer(bsize):
+            if bsize not in _jitted_by_bsize:
+                def _call(x0_batch, lo_v, hi_v, _params=params, _b=bsize):
+                    return fused_taylor_bounds_neural_field(
+                        _params, x0_batch,
+                        Interval(lower=lo_v, upper=hi_v),
+                        batch_size=_b,
+                    )
+                _jitted_by_bsize[bsize] = jax.jit(_call)
+            return _jitted_by_bsize[bsize]
+
+        fused_layer_call = _get_fused_layer
+
     # Columns: time (ms) + bytes accessed per call (MB, from XLA) + output size (MB).
     # bytes-accessed is XLA's compile-time estimate of memory traffic — a good
     # proxy for bandwidth pressure.  Warp path goes through a JAX callback and
@@ -193,8 +220,12 @@ def main():
         cols += ["jax ms", "jax accMB", "jax outMB"]; widths += [8, 11, 10]
     if not args.no_warp:
         cols += ["warp ms", "warp accMB", "warp outMB"]; widths += [9, 11, 11]
+    if args.fused_layer:
+        cols += ["fusedL ms", "fusedL outMB"]; widths += [10, 13]
     if not args.no_warp and not args.no_jax:
         cols += ["speedup"]; widths += [8]
+    if args.fused_layer and not args.no_warp:
+        cols += ["fusedL/warp"]; widths += [12]
 
     print()
     _print_header(cols, widths)
@@ -230,8 +261,19 @@ def main():
             row += [f"{t_warp * 1e3:.3f}",
                     f"{acc_warp / (1024 ** 2):.2f}",
                     f"{out_warp / (1024 ** 2):.3f}"]
+        if args.fused_layer:
+            jitted = fused_layer_call(b)
+            t_fused, out_fused = _time_fn(
+                lambda: jitted(x0_b, lower, upper),
+                args.warmup, args.iters,
+            )
+            row += [f"{t_fused * 1e3:.3f}",
+                    f"{out_fused / (1024 ** 2):.3f}"]
+
         if not args.no_warp and not args.no_jax:
             row.append(f"{t_jax / t_warp:.2f}x")
+        if args.fused_layer and not args.no_warp:
+            row.append(f"{t_warp / t_fused:.2f}x")
 
         print(" | ".join(f"{c:<{w}}" for c, w in zip(row, widths)))
 

@@ -100,6 +100,13 @@ def kernel_compose_inner_deg1_polynomials(
         p_intv = interval_t(outer_intv[0], outer_intv[1])
 
         # 2. Compute real output coefficients (degrees 0..N-1)
+        # Monomial storage follows grlex (see ``dim_degree_to_exponents_cache``):
+        # position 0 is the constant term; positions 1..dim store the
+        # DEGREE-1 monomials in REVERSE variable order — position 1 holds the
+        # coefficient of δ_dim, ..., position dim holds δ_1.
+        # The exp-tuple convention is natural (exps[j] is the exponent of
+        # δ_{j+1}), so to multiply by c_{j+1}'s coefficient we index at
+        # ``inner_real[dim - j]`` (not ``j + 1``).
         result_real = result_real_t()
         for m in range(wp.static(num_real_out)):
             if wp.static(mono_degrees[m] == 0):
@@ -108,12 +115,12 @@ def kernel_compose_inner_deg1_polynomials(
                 prod = wp_dtype(1.0)
                 for j in range(wp.static(dim)):
                     if wp.static(exps_static[m][j] == 1):
-                        prod = prod * inner_real[wp.static(j + 1)]
+                        prod = prod * inner_real[wp.static(dim - j)]
                     elif wp.static(exps_static[m][j] == 2):
-                        c = inner_real[wp.static(j + 1)]
+                        c = inner_real[wp.static(dim - j)]
                         prod = prod * c * c
                     elif wp.static(exps_static[m][j] >= 3):
-                        c = inner_real[wp.static(j + 1)]
+                        c = inner_real[wp.static(dim - j)]
                         prod = prod * c * c * c
                 scalar = wp_dtype(wp.static(mono_mcs[m])) * prod
                 result_real[wp.static(m)] = outer_real[wp.static(mono_degrees[m])] * scalar
@@ -124,12 +131,12 @@ def kernel_compose_inner_deg1_polynomials(
             prod = wp_dtype(1.0)
             for j in range(wp.static(dim)):
                 if wp.static(exps_static[num_real_out + m][j] == 1):
-                    prod = prod * inner_real[wp.static(j + 1)]
+                    prod = prod * inner_real[wp.static(dim - j)]
                 elif wp.static(exps_static[num_real_out + m][j] == 2):
-                    c = inner_real[wp.static(j + 1)]
+                    c = inner_real[wp.static(dim - j)]
                     prod = prod * c * c
                 elif wp.static(exps_static[num_real_out + m][j] >= 3):
-                    c = inner_real[wp.static(j + 1)]
+                    c = inner_real[wp.static(dim - j)]
                     prod = prod * c * c * c
             scalar = wp_dtype(wp.static(mono_mcs[num_real_out + m])) * prod
             intv = interval_mul_si(scalar, p_intv)

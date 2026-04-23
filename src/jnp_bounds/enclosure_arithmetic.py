@@ -13,7 +13,8 @@
 # limitations under the License.
 
 """Code for performing arithmetic on Taylor enclosures."""
-from typing import Callable, Optional, Tuple, cast
+import functools
+from typing import Any, Callable, Optional, Tuple, cast
 from functools import lru_cache
 import jax
 import jax.numpy as jnp
@@ -21,6 +22,7 @@ import jax.numpy as jnp
 from jnp_bounds import interval_arithmetic
 from jnp_bounds.types import *
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
 from jnp_bounds.utils.dim_degree_coefficients import dim_coeff_len_to_degree_cache, dim_degree_to_coeff_len_cache
 from jnp_bounds.warp_kernels.compose_polynomials.builder import build_compose_kernel
 
@@ -223,9 +225,87 @@ class TaylorEnclosureArithmetic:
                           get_elementwise_enclosure: Callable[[jax_NDArray, Interval, int], TaylorEnclosure])\
                           -> Callable[[TaylorEnclosure, Optional[Interval]], TaylorEnclosure]:
     """Returns elementwise function that inputs/output TaylorEnclosures."""
+    # If the activation has a Warp-registered fused kernel, remember its
+    # function_index up-front so the hot-path branch below can avoid the
+    # JAX arg_range + primitive + compose + truncate chain entirely.
+    fused_function_index = (
+        _try_get_function_index(get_elementwise_enclosure)
+        if self.use_warp_enclosure else None
+    )
+
     def func(arg_enclosure: TaylorEnclosure, arg_trust_region: Optional[Interval] = None) -> TaylorEnclosure:
       self._validate_taylor_enclosure(arg_enclosure)
-      
+
+      # ── Fused Warp fast path ─────────────────────────────────────────
+      # The fused kernel computes arg_range, primitive enclosure, compose,
+      # and trust-region truncation internally — everything in one launch.
+      if fused_function_index is not None:
+        inner_degree = dim_coeff_len_to_degree_cache[
+            (self.dim, arg_enclosure.num_coeffs)]
+
+        # Group B: inner_degree == outer_degree == max_degree (≥ 2).
+        if inner_degree == self.max_degree and inner_degree >= 2:
+          kernel = _get_fused_compose_kernel_cached(
+              data_shape=arg_enclosure.data_shape,
+              dtype=arg_enclosure.dtype,
+              dim=self.dim,
+              inner_degree=inner_degree,
+              outer_degree=self.max_degree,
+              function_index=fused_function_index,
+          )
+          r, il, iu = kernel(
+              self.trust_region.lower, self.trust_region.upper,
+              arg_enclosure.real_coeffs,
+              arg_enclosure.interval_coeffs.lower,
+              arg_enclosure.interval_coeffs.upper,
+          )
+          return TaylorEnclosure(MixedIntervalPolynomial(
+              real_coeffs=r,
+              interval_coeffs=Interval(lower=il, upper=iu),
+          ))
+
+        # Group A: inner_degree == 1, outer_degree == max_degree > 1.
+        # Kernels (fused + non-fused) now use the correct grlex
+        # ``inner_real[dim - j]`` indexing, matching
+        # ``ipoly.compose_polynomials``.  Pack inner as [real_coeffs;
+        # flip(intv_lower)] — for a true degree-1 inner the intv part
+        # is empty, so only the real part matters.  Storage order is
+        # preserved (NO flip on real_coeffs) because the kernel reads
+        # it in grlex convention directly.
+        if (inner_degree == 1 and self.max_degree > 1
+                and self.max_degree in (2, 3)):  # fused supports N∈{2,3}
+          inner_real = jnp.concatenate([
+              arg_enclosure.real_coeffs,
+              jnp.flip(arg_enclosure.interval_coeffs.lower, axis=0),
+          ], axis=0)
+          kernel = _get_fused_compose_kernel_cached(
+              data_shape=arg_enclosure.data_shape,
+              dtype=arg_enclosure.dtype,
+              dim=self.dim,
+              inner_degree=1,
+              outer_degree=self.max_degree,
+              function_index=fused_function_index,
+          )
+          num_real_out = dim_degree_to_coeff_len_cache[
+              (self.dim, self.max_degree - 1)]
+          num_intv_out = (dim_degree_to_coeff_len_cache[
+              (self.dim, self.max_degree)] - num_real_out)
+          data_shape = arg_enclosure.data_shape
+          dtype = arg_enclosure.dtype
+          out_r_buf = jnp.zeros((num_real_out,) + data_shape, dtype=dtype)
+          out_il_buf = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
+          out_iu_buf = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
+          r, il, iu = kernel(
+              self.trust_region.lower, self.trust_region.upper,
+              inner_real,
+              out_r_buf, out_il_buf, out_iu_buf,
+          )
+          return TaylorEnclosure(MixedIntervalPolynomial(
+              real_coeffs=r,
+              interval_coeffs=Interval(lower=il, upper=iu),
+          ))
+
+      # ── Fallback: original pure-JAX + non-fused-Warp-compose path ──
       if arg_trust_region is None:
         degree_0_enclosure = ipoly.enclose_in_trust_region(arg_enclosure, self.trust_region, 0)
         if degree_0_enclosure.num_real_coeffs != 0 or degree_0_enclosure.num_interval_coeffs != 1:
@@ -332,4 +412,55 @@ def get_compose_kernel(data_shape: Tuple[int, ...], dtype, dim: int, max_degree:
     inner_degree=max_degree,
     outer_degree=max_degree,
   )
+
+
+# ── Fused-kernel fast path ──────────────────────────────────────────
+# When the outer elementwise function has a Warp implementation
+# (tracked in FUNCTION_NAME_MAP) and the inner polynomial's degree
+# matches one of the dispatch cases in build_compose_kernel, we can
+# collapse the ``arg_range → primitive enclosure → compose → truncate``
+# JAX-side chain into a single Warp kernel.
+
+def _try_get_function_index(get_enclosure: Callable) -> Optional[int]:
+    """Extract an integer function_index from a pushforward callable.
+
+    Activations register as
+    ``functools.partial(get_elementwise_taylor_enclosure, FUNCTION_ID, ...)``
+    (see ``primitive_enclosures.py``).  If the first partial-bound arg is a
+    ``FunctionId`` with a name in ``FUNCTION_NAME_MAP``, return the index.
+    Otherwise return ``None`` and the caller should fall back to the
+    pure-JAX path.
+    """
+    if isinstance(get_enclosure, functools.partial) and get_enclosure.args:
+        fid = get_enclosure.args[0]
+        name = getattr(fid, "name", None)
+        if name is not None:
+            return FUNCTION_NAME_MAP.get(name)
+    return None
+
+
+@lru_cache(maxsize=None)
+def _get_fused_compose_kernel_cached(
+    data_shape: Tuple[int, ...],
+    dtype: Any,
+    dim: int,
+    inner_degree: int,
+    outer_degree: int,
+    function_index: int,
+) -> Callable:
+    """Build+cache a JAX FFI wrapping the fused elementwise+compose kernel.
+
+    Passing ``function_index`` triggers the fused dispatch in
+    ``build_compose_kernel``:
+      - inner=1,outer>1 → fused_compose_inner_deg1
+      - inner==outer    → fused_elementwise_compose_degree{N}
+    """
+    return build_compose_kernel(
+        data_shape=data_shape,
+        jnp_dtype=dtype,
+        dim=dim,
+        inner_degree=inner_degree,
+        outer_degree=outer_degree,
+        function_index=function_index,
+    )
 

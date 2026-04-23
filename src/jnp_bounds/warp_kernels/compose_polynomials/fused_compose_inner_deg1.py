@@ -136,10 +136,13 @@ def kernel_fused_elementwise_compose_inner_deg1(
         x0 = inner_real[0]
 
         # Evaluate inner polynomial range: x0 + sum_i c1_i * [z_i_l, z_i_u]
+        # Coefficient of variable δ_{d+1} is stored at ``inner_real[dim - d]``
+        # (grlex: positions 1..dim hold δ_dim..δ_1 in reverse).  Trust-region
+        # bounds for δ_{d+1} are at ``tr_bases[2*d .. 2*d+1]`` (natural order).
         acc_l = x0
         acc_u = x0
         for d in range(wp.static(dim)):
-            c = inner_real[wp.static(d + 1)]
+            c = inner_real[wp.static(dim - d)]
             z_l = tr_bases[wp.static(2 * d)]
             z_u = tr_bases[wp.static(2 * d + 1)]
             v1 = c * z_l
@@ -158,7 +161,9 @@ def kernel_fused_elementwise_compose_inner_deg1(
         # Force inner constant to 0 for composition
         inner_real[0] = wp_dtype(0)
 
-        # Compute real output coefficients (degrees 0..N-1)
+        # Compute real output coefficients (degrees 0..N-1).
+        # Use ``inner_real[dim - j]`` for variable δ_{j+1} — see the
+        # comment on the arg_range loop above for the storage convention.
         result_real = result_real_t()
         for m in range(wp.static(num_real_out)):
             if wp.static(mono_degrees[m] == 0):
@@ -167,12 +172,12 @@ def kernel_fused_elementwise_compose_inner_deg1(
                 prod = wp_dtype(1.0)
                 for j in range(wp.static(dim)):
                     if wp.static(exps_static[m][j] == 1):
-                        prod = prod * inner_real[wp.static(j + 1)]
+                        prod = prod * inner_real[wp.static(dim - j)]
                     elif wp.static(exps_static[m][j] == 2):
-                        c = inner_real[wp.static(j + 1)]
+                        c = inner_real[wp.static(dim - j)]
                         prod = prod * c * c
                     elif wp.static(exps_static[m][j] >= 3):
-                        c = inner_real[wp.static(j + 1)]
+                        c = inner_real[wp.static(dim - j)]
                         prod = prod * c * c * c
                 scalar = wp_dtype(wp.static(mono_mcs[m])) * prod
                 result_real[wp.static(m)] = enc_raw[wp.static(mono_degrees[m])] * scalar
@@ -183,12 +188,12 @@ def kernel_fused_elementwise_compose_inner_deg1(
             prod = wp_dtype(1.0)
             for j in range(wp.static(dim)):
                 if wp.static(exps_static[num_real_out + m][j] == 1):
-                    prod = prod * inner_real[wp.static(j + 1)]
+                    prod = prod * inner_real[wp.static(dim - j)]
                 elif wp.static(exps_static[num_real_out + m][j] == 2):
-                    c = inner_real[wp.static(j + 1)]
+                    c = inner_real[wp.static(dim - j)]
                     prod = prod * c * c
                 elif wp.static(exps_static[num_real_out + m][j] >= 3):
-                    c = inner_real[wp.static(j + 1)]
+                    c = inner_real[wp.static(dim - j)]
                     prod = prod * c * c * c
             scalar = wp_dtype(wp.static(mono_mcs[num_real_out + m])) * prod
             intv = interval_mul_si(scalar, p_intv)

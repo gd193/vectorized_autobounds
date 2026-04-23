@@ -86,7 +86,9 @@ def python_compose_inner_deg1(outer_real, outer_intv, inner_real, dim, outer_deg
 
     outer_real: [p0, ..., p_{N-1}] (N = outer_degree values)
     outer_intv: [pN_l, pN_u]
-    inner_real: [c0, c1_1, ..., c1_dim] (c0 forced to 0)
+    inner_real: [c0, c_{δ_dim}, c_{δ_{dim-1}}, ..., c_{δ_1}]  (grlex storage:
+                positions 1..dim hold δ_dim..δ_1 in REVERSE variable order,
+                matching ``dim_degree_to_exponents_cache``).  c0 forced to 0.
 
     Returns: (result_real, result_intv_flat)
       result_real: list of real coefficients for degrees 0..N-1
@@ -116,11 +118,12 @@ def python_compose_inner_deg1(outer_real, outer_intv, inner_real, dim, outer_deg
         for e in exp_vec:
             mc //= factorial(int(e))
 
-        # Product of c1_j^e_j
+        # Product of c_{δ_{j+1}} ^ e_{j+1}.  Storage: δ_{j+1}'s coefficient
+        # is at position ``dim - j`` (reverse-linear grlex).
         prod = 1.0
         for j in range(dim):
             if exp_vec[j] > 0:
-                prod *= c[j + 1] ** int(exp_vec[j])
+                prod *= c[dim - j] ** int(exp_vec[j])
 
         scalar = mc * prod
 
