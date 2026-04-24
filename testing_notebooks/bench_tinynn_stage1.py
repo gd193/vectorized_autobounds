@@ -40,8 +40,7 @@ def bench_tinynn(depth, batch, iters=100):
     x_real = wp.array(real_np, dtype=wp.float32)
     x_lo = wp.array(lo_np, dtype=wp.float32)
     x_hi = wp.array(hi_np, dtype=wp.float32)
-    sA_r = wp.zeros_like(x_real); sA_l = wp.zeros_like(x_lo); sA_h = wp.zeros_like(x_hi)
-    sB_r = wp.zeros_like(x_real); sB_l = wp.zeros_like(x_lo); sB_h = wp.zeros_like(x_hi)
+    s_r = wp.zeros_like(x_real); s_l = wp.zeros_like(x_lo); s_h = wp.zeros_like(x_hi)
     out_r = wp.zeros_like(x_real); out_l = wp.zeros_like(x_lo); out_h = wp.zeros_like(x_hi)
 
     launch_dim = padded_launch_size(batch)
@@ -49,8 +48,7 @@ def bench_tinynn(depth, batch, iters=100):
     def run():
         wp.launch(kernel, dim=[launch_dim],
                   inputs=[W, absW, bias, x_real, x_lo, x_hi,
-                          sA_r, sA_l, sA_h, sB_r, sB_l, sB_h,
-                          out_r, out_l, out_h, batch],
+                          s_r, s_l, s_h, out_r, out_l, out_h, batch],
                   block_dim=BLOCK_DIM)
 
     # Warmup

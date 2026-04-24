@@ -1,5 +1,19 @@
-"""TinyNN multi-layer fused K_B' using fp16 tensor cores via Warp tile ops.
+"""[DEPRECATED — SINGLE-BLOCK-BATCH ONLY]
 
+TinyNN multi-layer fused K_B' using fp16 tensor cores via Warp tile ops.
+
+Phase A1 kept as a reference implementation. Validated the swappable-mma-
+primitive architecture and the ``eps_widening`` plumbing, but has a
+multi-block-batch correctness bug (see test_tinynn_multilayer.py — only
+single-block cases PASS). Do NOT use in production.
+
+Superseded by ``tinynn_multilayer_tc_raw.py``, which uses raw-PTX
+mma.sync and handles multi-block batches correctly via the proven
+``_k_b_prime_tc_d64.py`` launch pattern. That file also supports
+multi-layer fusion and gets 3-5× speedup over cuBLAS SGEMM.
+
+Original Phase A1 docstring follows:
+---
 Phase A (single layer at d_hidden=32, depth=1) of the plan to collapse
 the full MLP forward into one FFI launch. The matmul primitive is
 isolated as a single ``@wp.func`` so Phase B can swap it for an

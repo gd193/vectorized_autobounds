@@ -71,12 +71,9 @@ def run_case(depth, batch, seed, eps_widening):
     x_real = wp.array(real_np, dtype=wp.float32)
     x_lo = wp.array(lo_np, dtype=wp.float32)
     x_hi = wp.array(hi_np, dtype=wp.float32)
-    scratch_A_real = wp.zeros_like(x_real)
-    scratch_A_lo = wp.zeros_like(x_lo)
-    scratch_A_hi = wp.zeros_like(x_hi)
-    scratch_B_real = wp.zeros_like(x_real)
-    scratch_B_lo = wp.zeros_like(x_lo)
-    scratch_B_hi = wp.zeros_like(x_hi)
+    scratch_real = wp.zeros_like(x_real)
+    scratch_lo = wp.zeros_like(x_lo)
+    scratch_hi = wp.zeros_like(x_hi)
     out_real = wp.zeros_like(x_real)
     out_lo = wp.zeros_like(x_lo)
     out_hi = wp.zeros_like(x_hi)
@@ -86,8 +83,7 @@ def run_case(depth, batch, seed, eps_widening):
         dim=[padded_launch_size(batch)],
         inputs=[
             W_wp, absW_wp, bias_wp, x_real, x_lo, x_hi,
-            scratch_A_real, scratch_A_lo, scratch_A_hi,
-            scratch_B_real, scratch_B_lo, scratch_B_hi,
+            scratch_real, scratch_lo, scratch_hi,
             out_real, out_lo, out_hi,
             batch,
         ],

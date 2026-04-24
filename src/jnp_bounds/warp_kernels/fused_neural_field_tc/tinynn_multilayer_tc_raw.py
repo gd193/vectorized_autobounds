@@ -12,12 +12,15 @@ Flow per layer i:
     4. Apply eps_widening to half-widths; reconstruct lo/hi.
     5. Write fragments to scratch (inter-layer) or to final output.
 
-Inter-layer state lives in two global scratch buffers (ping-pong):
-    scratch_A_{real,lo,hi} and scratch_B_{real,lo,hi}, each same shape as
-    input. This avoids the complex register-resident inter-layer state
-    approach; launch cost is one FFI call + D-1 global round-trips of
-    (num_coef × batch × d_hidden × 4B) values each. For d_hidden=32,
-    batch=1024, num_coef=16: ~0.5 MB per round-trip, trivial at TC speed.
+Inter-layer state lives in a single global scratch buffer. In-place
+writes are safe because within each layer the per-slot loop reads
+slot `s` from scratch before writing its own result to slot `s` —
+later slots (> s) are unchanged. This halves the scratch footprint
+vs. a ping-pong layout (~1.5 GB at batch=1M instead of 3 GB).
+    scratch_{real,lo,hi} has the same shape as the input arrays.
+    layer 0: reads x_*, writes scratch (input preserved).
+    layer 1..D-2: reads scratch, writes scratch (in-place).
+    layer D-1: reads scratch, writes out_*.
 
 Swap-readiness: the per-layer MMA macros (RUN_MMA_2x2) are the Phase-B
 swap point. Phase B replaces these with Ozaki-II int8 sequences; the
@@ -71,12 +74,9 @@ def _make_snippet(depth: int, eps_widening: float) -> str:
     const float*    x_real_ptr   = x_real.data;
     const float*    x_lo_ptr     = x_lo.data;
     const float*    x_hi_ptr     = x_hi.data;
-    float*          scratchA_real = scratch_A_real.data;
-    float*          scratchA_lo   = scratch_A_lo.data;
-    float*          scratchA_hi   = scratch_A_hi.data;
-    float*          scratchB_real = scratch_B_real.data;
-    float*          scratchB_lo   = scratch_B_lo.data;
-    float*          scratchB_hi   = scratch_B_hi.data;
+    float*          scratch_real_ptr = scratch_real.data;
+    float*          scratch_lo_ptr   = scratch_lo.data;
+    float*          scratch_hi_ptr   = scratch_hi.data;
     float*          out_real_ptr  = out_real.data;
     float*          out_lo_ptr    = out_lo.data;
     float*          out_hi_ptr    = out_hi.data;
@@ -209,29 +209,21 @@ def _make_snippet(depth: int, eps_widening: float) -> str:
         }} while(0)
 
     // ================================================================
-    // Outer layer loop.
-    // For each layer:
-    //   - source pointers = (layer 0 ? inputs : scratch[prev])
-    //   - target pointers = (layer DEPTH-1 ? outputs : scratch[cur])
-    // Scratch ping-pong: even layers write to B (consumed by odd layer),
-    // odd layers write to A.
+    // Outer layer loop — single-buffer scratch.
+    //   layer 0       : read inputs,  write scratch
+    //   layer 1..D-2  : read scratch, write scratch (in-place safe because
+    //                   per-slot reads precede per-slot writes and slots
+    //                   don't cross-contaminate within a layer)
+    //   layer D-1     : read scratch, write outputs
     // ================================================================
     #pragma unroll
     for (int layer = 0; layer < {depth}; layer++) {{
-        // Pick source pointers
-        const float* src_real = (layer == 0) ? x_real_ptr
-                              : ((layer % 2 == 1) ? scratchB_real : scratchA_real);
-        const float* src_lo   = (layer == 0) ? x_lo_ptr
-                              : ((layer % 2 == 1) ? scratchB_lo   : scratchA_lo);
-        const float* src_hi   = (layer == 0) ? x_hi_ptr
-                              : ((layer % 2 == 1) ? scratchB_hi   : scratchA_hi);
-        // Pick target pointers
-        float* dst_real = (layer == {depth} - 1) ? out_real_ptr
-                        : ((layer % 2 == 0) ? scratchB_real : scratchA_real);
-        float* dst_lo   = (layer == {depth} - 1) ? out_lo_ptr
-                        : ((layer % 2 == 0) ? scratchB_lo   : scratchA_lo);
-        float* dst_hi   = (layer == {depth} - 1) ? out_hi_ptr
-                        : ((layer % 2 == 0) ? scratchB_hi   : scratchA_hi);
+        const float* src_real = (layer == 0) ? x_real_ptr : scratch_real_ptr;
+        const float* src_lo   = (layer == 0) ? x_lo_ptr   : scratch_lo_ptr;
+        const float* src_hi   = (layer == 0) ? x_hi_ptr   : scratch_hi_ptr;
+        float* dst_real = (layer == {depth} - 1) ? out_real_ptr : scratch_real_ptr;
+        float* dst_lo   = (layer == {depth} - 1) ? out_lo_ptr   : scratch_lo_ptr;
+        float* dst_hi   = (layer == {depth} - 1) ? out_hi_ptr   : scratch_hi_ptr;
 
         // --- Cooperative weight / bias load for this layer ---
         const wp::half* W_src    = W_all_ptr    + layer * W_layer_stride;
@@ -347,7 +339,7 @@ def build_tinynn_multilayer_tc_raw(
         x_real:   (NUM_REAL, batch, D_HIDDEN) fp32
         x_lo:     (NUM_INTV, batch, D_HIDDEN) fp32
         x_hi:     (NUM_INTV, batch, D_HIDDEN) fp32
-        scratch_A_*, scratch_B_*: same as x_* (in/out aliased)
+        scratch_*: same shape as x_* (in/out aliased — single buffer).
         out_real: (NUM_REAL, batch, D_HIDDEN) fp32
         out_lo:   (NUM_INTV, batch, D_HIDDEN) fp32
         out_hi:   (NUM_INTV, batch, D_HIDDEN) fp32
@@ -360,50 +352,43 @@ def build_tinynn_multilayer_tc_raw(
 
     @wp.func_native(snippet)
     def _native(
-        W_all:          wp.array3d(dtype=wp.float16),
-        absW_all:       wp.array3d(dtype=wp.float16),
-        bias_all:       wp.array2d(dtype=wp.float32),
-        x_real:         wp.array3d(dtype=wp.float32),
-        x_lo:           wp.array3d(dtype=wp.float32),
-        x_hi:           wp.array3d(dtype=wp.float32),
-        scratch_A_real: wp.array3d(dtype=wp.float32),
-        scratch_A_lo:   wp.array3d(dtype=wp.float32),
-        scratch_A_hi:   wp.array3d(dtype=wp.float32),
-        scratch_B_real: wp.array3d(dtype=wp.float32),
-        scratch_B_lo:   wp.array3d(dtype=wp.float32),
-        scratch_B_hi:   wp.array3d(dtype=wp.float32),
-        out_real:       wp.array3d(dtype=wp.float32),
-        out_lo:         wp.array3d(dtype=wp.float32),
-        out_hi:         wp.array3d(dtype=wp.float32),
-        batch_size:     int,
-        tid:            int,
+        W_all:        wp.array3d(dtype=wp.float16),
+        absW_all:     wp.array3d(dtype=wp.float16),
+        bias_all:     wp.array2d(dtype=wp.float32),
+        x_real:       wp.array3d(dtype=wp.float32),
+        x_lo:         wp.array3d(dtype=wp.float32),
+        x_hi:         wp.array3d(dtype=wp.float32),
+        scratch_real: wp.array3d(dtype=wp.float32),
+        scratch_lo:   wp.array3d(dtype=wp.float32),
+        scratch_hi:   wp.array3d(dtype=wp.float32),
+        out_real:     wp.array3d(dtype=wp.float32),
+        out_lo:       wp.array3d(dtype=wp.float32),
+        out_hi:       wp.array3d(dtype=wp.float32),
+        batch_size:   int,
+        tid:          int,
     ):
         ...
 
     @wp.kernel(enable_backward=False, module=_module)
     def kernel(
-        W_all:          wp.array3d(dtype=wp.float16),
-        absW_all:       wp.array3d(dtype=wp.float16),
-        bias_all:       wp.array2d(dtype=wp.float32),
-        x_real:         wp.array3d(dtype=wp.float32),
-        x_lo:           wp.array3d(dtype=wp.float32),
-        x_hi:           wp.array3d(dtype=wp.float32),
-        scratch_A_real: wp.array3d(dtype=wp.float32),
-        scratch_A_lo:   wp.array3d(dtype=wp.float32),
-        scratch_A_hi:   wp.array3d(dtype=wp.float32),
-        scratch_B_real: wp.array3d(dtype=wp.float32),
-        scratch_B_lo:   wp.array3d(dtype=wp.float32),
-        scratch_B_hi:   wp.array3d(dtype=wp.float32),
-        out_real:       wp.array3d(dtype=wp.float32),
-        out_lo:         wp.array3d(dtype=wp.float32),
-        out_hi:         wp.array3d(dtype=wp.float32),
-        batch_size:     int,
+        W_all:        wp.array3d(dtype=wp.float16),
+        absW_all:     wp.array3d(dtype=wp.float16),
+        bias_all:     wp.array2d(dtype=wp.float32),
+        x_real:       wp.array3d(dtype=wp.float32),
+        x_lo:         wp.array3d(dtype=wp.float32),
+        x_hi:         wp.array3d(dtype=wp.float32),
+        scratch_real: wp.array3d(dtype=wp.float32),
+        scratch_lo:   wp.array3d(dtype=wp.float32),
+        scratch_hi:   wp.array3d(dtype=wp.float32),
+        out_real:     wp.array3d(dtype=wp.float32),
+        out_lo:       wp.array3d(dtype=wp.float32),
+        out_hi:       wp.array3d(dtype=wp.float32),
+        batch_size:   int,
     ):
         tid = wp.tid()
         _native(W_all, absW_all, bias_all,
                 x_real, x_lo, x_hi,
-                scratch_A_real, scratch_A_lo, scratch_A_hi,
-                scratch_B_real, scratch_B_lo, scratch_B_hi,
+                scratch_real, scratch_lo, scratch_hi,
                 out_real, out_lo, out_hi,
                 batch_size, tid)
 
@@ -416,13 +401,12 @@ def build_tinynn_multilayer_tc_raw(
 
     return jax_kernel(
         kernel,
-        launch_dims=None,  # inferred from batch_size at call site
+        launch_dims=None,
         vmap_method='broadcast_all',
-        num_outputs=9,
+        num_outputs=6,
         in_out_argnames=[
-            'scratch_A_real', 'scratch_A_lo', 'scratch_A_hi',
-            'scratch_B_real', 'scratch_B_lo', 'scratch_B_hi',
-            'out_real',       'out_lo',       'out_hi',
+            'scratch_real', 'scratch_lo', 'scratch_hi',
+            'out_real',     'out_lo',     'out_hi',
         ],
     )
 
