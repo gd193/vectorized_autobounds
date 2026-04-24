@@ -118,3 +118,42 @@ Warp side.
 - Perfetto trace proto under `/tmp/bound_trace/D{depth}_H{hidden}_B{batch}/`
   if Layer 2 is run without `--skip-trace` (open in
   `https://ui.perfetto.dev/`).
+
+## Update (2026-04-25): TinyNN stage-2a vs use_warp=True on Blackwell
+
+After Fix-B + switching to Blackwell Pro 6000 (sm_120) + CUDA 13
+driver, the host-floor story has shifted:
+
+- `use_warp=True` pure-jit path at D=9, d_hidden=32, B=1024:
+  **453 µs** (71 compile-time HLO launches, but all inside one
+  `jax.jit` envelope so XLA dispatches them efficiently at ~6 µs each).
+- Post-N2 TinyNN stage-2a pipeline (18 Warp-FFI launches via
+  Python-level `wp.launch` + DLPack conversions at the input/output):
+  **2019 µs** at the same shape — 4.5× slower.
+
+**Revised diagnosis**: at our MLP shape on Blackwell, the dispatch
+floor bound is no longer about HLO launch count; it's about
+JAX↔Warp boundary crossings. Each cross-runtime Python `wp.launch`
+call with a DLPack handoff costs ~50-100 µs vs ~6 µs for a kernel
+staying inside XLA's execution graph. Fix-B-era thinking (reducing
+HLO op count) was already optimal enough to saturate the real
+bottleneck.
+
+**Implications for planned stages**:
+
+- **Stage-2a (glue existing compose)**: ruled out. Each compose +
+  TinyNN Dense pair crosses the boundary, so 18 × ~100 µs dominates.
+- **Stage-2b (inline compose in PTX)**: would collapse to 1-3 Warp
+  launches. Could recover or beat use_warp=True, but compose body is
+  ~207 lines of Warp Python depending on cached polynomial metadata —
+  porting to raw PTX is substantial (~300-400 lines).
+- **Alternative: JAX-FFI-wrap TinyNN Dense**: expose the TinyNN Dense
+  as a JAX primitive so XLA can dispatch it inside the same `jax.jit`
+  as the existing compose. Would preserve XLA's cheap in-envelope
+  dispatch. Effort: comparable to stage-2b.
+
+**Where TinyNN does win**: the benchmark vs. fp32 SGEMM at
+comparable shapes (bench_tinynn_stage1.py) shows 3.7-5.4× speedup at
+B ≥ 65k on the raw-PTX Dense kernel. That compute-side advantage is
+real — it just isn't exposed by stage-2a because boundary crossings
+dominate. The path to exposing it is stage-2b or JAX-FFI wrapping.
