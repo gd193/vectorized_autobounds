@@ -219,6 +219,164 @@ def taylor_bounds(
   return bound_fun
 
 
+# ─── MLP fast-path entry ─────────────────────────────────────────────
+
+# Contract for the TinyNN fp16 TC fast path. Kernel constants are
+# hardwired in src/jnp_bounds/warp_kernels/fused_neural_field_tc/
+# tinynn_dense_single.py — keep these in sync.
+_TINYNN_DIM = 3
+_TINYNN_D_HIDDEN = 32
+_TINYNN_MAX_DEGREE = 2
+_TINYNN_ACTIVATIONS = ("swish",)
+
+
+def _extract_weights_biases(params):
+  """Accept Params(weights=..., biases=...), tuple, or list of (W, b) pairs."""
+  if hasattr(params, "weights") and hasattr(params, "biases"):
+    return list(params.weights), list(params.biases)
+  if isinstance(params, tuple) and len(params) == 2:
+    Ws, bs = params
+    return list(Ws), list(bs)
+  raise TypeError(
+      "taylor_bounds_mlp expects params with .weights/.biases attrs or a "
+      f"(weights, biases) tuple; got {type(params).__name__}"
+  )
+
+
+def _validate_tinynn_contract(params, depth, max_degree, activation):
+  if max_degree != _TINYNN_MAX_DEGREE:
+    raise ValueError(
+        f"use_tinynn=True requires max_degree={_TINYNN_MAX_DEGREE}, got {max_degree}"
+    )
+  if activation not in _TINYNN_ACTIVATIONS:
+    raise ValueError(
+        f"use_tinynn=True requires activation in {_TINYNN_ACTIVATIONS}, got {activation!r}"
+    )
+  if depth < 3:
+    raise ValueError(f"use_tinynn=True requires depth >= 3, got {depth}")
+  Ws, bs = _extract_weights_biases(params)
+  if len(Ws) != depth or len(bs) != depth:
+    raise ValueError(
+        f"params has {len(Ws)} weight matrices, {len(bs)} biases, expected {depth}"
+    )
+  import numpy as _np
+  W0 = _np.asarray(Ws[0])
+  if sorted(W0.shape) != [_TINYNN_DIM, _TINYNN_D_HIDDEN]:
+    raise ValueError(
+        f"layer 0 W shape {W0.shape} does not match TinyNN contract "
+        f"(dim={_TINYNN_DIM}, d_hidden={_TINYNN_D_HIDDEN})"
+    )
+  for i, W in enumerate(Ws[1:-1], start=1):
+    Wi = _np.asarray(W)
+    if sorted(Wi.shape) != [_TINYNN_D_HIDDEN, _TINYNN_D_HIDDEN]:
+      raise ValueError(
+          f"hidden layer {i} W shape {Wi.shape} != ({_TINYNN_D_HIDDEN},{_TINYNN_D_HIDDEN})"
+      )
+  Wlast = _np.asarray(Ws[-1])
+  if _TINYNN_D_HIDDEN not in Wlast.shape:
+    raise ValueError(
+        f"output layer W shape {Wlast.shape} has no d_hidden={_TINYNN_D_HIDDEN} axis"
+    )
+
+
+def _apply_mlp(params, x, activation):
+  Ws, bs = _extract_weights_biases(params)
+  act = getattr(jax.nn, activation)
+  for i, (W, b) in enumerate(zip(Ws, bs)):
+    x = x @ W + b
+    if i < len(Ws) - 1:
+      x = act(x)
+  return x
+
+
+def _mip_to_taylor_bounds(mip: 'MixedIntervalPolynomial', x0_batch) -> 'TaylorBounds':
+  """Wrap a batched MixedIntervalPolynomial as a TaylorBounds."""
+  return TaylorBounds(x0=x0_batch, polynomial_enclosure=TaylorEnclosure(mip))
+
+
+def taylor_bounds_mlp(
+    params,
+    depth: int,
+    batch_size: int,
+    max_degree: int = 2,
+    activation: str = "swish",
+    use_tinynn: bool = False,
+    eps_widening_bits: int = 5,
+) -> Callable[[jnp.ndarray, Interval], TaylorBounds]:
+  """Batched MLP-only entry point for Taylor bounds.
+
+  Two backends, same return signature, callers swap with one flag:
+
+    * ``use_tinynn=True``  — fp16 TC fast path
+      (``fused_taylor_bounds_tinynn_jit``). All kernel calls live inside
+      one ``@jax.jit`` envelope. Requires the TinyNN contract:
+      ``dim=3, d_hidden=32, max_degree=2, activation='swish', depth>=3``.
+      Bounds are widened by ``eps_widening_bits`` per layer (default
+      γ=1.0 yields valid bounds at D=9, 0/200 sampled violations).
+
+    * ``use_tinynn=False`` — sugar over today's general-purpose path:
+      ``taylor_bounds(lambda x: _apply_mlp(params, x), max_degree,
+      use_warp=True)`` wrapped with ``jax.jit(jax.vmap(...))`` over the
+      batch dimension. Same numerics as today.
+
+  Args:
+    params: ``.weights/.biases`` attrs or a ``(weights, biases)`` tuple.
+    depth: number of Dense layers (length of ``params.weights``).
+    batch_size: samples per call. Static — varying batch recompiles
+      the inner jit (lru_cached on (depth, batch, eps_bits)).
+    max_degree: Taylor degree. ``use_tinynn=True`` requires 2.
+    activation: ``"swish"`` only for ``use_tinynn=True``; for the
+      fallback, any ``jax.nn.*`` name.
+    use_tinynn: opt into the fast path. False → general-purpose path.
+    eps_widening_bits: only used by the fast path. γ_k = d_hidden·2^-bits.
+
+  Returns:
+    ``bound_fn(x_batch, trust_region) -> TaylorBounds`` where
+    ``x_batch.shape == (batch_size, dim)`` and ``trust_region`` is an
+    :class:`Interval` over the input dim. The returned ``TaylorBounds``
+    has batch dimension baked into ``x0`` and ``polynomial_enclosure``.
+  """
+  if use_tinynn:
+    _validate_tinynn_contract(params, depth, max_degree, activation)
+    # Local import to avoid hard-coupling autobounds.py to the warp
+    # kernel module (which pulls in warp + cuda init at import time).
+    from jnp_bounds.warp_kernels.fused_neural_field_tc.tinynn_pipeline_jit import (
+        prepare_weights_tinynn_jit, fused_taylor_bounds_tinynn_jit,
+    )
+    w = prepare_weights_tinynn_jit(params, depth)
+
+    def bound_fn(x_batch: jnp.ndarray, trust_region: Interval) -> TaylorBounds:
+      mip = fused_taylor_bounds_tinynn_jit(
+          w, x_batch, trust_region, batch_size, depth,
+          activation=activation, eps_widening_bits=eps_widening_bits,
+      )
+      return _mip_to_taylor_bounds(mip, jnp.asarray(x_batch))
+
+    return bound_fn
+
+  # Fallback: general-purpose path under jit+vmap. We transpose the
+  # polynomial-enclosure axes from vmap's natural (B, n_coef, d_out)
+  # to (n_coef, B, d_out) to match the TinyNN fast path. Callers see
+  # one consistent shape regardless of which backend ran.
+  def f(x): return _apply_mlp(params, x, activation)
+  per_sample = taylor_bounds(f, max_degree, propagate_trust_regions=False, use_warp=True)
+  batched = jax.jit(jax.vmap(per_sample, in_axes=(0, None, None)))
+
+  def bound_fn(x_batch: jnp.ndarray, trust_region: Interval) -> TaylorBounds:
+    raw = batched(x_batch, trust_region, None)
+    enc = raw.polynomial_enclosure
+    real_t = jnp.swapaxes(enc.real_coeffs, 0, 1)
+    lo_t = jnp.swapaxes(enc.interval_coeffs.lower, 0, 1)
+    hi_t = jnp.swapaxes(enc.interval_coeffs.upper, 0, 1)
+    new_mip = MixedIntervalPolynomial(
+        real_coeffs=real_t,
+        interval_coeffs=Interval(lower=lo_t, upper=hi_t),
+    )
+    return TaylorBounds(x0=raw.x0, polynomial_enclosure=TaylorEnclosure(new_mip))
+
+  return bound_fn
+
+
 def _rewrite_jaxpr(jaxpr: jex.core.Jaxpr) -> jex.core.Jaxpr:
   """Rewrite a Jaxpr to make is suitable for use by taylor_bounds()."""
   for rule_generator in intermediate_enclosures._JAXPR_REWRITE_RULES: # type: ignore
