@@ -1,4 +1,4 @@
-"""Dedicated single-layer fp16 TC Dense kernel for in-jit dispatch.
+"""Dedicated single-layer Dense kernel for in-jit dispatch.
 
 Designed to plug into a `@jax.jit`'d pipeline alongside the existing
 Warp compose kernels. Avoids the integration pitfalls hit by reusing
@@ -9,15 +9,16 @@ the multi-layer kernel at depth=1:
   * No scratch buffer arg (single layer doesn't need inter-layer
     state).
   * `launch_dims` baked into the FFI at build time, keyed by
-    (batch_size, eps_widening_bits) via lru_cache.
+    (batch_size, eps_widening, matmul_kind) via lru_cache.
   * Output buffers passed in by the caller via `in_out_argnames` —
     JAX allocates them inside the jit envelope, kernel writes
     in-place.
 
-Math is identical to ``_k_b_prime_tc_d64.py`` and the multi-layer
-kernel: fp16 mma.sync.aligned.m16n8k16 with mean/half-width
-formulation for interval coefficients, plus per-layer eps_widening
-on the radius output.
+The matmul primitive is pluggable via ``matmul_kind`` (Phase A:
+``"fp16_tc"`` only; Phase B will add ``"bf16x9_ozaki"``). The kernel
+shell, per-slot loop, real vs interval pass, and eps_widening logic
+are kind-agnostic — only the smem layout, weight load, and
+``RUN_MMA_2x2`` macro change. See ``_mma_primitives.py``.
 
 FFI signature (all per-sample shapes; vmap collapses leading axis):
     Inputs:
@@ -41,6 +42,10 @@ import uuid
 import warp as wp
 from warp._src.context import Module as _WarpModule
 
+from jnp_bounds.warp_kernels.fused_neural_field_tc._mma_primitives import (
+    render_smem_decls, render_weight_load, render_mma_macros, MMA_KINDS,
+)
+
 
 # Layout (mirrors the multi-layer kernel)
 D_HIDDEN = 32
@@ -56,11 +61,12 @@ def padded_launch_size(batch_size: int) -> int:
     return ((batch_size + BATCH_PER_BLOCK - 1) // BATCH_PER_BLOCK) * BLOCK_DIM
 
 
-def _make_snippet(eps_widening: float) -> str:
-    """Single-layer body. Reads from x_*, writes back into x_* in-place."""
-    return rf"""
-    // Single-layer fp16 TC Dense for d_hidden={D_HIDDEN}.
-    // EPS_WIDENING = {eps_widening}f
+# Plain-text template; placeholders substituted via .replace() so that
+# the C/C++ braces in the rendered MMA macros don't collide with the
+# Python f-string / .format() escape syntax.
+_SNIPPET_TEMPLATE = r"""
+    // Single-layer Dense (matmul_kind=__KIND__) for d_hidden=__D_HIDDEN__.
+    // EPS_WIDENING = __EPS_WIDENING__f
     const wp::half* W_ptr    = W.data;
     const wp::half* absW_ptr = absW.data;
     const float*    b_ptr    = bias.data;
@@ -73,134 +79,25 @@ def _make_snippet(eps_widening: float) -> str:
     const int xi_slot_stride = x_lo.strides[0]   / (int)sizeof(float);
     const int xi_b_stride    = x_lo.strides[1]   / (int)sizeof(float);
     const int batch_size = x_real.shape[1];
-
-    __shared__ __align__(16) wp::half smem_W[{D_HIDDEN} * {D_HIDDEN}];
-    __shared__ __align__(16) wp::half smem_absW[{D_HIDDEN} * {D_HIDDEN}];
-    __shared__ __align__(16) float    smem_bias[{D_HIDDEN}];
-    __shared__ __align__(16) wp::half smem_x[4 * {D_HIDDEN} * 8];
-
+__SMEM_DECLS__
     const int t       = threadIdx.x;
     const int warp_id = t / 32;
     const int lane    = t % 32;
     const int batch_base = blockIdx.x * 32 + warp_id * 8;
 
-    wp::half* z_smem = smem_x + warp_id * {D_HIDDEN} * 8;
-
-    // Cooperative weight load (32*32 = 1024 elems / 128 threads = 8 each).
-    // JAX FFI hardcodes block_dim=256; gate the loop on t<128 so the extra
-    // warps don't write OOB into smem_W/smem_absW.
-    if (t < 128) {{
-        #pragma unroll
-        for (int i = 0; i < ({D_HIDDEN} * {D_HIDDEN} / 128); i++) {{
-            const int idx = i * 128 + t;
-            smem_W[idx]    = W_ptr[idx];
-            smem_absW[idx] = absW_ptr[idx];
-        }}
-    }}
-    if (t < {D_HIDDEN}) smem_bias[t] = b_ptr[t];
-    __syncthreads();
-    // Extra warps (warp_id >= 4) must idle: their batch_base offsets and
-    // z_smem pointers would alias into other warps' staging space.
-    if (warp_id >= {WARPS_PER_BLOCK}) return;
-
-    // STAGE_SLOT (d_hidden=32 → one row per lane)
-    #define STAGE_SLOT(xsp, b_str)                                              \
-        do {{                                                                   \
-            const int row = lane;                                               \
-            for (int col = 0; col < 8; col++) {{                                \
-                const int b_idx = batch_base + col;                             \
-                float v = 0.0f;                                                 \
-                if (b_idx < batch_size) {{                                      \
-                    v = (xsp)[b_idx * (b_str) + row];                           \
-                }}                                                              \
-                z_smem[row * 8 + col] = wp::half(v);                            \
-            }}                                                                  \
-            __syncwarp();                                                       \
-        }} while(0)
-
-    // RUN_MMA_2x2: 2 M-tiles × 2 K-tiles for d_hidden=32
-    #define RUN_MMA_2x2(c_out, w_base, add_bias_flag)                           \
-        do {{                                                                   \
-            for (int m_tile = 0; m_tile < 2; m_tile++) {{                       \
-                const int m_base = m_tile * 16;                                 \
-                float c0, c1, c2, c3;                                           \
-                if (add_bias_flag) {{                                           \
-                    const float bv_r0 = smem_bias[m_base + lane / 4];           \
-                    const float bv_r1 = smem_bias[m_base + lane / 4 + 8];       \
-                    c0 = bv_r0; c1 = bv_r0; c2 = bv_r1; c3 = bv_r1;             \
-                }} else {{                                                      \
-                    c0 = 0.0f; c1 = 0.0f; c2 = 0.0f; c3 = 0.0f;                 \
-                }}                                                              \
-                for (int k_tile = 0; k_tile < 2; k_tile++) {{                   \
-                    uint32_t b0, b1;                                            \
-                    {{                                                          \
-                        const int row = (lane & 15) + k_tile * 16;              \
-                        const wp::half* p = z_smem + row * 8;                   \
-                        uint32_t p_s = static_cast<uint32_t>(                   \
-                            __cvta_generic_to_shared(p));                       \
-                        asm volatile(                                           \
-                            "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 "   \
-                            "{{%0, %1}}, [%2];\n"                               \
-                            : "=r"(b0), "=r"(b1)                                \
-                            : "r"(p_s));                                        \
-                    }}                                                          \
-                    uint32_t a0, a1, a2, a3;                                    \
-                    {{                                                          \
-                        const int sub = lane / 8;                               \
-                        const int row_in_sub = lane % 8;                        \
-                        const int row_off = (sub & 1) * 8;                      \
-                        const int col_off = (sub / 2) * 8;                      \
-                        const wp::half* p = (w_base)                            \
-                            + (m_base + row_in_sub + row_off) * {D_HIDDEN}      \
-                            + (k_tile * 16 + col_off);                          \
-                        uint32_t p_s = static_cast<uint32_t>(                   \
-                            __cvta_generic_to_shared(p));                       \
-                        asm volatile(                                           \
-                            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 "         \
-                            "{{%0, %1, %2, %3}}, [%4];\n"                       \
-                            : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)            \
-                            : "r"(p_s));                                        \
-                    }}                                                          \
-                    asm volatile(                                               \
-                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "    \
-                        "{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, " \
-                        "{{%0, %1, %2, %3}};\n"                                 \
-                        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)                \
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),                   \
-                          "r"(b0), "r"(b1));                                    \
-                }}                                                              \
-                c_out[m_tile*4 + 0] = c0;                                       \
-                c_out[m_tile*4 + 1] = c1;                                       \
-                c_out[m_tile*4 + 2] = c2;                                       \
-                c_out[m_tile*4 + 3] = c3;                                       \
-            }}                                                                  \
-        }} while(0)
-
-    #define WRITE_FRAG(out_base, b_str, c_arr)                                  \
-        do {{                                                                   \
-            for (int m_tile = 0; m_tile < 2; m_tile++) {{                       \
-                const int m_base = m_tile * 16;                                 \
-                const int r0 = m_base + lane / 4;                               \
-                const int r1 = r0 + 8;                                          \
-                const int col0 = batch_base + 2 * (lane % 4);                   \
-                const int col1 = col0 + 1;                                      \
-                if (col0 < batch_size) {{                                       \
-                    (out_base)[col0 * (b_str) + r0] = c_arr[m_tile*4 + 0];      \
-                    (out_base)[col0 * (b_str) + r1] = c_arr[m_tile*4 + 2];      \
-                }}                                                              \
-                if (col1 < batch_size) {{                                       \
-                    (out_base)[col1 * (b_str) + r0] = c_arr[m_tile*4 + 1];      \
-                    (out_base)[col1 * (b_str) + r1] = c_arr[m_tile*4 + 3];      \
-                }}                                                              \
-            }}                                                                  \
-        }} while(0)
-
+    wp::half* z_smem = smem_x + warp_id * __D_HIDDEN__ * 8;
+__WEIGHT_LOAD__
+    // Extra warps (warp_id >= __WARPS_PER_BLOCK__) must idle: their
+    // batch_base offsets and z_smem pointers would alias into other
+    // warps' staging space.
+    if (warp_id >= __WARPS_PER_BLOCK__) return;
+__MMA_MACROS__
     // Real coefficients: matmul against W; bias on slot 0 only.
     // Read all real slots into local fp32 arrays first (so we can write
     // results back in-place safely).
-    float r_save[NUM_REAL_C * 8];  // {NUM_REAL} slots × 8 frags per slot
+    float r_save[__NUM_REAL__ * 8];
     #pragma unroll
-    for (int s = 0; s < NUM_REAL_C; s++) {{
+    for (int s = 0; s < __NUM_REAL__; s++) {
         const float* xsp = x_real_ptr + s * xr_slot_stride;
         STAGE_SLOT(xsp, xr_b_stride);
         float c_arr[8];
@@ -208,56 +105,56 @@ def _make_snippet(eps_widening: float) -> str:
         RUN_MMA_2x2(c_arr, smem_W, ab);
         #pragma unroll
         for (int j = 0; j < 8; j++) r_save[s*8 + j] = c_arr[j];
-    }}
+    }
     // Write all real outputs back (in-place)
     #pragma unroll
-    for (int s = 0; s < NUM_REAL_C; s++) {{
+    for (int s = 0; s < __NUM_REAL__; s++) {
         float* out_base = x_real_ptr + s * xr_slot_stride;
         float c_arr[8];
         #pragma unroll
         for (int j = 0; j < 8; j++) c_arr[j] = r_save[s*8 + j];
         WRITE_FRAG(out_base, xr_b_stride, c_arr);
-    }}
+    }
 
     // Interval coefficients: per-slot c-pass + hw-pass + widen + write.
     // Process slot-at-a-time and write back in-place; OK because we don't
     // touch slot s' > s data.
     #pragma unroll
-    for (int s = 0; s < NUM_INTV_C; s++) {{
+    for (int s = 0; s < __NUM_INTV__; s++) {
         const float* xlo_sp = x_lo_ptr + s * xi_slot_stride;
         const float* xhi_sp = x_hi_ptr + s * xi_slot_stride;
 
         // c-pass: stage (lo + hi)/2
-        {{
+        {
             const int row = lane;
-            for (int col = 0; col < 8; col++) {{
+            for (int col = 0; col < 8; col++) {
                 const int b_idx = batch_base + col;
                 float lo_v = 0.0f, hi_v = 0.0f;
-                if (b_idx < batch_size) {{
+                if (b_idx < batch_size) {
                     lo_v = xlo_sp[b_idx * xi_b_stride + row];
                     hi_v = xhi_sp[b_idx * xi_b_stride + row];
-                }}
+                }
                 z_smem[row * 8 + col] = wp::half((lo_v + hi_v) * 0.5f);
-            }}
+            }
             __syncwarp();
-        }}
+        }
         float c_arr[8];
         RUN_MMA_2x2(c_arr, smem_W, 0);
 
         // hw-pass: stage (hi - lo)/2
-        {{
+        {
             const int row = lane;
-            for (int col = 0; col < 8; col++) {{
+            for (int col = 0; col < 8; col++) {
                 const int b_idx = batch_base + col;
                 float lo_v = 0.0f, hi_v = 0.0f;
-                if (b_idx < batch_size) {{
+                if (b_idx < batch_size) {
                     lo_v = xlo_sp[b_idx * xi_b_stride + row];
                     hi_v = xhi_sp[b_idx * xi_b_stride + row];
-                }}
+                }
                 z_smem[row * 8 + col] = wp::half((hi_v - lo_v) * 0.5f);
-            }}
+            }
             __syncwarp();
-        }}
+        }
         float hw_arr[8];
         RUN_MMA_2x2(hw_arr, smem_absW, 0);
 
@@ -265,43 +162,69 @@ def _make_snippet(eps_widening: float) -> str:
         float lo_arr[8];
         float hi_arr[8];
         #pragma unroll
-        for (int i = 0; i < 8; i++) {{
+        for (int i = 0; i < 8; i++) {
             const float c_v  = c_arr[i];
             const float hw_v = hw_arr[i];
-            const float eps  = {eps_widening}f;
+            const float eps  = __EPS_WIDENING__f;
             const float hw_p = hw_v + (fabsf(c_v) + hw_v) * eps;
             lo_arr[i] = c_v - hw_p;
             hi_arr[i] = c_v + hw_p;
-        }}
+        }
 
         float* olo_base = x_lo_ptr + s * xi_slot_stride;
         float* ohi_base = x_hi_ptr + s * xi_slot_stride;
         WRITE_FRAG(olo_base, xi_b_stride, lo_arr);
         WRITE_FRAG(ohi_base, xi_b_stride, hi_arr);
-    }}
+    }
 
     #undef STAGE_SLOT
     #undef RUN_MMA_2x2
     #undef WRITE_FRAG
-""".replace("NUM_REAL_C", str(NUM_REAL)).replace("NUM_INTV_C", str(NUM_INTV))
+"""
+
+
+def _make_snippet(eps_widening: float, matmul_kind: str) -> str:
+    if matmul_kind not in MMA_KINDS:
+        raise ValueError(
+            f"matmul_kind={matmul_kind!r} not in {MMA_KINDS}"
+        )
+    smem_decls = render_smem_decls(matmul_kind, D_HIDDEN, WARPS_PER_BLOCK)
+    weight_load = render_weight_load(matmul_kind, D_HIDDEN, BLOCK_DIM)
+    mma_macros = render_mma_macros(matmul_kind, D_HIDDEN)
+    return (
+        _SNIPPET_TEMPLATE
+        .replace("__SMEM_DECLS__", smem_decls)
+        .replace("__WEIGHT_LOAD__", weight_load)
+        .replace("__MMA_MACROS__", mma_macros)
+        .replace("__D_HIDDEN__", str(D_HIDDEN))
+        .replace("__WARPS_PER_BLOCK__", str(WARPS_PER_BLOCK))
+        .replace("__NUM_REAL__", str(NUM_REAL))
+        .replace("__NUM_INTV__", str(NUM_INTV))
+        .replace("__EPS_WIDENING__", repr(float(eps_widening)))
+        .replace("__KIND__", matmul_kind)
+    )
 
 
 def build_tinynn_dense_single(
     batch_size: int,
     eps_widening: float,
     return_jax_ffi_flag: bool = True,
+    matmul_kind: str = "fp16_tc",
 ):
-    """Build the single-layer fp16 TC Dense kernel with launch_dims baked.
+    """Build the single-layer Dense kernel with launch_dims baked.
 
-    Cache-key the FFI on (batch_size, eps_widening) for reuse across
-    multiple calls to the same shape.
+    Cache-key the FFI on (batch_size, eps_widening, matmul_kind) for
+    reuse across multiple calls to the same shape.
     """
-    module_name = f"tinynn_dense_single_b{batch_size}_{uuid.uuid4().hex[:6]}"
+    module_name = (
+        f"tinynn_dense_single_b{batch_size}_{matmul_kind}_"
+        f"{uuid.uuid4().hex[:6]}"
+    )
     _module = _WarpModule(module_name)
     _module.options["enable_backward"] = False
     _module.options["block_dim"] = BLOCK_DIM  # 128 (4 warps), matches PTX smem layout
 
-    snippet = _make_snippet(float(eps_widening))
+    snippet = _make_snippet(float(eps_widening), matmul_kind)
 
     @wp.func_native(snippet)
     def _native(
