@@ -86,15 +86,22 @@ def _make_snippet(eps_widening: float) -> str:
 
     wp::half* z_smem = smem_x + warp_id * {D_HIDDEN} * 8;
 
-    // Cooperative weight load (32*32 = 1024 elems / 128 threads = 8 each)
-    #pragma unroll
-    for (int i = 0; i < ({D_HIDDEN} * {D_HIDDEN} / 128); i++) {{
-        const int idx = i * 128 + t;
-        smem_W[idx]    = W_ptr[idx];
-        smem_absW[idx] = absW_ptr[idx];
+    // Cooperative weight load (32*32 = 1024 elems / 128 threads = 8 each).
+    // JAX FFI hardcodes block_dim=256; gate the loop on t<128 so the extra
+    // warps don't write OOB into smem_W/smem_absW.
+    if (t < 128) {{
+        #pragma unroll
+        for (int i = 0; i < ({D_HIDDEN} * {D_HIDDEN} / 128); i++) {{
+            const int idx = i * 128 + t;
+            smem_W[idx]    = W_ptr[idx];
+            smem_absW[idx] = absW_ptr[idx];
+        }}
     }}
     if (t < {D_HIDDEN}) smem_bias[t] = b_ptr[t];
     __syncthreads();
+    // Extra warps (warp_id >= 4) must idle: their batch_base offsets and
+    // z_smem pointers would alias into other warps' staging space.
+    if (warp_id >= {WARPS_PER_BLOCK}) return;
 
     // STAGE_SLOT (d_hidden=32 → one row per lane)
     #define STAGE_SLOT(xsp, b_str)                                              \
