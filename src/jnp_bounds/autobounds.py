@@ -301,7 +301,8 @@ def taylor_bounds_mlp(
     max_degree: int = 2,
     activation: str = "swish",
     use_tinynn: bool = False,
-    eps_widening_bits: int = 5,
+    eps_widening_bits=5,
+    matmul_kind: str = "fp16_tc",
 ) -> Callable[[jnp.ndarray, Interval], TaylorBounds]:
   """Batched MLP-only entry point for Taylor bounds.
 
@@ -343,12 +344,13 @@ def taylor_bounds_mlp(
     from jnp_bounds.warp_kernels.fused_neural_field_tc.tinynn_pipeline_jit import (
         prepare_weights_tinynn_jit, fused_taylor_bounds_tinynn_jit,
     )
-    w = prepare_weights_tinynn_jit(params, depth)
+    w = prepare_weights_tinynn_jit(params, depth, matmul_kind=matmul_kind)
 
     def bound_fn(x_batch: jnp.ndarray, trust_region: Interval) -> TaylorBounds:
       mip = fused_taylor_bounds_tinynn_jit(
           w, x_batch, trust_region, batch_size, depth,
           activation=activation, eps_widening_bits=eps_widening_bits,
+          matmul_kind=matmul_kind,
       )
       return _mip_to_taylor_bounds(mip, jnp.asarray(x_batch))
 

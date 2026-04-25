@@ -53,12 +53,22 @@ NUM_REAL = 4
 NUM_INTV = 6
 BATCH_PER_WARP = 8
 WARPS_PER_BLOCK = 4
-BLOCK_DIM = WARPS_PER_BLOCK * 32
+BLOCK_DIM = WARPS_PER_BLOCK * 32  # 128 — number of WORKING threads per block
 BATCH_PER_BLOCK = WARPS_PER_BLOCK * BATCH_PER_WARP
+
+# JAX FFI launches with hardcoded block_dim=256 (warp/_src/jax_experimental/
+# ffi.py:451) regardless of module.options["block_dim"]. Sizing the launch
+# dim with this value is critical: padded_launch_size / FFI_BLOCK_DIM must
+# equal the number of blocks the kernel needs to cover all batches.
+# Using BLOCK_DIM=128 here would cause CUDA to spawn HALF the needed
+# blocks at multi-block batch sizes, silently leaving the upper batches
+# unwritten (in_out aliasing → those batches retain stale values).
+FFI_BLOCK_DIM = 256
 
 
 def padded_launch_size(batch_size: int) -> int:
-    return ((batch_size + BATCH_PER_BLOCK - 1) // BATCH_PER_BLOCK) * BLOCK_DIM
+    num_blocks = (batch_size + BATCH_PER_BLOCK - 1) // BATCH_PER_BLOCK
+    return num_blocks * FFI_BLOCK_DIM
 
 
 # Plain-text template; placeholders substituted via .replace() so that
@@ -67,8 +77,6 @@ def padded_launch_size(batch_size: int) -> int:
 _SNIPPET_TEMPLATE = r"""
     // Single-layer Dense (matmul_kind=__KIND__) for d_hidden=__D_HIDDEN__.
     // EPS_WIDENING = __EPS_WIDENING__f
-    const wp::half* W_ptr    = W.data;
-    const wp::half* absW_ptr = absW.data;
     const float*    b_ptr    = bias.data;
     float*          x_real_ptr = x_real.data;
     float*          x_lo_ptr   = x_lo.data;
@@ -84,8 +92,6 @@ __SMEM_DECLS__
     const int warp_id = t / 32;
     const int lane    = t % 32;
     const int batch_base = blockIdx.x * 32 + warp_id * 8;
-
-    wp::half* z_smem = smem_x + warp_id * __D_HIDDEN__ * 8;
 __WEIGHT_LOAD__
     // Extra warps (warp_id >= __WARPS_PER_BLOCK__) must idle: their
     // batch_base offsets and z_smem pointers would alias into other
@@ -118,43 +124,18 @@ __MMA_MACROS__
 
     // Interval coefficients: per-slot c-pass + hw-pass + widen + write.
     // Process slot-at-a-time and write back in-place; OK because we don't
-    // touch slot s' > s data.
+    // touch slot s' > s data. STAGE_INTERVAL is kind-specific (handles
+    // either fp16 or bf16x3 staging).
     #pragma unroll
     for (int s = 0; s < __NUM_INTV__; s++) {
         const float* xlo_sp = x_lo_ptr + s * xi_slot_stride;
         const float* xhi_sp = x_hi_ptr + s * xi_slot_stride;
 
-        // c-pass: stage (lo + hi)/2
-        {
-            const int row = lane;
-            for (int col = 0; col < 8; col++) {
-                const int b_idx = batch_base + col;
-                float lo_v = 0.0f, hi_v = 0.0f;
-                if (b_idx < batch_size) {
-                    lo_v = xlo_sp[b_idx * xi_b_stride + row];
-                    hi_v = xhi_sp[b_idx * xi_b_stride + row];
-                }
-                z_smem[row * 8 + col] = wp::half((lo_v + hi_v) * 0.5f);
-            }
-            __syncwarp();
-        }
+        STAGE_INTERVAL(xlo_sp, xhi_sp, xi_b_stride, +1);
         float c_arr[8];
         RUN_MMA_2x2(c_arr, smem_W, 0);
 
-        // hw-pass: stage (hi - lo)/2
-        {
-            const int row = lane;
-            for (int col = 0; col < 8; col++) {
-                const int b_idx = batch_base + col;
-                float lo_v = 0.0f, hi_v = 0.0f;
-                if (b_idx < batch_size) {
-                    lo_v = xlo_sp[b_idx * xi_b_stride + row];
-                    hi_v = xhi_sp[b_idx * xi_b_stride + row];
-                }
-                z_smem[row * 8 + col] = wp::half((hi_v - lo_v) * 0.5f);
-            }
-            __syncwarp();
-        }
+        STAGE_INTERVAL(xlo_sp, xhi_sp, xi_b_stride, -1);
         float hw_arr[8];
         RUN_MMA_2x2(hw_arr, smem_absW, 0);
 
@@ -178,6 +159,7 @@ __MMA_MACROS__
     }
 
     #undef STAGE_SLOT
+    #undef STAGE_INTERVAL
     #undef RUN_MMA_2x2
     #undef WRITE_FRAG
 """

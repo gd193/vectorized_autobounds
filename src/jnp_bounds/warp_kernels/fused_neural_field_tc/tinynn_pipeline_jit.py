@@ -40,6 +40,9 @@ from jnp_bounds.warp_kernels.compose_polynomials.fused_compose_inner_deg1 import
 from jnp_bounds.warp_kernels.fused_neural_field_tc.tinynn_dense_single import (
     build_tinynn_dense_single, D_HIDDEN, NUM_REAL, NUM_INTV,
 )
+from jnp_bounds.warp_kernels.fused_neural_field_tc._mma_primitives import (
+    host_prep_weights, default_eps_widening, MMA_KINDS,
+)
 
 DIM = 3
 
@@ -94,10 +97,14 @@ def _ffi_compose_b(batch, fn_name):
 
 
 @lru_cache(maxsize=None)
-def _ffi_dense(batch, eps_widening_bits):
-    eps = float(D_HIDDEN * 2 ** -eps_widening_bits)
+def _ffi_dense(batch, eps_widening_bits, matmul_kind):
+    if eps_widening_bits is None:
+        eps = default_eps_widening(matmul_kind, D_HIDDEN)
+    else:
+        eps = float(D_HIDDEN * 2 ** -eps_widening_bits)
     return build_tinynn_dense_single(
         batch_size=batch, eps_widening=eps, return_jax_ffi_flag=True,
+        matmul_kind=matmul_kind,
     )
 
 
@@ -125,7 +132,11 @@ class TinyNNJitWeights(NamedTuple):
     blast_j: Any
 
 
-def prepare_weights_tinynn_jit(params, depth: int) -> TinyNNJitWeights:
+def prepare_weights_tinynn_jit(
+    params, depth: int, matmul_kind: str = "fp16_tc",
+) -> TinyNNJitWeights:
+    if matmul_kind not in MMA_KINDS:
+        raise ValueError(f"matmul_kind={matmul_kind!r} not in {MMA_KINDS}")
     if hasattr(params, "weights"):
         Ws, bs = params.weights, params.biases
     else:
@@ -138,15 +149,16 @@ def prepare_weights_tinynn_jit(params, depth: int) -> TinyNNJitWeights:
     W1_j = jnp.asarray(W1.T if W1.shape[0] == DIM else W1)
     b1_j = jnp.asarray(b1)
 
-    # Middle hidden layers (32 → 32)
+    # Middle hidden layers (32 → 32) — per-kind storage prep.
     Wh_list, absWh_list, bh_list = [], [], []
     for i in range(1, depth - 1):
         Wi = np.asarray(Ws[i], dtype=np.float32)
         # Kernel contract: W is (d_out, d_in) = (32, 32). Flax-style is
         # (d_in, d_out) → transpose.
         Wi_T = Wi.T  # (d_out=32, d_in=32)
-        Wh_list.append(jnp.asarray(Wi_T.astype(np.float16), dtype=jnp.float16))
-        absWh_list.append(jnp.asarray(np.abs(Wi_T).astype(np.float16), dtype=jnp.float16))
+        prepped = host_prep_weights(matmul_kind, Wi_T)
+        Wh_list.append(jnp.asarray(prepped["W"], dtype=jnp.float16))
+        absWh_list.append(jnp.asarray(prepped["absW"], dtype=jnp.float16))
         bh_list.append(jnp.asarray(np.asarray(bs[i], dtype=np.float32).reshape(-1)))
 
     # Output layer (32 → d_out)
@@ -166,11 +178,12 @@ def prepare_weights_tinynn_jit(params, depth: int) -> TinyNNJitWeights:
 # ─── Cached jit'd forward function ─────────────────────────────────
 
 @lru_cache(maxsize=None)
-def _build_jit_forward(depth: int, batch: int, eps_widening_bits: int,
-                       activation: str = "swish"):
+def _build_jit_forward(depth: int, batch: int, eps_widening_bits,
+                       activation: str = "swish",
+                       matmul_kind: str = "fp16_tc"):
     compose_a = _ffi_compose_a(batch, activation)
     compose_b = _ffi_compose_b(batch, activation)
-    dense = _ffi_dense(batch, eps_widening_bits)
+    dense = _ffi_dense(batch, eps_widening_bits, matmul_kind)
     num_middle = depth - 2
 
     @jax.jit
@@ -215,18 +228,23 @@ def fused_taylor_bounds_tinynn_jit(
     batch_size: int,
     depth: int,
     activation: str = "swish",
-    eps_widening_bits: int = 5,
+    eps_widening_bits=5,
+    matmul_kind: str = "fp16_tc",
 ) -> MixedIntervalPolynomial:
     """Full D-layer Taylor-bound MLP forward inside one @jax.jit.
 
     Args:
-        w: prepared weights from ``prepare_weights_tinynn_jit``.
+        w: prepared weights from ``prepare_weights_tinynn_jit``. Must be
+            prepped with the same ``matmul_kind`` used here.
         x0: (batch_size, 3) input points.
         trust_region: Interval over (3,).
         batch_size: samples per call.
         depth: number of Dense layers (≥ 3).
         eps_widening_bits: γ_k = D_HIDDEN × 2^(-bits). Default 5 (γ=1.0)
-            yields valid bounds at D=9.
+            yields valid bounds at D=9 for fp16_tc. Pass ``None`` to use
+            the per-kind default (e.g. ~2^-22 for bf16x9_ozaki).
+        matmul_kind: "fp16_tc" (Phase A default) or "bf16x9_ozaki" (Phase B
+            FP32-equivalent accuracy via 3-component bf16 splits).
     """
     assert depth >= 3
     x0_np = np.asarray(x0, dtype=np.float32)
@@ -234,7 +252,9 @@ def fused_taylor_bounds_tinynn_jit(
     tr_lo = jnp.asarray(np.asarray(trust_region.lower, dtype=np.float32))
     tr_hi = jnp.asarray(np.asarray(trust_region.upper, dtype=np.float32))
 
-    forward = _build_jit_forward(depth, batch_size, eps_widening_bits, activation)
+    forward = _build_jit_forward(
+        depth, batch_size, eps_widening_bits, activation, matmul_kind,
+    )
     y_real, y_lo, y_hi = forward(
         x_id, tr_lo, tr_hi,
         w.W1_j, w.b1_j,

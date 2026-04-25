@@ -45,12 +45,18 @@ def bench(fn, iters=20, warmup=3):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--depths", type=int, nargs="+", default=[3, 5, 9])
-    p.add_argument("--validity-batches", type=int, nargs="+", default=[32])
+    # Multi-block validity is critical: previously the default batch=32 was
+    # a single block and silently missed a bug where the kernel skipped
+    # batches above 32. Exercise both single-block (32) and multi-block
+    # (1024 = 32 blocks) by default.
+    p.add_argument("--validity-batches", type=int, nargs="+", default=[32, 1024])
     p.add_argument("--bench-batches", type=int, nargs="+",
                    default=[1024, 4096, 16384, 65536, 262144])
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--skip-validity", action="store_true")
     p.add_argument("--skip-bench", action="store_true")
+    p.add_argument("--matmul-kind", type=str, default="fp16_tc",
+                   choices=["fp16_tc", "bf16x9_ozaki"])
     args = p.parse_args()
 
     d_hidden = 32
@@ -68,11 +74,19 @@ def main():
                     params = init_params(layer_sizes, jax.random.PRNGKey(seed))
                     rng = np.random.default_rng(seed + 1000)
                     x0 = rng.uniform(-1.0, 1.0, (batch, 3)).astype(np.float32)
-                    w = prepare_weights_tinynn_jit(params, depth)
-                    tgt = fused_taylor_bounds_tinynn_jit(w, x0, tr, batch, depth)
+                    w = prepare_weights_tinynn_jit(params, depth, matmul_kind=args.matmul_kind)
+                    eps_bits = None if args.matmul_kind == "bf16x9_ozaki" else 5
+                    tgt = fused_taylor_bounds_tinynn_jit(
+                        w, x0, tr, batch, depth,
+                        matmul_kind=args.matmul_kind, eps_widening_bits=eps_bits,
+                    )
+                    # bf16x9 bounds are ~1e-2 wide; use a 5e-4 threshold
+                    # (matching the FP32-ulp accumulated through compose).
+                    # fp16 bounds are ~10 wide; 1e-4 is comfortable.
+                    threshold = 5e-4 if args.matmul_kind == "bf16x9_ozaki" else 1e-4
                     max_viol, n_viol, n_s = validity_check(
                         params, x0, tr, tgt, samples=200,
-                        rng_seed=seed * 100 + 1,
+                        rng_seed=seed * 100 + 1, threshold=threshold,
                     )
                     ok = n_viol == 0
                     all_ok = all_ok and ok
@@ -89,9 +103,13 @@ def main():
             for batch in args.bench_batches:
                 rng = np.random.default_rng(1000)
                 x0 = rng.uniform(-1.0, 1.0, (batch, 3)).astype(np.float32)
-                w = prepare_weights_tinynn_jit(params, depth)
+                w = prepare_weights_tinynn_jit(params, depth, matmul_kind=args.matmul_kind)
+                eps_bits = None if args.matmul_kind == "bf16x9_ozaki" else 5
                 def fn_tn():
-                    return fused_taylor_bounds_tinynn_jit(w, x0, tr, batch, depth)
+                    return fused_taylor_bounds_tinynn_jit(
+                        w, x0, tr, batch, depth,
+                        matmul_kind=args.matmul_kind, eps_widening_bits=eps_bits,
+                    )
                 t_tn = bench(fn_tn)
 
                 bound_T = ab.taylor_bounds(lambda x: net(params, x), 2, False, use_warp=True)

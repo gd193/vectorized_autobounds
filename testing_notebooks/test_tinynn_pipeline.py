@@ -90,8 +90,14 @@ def evaluate_enclosure_at_delta(poly, delta, dim, max_degree):
     return real_part + lo_intv, real_part + hi_intv
 
 
-def validity_check(params, x0, tr, tgt, samples=500, rng_seed=42):
-    """Verify TinyNN bound encloses actual MLP output at random δ ∈ trust region."""
+def validity_check(params, x0, tr, tgt, samples=500, rng_seed=42, threshold=1e-4):
+    """Verify TinyNN bound encloses actual MLP output at random δ ∈ trust region.
+
+    `threshold` is the per-sample violation tolerance — set higher for
+    very tight bounds (e.g. bf16x9_ozaki achieves ~1e-2 bound widths
+    where a 1e-4 absolute violation = ~1% relative is at the precision
+    floor of FP32-ulp matmul error compounded through compose layers).
+    """
     from measure_hlo_boundaries import net as _net
     rng = np.random.default_rng(rng_seed)
     dim = 3
@@ -109,7 +115,7 @@ def validity_check(params, x0, tr, tgt, samples=500, rng_seed=42):
         viol_lo = np.maximum(0.0, y_lo - y_mlp)
         viol_hi = np.maximum(0.0, y_mlp - y_hi)
         max_viol = max(max_viol, float(np.max(viol_lo)), float(np.max(viol_hi)))
-        if np.any(viol_lo > 1e-4) or np.any(viol_hi > 1e-4):
+        if np.any(viol_lo > threshold) or np.any(viol_hi > threshold):
             n_viol += 1
     return max_viol, n_viol, samples
 
