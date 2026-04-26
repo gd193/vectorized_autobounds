@@ -97,14 +97,16 @@ def _ffi_compose_b(batch, fn_name, d_hidden):
 
 
 @lru_cache(maxsize=None)
-def _ffi_dense(batch, eps_widening_bits, matmul_kind, d_hidden, absW_in_smem):
+def _ffi_dense(batch, eps_widening_bits, matmul_kind, d_hidden,
+               absW_in_smem, W_in_smem):
     if eps_widening_bits is None:
         eps = default_eps_widening(matmul_kind, d_hidden)
     else:
         eps = float(d_hidden * 2 ** -eps_widening_bits)
     return build_tinynn_dense_single(
         batch_size=batch, eps_widening=eps, return_jax_ffi_flag=True,
-        matmul_kind=matmul_kind, d_hidden=d_hidden, absW_in_smem=absW_in_smem,
+        matmul_kind=matmul_kind, d_hidden=d_hidden,
+        absW_in_smem=absW_in_smem, W_in_smem=W_in_smem,
     )
 
 
@@ -193,10 +195,13 @@ def _build_jit_forward(depth: int, batch: int, eps_widening_bits,
                        activation: str = "swish",
                        matmul_kind: str = "bf16x9_ozaki",
                        d_hidden: int = D_HIDDEN,
-                       absW_in_smem: bool = True):
+                       absW_in_smem: bool = True,
+                       W_in_smem: bool = True):
     compose_a = _ffi_compose_a(batch, activation, d_hidden)
     compose_b = _ffi_compose_b(batch, activation, d_hidden)
-    dense = _ffi_dense(batch, eps_widening_bits, matmul_kind, d_hidden, absW_in_smem)
+    dense = _ffi_dense(
+        batch, eps_widening_bits, matmul_kind, d_hidden, absW_in_smem, W_in_smem,
+    )
     num_middle = depth - 2
 
     @jax.jit
@@ -245,6 +250,7 @@ def fused_taylor_bounds_tinynn_jit(
     matmul_kind: str = "bf16x9_ozaki",
     d_hidden: int = D_HIDDEN,
     absW_in_smem: bool = True,
+    W_in_smem: bool = True,
 ) -> MixedIntervalPolynomial:
     """Full D-layer Taylor-bound MLP forward inside one @jax.jit.
 
@@ -264,6 +270,12 @@ def fused_taylor_bounds_tinynn_jit(
             γ=1.0 widening, bounds ~1700× looser at d_hidden=32).
     """
     assert depth >= 3
+    # Auto-fallback for d_hidden=128 bf16x9: forced (both flags False) to
+    # fit the Blackwell static smem cap. Callers can still pass them
+    # explicitly to override (e.g. for benchmarking the smem variants).
+    if matmul_kind == "bf16x9_ozaki" and d_hidden == 128:
+        absW_in_smem = False
+        W_in_smem = False
     x0_np = np.asarray(x0, dtype=np.float32)
     x_id = jnp.asarray(_identity_enclosure_real_coeffs(x0_np, batch_size, DIM))
     tr_lo = jnp.asarray(np.asarray(trust_region.lower, dtype=np.float32))
@@ -271,7 +283,7 @@ def fused_taylor_bounds_tinynn_jit(
 
     forward = _build_jit_forward(
         depth, batch_size, eps_widening_bits, activation, matmul_kind, d_hidden,
-        absW_in_smem,
+        absW_in_smem, W_in_smem,
     )
     y_real, y_lo, y_hi = forward(
         x_id, tr_lo, tr_hi,
