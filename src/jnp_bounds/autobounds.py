@@ -221,11 +221,11 @@ def taylor_bounds(
 
 # ─── MLP fast-path entry ─────────────────────────────────────────────
 
-# Contract for the TinyNN fp16 TC fast path. Kernel constants are
-# hardwired in src/jnp_bounds/warp_kernels/fused_neural_field_tc/
-# tinynn_dense_single.py — keep these in sync.
+# Contract for the TinyNN fast path. Kernel constants are hardwired in
+# src/jnp_bounds/warp_kernels/fused_neural_field_tc/tinynn_dense_single.py
+# — keep these in sync.
 _TINYNN_DIM = 3
-_TINYNN_D_HIDDEN = 32
+_TINYNN_SUPPORTED_D_HIDDEN = (32, 64, 128)
 _TINYNN_MAX_DEGREE = 2
 _TINYNN_ACTIVATIONS = ("swish",)
 
@@ -243,7 +243,22 @@ def _extract_weights_biases(params):
   )
 
 
-def _validate_tinynn_contract(params, depth, max_degree, activation):
+def _autodetect_d_hidden(params) -> int:
+  """Infer d_hidden from the first hidden weight matrix shape."""
+  Ws, _ = _extract_weights_biases(params)
+  if len(Ws) < 2:
+    raise ValueError("Cannot autodetect d_hidden from <2 weight matrices")
+  import numpy as _np
+  W1 = _np.asarray(Ws[1])
+  if W1.shape[0] != W1.shape[1]:
+    raise ValueError(
+        f"hidden weight matrix Ws[1] shape {W1.shape} is not square — "
+        "TinyNN contract requires uniform d_hidden across hidden layers"
+    )
+  return int(W1.shape[0])
+
+
+def _validate_tinynn_contract(params, depth, max_degree, activation, d_hidden):
   if max_degree != _TINYNN_MAX_DEGREE:
     raise ValueError(
         f"use_tinynn=True requires max_degree={_TINYNN_MAX_DEGREE}, got {max_degree}"
@@ -254,6 +269,11 @@ def _validate_tinynn_contract(params, depth, max_degree, activation):
     )
   if depth < 3:
     raise ValueError(f"use_tinynn=True requires depth >= 3, got {depth}")
+  if d_hidden not in _TINYNN_SUPPORTED_D_HIDDEN:
+    raise ValueError(
+        f"use_tinynn=True requires d_hidden in {_TINYNN_SUPPORTED_D_HIDDEN}, "
+        f"got {d_hidden}"
+    )
   Ws, bs = _extract_weights_biases(params)
   if len(Ws) != depth or len(bs) != depth:
     raise ValueError(
@@ -261,21 +281,21 @@ def _validate_tinynn_contract(params, depth, max_degree, activation):
     )
   import numpy as _np
   W0 = _np.asarray(Ws[0])
-  if sorted(W0.shape) != [_TINYNN_DIM, _TINYNN_D_HIDDEN]:
+  if sorted(W0.shape) != [_TINYNN_DIM, d_hidden]:
     raise ValueError(
         f"layer 0 W shape {W0.shape} does not match TinyNN contract "
-        f"(dim={_TINYNN_DIM}, d_hidden={_TINYNN_D_HIDDEN})"
+        f"(dim={_TINYNN_DIM}, d_hidden={d_hidden})"
     )
   for i, W in enumerate(Ws[1:-1], start=1):
     Wi = _np.asarray(W)
-    if sorted(Wi.shape) != [_TINYNN_D_HIDDEN, _TINYNN_D_HIDDEN]:
+    if sorted(Wi.shape) != [d_hidden, d_hidden]:
       raise ValueError(
-          f"hidden layer {i} W shape {Wi.shape} != ({_TINYNN_D_HIDDEN},{_TINYNN_D_HIDDEN})"
+          f"hidden layer {i} W shape {Wi.shape} != ({d_hidden},{d_hidden})"
       )
   Wlast = _np.asarray(Ws[-1])
-  if _TINYNN_D_HIDDEN not in Wlast.shape:
+  if d_hidden not in Wlast.shape:
     raise ValueError(
-        f"output layer W shape {Wlast.shape} has no d_hidden={_TINYNN_D_HIDDEN} axis"
+        f"output layer W shape {Wlast.shape} has no d_hidden={d_hidden} axis"
     )
 
 
@@ -303,6 +323,7 @@ def taylor_bounds_mlp(
     use_tinynn: bool = False,
     eps_widening_bits=None,
     matmul_kind: str = "bf16x9_ozaki",
+    d_hidden: int = None,
 ) -> Callable[[jnp.ndarray, Interval], TaylorBounds]:
   """Batched MLP-only entry point for Taylor bounds.
 
@@ -338,19 +359,29 @@ def taylor_bounds_mlp(
     has batch dimension baked into ``x0`` and ``polynomial_enclosure``.
   """
   if use_tinynn:
-    _validate_tinynn_contract(params, depth, max_degree, activation)
+    detected_d_hidden = _autodetect_d_hidden(params)
+    if d_hidden is None:
+      d_hidden = detected_d_hidden
+    elif d_hidden != detected_d_hidden:
+      raise ValueError(
+          f"d_hidden={d_hidden} disagrees with auto-detected "
+          f"{detected_d_hidden} from params.weights[1].shape"
+      )
+    _validate_tinynn_contract(params, depth, max_degree, activation, d_hidden)
     # Local import to avoid hard-coupling autobounds.py to the warp
     # kernel module (which pulls in warp + cuda init at import time).
     from jnp_bounds.warp_kernels.fused_neural_field_tc.tinynn_pipeline_jit import (
         prepare_weights_tinynn_jit, fused_taylor_bounds_tinynn_jit,
     )
-    w = prepare_weights_tinynn_jit(params, depth, matmul_kind=matmul_kind)
+    w = prepare_weights_tinynn_jit(
+        params, depth, matmul_kind=matmul_kind, d_hidden=d_hidden,
+    )
 
     def bound_fn(x_batch: jnp.ndarray, trust_region: Interval) -> TaylorBounds:
       mip = fused_taylor_bounds_tinynn_jit(
           w, x_batch, trust_region, batch_size, depth,
           activation=activation, eps_widening_bits=eps_widening_bits,
-          matmul_kind=matmul_kind,
+          matmul_kind=matmul_kind, d_hidden=d_hidden,
       )
       return _mip_to_taylor_bounds(mip, jnp.asarray(x_batch))
 

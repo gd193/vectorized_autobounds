@@ -44,11 +44,25 @@ from warp._src.context import Module as _WarpModule
 
 from jnp_bounds.warp_kernels.fused_neural_field_tc._mma_primitives import (
     render_smem_decls, render_weight_load, render_mma_macros, MMA_KINDS,
+    required_smem_bytes,
 )
 
 
-# Layout (mirrors the multi-layer kernel)
+# Blackwell sm_120 per-block static smem limit. Higher than this needs
+# dynamic smem (extern __shared__ + cudaFuncSetAttribute). Out of scope
+# in the current PTX kernel — fail loud at build time so callers get a
+# clear "use a different kind/width" message instead of an opaque PTX
+# load error.
+_STATIC_SMEM_LIMIT_BYTES = 100 * 1024  # 100 KB; matches sm_120 default
+
+
+# Layout
+# D_HIDDEN: default for callers that don't pass d_hidden explicitly. The
+# kernel itself is parameterized — supports d_hidden ∈ {32, 64, 128}, all
+# multiples of 16 (the m16n8k16 mma tile size). Larger widths exceed
+# Blackwell's 228 KB smem budget for bf16x9 and belong to cuBLAS.
 D_HIDDEN = 32
+SUPPORTED_D_HIDDEN = (32, 64, 128)
 NUM_REAL = 4
 NUM_INTV = 6
 BATCH_PER_WARP = 8
@@ -98,6 +112,8 @@ __WEIGHT_LOAD__
     // warps' staging space.
     if (warp_id >= __WARPS_PER_BLOCK__) return;
 __MMA_MACROS__
+    // FRAGS_PER_SLOT = M_TILES * 4 = d_hidden / 4. Per-lane fp32 outputs
+    // per slot (8 at d_hidden=32, 16 at 64, 32 at 128).
     // Real coefficients: matmul against W; bias on slot 0 only.
     // Slot-by-slot in-place: per-slot read precedes per-slot write within
     // the same iteration, and slot s+1's read is independent of slot s's
@@ -107,7 +123,7 @@ __MMA_MACROS__
     for (int s = 0; s < __NUM_REAL__; s++) {
         const float* xsp = x_real_ptr + s * xr_slot_stride;
         STAGE_SLOT(xsp, xr_b_stride);
-        float c_arr[8];
+        float c_arr[__FRAGS_PER_SLOT__];
         const int ab = (s == 0) ? 1 : 0;
         RUN_MMA_2x2(c_arr, smem_W, ab);
         float* out_base = x_real_ptr + s * xr_slot_stride;
@@ -124,18 +140,18 @@ __MMA_MACROS__
         const float* xhi_sp = x_hi_ptr + s * xi_slot_stride;
 
         STAGE_INTERVAL(xlo_sp, xhi_sp, xi_b_stride, +1);
-        float c_arr[8];
+        float c_arr[__FRAGS_PER_SLOT__];
         RUN_MMA_2x2(c_arr, smem_W, 0);
 
         STAGE_INTERVAL(xlo_sp, xhi_sp, xi_b_stride, -1);
-        float hw_arr[8];
+        float hw_arr[__FRAGS_PER_SLOT__];
         RUN_MMA_2x2(hw_arr, smem_absW, 0);
 
         // Reconstruct lo/hi with widening
-        float lo_arr[8];
-        float hi_arr[8];
+        float lo_arr[__FRAGS_PER_SLOT__];
+        float hi_arr[__FRAGS_PER_SLOT__];
         #pragma unroll
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < __FRAGS_PER_SLOT__; i++) {
             const float c_v  = c_arr[i];
             const float hw_v = hw_arr[i];
             const float eps  = __EPS_WIDENING__f;
@@ -157,20 +173,25 @@ __MMA_MACROS__
 """
 
 
-def _make_snippet(eps_widening: float, matmul_kind: str) -> str:
+def _make_snippet(eps_widening: float, matmul_kind: str, d_hidden: int) -> str:
     if matmul_kind not in MMA_KINDS:
         raise ValueError(
             f"matmul_kind={matmul_kind!r} not in {MMA_KINDS}"
         )
-    smem_decls = render_smem_decls(matmul_kind, D_HIDDEN, WARPS_PER_BLOCK)
-    weight_load = render_weight_load(matmul_kind, D_HIDDEN, BLOCK_DIM)
-    mma_macros = render_mma_macros(matmul_kind, D_HIDDEN)
+    if d_hidden not in SUPPORTED_D_HIDDEN:
+        raise ValueError(
+            f"d_hidden={d_hidden} not in supported set {SUPPORTED_D_HIDDEN}"
+        )
+    smem_decls = render_smem_decls(matmul_kind, d_hidden, WARPS_PER_BLOCK)
+    weight_load = render_weight_load(matmul_kind, d_hidden, BLOCK_DIM)
+    mma_macros = render_mma_macros(matmul_kind, d_hidden)
     return (
         _SNIPPET_TEMPLATE
         .replace("__SMEM_DECLS__", smem_decls)
         .replace("__WEIGHT_LOAD__", weight_load)
         .replace("__MMA_MACROS__", mma_macros)
-        .replace("__D_HIDDEN__", str(D_HIDDEN))
+        .replace("__D_HIDDEN__", str(d_hidden))
+        .replace("__FRAGS_PER_SLOT__", str(d_hidden // 4))
         .replace("__WARPS_PER_BLOCK__", str(WARPS_PER_BLOCK))
         .replace("__NUM_REAL__", str(NUM_REAL))
         .replace("__NUM_INTV__", str(NUM_INTV))
@@ -184,21 +205,35 @@ def build_tinynn_dense_single(
     eps_widening: float,
     return_jax_ffi_flag: bool = True,
     matmul_kind: str = "bf16x9_ozaki",
+    d_hidden: int = D_HIDDEN,
 ):
     """Build the single-layer Dense kernel with launch_dims baked.
 
-    Cache-key the FFI on (batch_size, eps_widening, matmul_kind) for
-    reuse across multiple calls to the same shape.
+    Cache-key the FFI on (batch_size, eps_widening, matmul_kind, d_hidden)
+    for reuse across multiple calls to the same shape.
     """
+    if d_hidden not in SUPPORTED_D_HIDDEN:
+        raise ValueError(
+            f"d_hidden={d_hidden} not in supported set {SUPPORTED_D_HIDDEN}"
+        )
+    needed = required_smem_bytes(matmul_kind, d_hidden, WARPS_PER_BLOCK)
+    if needed > _STATIC_SMEM_LIMIT_BYTES:
+        raise ValueError(
+            f"matmul_kind={matmul_kind!r} at d_hidden={d_hidden} needs "
+            f"{needed} bytes of static smem, exceeds Blackwell's "
+            f"{_STATIC_SMEM_LIMIT_BYTES} B per-block limit. "
+            f"Use matmul_kind='fp16_tc' (smaller weight smem) at this width, "
+            f"or use the use_warp=True dispatch path for cuBLAS-like compute."
+        )
     module_name = (
-        f"tinynn_dense_single_b{batch_size}_{matmul_kind}_"
+        f"tinynn_dense_single_b{batch_size}_d{d_hidden}_{matmul_kind}_"
         f"{uuid.uuid4().hex[:6]}"
     )
     _module = _WarpModule(module_name)
     _module.options["enable_backward"] = False
     _module.options["block_dim"] = BLOCK_DIM  # 128 (4 warps), matches PTX smem layout
 
-    snippet = _make_snippet(float(eps_widening), matmul_kind)
+    snippet = _make_snippet(float(eps_widening), matmul_kind, d_hidden)
 
     @wp.func_native(snippet)
     def _native(
@@ -238,8 +273,8 @@ def build_tinynn_dense_single(
         num_outputs=3,
         in_out_argnames=['x_real', 'x_lo', 'x_hi'],
         output_dims={
-            'x_real': (NUM_REAL, batch_size, D_HIDDEN),
-            'x_lo':   (NUM_INTV, batch_size, D_HIDDEN),
-            'x_hi':   (NUM_INTV, batch_size, D_HIDDEN),
+            'x_real': (NUM_REAL, batch_size, d_hidden),
+            'x_lo':   (NUM_INTV, batch_size, d_hidden),
+            'x_hi':   (NUM_INTV, batch_size, d_hidden),
         },
     )

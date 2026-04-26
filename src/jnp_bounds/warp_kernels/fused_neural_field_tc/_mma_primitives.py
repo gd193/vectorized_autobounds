@@ -220,46 +220,53 @@ def render_mma_macros(kind: str, d_hidden: int) -> str:
     surrounding them is identical.
     """
     if kind == "fp16_tc":
-        # Note: doubled braces are escapes for Python f-string formatting
-        # in the caller — this template is consumed via .format() upstream.
+        # General case: M_TILES = K_TILES = d_hidden / 16. Per-lane row
+        # staging fills d_hidden/32 rows each (one row per lane at d=32,
+        # two at d=64, four at d=128).
+        M_TILES = d_hidden // 16
         return f"""
-    // STAGE_SLOT (d_hidden={d_hidden} → one row per lane)
+    // STAGE_SLOT (d_hidden={d_hidden} → {d_hidden // 32} rows per lane)
     #define STAGE_SLOT(xsp, b_str)                                              \\
         do {{                                                                   \\
-            const int row = lane;                                               \\
-            for (int col = 0; col < 8; col++) {{                                \\
-                const int b_idx = batch_base + col;                             \\
-                float v = 0.0f;                                                 \\
-                if (b_idx < batch_size) {{                                      \\
-                    v = (xsp)[b_idx * (b_str) + row];                           \\
+            for (int row = lane; row < {d_hidden}; row += 32) {{                \\
+                for (int col = 0; col < 8; col++) {{                            \\
+                    const int b_idx = batch_base + col;                         \\
+                    float v = 0.0f;                                             \\
+                    if (b_idx < batch_size) {{                                  \\
+                        v = (xsp)[b_idx * (b_str) + row];                       \\
+                    }}                                                          \\
+                    z_smem[row * 8 + col] = wp::half(v);                        \\
                 }}                                                              \\
-                z_smem[row * 8 + col] = wp::half(v);                            \\
             }}                                                                  \\
             __syncwarp();                                                       \\
         }} while(0)
 
-    // Interval staging: combine lo/hi from two slot pointers, scale.
+    // STAGE_INTERVAL: combine lo/hi from two slot pointers, scale.
     #define STAGE_INTERVAL(lo_sp, hi_sp, b_str, sign)                           \\
         do {{                                                                   \\
-            const int row = lane;                                               \\
-            for (int col = 0; col < 8; col++) {{                                \\
-                const int b_idx = batch_base + col;                             \\
-                float lo_v = 0.0f, hi_v = 0.0f;                                 \\
-                if (b_idx < batch_size) {{                                      \\
-                    lo_v = (lo_sp)[b_idx * (b_str) + row];                      \\
-                    hi_v = (hi_sp)[b_idx * (b_str) + row];                      \\
+            for (int row = lane; row < {d_hidden}; row += 32) {{                \\
+                for (int col = 0; col < 8; col++) {{                            \\
+                    const int b_idx = batch_base + col;                         \\
+                    float lo_v = 0.0f, hi_v = 0.0f;                             \\
+                    if (b_idx < batch_size) {{                                  \\
+                        lo_v = (lo_sp)[b_idx * (b_str) + row];                  \\
+                        hi_v = (hi_sp)[b_idx * (b_str) + row];                  \\
+                    }}                                                          \\
+                    const float v = (sign > 0 ? (lo_v + hi_v) : (hi_v - lo_v))  \\
+                                    * 0.5f;                                     \\
+                    z_smem[row * 8 + col] = wp::half(v);                        \\
                 }}                                                              \\
-                const float v = (sign > 0 ? (lo_v + hi_v) : (hi_v - lo_v))      \\
-                                * 0.5f;                                         \\
-                z_smem[row * 8 + col] = wp::half(v);                            \\
             }}                                                                  \\
             __syncwarp();                                                       \\
         }} while(0)
 
-    // RUN_MMA_2x2: 2 M-tiles × 2 K-tiles for d_hidden={d_hidden}
+    // RUN_MMA_2x2: M × K mma tiles for d_hidden={d_hidden} (M=K={M_TILES}).
+    // Macro name kept "2x2" for backward compatibility — the loop bounds
+    // below are general (= d_hidden / 16).
     #define RUN_MMA_2x2(c_out, w_base, add_bias_flag)                           \\
         do {{                                                                   \\
-            for (int m_tile = 0; m_tile < 2; m_tile++) {{                       \\
+            _Pragma("unroll")                                                   \\
+            for (int m_tile = 0; m_tile < {M_TILES}; m_tile++) {{               \\
                 const int m_base = m_tile * 16;                                 \\
                 float c0, c1, c2, c3;                                           \\
                 if (add_bias_flag) {{                                           \\
@@ -269,7 +276,8 @@ def render_mma_macros(kind: str, d_hidden: int) -> str:
                 }} else {{                                                      \\
                     c0 = 0.0f; c1 = 0.0f; c2 = 0.0f; c3 = 0.0f;                 \\
                 }}                                                              \\
-                for (int k_tile = 0; k_tile < 2; k_tile++) {{                   \\
+                _Pragma("unroll")                                               \\
+                for (int k_tile = 0; k_tile < {M_TILES}; k_tile++) {{           \\
                     uint32_t b0, b1;                                            \\
                     {{                                                          \\
                         const int row = (lane & 15) + k_tile * 16;              \\
@@ -316,7 +324,8 @@ def render_mma_macros(kind: str, d_hidden: int) -> str:
 
     #define WRITE_FRAG(out_base, b_str, c_arr)                                  \\
         do {{                                                                   \\
-            for (int m_tile = 0; m_tile < 2; m_tile++) {{                       \\
+            _Pragma("unroll")                                                   \\
+            for (int m_tile = 0; m_tile < {M_TILES}; m_tile++) {{               \\
                 const int m_base = m_tile * 16;                                 \\
                 const int r0 = m_base + lane / 4;                               \\
                 const int r1 = r0 + 8;                                          \\
@@ -343,6 +352,11 @@ def render_mma_macros(kind: str, d_hidden: int) -> str:
         # PTX op: mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32
         # (same operand-register layout as the fp16 version; bf16 dtype
         # only changes how the TC unit interprets the bits.)
+        #
+        # General case: M_TILES = K_TILES = d_hidden / 16. Per-lane row
+        # staging fills d_hidden/32 rows each (Ozaki accumulator-fold is
+        # independent of d_hidden — same 5 accumulators per m_tile).
+        M_TILES = d_hidden // 16
         return f"""
     // _SPLIT_BF16X3: helper macro that splits fp32 v into 3 bf16 components
     // (v_hi, v_mid, v_lo).  Reconstruction:
@@ -364,18 +378,19 @@ def render_mma_macros(kind: str, d_hidden: int) -> str:
     // STAGE_SLOT: load fp32 z, split, store into 3 staging bufs.
     #define STAGE_SLOT(xsp, b_str)                                              \\
         do {{                                                                   \\
-            const int row = lane;                                               \\
-            for (int col = 0; col < 8; col++) {{                                \\
-                const int b_idx = batch_base + col;                             \\
-                float v = 0.0f;                                                 \\
-                if (b_idx < batch_size) {{                                      \\
-                    v = (xsp)[b_idx * (b_str) + row];                           \\
+            for (int row = lane; row < {d_hidden}; row += 32) {{                \\
+                for (int col = 0; col < 8; col++) {{                            \\
+                    const int b_idx = batch_base + col;                         \\
+                    float v = 0.0f;                                             \\
+                    if (b_idx < batch_size) {{                                  \\
+                        v = (xsp)[b_idx * (b_str) + row];                       \\
+                    }}                                                          \\
+                    unsigned short vh, vm, vl;                                  \\
+                    _SPLIT_BF16X3(v, vh, vm, vl);                               \\
+                    z_smem_hi [row * 8 + col] = vh;                             \\
+                    z_smem_mid[row * 8 + col] = vm;                             \\
+                    z_smem_lo [row * 8 + col] = vl;                             \\
                 }}                                                              \\
-                unsigned short vh, vm, vl;                                      \\
-                _SPLIT_BF16X3(v, vh, vm, vl);                                   \\
-                z_smem_hi [row * 8 + col] = vh;                                 \\
-                z_smem_mid[row * 8 + col] = vm;                                 \\
-                z_smem_lo [row * 8 + col] = vl;                                 \\
             }}                                                                  \\
             __syncwarp();                                                       \\
         }} while(0)
@@ -383,21 +398,22 @@ def render_mma_macros(kind: str, d_hidden: int) -> str:
     // STAGE_INTERVAL: combine lo/hi from two slot pointers, scale, split.
     #define STAGE_INTERVAL(lo_sp, hi_sp, b_str, sign)                           \\
         do {{                                                                   \\
-            const int row = lane;                                               \\
-            for (int col = 0; col < 8; col++) {{                                \\
-                const int b_idx = batch_base + col;                             \\
-                float lo_v = 0.0f, hi_v = 0.0f;                                 \\
-                if (b_idx < batch_size) {{                                      \\
-                    lo_v = (lo_sp)[b_idx * (b_str) + row];                      \\
-                    hi_v = (hi_sp)[b_idx * (b_str) + row];                      \\
+            for (int row = lane; row < {d_hidden}; row += 32) {{                \\
+                for (int col = 0; col < 8; col++) {{                            \\
+                    const int b_idx = batch_base + col;                         \\
+                    float lo_v = 0.0f, hi_v = 0.0f;                             \\
+                    if (b_idx < batch_size) {{                                  \\
+                        lo_v = (lo_sp)[b_idx * (b_str) + row];                  \\
+                        hi_v = (hi_sp)[b_idx * (b_str) + row];                  \\
+                    }}                                                          \\
+                    const float v = (sign > 0 ? (lo_v + hi_v) : (hi_v - lo_v))  \\
+                                    * 0.5f;                                     \\
+                    unsigned short vh, vm, vl;                                  \\
+                    _SPLIT_BF16X3(v, vh, vm, vl);                               \\
+                    z_smem_hi [row * 8 + col] = vh;                             \\
+                    z_smem_mid[row * 8 + col] = vm;                             \\
+                    z_smem_lo [row * 8 + col] = vl;                             \\
                 }}                                                              \\
-                const float v = (sign > 0 ? (lo_v + hi_v) : (hi_v - lo_v))      \\
-                                * 0.5f;                                         \\
-                unsigned short vh, vm, vl;                                      \\
-                _SPLIT_BF16X3(v, vh, vm, vl);                                   \\
-                z_smem_hi [row * 8 + col] = vh;                                 \\
-                z_smem_mid[row * 8 + col] = vm;                                 \\
-                z_smem_lo [row * 8 + col] = vl;                                 \\
             }}                                                                  \\
             __syncwarp();                                                       \\
         }} while(0)
@@ -445,16 +461,18 @@ def render_mma_macros(kind: str, d_hidden: int) -> str:
             : "r"(a0), "r"(a1), "r"(a2), "r"(a3),                               \\
               "r"(b0), "r"(b1))
 
-    // RUN_MMA_2x2: 9 cross-products A_i · B_j, folded by k=i+j into 5
-    // accumulators (k ∈ {{0..4}}). Final C = Σ_k accum_k · 2^-(8k).
-    // w_base is one of {{smem_W_hi, smem_absW_hi}} — used to derive
-    // the mid/lo bases via constant offset.
+    // RUN_MMA_2x2: M × K mma tiles for d_hidden={d_hidden} (M=K={M_TILES}).
+    // Per inner iteration: 9 cross-products A_i · B_j folded by k=i+j into
+    // 5 fp32 accumulators (k ∈ {{0..4}}). Final C = Σ_k accum_k · 2^-(8k).
+    // w_hi_base is one of {{smem_W, smem_absW}} (the 3-component packed
+    // base); _W1, _W2 derived by constant offset _slab = d_hidden^2.
     #define RUN_MMA_2x2(c_out, w_hi_base, add_bias_flag)                        \\
         do {{                                                                   \\
             const unsigned short* _W0 = (w_hi_base);                            \\
             const unsigned short* _W1 = (w_hi_base) + _slab;                    \\
             const unsigned short* _W2 = (w_hi_base) + 2 * _slab;                \\
-            for (int m_tile = 0; m_tile < 2; m_tile++) {{                       \\
+            _Pragma("unroll")                                                   \\
+            for (int m_tile = 0; m_tile < {M_TILES}; m_tile++) {{               \\
                 const int m_base = m_tile * 16;                                 \\
                 float k0_0=0,k0_1=0,k0_2=0,k0_3=0;                              \\
                 float k1_0=0,k1_1=0,k1_2=0,k1_3=0;                              \\
@@ -466,7 +484,8 @@ def render_mma_macros(kind: str, d_hidden: int) -> str:
                     const float bv_r1 = smem_bias[m_base + lane / 4 + 8];       \\
                     k0_0 = bv_r0; k0_1 = bv_r0; k0_2 = bv_r1; k0_3 = bv_r1;     \\
                 }}                                                              \\
-                for (int k_tile = 0; k_tile < 2; k_tile++) {{                   \\
+                _Pragma("unroll")                                               \\
+                for (int k_tile = 0; k_tile < {M_TILES}; k_tile++) {{           \\
                     uint32_t b0_h, b1_h, b0_m, b1_m, b0_l, b1_l;                \\
                     _LOAD_B(b0_h, b1_h, z_smem_hi,  k_tile);                    \\
                     _LOAD_B(b0_m, b1_m, z_smem_mid, k_tile);                    \\
@@ -502,7 +521,8 @@ def render_mma_macros(kind: str, d_hidden: int) -> str:
 
     #define WRITE_FRAG(out_base, b_str, c_arr)                                  \\
         do {{                                                                   \\
-            for (int m_tile = 0; m_tile < 2; m_tile++) {{                       \\
+            _Pragma("unroll")                                                   \\
+            for (int m_tile = 0; m_tile < {M_TILES}; m_tile++) {{               \\
                 const int m_base = m_tile * 16;                                 \\
                 const int r0 = m_base + lane / 4;                               \\
                 const int r1 = r0 + 8;                                          \\

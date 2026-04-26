@@ -50,7 +50,7 @@ DIM = 3
 # ─── Cached FFI builders (keyed by batch + activation/eps) ───────────
 
 @lru_cache(maxsize=None)
-def _ffi_compose_a(batch, fn_name):
+def _ffi_compose_a(batch, fn_name, d_hidden):
     """Build compose-A as FFI with explicit 1D launch_dims=(B*H,).
 
     The default builder uses launch_dims=(B, H) + vmap_method='broadcast_all',
@@ -59,7 +59,7 @@ def _ffi_compose_a(batch, fn_name):
     threads. We rebuild with 1D launch_dims to match what wp.launch does.
     """
     native = kernel_fused_elementwise_compose_inner_deg1(
-        data_shape=(batch, D_HIDDEN),
+        data_shape=(batch, d_hidden),
         jnp_dtype=jnp.float32,
         dim=DIM,
         function_index=FUNCTION_NAME_MAP[fn_name],
@@ -69,7 +69,7 @@ def _ffi_compose_a(batch, fn_name):
     from warp.jax_experimental.ffi import jax_kernel
     return jax_kernel(
         native,
-        launch_dims=(batch * D_HIDDEN,),
+        launch_dims=(batch * d_hidden,),
         vmap_method='broadcast_all',
         num_outputs=3,
         in_out_argnames=['result_real_io', 'result_intv_l_io', 'result_intv_u_io'],
@@ -77,10 +77,10 @@ def _ffi_compose_a(batch, fn_name):
 
 
 @lru_cache(maxsize=None)
-def _ffi_compose_b(batch, fn_name):
+def _ffi_compose_b(batch, fn_name, d_hidden):
     """Same fix as _ffi_compose_a — explicit 1D launch_dims."""
     native = kernel_fused_elementwise_compose_degree2(
-        data_shape=(batch, D_HIDDEN),
+        data_shape=(batch, d_hidden),
         jnp_dtype=jnp.float32,
         dim=DIM,
         function_index=FUNCTION_NAME_MAP[fn_name],
@@ -89,7 +89,7 @@ def _ffi_compose_b(batch, fn_name):
     from warp.jax_experimental.ffi import jax_kernel
     return jax_kernel(
         native,
-        launch_dims=(batch * D_HIDDEN,),
+        launch_dims=(batch * d_hidden,),
         vmap_method='broadcast_all',
         num_outputs=3,
         in_out_argnames=['inner_real_coeffs_io', 'inner_intv_lower_io', 'inner_intv_upper_io'],
@@ -97,14 +97,14 @@ def _ffi_compose_b(batch, fn_name):
 
 
 @lru_cache(maxsize=None)
-def _ffi_dense(batch, eps_widening_bits, matmul_kind):
+def _ffi_dense(batch, eps_widening_bits, matmul_kind, d_hidden):
     if eps_widening_bits is None:
-        eps = default_eps_widening(matmul_kind, D_HIDDEN)
+        eps = default_eps_widening(matmul_kind, d_hidden)
     else:
-        eps = float(D_HIDDEN * 2 ** -eps_widening_bits)
+        eps = float(d_hidden * 2 ** -eps_widening_bits)
     return build_tinynn_dense_single(
         batch_size=batch, eps_widening=eps, return_jax_ffi_flag=True,
-        matmul_kind=matmul_kind,
+        matmul_kind=matmul_kind, d_hidden=d_hidden,
     )
 
 
@@ -134,6 +134,7 @@ class TinyNNJitWeights(NamedTuple):
 
 def prepare_weights_tinynn_jit(
     params, depth: int, matmul_kind: str = "bf16x9_ozaki",
+    d_hidden: int = D_HIDDEN,
 ) -> TinyNNJitWeights:
     if matmul_kind not in MMA_KINDS:
         raise ValueError(f"matmul_kind={matmul_kind!r} not in {MMA_KINDS}")
@@ -142,6 +143,16 @@ def prepare_weights_tinynn_jit(
     else:
         Ws, bs = params
     assert len(Ws) == depth, f"expected {depth} weight matrices, got {len(Ws)}"
+    # Validate that hidden weights match d_hidden (auto-detect callers
+    # already pass the right value; this catches mismatched explicit
+    # passes early).
+    for i in range(1, depth - 1):
+        Wi_shape = np.asarray(Ws[i]).shape
+        if sorted(Wi_shape) != [d_hidden, d_hidden]:
+            raise ValueError(
+                f"hidden layer {i} weight shape {Wi_shape} does not match "
+                f"d_hidden={d_hidden}"
+            )
 
     # Layer 1 (3 → 32)
     W1 = np.asarray(Ws[0], dtype=np.float32)
@@ -161,10 +172,10 @@ def prepare_weights_tinynn_jit(
         absWh_list.append(jnp.asarray(prepped["absW"], dtype=jnp.float16))
         bh_list.append(jnp.asarray(np.asarray(bs[i], dtype=np.float32).reshape(-1)))
 
-    # Output layer (32 → d_out)
+    # Output layer (d_hidden → d_out)
     Wlast = np.asarray(Ws[-1], dtype=np.float32)
     blast = np.asarray(bs[-1], dtype=np.float32).reshape(-1)
-    Wlast_j = jnp.asarray(Wlast if Wlast.shape[0] == D_HIDDEN else Wlast.T)
+    Wlast_j = jnp.asarray(Wlast if Wlast.shape[0] == d_hidden else Wlast.T)
     absWlast_j = jnp.abs(Wlast_j)
     blast_j = jnp.asarray(blast)
 
@@ -180,10 +191,11 @@ def prepare_weights_tinynn_jit(
 @lru_cache(maxsize=None)
 def _build_jit_forward(depth: int, batch: int, eps_widening_bits,
                        activation: str = "swish",
-                       matmul_kind: str = "bf16x9_ozaki"):
-    compose_a = _ffi_compose_a(batch, activation)
-    compose_b = _ffi_compose_b(batch, activation)
-    dense = _ffi_dense(batch, eps_widening_bits, matmul_kind)
+                       matmul_kind: str = "bf16x9_ozaki",
+                       d_hidden: int = D_HIDDEN):
+    compose_a = _ffi_compose_a(batch, activation, d_hidden)
+    compose_b = _ffi_compose_b(batch, activation, d_hidden)
+    dense = _ffi_dense(batch, eps_widening_bits, matmul_kind, d_hidden)
     num_middle = depth - 2
 
     @jax.jit
@@ -191,14 +203,14 @@ def _build_jit_forward(depth: int, batch: int, eps_widening_bits,
                 W1_j, b1_j,
                 Wh_j, absWh_j, bh_j,
                 Wlast_j, absWlast_j, blast_j):
-        # Layer 1: JAX affine (3 → 32)
+        # Layer 1: JAX affine (3 → d_hidden)
         y1_real = jnp.einsum("kbi,ji->kbj", x_id, W1_j)
         y1_real = y1_real.at[0].add(b1_j[None, :])
 
         # Group-A compose: in_out aliased, requires output buffers
-        out_r_in = jnp.zeros((NUM_REAL, batch, D_HIDDEN), jnp.float32)
-        out_l_in = jnp.zeros((NUM_INTV, batch, D_HIDDEN), jnp.float32)
-        out_h_in = jnp.zeros((NUM_INTV, batch, D_HIDDEN), jnp.float32)
+        out_r_in = jnp.zeros((NUM_REAL, batch, d_hidden), jnp.float32)
+        out_l_in = jnp.zeros((NUM_INTV, batch, d_hidden), jnp.float32)
+        out_h_in = jnp.zeros((NUM_INTV, batch, d_hidden), jnp.float32)
         z_r, z_l, z_h = compose_a(tr_lo, tr_hi, y1_real,
                                    out_r_in, out_l_in, out_h_in)
 
@@ -207,7 +219,7 @@ def _build_jit_forward(depth: int, batch: int, eps_widening_bits,
             z_r, z_l, z_h = dense(Wh_j[i], absWh_j[i], bh_j[i], z_r, z_l, z_h)
             z_r, z_l, z_h = compose_b(tr_lo, tr_hi, z_r, z_l, z_h)
 
-        # Output layer: JAX affine (32 → d_out)
+        # Output layer: JAX affine (d_hidden → d_out)
         y_real = jnp.einsum("kbi,ij->kbj", z_r, Wlast_j)
         y_real = y_real.at[0].add(blast_j[None, :])
         c = (z_l + z_h) * 0.5
@@ -230,6 +242,7 @@ def fused_taylor_bounds_tinynn_jit(
     activation: str = "swish",
     eps_widening_bits=None,
     matmul_kind: str = "bf16x9_ozaki",
+    d_hidden: int = D_HIDDEN,
 ) -> MixedIntervalPolynomial:
     """Full D-layer Taylor-bound MLP forward inside one @jax.jit.
 
@@ -255,7 +268,7 @@ def fused_taylor_bounds_tinynn_jit(
     tr_hi = jnp.asarray(np.asarray(trust_region.upper, dtype=np.float32))
 
     forward = _build_jit_forward(
-        depth, batch_size, eps_widening_bits, activation, matmul_kind,
+        depth, batch_size, eps_widening_bits, activation, matmul_kind, d_hidden,
     )
     y_real, y_lo, y_hi = forward(
         x_id, tr_lo, tr_hi,
