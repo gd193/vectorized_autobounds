@@ -301,7 +301,24 @@ def build_tinynn_dense_single(
     ):
         ...
 
-    @wp.kernel(enable_backward=False, module=_module)
+    # __launch_bounds__(maxThreadsPerBlock=256, minBlocksPerMultiprocessor=2)
+    # caps regs/thread so 2 blocks fit per SM. Profiling showed bf16x9
+    # paths were memory-bound (76-82% mem throughput, 14% compute) with
+    # achieved occupancy = 8.4% (1 block × 4 working warps per SM) due to
+    # register pressure (255 regs/thread, the hard cap at d=128). Forcing
+    # 2 blocks/SM doubles occupancy and gives 5-12% wall-clock at d=64/128.
+    #
+    # NOT applied to fp16_tc: that path was less memory-bound (61% mem),
+    # so the register-cap-induced spills cost more than the occupancy
+    # gain — empirically a 32% regression at d=64 fp16 with launch_bounds.
+    if matmul_kind == "bf16x9_ozaki":
+        kernel_decorator = wp.kernel(
+            enable_backward=False, module=_module, launch_bounds=(256, 2),
+        )
+    else:
+        kernel_decorator = wp.kernel(enable_backward=False, module=_module)
+
+    @kernel_decorator
     def kernel(
         W:      wp.array2d(dtype=wp.float16),
         absW:   wp.array2d(dtype=wp.float16),
