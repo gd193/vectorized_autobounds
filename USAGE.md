@@ -85,10 +85,11 @@ result = bound_fn(x_batch, trust_region)
 ## Fast-path contract (`use_tinynn=True`)
 Validated up front; raises with a clear message if violated:
 - input `dim = 3`
-- `d_hidden = 32` for every hidden layer
+- `d_hidden ∈ {32, 64, 128}` (auto-detected from `params.weights[1].shape`; uniform across hidden layers)
 - `max_degree = 2`
 - `activation = "swish"`
 - `depth ≥ 3`
+- `matmul_kind = "bf16x9_ozaki"` requires `d_hidden ≤ 64` (hardware: Blackwell sm_120 caps static smem at 100 KB; bf16x9 weights at d_hidden=128 need 222 KB). The smem-fit gate raises a clear `ValueError` at build time pointing you to `matmul_kind="fp16_tc"`, which fits at d_hidden=128 (~74 KB).
 
 If your model doesn't fit, pass `use_tinynn=False`. Same return shape; routes through the general-purpose `taylor_bounds(use_warp=True) + jit(vmap(...))` path internally.
 
