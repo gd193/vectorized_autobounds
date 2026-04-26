@@ -99,9 +99,10 @@ __WEIGHT_LOAD__
     if (warp_id >= __WARPS_PER_BLOCK__) return;
 __MMA_MACROS__
     // Real coefficients: matmul against W; bias on slot 0 only.
-    // Read all real slots into local fp32 arrays first (so we can write
-    // results back in-place safely).
-    float r_save[__NUM_REAL__ * 8];
+    // Slot-by-slot in-place: per-slot read precedes per-slot write within
+    // the same iteration, and slot s+1's read is independent of slot s's
+    // write (different memory region). Same pattern the interval pass
+    // uses below — no buffering needed.
     #pragma unroll
     for (int s = 0; s < __NUM_REAL__; s++) {
         const float* xsp = x_real_ptr + s * xr_slot_stride;
@@ -109,16 +110,7 @@ __MMA_MACROS__
         float c_arr[8];
         const int ab = (s == 0) ? 1 : 0;
         RUN_MMA_2x2(c_arr, smem_W, ab);
-        #pragma unroll
-        for (int j = 0; j < 8; j++) r_save[s*8 + j] = c_arr[j];
-    }
-    // Write all real outputs back (in-place)
-    #pragma unroll
-    for (int s = 0; s < __NUM_REAL__; s++) {
         float* out_base = x_real_ptr + s * xr_slot_stride;
-        float c_arr[8];
-        #pragma unroll
-        for (int j = 0; j < 8; j++) c_arr[j] = r_save[s*8 + j];
         WRITE_FRAG(out_base, xr_b_stride, c_arr);
     }
 
