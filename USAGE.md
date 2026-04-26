@@ -1,4 +1,60 @@
-# Usage — `taylor_bounds_mlp`
+# Usage
+
+Two public entry points:
+
+| Use case | Entry point |
+|---|---|
+| Any traced JAX function (general-purpose) | [`taylor_bounds`](#general-purpose--taylor_bounds) |
+| Batched MLP, `dim=3` / `d_hidden=32` / `swish` / `deg=2` | [`taylor_bounds_mlp`](#mlp-fast-path--taylor_bounds_mlp) |
+
+---
+
+## General-purpose — `taylor_bounds`
+
+Trace any JAX-traceable function, get a per-sample bound closure. You wrap it with `vmap`/`jit` yourself.
+
+```python
+from jnp_bounds import autobounds as ab
+from jnp_bounds.interval_arithmetic import Interval
+import jax, jax.numpy as jnp
+
+def f(x):                       # any JAX function: scalar / vector / MLP / ...
+    return some_jax_expression(x)
+
+per_sample = ab.taylor_bounds(
+    f,
+    max_degree=2,               # Taylor degree of the returned enclosure
+    propagate_trust_regions=False,  # tighter bounds, more memory; rarely needed
+    use_warp=True,              # True → fused Warp compose kernels (faster);
+                                # False → pure-JAX SIMT compose (slower, no warp dep)
+)
+
+# per_sample takes (x0, trust_region) and returns a TaylorBounds for ONE sample.
+# Vmap to handle a batch:
+batched = jax.jit(jax.vmap(per_sample, in_axes=(0, None, None)))
+
+trust_region = Interval(
+    lower=jnp.array([-0.05, -0.05, -0.05], jnp.float32),
+    upper=jnp.array([ 0.05,  0.05,  0.05], jnp.float32),
+)
+result = batched(x_batch, trust_region, None)
+# result.x0                              → (batch, dim)
+# result.polynomial_enclosure.real_coeffs            → (batch, n_coef, d_out)
+# result.polynomial_enclosure.interval_coeffs.lower  → (batch, n_coef, d_out)
+# result.polynomial_enclosure.interval_coeffs.upper  → (batch, n_coef, d_out)
+```
+
+`use_warp=True` vs `False`:
+- **`True`** — routes elementwise composes through fused Warp FFI kernels. Always faster on GPU; requires Warp + a CUDA device.
+- **`False`** — pure-JAX implementation. Useful for CI/CPU tests, JAX-only environments, or debugging numerics divergence.
+
+Trust region: pass either `x_trust_region` (an `Interval` over absolute coords) or `trust_region_size` (a scalar/array, makes a centered interval `±size/2` around `x0`). Exactly one.
+
+Output axis order is `(batch, n_coef, d_out)` (vmap's natural stacking).
+
+---
+
+## MLP fast-path — `taylor_bounds_mlp`
 
 Batched Taylor bounds for an MLP. Two backends, one signature.
 
@@ -62,3 +118,14 @@ Crossover at ~32k samples — below that, the legacy path wins on wall-clock; ab
 ## Tests
 - `testing_notebooks/test_taylor_bounds_mlp.py` — dispatch-wrapper parity, containment, tree-structure, validity.
 - `testing_notebooks/test_tinynn_pipeline_jit.py` — kernel-level validity + bench across batch sweep, `--matmul-kind {fp16_tc,bf16x9_ozaki}`.
+
+---
+
+## Picking between the two entry points
+
+| Question | Pick |
+|---|---|
+| Is your function a vanilla MLP with `dim=3`, `d_hidden=32`, swish? | `taylor_bounds_mlp(use_tinynn=True)` |
+| Is your function any other JAX expression? | `taylor_bounds(f, ..., use_warp=True)` |
+| Need bit-equal numerics with the legacy path inside the new wrapper? | `taylor_bounds_mlp(use_tinynn=False)` |
+| Want a CPU-friendly / no-warp baseline? | `taylor_bounds(f, ..., use_warp=False)` |
