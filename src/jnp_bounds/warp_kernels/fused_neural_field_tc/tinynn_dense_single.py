@@ -311,7 +311,14 @@ def build_tinynn_dense_single(
     # NOT applied to fp16_tc: that path was less memory-bound (61% mem),
     # so the register-cap-induced spills cost more than the occupancy
     # gain — empirically a 32% regression at d=64 fp16 with launch_bounds.
-    if matmul_kind == "bf16x9_ozaki":
+    # bf16x9: always benefits from launch_bounds (memory-bound, register-pressured).
+    # fp16_tc d_hidden ≤ 32: 137 regs natural, fits 2 blocks/SM cap cleanly,
+    #   memory-bound at 76% — gets the occupancy win.
+    # fp16_tc d_hidden ≥ 64: 192 regs natural, register cap forces spills
+    #   that cost more than the occupancy gain (empirical 32% regression).
+    use_lb = (matmul_kind == "bf16x9_ozaki") or \
+             (matmul_kind == "fp16_tc" and d_hidden <= 32)
+    if use_lb:
         kernel_decorator = wp.kernel(
             enable_backward=False, module=_module, launch_bounds=(256, 2),
         )
