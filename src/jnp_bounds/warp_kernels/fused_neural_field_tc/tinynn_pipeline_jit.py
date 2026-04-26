@@ -97,14 +97,14 @@ def _ffi_compose_b(batch, fn_name, d_hidden):
 
 
 @lru_cache(maxsize=None)
-def _ffi_dense(batch, eps_widening_bits, matmul_kind, d_hidden):
+def _ffi_dense(batch, eps_widening_bits, matmul_kind, d_hidden, absW_in_smem):
     if eps_widening_bits is None:
         eps = default_eps_widening(matmul_kind, d_hidden)
     else:
         eps = float(d_hidden * 2 ** -eps_widening_bits)
     return build_tinynn_dense_single(
         batch_size=batch, eps_widening=eps, return_jax_ffi_flag=True,
-        matmul_kind=matmul_kind, d_hidden=d_hidden,
+        matmul_kind=matmul_kind, d_hidden=d_hidden, absW_in_smem=absW_in_smem,
     )
 
 
@@ -192,10 +192,11 @@ def prepare_weights_tinynn_jit(
 def _build_jit_forward(depth: int, batch: int, eps_widening_bits,
                        activation: str = "swish",
                        matmul_kind: str = "bf16x9_ozaki",
-                       d_hidden: int = D_HIDDEN):
+                       d_hidden: int = D_HIDDEN,
+                       absW_in_smem: bool = True):
     compose_a = _ffi_compose_a(batch, activation, d_hidden)
     compose_b = _ffi_compose_b(batch, activation, d_hidden)
-    dense = _ffi_dense(batch, eps_widening_bits, matmul_kind, d_hidden)
+    dense = _ffi_dense(batch, eps_widening_bits, matmul_kind, d_hidden, absW_in_smem)
     num_middle = depth - 2
 
     @jax.jit
@@ -243,6 +244,7 @@ def fused_taylor_bounds_tinynn_jit(
     eps_widening_bits=None,
     matmul_kind: str = "bf16x9_ozaki",
     d_hidden: int = D_HIDDEN,
+    absW_in_smem: bool = True,
 ) -> MixedIntervalPolynomial:
     """Full D-layer Taylor-bound MLP forward inside one @jax.jit.
 
@@ -269,6 +271,7 @@ def fused_taylor_bounds_tinynn_jit(
 
     forward = _build_jit_forward(
         depth, batch_size, eps_widening_bits, activation, matmul_kind, d_hidden,
+        absW_in_smem,
     )
     y_real, y_lo, y_hi = forward(
         x_id, tr_lo, tr_hi,

@@ -145,7 +145,7 @@ __MMA_MACROS__
 
         STAGE_INTERVAL(xlo_sp, xhi_sp, xi_b_stride, -1);
         float hw_arr[__FRAGS_PER_SLOT__];
-        RUN_MMA_2x2(hw_arr, smem_absW, 0);
+        __HW_MMA_CALL__;
 
         // Reconstruct lo/hi with widening
         float lo_arr[__FRAGS_PER_SLOT__];
@@ -173,7 +173,10 @@ __MMA_MACROS__
 """
 
 
-def _make_snippet(eps_widening: float, matmul_kind: str, d_hidden: int) -> str:
+def _make_snippet(
+    eps_widening: float, matmul_kind: str, d_hidden: int,
+    absW_in_smem: bool = True,
+) -> str:
     if matmul_kind not in MMA_KINDS:
         raise ValueError(
             f"matmul_kind={matmul_kind!r} not in {MMA_KINDS}"
@@ -182,14 +185,25 @@ def _make_snippet(eps_widening: float, matmul_kind: str, d_hidden: int) -> str:
         raise ValueError(
             f"d_hidden={d_hidden} not in supported set {SUPPORTED_D_HIDDEN}"
         )
-    smem_decls = render_smem_decls(matmul_kind, d_hidden, WARPS_PER_BLOCK)
-    weight_load = render_weight_load(matmul_kind, d_hidden, BLOCK_DIM)
-    mma_macros = render_mma_macros(matmul_kind, d_hidden)
+    if not absW_in_smem and matmul_kind != "bf16x9_ozaki":
+        raise ValueError(
+            f"absW_in_smem=False is only supported for bf16x9_ozaki "
+            f"(got matmul_kind={matmul_kind!r}); fp16_tc smem footprint "
+            f"is small enough that the trade-off doesn't apply."
+        )
+    smem_decls = render_smem_decls(matmul_kind, d_hidden, WARPS_PER_BLOCK, absW_in_smem)
+    weight_load = render_weight_load(matmul_kind, d_hidden, BLOCK_DIM, absW_in_smem)
+    mma_macros = render_mma_macros(matmul_kind, d_hidden, absW_in_smem)
+    if absW_in_smem:
+        hw_call = "RUN_MMA_2x2(hw_arr, smem_absW, 0)"
+    else:
+        hw_call = "RUN_MMA_2x2_GLOBAL(hw_arr, absW_data, 0)"
     return (
         _SNIPPET_TEMPLATE
         .replace("__SMEM_DECLS__", smem_decls)
         .replace("__WEIGHT_LOAD__", weight_load)
         .replace("__MMA_MACROS__", mma_macros)
+        .replace("__HW_MMA_CALL__", hw_call)
         .replace("__D_HIDDEN__", str(d_hidden))
         .replace("__FRAGS_PER_SLOT__", str(d_hidden // 4))
         .replace("__WARPS_PER_BLOCK__", str(WARPS_PER_BLOCK))
@@ -206,34 +220,45 @@ def build_tinynn_dense_single(
     return_jax_ffi_flag: bool = True,
     matmul_kind: str = "bf16x9_ozaki",
     d_hidden: int = D_HIDDEN,
+    absW_in_smem: bool = True,
 ):
     """Build the single-layer Dense kernel with launch_dims baked.
 
-    Cache-key the FFI on (batch_size, eps_widening, matmul_kind, d_hidden)
-    for reuse across multiple calls to the same shape.
+    Cache-key the FFI on (batch_size, eps_widening, matmul_kind, d_hidden,
+    absW_in_smem) for reuse across multiple calls to the same shape.
+
+    `absW_in_smem=False` (bf16x9 only): drop |W| from smem, fetch from
+    global per mma iter. L1 absorbs the global reads after the first
+    cycle. Trade ~96 KB smem at d_hidden=128 for ~5% kernel cost.
     """
     if d_hidden not in SUPPORTED_D_HIDDEN:
         raise ValueError(
             f"d_hidden={d_hidden} not in supported set {SUPPORTED_D_HIDDEN}"
         )
-    needed = required_smem_bytes(matmul_kind, d_hidden, WARPS_PER_BLOCK)
+    needed = required_smem_bytes(matmul_kind, d_hidden, WARPS_PER_BLOCK, absW_in_smem)
     if needed > _STATIC_SMEM_LIMIT_BYTES:
+        hint = ""
+        if matmul_kind == "bf16x9_ozaki" and absW_in_smem:
+            hint = (
+                " Try absW_in_smem=False to fetch |W| from L1-cached "
+                "global instead (saves ~3·d_hidden² bytes)."
+            )
         raise ValueError(
-            f"matmul_kind={matmul_kind!r} at d_hidden={d_hidden} needs "
-            f"{needed} bytes of static smem, exceeds Blackwell's "
-            f"{_STATIC_SMEM_LIMIT_BYTES} B per-block limit. "
-            f"Use matmul_kind='fp16_tc' (smaller weight smem) at this width, "
-            f"or use the use_warp=True dispatch path for cuBLAS-like compute."
+            f"matmul_kind={matmul_kind!r} at d_hidden={d_hidden} "
+            f"(absW_in_smem={absW_in_smem}) needs {needed} bytes of static "
+            f"smem, exceeds Blackwell's {_STATIC_SMEM_LIMIT_BYTES} B "
+            f"per-block limit.{hint}"
         )
+    absw_tag = "smemA" if absW_in_smem else "globA"
     module_name = (
         f"tinynn_dense_single_b{batch_size}_d{d_hidden}_{matmul_kind}_"
-        f"{uuid.uuid4().hex[:6]}"
+        f"{absw_tag}_{uuid.uuid4().hex[:6]}"
     )
     _module = _WarpModule(module_name)
     _module.options["enable_backward"] = False
     _module.options["block_dim"] = BLOCK_DIM  # 128 (4 warps), matches PTX smem layout
 
-    snippet = _make_snippet(float(eps_widening), matmul_kind, d_hidden)
+    snippet = _make_snippet(float(eps_widening), matmul_kind, d_hidden, absW_in_smem)
 
     @wp.func_native(snippet)
     def _native(

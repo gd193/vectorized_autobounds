@@ -56,8 +56,15 @@ def default_eps_widening(kind: str, d_hidden: int) -> float:
     raise ValueError(f"unknown matmul kind {kind!r}")
 
 
-def required_smem_bytes(kind: str, d_hidden: int, warps_per_block: int) -> int:
-    """Compile-time sanity check; Blackwell's smem budget is 228 KB."""
+def required_smem_bytes(
+    kind: str, d_hidden: int, warps_per_block: int, absW_in_smem: bool = True,
+) -> int:
+    """Compile-time sanity check; Blackwell's static smem cap is ~100 KB.
+
+    `absW_in_smem=False` (bf16x9 only) drops the 3-split |W| arrays from
+    smem and stages 16×16 tiles from global per mma iter into a tiny
+    per-warp scratch. Saves 3·d_hidden² ≈ 96 KB at d_hidden=128.
+    """
     if kind == "fp16_tc":
         smem_W = d_hidden * d_hidden * 2          # fp16 W
         smem_absW = d_hidden * d_hidden * 2       # fp16 |W|
@@ -66,10 +73,14 @@ def required_smem_bytes(kind: str, d_hidden: int, warps_per_block: int) -> int:
         return smem_W + smem_absW + smem_bias + smem_x
     if kind == "bf16x9_ozaki":
         smem_W = 3 * d_hidden * d_hidden * 2          # 3 bf16 splits of W
-        smem_absW = 3 * d_hidden * d_hidden * 2       # 3 bf16 splits of |W|
+        if absW_in_smem:
+            absW_cost = 3 * d_hidden * d_hidden * 2   # 3 bf16 splits of |W|
+        else:
+            # Per-warp 16×16 bf16 tile scratch × 3 splits.
+            absW_cost = warps_per_block * 3 * 16 * 16 * 2
         smem_bias = d_hidden * 4                       # fp32 bias
         smem_x = 3 * warps_per_block * d_hidden * 8 * 2  # 3 bf16 staging buffers
-        return smem_W + smem_absW + smem_bias + smem_x
+        return smem_W + absW_cost + smem_bias + smem_x
     raise ValueError(f"unknown matmul kind {kind!r}")
 
 
@@ -138,7 +149,9 @@ def _split_bf16x3(v_fp32: np.ndarray) -> np.ndarray:
 # tinynn_dense_single.py; semantics are byte-for-byte identical so the
 # refactor is a no-op for the existing fp16 path.
 
-def render_smem_decls(kind: str, d_hidden: int, warps_per_block: int) -> str:
+def render_smem_decls(
+    kind: str, d_hidden: int, warps_per_block: int, absW_in_smem: bool = True,
+) -> str:
     """Per-kind __shared__ declarations placed at the top of the kernel."""
     if kind == "fp16_tc":
         return f"""
@@ -152,16 +165,28 @@ def render_smem_decls(kind: str, d_hidden: int, warps_per_block: int) -> str:
         # derive the mid/lo bases from the hi base via a constant offset
         # of `_slab = d_hidden^2`. Same trick for the per-warp staging
         # buffer (3 splits × warps_per_block × 8 × d_hidden bf16).
+        if absW_in_smem:
+            absW_decl = f"""\
+    __shared__ __align__(16) unsigned short smem_absW[3 * {d_hidden} * {d_hidden}];
+"""
+        else:
+            # Per-warp tile scratch: 3 splits × 16×16 bf16 = 1.5 KB / warp.
+            # Refilled per (m_tile, k_tile) iter from global (L1-cached).
+            absW_decl = f"""\
+    __shared__ __align__(16) unsigned short absW_tile[{warps_per_block} * 3 * 16 * 16];
+"""
         return f"""
     __shared__ __align__(16) unsigned short smem_W   [3 * {d_hidden} * {d_hidden}];
-    __shared__ __align__(16) unsigned short smem_absW[3 * {d_hidden} * {d_hidden}];
+{absW_decl}\
     __shared__ __align__(16) float          smem_bias[{d_hidden}];
     __shared__ __align__(16) unsigned short smem_x   [3 * {warps_per_block} * {d_hidden} * 8];
 """
     raise ValueError(f"unknown matmul kind {kind!r}")
 
 
-def render_weight_load(kind: str, d_hidden: int, block_dim: int) -> str:
+def render_weight_load(
+    kind: str, d_hidden: int, block_dim: int, absW_in_smem: bool = True,
+) -> str:
     """Per-kind: set up global W/absW pointers + cooperative smem load.
 
     Gated on `if (t < {block_dim})` because JAX FFI launches with
@@ -190,6 +215,23 @@ def render_weight_load(kind: str, d_hidden: int, block_dim: int) -> str:
         # W is shape (3, d_hidden, d_hidden) typed fp16 storage; raw data is
         # 3 contiguous slabs.  Smem allocates one contiguous 3*slab buffer
         # so the RUN_MMA_2x2 macro can index hi/mid/lo by constant offset.
+        # absW_data global pointer is always set up; whether |W| ALSO
+        # gets staged into smem at load time depends on absW_in_smem.
+        absW_load = ""
+        if absW_in_smem:
+            absW_load = """\
+            smem_absW[idx] = absW_data[idx];
+"""
+        absW_tile_ptrs = ""
+        if not absW_in_smem:
+            # Per-warp scratch for the global-fetch path: 3 contiguous
+            # 16×16 bf16 tiles, refilled per (m_tile, k_tile) iter by
+            # RUN_MMA_2x2_GLOBAL.
+            absW_tile_ptrs = """\
+    unsigned short* absW_th = absW_tile + (warp_id * 3 + 0) * 256;
+    unsigned short* absW_tm = absW_tile + (warp_id * 3 + 1) * 256;
+    unsigned short* absW_tl = absW_tile + (warp_id * 3 + 2) * 256;
+"""
         return f"""
     const unsigned short* W_data    = reinterpret_cast<const unsigned short*>(W.data);
     const unsigned short* absW_data = reinterpret_cast<const unsigned short*>(absW.data);
@@ -198,13 +240,14 @@ def render_weight_load(kind: str, d_hidden: int, block_dim: int) -> str:
     unsigned short* z_smem_hi  = smem_x + (warp_id * 3 + 0) * _stage;
     unsigned short* z_smem_mid = smem_x + (warp_id * 3 + 1) * _stage;
     unsigned short* z_smem_lo  = smem_x + (warp_id * 3 + 2) * _stage;
+{absW_tile_ptrs}\
 
     if (t < {block_dim}) {{
         #pragma unroll
         for (int i = 0; i < (3 * _slab / {block_dim}); i++) {{
             const int idx = i * {block_dim} + t;
             smem_W   [idx] = W_data[idx];
-            smem_absW[idx] = absW_data[idx];
+{absW_load}\
         }}
     }}
     if (t < {d_hidden}) smem_bias[t] = b_ptr[t];
@@ -213,11 +256,19 @@ def render_weight_load(kind: str, d_hidden: int, block_dim: int) -> str:
     raise ValueError(f"unknown matmul kind {kind!r}")
 
 
-def render_mma_macros(kind: str, d_hidden: int) -> str:
+def render_mma_macros(
+    kind: str, d_hidden: int, absW_in_smem: bool = True,
+) -> str:
     """STAGE_SLOT, RUN_MMA_2x2, WRITE_FRAG macro bodies for `kind`.
 
     All kinds expose the same macro signatures so the kernel body
     surrounding them is identical.
+
+    `absW_in_smem=False` (bf16x9 only) ALSO emits a RUN_MMA_2x2_GLOBAL
+    macro variant that stages |W| tiles from global per (m, k) iter
+    instead of reading from a pre-loaded smem slab. The kernel template
+    selects between the two for the radius (hw) pass via the
+    __HW_MMA_CALL__ placeholder.
     """
     if kind == "fp16_tc":
         # General case: M_TILES = K_TILES = d_hidden / 16. Per-lane row
@@ -538,5 +589,117 @@ def render_mma_macros(kind: str, d_hidden: int) -> str:
                 }}                                                              \\
             }}                                                                  \\
         }} while(0)
-"""
+""" + (_render_bf16x9_global_macro(d_hidden) if not absW_in_smem else "")
     raise ValueError(f"unknown matmul kind {kind!r}")
+
+
+def _render_bf16x9_global_macro(d_hidden: int) -> str:
+    """RUN_MMA_2x2_GLOBAL: same as RUN_MMA_2x2 but absW source is global.
+
+    Per (m_tile, k_tile) iter:
+      1. Cooperative-load 3 splits of the 16×16 |W| tile from global
+         into per-warp scratch (absW_th/tm/tl).
+      2. __syncwarp().
+      3. Run the 9 bf16 mma cross-products (A from scratch, B from
+         z_smem_*) — same Ozaki fold as RUN_MMA_2x2.
+
+    L1 cache absorbs the global fetches: |W| at d_hidden=128 = 96 KB,
+    fits in the L1 carve-out (228 KB minus the smem we still use).
+    """
+    M_TILES = d_hidden // 16
+    return f"""
+    // _LOAD_A_TILE: ldmatrix from a 16×16 staged tile (stride 16, not d_hidden).
+    #define _LOAD_A_TILE(a0, a1, a2, a3, tile_base)                             \\
+        do {{                                                                   \\
+            const int sub = lane / 8;                                           \\
+            const int row_in_sub = lane % 8;                                    \\
+            const int row_off = (sub & 1) * 8;                                  \\
+            const int col_off = (sub / 2) * 8;                                  \\
+            const unsigned short* p = (tile_base)                               \\
+                + (row_in_sub + row_off) * 16                                   \\
+                + col_off;                                                      \\
+            unsigned int p_s = static_cast<unsigned int>(                       \\
+                __cvta_generic_to_shared(p));                                   \\
+            asm volatile(                                                       \\
+                "ldmatrix.sync.aligned.m8n8.x4.shared.b16 "                     \\
+                "{{%0, %1, %2, %3}}, [%4];\\n"                                  \\
+                : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)                        \\
+                : "r"(p_s));                                                    \\
+        }} while(0)
+
+    // _STAGE_TILE: cooperative load of one 16×16 bf16 tile from global
+    // into the per-warp scratch. 32 lanes split as (lane/2, lane&1) over
+    // (16 rows × 2 col-halves of 8 elements each) = 256 elements / 32
+    // lanes = 8 per lane.
+    #define _STAGE_TILE(dst, g_base, m_base, k_tile)                            \\
+        do {{                                                                   \\
+            const int row = lane / 2;                                           \\
+            const int col_start = (lane & 1) * 8;                               \\
+            const int g_row_base = ((m_base) + row) * {d_hidden};               \\
+            const int g_col_start = ((k_tile) * 16) + col_start;                \\
+            _Pragma("unroll")                                                   \\
+            for (int i = 0; i < 8; i++) {{                                      \\
+                (dst)[row * 16 + col_start + i] =                               \\
+                    (g_base)[g_row_base + g_col_start + i];                     \\
+            }}                                                                  \\
+        }} while(0)
+
+    // RUN_MMA_2x2_GLOBAL: same Ozaki bf16x9 fold as RUN_MMA_2x2, but the
+    // A operand (|W|) is staged tile-by-tile from global instead of read
+    // from a pre-loaded smem slab. _W0_g/_W1_g/_W2_g are global pointers
+    // to the 3 component slabs; absW_th/tm/tl are per-warp scratch.
+    #define RUN_MMA_2x2_GLOBAL(c_out, w_g_hi_base, add_bias_flag)               \\
+        do {{                                                                   \\
+            const unsigned short* _W0_g = (w_g_hi_base);                        \\
+            const unsigned short* _W1_g = (w_g_hi_base) + _slab;                \\
+            const unsigned short* _W2_g = (w_g_hi_base) + 2 * _slab;            \\
+            _Pragma("unroll")                                                   \\
+            for (int m_tile = 0; m_tile < {M_TILES}; m_tile++) {{               \\
+                const int m_base = m_tile * 16;                                 \\
+                float k0_0=0,k0_1=0,k0_2=0,k0_3=0;                              \\
+                float k1_0=0,k1_1=0,k1_2=0,k1_3=0;                              \\
+                float k2_0=0,k2_1=0,k2_2=0,k2_3=0;                              \\
+                float k3_0=0,k3_1=0,k3_2=0,k3_3=0;                              \\
+                float k4_0=0,k4_1=0,k4_2=0,k4_3=0;                              \\
+                if (add_bias_flag) {{                                           \\
+                    const float bv_r0 = smem_bias[m_base + lane / 4];           \\
+                    const float bv_r1 = smem_bias[m_base + lane / 4 + 8];       \\
+                    k0_0 = bv_r0; k0_1 = bv_r0; k0_2 = bv_r1; k0_3 = bv_r1;     \\
+                }}                                                              \\
+                _Pragma("unroll")                                               \\
+                for (int k_tile = 0; k_tile < {M_TILES}; k_tile++) {{           \\
+                    /* Stage 3 splits of |W| tile from global (L1-cached) */    \\
+                    _STAGE_TILE(absW_th, _W0_g, m_base, k_tile);                \\
+                    _STAGE_TILE(absW_tm, _W1_g, m_base, k_tile);                \\
+                    _STAGE_TILE(absW_tl, _W2_g, m_base, k_tile);                \\
+                    __syncwarp();                                               \\
+                    uint32_t b0_h, b1_h, b0_m, b1_m, b0_l, b1_l;                \\
+                    _LOAD_B(b0_h, b1_h, z_smem_hi,  k_tile);                    \\
+                    _LOAD_B(b0_m, b1_m, z_smem_mid, k_tile);                    \\
+                    _LOAD_B(b0_l, b1_l, z_smem_lo,  k_tile);                    \\
+                    uint32_t a0,a1,a2,a3;                                       \\
+                    _LOAD_A_TILE(a0,a1,a2,a3, absW_th);                         \\
+                    _MMA_BF16(k0_0,k0_1,k0_2,k0_3, a0,a1,a2,a3, b0_h,b1_h);     \\
+                    _MMA_BF16(k1_0,k1_1,k1_2,k1_3, a0,a1,a2,a3, b0_m,b1_m);     \\
+                    _MMA_BF16(k2_0,k2_1,k2_2,k2_3, a0,a1,a2,a3, b0_l,b1_l);     \\
+                    _LOAD_A_TILE(a0,a1,a2,a3, absW_tm);                         \\
+                    _MMA_BF16(k1_0,k1_1,k1_2,k1_3, a0,a1,a2,a3, b0_h,b1_h);     \\
+                    _MMA_BF16(k2_0,k2_1,k2_2,k2_3, a0,a1,a2,a3, b0_m,b1_m);     \\
+                    _MMA_BF16(k3_0,k3_1,k3_2,k3_3, a0,a1,a2,a3, b0_l,b1_l);     \\
+                    _LOAD_A_TILE(a0,a1,a2,a3, absW_tl);                         \\
+                    _MMA_BF16(k2_0,k2_1,k2_2,k2_3, a0,a1,a2,a3, b0_h,b1_h);     \\
+                    _MMA_BF16(k3_0,k3_1,k3_2,k3_3, a0,a1,a2,a3, b0_m,b1_m);     \\
+                    _MMA_BF16(k4_0,k4_1,k4_2,k4_3, a0,a1,a2,a3, b0_l,b1_l);     \\
+                    __syncwarp();   /* before next iter overwrites scratch */   \\
+                }}                                                              \\
+                const float s1 = 1.0f / 256.0f;                                 \\
+                const float s2 = s1 * s1;                                       \\
+                const float s3 = s2 * s1;                                       \\
+                const float s4 = s3 * s1;                                       \\
+                c_out[m_tile*4+0] = k0_0 + s1*k1_0 + s2*k2_0 + s3*k3_0 + s4*k4_0; \\
+                c_out[m_tile*4+1] = k0_1 + s1*k1_1 + s2*k2_1 + s3*k3_1 + s4*k4_1; \\
+                c_out[m_tile*4+2] = k0_2 + s1*k1_2 + s2*k2_2 + s3*k3_2 + s4*k4_2; \\
+                c_out[m_tile*4+3] = k0_3 + s1*k1_3 + s2*k2_3 + s3*k3_3 + s4*k4_3; \\
+            }}                                                                  \\
+        }} while(0)
+"""
