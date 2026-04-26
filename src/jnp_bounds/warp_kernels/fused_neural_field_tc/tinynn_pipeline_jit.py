@@ -133,7 +133,7 @@ class TinyNNJitWeights(NamedTuple):
 
 
 def prepare_weights_tinynn_jit(
-    params, depth: int, matmul_kind: str = "fp16_tc",
+    params, depth: int, matmul_kind: str = "bf16x9_ozaki",
 ) -> TinyNNJitWeights:
     if matmul_kind not in MMA_KINDS:
         raise ValueError(f"matmul_kind={matmul_kind!r} not in {MMA_KINDS}")
@@ -180,7 +180,7 @@ def prepare_weights_tinynn_jit(
 @lru_cache(maxsize=None)
 def _build_jit_forward(depth: int, batch: int, eps_widening_bits,
                        activation: str = "swish",
-                       matmul_kind: str = "fp16_tc"):
+                       matmul_kind: str = "bf16x9_ozaki"):
     compose_a = _ffi_compose_a(batch, activation)
     compose_b = _ffi_compose_b(batch, activation)
     dense = _ffi_dense(batch, eps_widening_bits, matmul_kind)
@@ -228,8 +228,8 @@ def fused_taylor_bounds_tinynn_jit(
     batch_size: int,
     depth: int,
     activation: str = "swish",
-    eps_widening_bits=5,
-    matmul_kind: str = "fp16_tc",
+    eps_widening_bits=None,
+    matmul_kind: str = "bf16x9_ozaki",
 ) -> MixedIntervalPolynomial:
     """Full D-layer Taylor-bound MLP forward inside one @jax.jit.
 
@@ -240,11 +240,13 @@ def fused_taylor_bounds_tinynn_jit(
         trust_region: Interval over (3,).
         batch_size: samples per call.
         depth: number of Dense layers (≥ 3).
-        eps_widening_bits: γ_k = D_HIDDEN × 2^(-bits). Default 5 (γ=1.0)
-            yields valid bounds at D=9 for fp16_tc. Pass ``None`` to use
-            the per-kind default (e.g. ~2^-22 for bf16x9_ozaki).
-        matmul_kind: "fp16_tc" (Phase A default) or "bf16x9_ozaki" (Phase B
-            FP32-equivalent accuracy via 3-component bf16 splits).
+        eps_widening_bits: γ_k = D_HIDDEN × 2^(-bits). ``None`` (default)
+            picks the per-kind default — ~2^-12 for bf16x9_ozaki,
+            γ=1.0 for fp16_tc.  Pass an int to override, e.g. 5 for
+            fp16_tc's classic γ=1.0 widening.
+        matmul_kind: "bf16x9_ozaki" (default — FP32-equivalent accuracy
+            via 3-component bf16 splits) or "fp16_tc" (faster but uses
+            γ=1.0 widening, bounds ~1700× looser at d_hidden=32).
     """
     assert depth >= 3
     x0_np = np.asarray(x0, dtype=np.float32)

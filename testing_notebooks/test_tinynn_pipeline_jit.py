@@ -55,7 +55,7 @@ def main():
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--skip-validity", action="store_true")
     p.add_argument("--skip-bench", action="store_true")
-    p.add_argument("--matmul-kind", type=str, default="fp16_tc",
+    p.add_argument("--matmul-kind", type=str, default="bf16x9_ozaki",
                    choices=["fp16_tc", "bf16x9_ozaki"])
     args = p.parse_args()
 

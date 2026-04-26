@@ -191,7 +191,7 @@ def build_tinynn_dense_single(
     batch_size: int,
     eps_widening: float,
     return_jax_ffi_flag: bool = True,
-    matmul_kind: str = "fp16_tc",
+    matmul_kind: str = "bf16x9_ozaki",
 ):
     """Build the single-layer Dense kernel with launch_dims baked.
 

@@ -301,8 +301,8 @@ def taylor_bounds_mlp(
     max_degree: int = 2,
     activation: str = "swish",
     use_tinynn: bool = False,
-    eps_widening_bits=5,
-    matmul_kind: str = "fp16_tc",
+    eps_widening_bits=None,
+    matmul_kind: str = "bf16x9_ozaki",
 ) -> Callable[[jnp.ndarray, Interval], TaylorBounds]:
   """Batched MLP-only entry point for Taylor bounds.
 
