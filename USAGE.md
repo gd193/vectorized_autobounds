@@ -89,7 +89,10 @@ Validated up front; raises with a clear message if violated:
 - `max_degree = 2`
 - `activation = "swish"`
 - `depth ≥ 3`
-- `matmul_kind = "bf16x9_ozaki"` requires `d_hidden ≤ 64` (hardware: Blackwell sm_120 caps static smem at 100 KB; bf16x9 weights at d_hidden=128 need 222 KB). The smem-fit gate raises a clear `ValueError` at build time pointing you to `matmul_kind="fp16_tc"`, which fits at d_hidden=128 (~74 KB).
+
+`d_hidden = 128` works for both kinds, but with very different perf profiles:
+- **fp16_tc**: fits in smem (~74 KB), runs fast — at B=1M, **1.5× faster than `use_warp=T`**.
+- **bf16x9_ozaki**: hardware-too-large for static smem (222 KB > 100 KB cap), so the pipeline auto-flips both `W_in_smem=False` and `absW_in_smem=False` — weights stream from L1-cached global per (m, k) iter into a tiny per-warp scratch (37 KB total smem). Functionally correct (bit-equal numerics, FP32-ulp accuracy maintained) but the 9× compute factor + extra memory traffic make it **~3× slower than `use_warp=T`** at B=1M. Use only when FP32-ulp bound tightness at d_hidden=128 is required.
 
 If your model doesn't fit, pass `use_tinynn=False`. Same return shape; routes through the general-purpose `taylor_bounds(use_warp=True) + jit(vmap(...))` path internally.
 
@@ -97,18 +100,23 @@ If your model doesn't fit, pass `use_tinynn=False`. Same return shape; routes th
 - **`"bf16x9_ozaki"` (default)** — FP32-ulp accuracy via 3-component bf16 splits with 9 cross-product mmas. ~1700× tighter bounds than fp16+widening, ≤21% kernel-cost overhead. Pick this unless you've measured a real reason not to.
 - **`"fp16_tc"`** — single fp16 mma per layer + per-layer widening (γ=1.0). Slightly faster, much looser bounds.
 
-## Performance (D=9, sm_120)
+## Performance (D=9, sm_120, batch sweep)
 
-| batch     | bf16x9 *(default)* | use_warp=T *(legacy)* | bf16x9 vs use_warp=T |
-|-----------|--------:|--------:|-------:|
-|     1024  |   743 µs |   417 µs | 1.77× slower |
-|     4096  |   488 µs |   423 µs | 1.19× slower |
-|    16384  |   874 µs |   671 µs | 1.33× slower |
-|    65536  |  2386 µs |  4962 µs | **1.75× faster** |
-|   262144  | 13282 µs | 23165 µs | **1.66× faster** |
-| 1048576   | 52061 µs | 99890 µs | **1.81× faster** |
+`bf16x9_ozaki` (default) wall-clock at varying d_hidden vs `use_warp=T`:
 
-Crossover at ~32k samples — below that, the legacy path wins on wall-clock; above, tinynn wins **and** gives FP32-ulp bounds.
+| d_hidden | batch     | bf16x9 *(default)* | fp16_tc | use_warp=T | bf16x9 vs uW |
+|---|-----------|--------:|--------:|--------:|-------:|
+| 32 |     1024  |   779 µs |  741 µs |   396 µs | 1.96× slower |
+| 32 |   262144  | 14698 µs |  13633 µs | 23175 µs | **1.58× faster** |
+| 32 |  1048576  | 57283 µs | 53163 µs | 99972 µs | **1.75× faster** |
+| 64 |     1024  |   778 µs |  763 µs |   399 µs | 1.95× slower |
+| 64 |  1048576  | 157578 µs | 116292 µs | 199270 µs | **1.27× faster** |
+| 128 |    1024  |  6089 µs |  785 µs |   404 µs | 15.1× slower |
+| 128 | 1048576  | 1154632 µs | 261512 µs | 398200 µs | 2.9× slower |
+
+**Crossover for bf16x9 at d_hidden=32**: ~32k samples — below that, the legacy path wins on wall-clock; above, tinynn wins on speed AND gives FP32-ulp bounds.
+
+**At d_hidden=128**: `fp16_tc` is the speed choice (1.5× faster than use_warp=T at B=1M); `bf16x9_ozaki` is functionally available (auto-flips both `W_in_smem` and `absW_in_smem` to False to fit smem) but pays ~3× cost vs use_warp=T due to its 9× compute factor.
 
 ## Gotchas
 - **Static `batch_size`.** Each unique `(depth, batch_size, matmul_kind)` builds + caches its own jit envelope and FFI. Vary the batch and you pay one compile per shape (~1-3 s). Hold it constant in hot loops.
