@@ -324,6 +324,7 @@ def taylor_bounds_mlp(
     eps_widening_bits=None,
     matmul_kind: str = "bf16x9_ozaki",
     d_hidden: int = None,
+    use_fused: bool = False,
 ) -> Callable[[jnp.ndarray, Interval], TaylorBounds]:
   """Batched MLP-only entry point for Taylor bounds.
 
@@ -371,14 +372,26 @@ def taylor_bounds_mlp(
     # Local import to avoid hard-coupling autobounds.py to the warp
     # kernel module (which pulls in warp + cuda init at import time).
     from jnp_bounds.warp_kernels.fused_neural_field_tc.tinynn_pipeline_jit import (
-        prepare_weights_tinynn_jit, fused_taylor_bounds_tinynn_jit,
+        prepare_weights_tinynn_jit,
     )
     w = prepare_weights_tinynn_jit(
         params, depth, matmul_kind=matmul_kind, d_hidden=d_hidden,
     )
 
+    # use_fused=True selects the single-launch fused-MLP path. It falls
+    # back to the per-layer path internally for unsupported (d_hidden,
+    # matmul_kind) combos. Default False keeps today's behavior.
+    if use_fused:
+      from jnp_bounds.warp_kernels.fused_neural_field_tc.tinynn_fused_pipeline import (
+          fused_taylor_bounds_tinynn_jit_fused as _bounds_impl,
+      )
+    else:
+      from jnp_bounds.warp_kernels.fused_neural_field_tc.tinynn_pipeline_jit import (
+          fused_taylor_bounds_tinynn_jit as _bounds_impl,
+      )
+
     def bound_fn(x_batch: jnp.ndarray, trust_region: Interval) -> TaylorBounds:
-      mip = fused_taylor_bounds_tinynn_jit(
+      mip = _bounds_impl(
           w, x_batch, trust_region, batch_size, depth,
           activation=activation, eps_widening_bits=eps_widening_bits,
           matmul_kind=matmul_kind, d_hidden=d_hidden,
