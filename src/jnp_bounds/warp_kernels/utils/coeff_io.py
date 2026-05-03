@@ -21,30 +21,49 @@ MixedCoeffIO = namedtuple('MixedCoeffIO', [
 ])
 
 
-def create_real_coeff_io(ndim, num_coeffs, wp_dtype, data_shape, print_debug=False):
+def create_real_coeff_io(ndim, num_coeffs, wp_dtype, data_shape,
+                         print_debug=False, compute_dtype=None):
     """Create I/O for a real-only coefficient set.
+
+    Args:
+        wp_dtype: storage dtype (the JAX FFI array element type).
+        compute_dtype: optional in-register / arithmetic dtype.
+            Defaults to ``wp_dtype``. When different, the reader emits
+            a storage→compute cast on load and the writer emits a
+            compute→storage cast on store. Identity when equal.
 
     Returns RealCoeffIO(reader, writer, vec_t).
     """
+    if compute_dtype is None:
+        compute_dtype = wp_dtype
     acc = ArrayAccessor(ndim, num_coeffs, (num_coeffs,), wp_dtype, data_shape,
-                        print_debug=print_debug)
+                        print_debug=print_debug, compute_dtype=compute_dtype)
     return RealCoeffIO(
         reader=acc.reader(1, 0, 1, 0),
         writer=acc.writer(1, 0, 1, 0),
-        vec_t=wp.types.vector(length=num_coeffs, dtype=wp_dtype),
+        vec_t=wp.types.vector(length=num_coeffs, dtype=compute_dtype),
     )
 
 
-def create_mixed_coeff_io(ndim, num_real, num_intv, wp_dtype, data_shape, print_debug=False):
+def create_mixed_coeff_io(ndim, num_real, num_intv, wp_dtype, data_shape,
+                          print_debug=False, compute_dtype=None):
     """Create I/O for a mixed-interval coefficient set (real + interval).
 
+    Args:
+        wp_dtype: storage dtype (the JAX FFI array element type).
+        compute_dtype: optional in-register / arithmetic dtype.
+            Defaults to ``wp_dtype``. See :func:`create_real_coeff_io`.
+
     Returns MixedCoeffIO with readers, writers, and Warp vector types for
-    both the real and interval parts.
+    both the real and interval parts. The vector types use ``compute_dtype``
+    so arithmetic on the loaded buffers happens in compute precision.
     """
+    if compute_dtype is None:
+        compute_dtype = wp_dtype
     acc_real = ArrayAccessor(ndim, num_real, (num_real,), wp_dtype, data_shape,
-                             print_debug=print_debug)
+                             print_debug=print_debug, compute_dtype=compute_dtype)
     acc_intv = ArrayAccessor(ndim, num_intv, (num_intv * 2,), wp_dtype, data_shape,
-                             print_debug=print_debug)
+                             print_debug=print_debug, compute_dtype=compute_dtype)
     return MixedCoeffIO(
         read_real=acc_real.reader(1, 0, 1, 0),
         read_intv_l=acc_intv.reader(1, 0, 2, 0),
@@ -52,6 +71,6 @@ def create_mixed_coeff_io(ndim, num_real, num_intv, wp_dtype, data_shape, print_
         write_real=acc_real.writer(1, 0, 1, 0),
         write_intv_l=acc_intv.writer(1, 0, 2, 0),
         write_intv_u=acc_intv.writer(1, 0, 2, 1),
-        real_t=wp.types.vector(length=num_real, dtype=wp_dtype),
-        intv_t=wp.types.vector(length=num_intv * 2, dtype=wp_dtype),
+        real_t=wp.types.vector(length=num_real, dtype=compute_dtype),
+        intv_t=wp.types.vector(length=num_intv * 2, dtype=compute_dtype),
     )
