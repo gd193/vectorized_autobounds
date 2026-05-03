@@ -51,7 +51,7 @@ def add_real_coeffs_only(poly_a: MixedIntervalPolynomial,
     """
     degree_a = dim_coeff_len_to_degree_cache[(dim, poly_a.num_coeffs)]
     degree_b = dim_coeff_len_to_degree_cache[(dim, poly_b.num_coeffs)]
-    new_intv_coeffs = interval_arithmetic.zeros((0,) + poly_a.data_shape)
+    new_intv_coeffs = interval_arithmetic.zeros((0,) + poly_a.data_shape, dtype=poly_a.dtype)
     if degree_a == degree_b:
         new_real_coeffs = poly_a.real_coeffs + poly_b.real_coeffs
     else:
@@ -104,9 +104,10 @@ def add(poly_a: MixedIntervalPolynomial,
             min_intv_index_to_add = min(num_indices_to_add, min_num_real_coeffs)
             if min_intv_index_to_add < min_num_real_coeffs:
                 min_num_real_coeffs = min_intv_index_to_add
-        new_real_coeffs = jnp.zeros(((min_num_real_coeffs,) + higher_degree_poly.data_shape))
+        _add_dtype = higher_degree_poly.dtype
+        new_real_coeffs = jnp.zeros(((min_num_real_coeffs,) + higher_degree_poly.data_shape), dtype=_add_dtype)
         new_intv_coeff_shape = (higher_degree_poly.num_coeffs - min_num_real_coeffs,) + higher_degree_poly.data_shape
-        new_intv_coeffs = interval_arithmetic.zeros(new_intv_coeff_shape)
+        new_intv_coeffs = interval_arithmetic.zeros(new_intv_coeff_shape, dtype=_add_dtype)
         
         if min_num_real_coeffs > 0:
             new_real_coeffs += higher_degree_poly.real_coeffs[:min_num_real_coeffs]
@@ -148,7 +149,7 @@ def scalar_multiply(poly: MixedIntervalPolynomial,
         new_real_coeffs = poly.real_coeffs * scalar
         new_intv_coeffs = interval_arithmetic.multiply(poly.interval_coeffs, scalar)
     else:
-        new_real_coeffs = jnp.empty((0,) + poly.data_shape)
+        new_real_coeffs = jnp.empty((0,) + poly.data_shape, dtype=poly.dtype)
         new_intv_coeffs = Interval(jnp.concat([poly.real_coeffs, poly.interval_coeffs.lower], axis=0),
                                    jnp.concat([poly.real_coeffs, poly.interval_coeffs.upper], axis=0))
         new_intv_coeffs = interval_arithmetic.multiply(new_intv_coeffs, scalar)
@@ -224,9 +225,10 @@ def integer_power(mixed_intv_poly: MixedIntervalPolynomial,
     degree_a = dim_coeff_len_to_degree_cache[(dim, mixed_intv_poly.num_coeffs)]
     k_vecs, unique_exponents, inverse_indices, multi_coeff = integer_power_helper_cache.static[(dim, degree_a, power)]
     n_real_coeffs = get_n_real_coeffs(mixed_intv_poly.num_real_coeffs, (dim, degree_a, power))
-    new_poly_real_coeffs = jnp.zeros((n_real_coeffs, ) + mixed_intv_poly.data_shape)
-    new_poly_intv_coeffs_lower = jnp.zeros((len(unique_exponents) - n_real_coeffs, ) + mixed_intv_poly.data_shape)
-    new_poly_intv_coeffs_upper = jnp.zeros((len(unique_exponents) - n_real_coeffs, ) + mixed_intv_poly.data_shape)
+    _ip_dtype = mixed_intv_poly.dtype
+    new_poly_real_coeffs = jnp.zeros((n_real_coeffs, ) + mixed_intv_poly.data_shape, dtype=_ip_dtype)
+    new_poly_intv_coeffs_lower = jnp.zeros((len(unique_exponents) - n_real_coeffs, ) + mixed_intv_poly.data_shape, dtype=_ip_dtype)
+    new_poly_intv_coeffs_upper = jnp.zeros((len(unique_exponents) - n_real_coeffs, ) + mixed_intv_poly.data_shape, dtype=_ip_dtype)
 
     for i in range(0, len(k_vecs)):
         new_coeff = jnp.array(1.0)
@@ -306,9 +308,12 @@ def arbitrary_bilinear(poly_a: MixedIntervalPolynomial,
             else:
                 intv_slot_contribs[int(inverse_indices_intv[flat - n_inv_real])].append(val)
 
+    # Pin dtype to poly_a's storage dtype throughout; both inputs share dtype.
+    out_dtype = poly_a.dtype
+
     def _sum_real(vals):
         if not vals:
-            return jnp.zeros(output_data_shape)
+            return jnp.zeros(output_data_shape, dtype=out_dtype)
         acc = vals[0]
         for v in vals[1:]:
             acc = acc + v
@@ -318,11 +323,11 @@ def arbitrary_bilinear(poly_a: MixedIntervalPolynomial,
         result_real_coeffs = jnp.stack(
             [_sum_real(c) for c in real_slot_contribs], axis=0)
     else:
-        result_real_coeffs = jnp.zeros((0,) + output_data_shape)
+        result_real_coeffs = jnp.zeros((0,) + output_data_shape, dtype=out_dtype)
 
     def _sum_intv(vals):
         if not vals:
-            zero = jnp.zeros(output_data_shape)
+            zero = jnp.zeros(output_data_shape, dtype=out_dtype)
             return Interval(zero, zero)
         acc = vals[0]
         for v in vals[1:]:
@@ -338,7 +343,7 @@ def arbitrary_bilinear(poly_a: MixedIntervalPolynomial,
             jnp.stack([s.upper for s in intv_sums], axis=0),
         )
     else:
-        zero = jnp.zeros((0,) + output_data_shape)
+        zero = jnp.zeros((0,) + output_data_shape, dtype=out_dtype)
         result_intv_coeffs = Interval(zero, zero)
 
     mixed_intv_poly_result = MixedIntervalPolynomial.create(
@@ -381,7 +386,7 @@ def enclose_in_trust_region(poly: MixedIntervalPolynomial,
         intv = cast(Interval, intv)
         intv = intv.reshape(*( (1,) + intv.shape ))
         return MixedIntervalPolynomial.create(
-            real_coeffs=jnp.empty((0,) + intv.shape[1:]),
+            real_coeffs=jnp.empty((0,) + intv.shape[1:], dtype=poly.dtype),
             interval_coeffs=intv,
             dim=dim
         )
@@ -392,10 +397,15 @@ def enclose_in_trust_region(poly: MixedIntervalPolynomial,
     low_deg_indices = jnp.array(low_deg_indices)
     new_enclosed_coeff_shape = (len(ind_and_exp_list),) + poly.data_shape
 
+    # Pin dtype to poly's storage dtype throughout. Under x64=True with
+    # fp32 input, the prior default-dtype jnp.zeros(...) calls produced
+    # fp64 interval-coeff arrays, silently widening dtype mid-pipeline
+    # and breaking mixed-precision dispatch downstream.
+    poly_dtype = poly.dtype
     if low_deg_indices.shape[0] == poly.num_real_coeffs:
         enclosed_real_coeffs = poly.real_coeffs
-        enclosed_intv_coeffs_lower = jnp.zeros(new_enclosed_coeff_shape)
-        enclosed_intv_coeffs_upper = jnp.zeros(new_enclosed_coeff_shape)
+        enclosed_intv_coeffs_lower = jnp.zeros(new_enclosed_coeff_shape, dtype=poly_dtype)
+        enclosed_intv_coeffs_upper = jnp.zeros(new_enclosed_coeff_shape, dtype=poly_dtype)
         coeffs_to_enclose = poly.interval_coeffs
         reduction_start_index = low_deg_indices.shape[0]
 
@@ -405,10 +415,10 @@ def enclose_in_trust_region(poly: MixedIntervalPolynomial,
             jnp.concatenate([poly.real_coeffs[len(low_deg_indices):], poly.interval_coeffs.lower], axis=0),
             jnp.concatenate([poly.real_coeffs[len(low_deg_indices):], poly.interval_coeffs.upper], axis=0),
         )
-        enclosed_intv_coeffs_lower = jnp.zeros(new_enclosed_coeff_shape)
-        enclosed_intv_coeffs_upper = jnp.zeros(new_enclosed_coeff_shape)
+        enclosed_intv_coeffs_lower = jnp.zeros(new_enclosed_coeff_shape, dtype=poly_dtype)
+        enclosed_intv_coeffs_upper = jnp.zeros(new_enclosed_coeff_shape, dtype=poly_dtype)
         reduction_start_index = low_deg_indices.shape[0]
-        
+
     else: #low_deg_indices.shape[0] > poly.num_real_coeffs
         enclosed_real_coeffs = poly.real_coeffs
         offset_in_intv = len(low_deg_indices) - poly.num_real_coeffs
@@ -416,8 +426,8 @@ def enclose_in_trust_region(poly: MixedIntervalPolynomial,
             poly.interval_coeffs.lower[offset_in_intv:],
             poly.interval_coeffs.upper[offset_in_intv:],
         )
-        enclosed_intv_coeffs_lower = jnp.concatenate([poly.interval_coeffs.lower[low_deg_indices - poly.num_real_coeffs], jnp.zeros(new_enclosed_coeff_shape)], axis=0)
-        enclosed_intv_coeffs_upper = jnp.concatenate([poly.interval_coeffs.upper[low_deg_indices - poly.num_real_coeffs], jnp.zeros(new_enclosed_coeff_shape)], axis=0)
+        enclosed_intv_coeffs_lower = jnp.concatenate([poly.interval_coeffs.lower[low_deg_indices - poly.num_real_coeffs], jnp.zeros(new_enclosed_coeff_shape, dtype=poly_dtype)], axis=0)
+        enclosed_intv_coeffs_upper = jnp.concatenate([poly.interval_coeffs.upper[low_deg_indices - poly.num_real_coeffs], jnp.zeros(new_enclosed_coeff_shape, dtype=poly_dtype)], axis=0)
         reduction_start_index = low_deg_indices.shape[0]
 
     # Now compute the new coefficients using (2.15) from the autobound paper.
@@ -479,9 +489,11 @@ def compose_polynomials(outer_poly: MixedIntervalPolynomial,
             dim=dim_inner
         )
 
+    _cp_dtype = inner_poly.dtype
     carry_poly = MixedIntervalPolynomial.create(
-        real_coeffs=jnp.zeros((1,) + inner_poly.data_shape),
-        interval_coeffs=Interval(jnp.empty((0,) + inner_poly.data_shape), jnp.empty((0,) + inner_poly.data_shape)),
+        real_coeffs=jnp.zeros((1,) + inner_poly.data_shape, dtype=_cp_dtype),
+        interval_coeffs=Interval(jnp.empty((0,) + inner_poly.data_shape, dtype=_cp_dtype),
+                                  jnp.empty((0,) + inner_poly.data_shape, dtype=_cp_dtype)),
         dim=dim_inner
     )
     for i in range(0, degree_outer + 1):

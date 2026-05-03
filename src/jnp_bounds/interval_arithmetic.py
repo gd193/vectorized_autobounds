@@ -232,9 +232,11 @@ def ones_like(a: IntervalInput) -> jax_NDArray:
     return jnp.ones_like(a.lower)
 
 
-def zeros(shape: Sequence[int]) -> Interval:
-    """Returns an Interval of zeros with the given shape."""
-    return Interval(jnp.zeros(shape), jnp.zeros(shape))
+def zeros(shape: Sequence[int], dtype=None) -> Interval:
+    """Returns an Interval of zeros with the given shape and dtype."""
+    if dtype is None:
+        return Interval(jnp.zeros(shape), jnp.zeros(shape))
+    return Interval(jnp.zeros(shape, dtype=dtype), jnp.zeros(shape, dtype=dtype))
 
 
 @unary_interval_operator(unary_op=jnp.zeros_like)

@@ -109,8 +109,17 @@ def _broadcast_in_dim_pushforward_fun(intermediate: IntermediateEnclosure,
 
 
 def constant_intermediate_enclosure(val: jax_NDArray) -> IntermediateEnclosure:
-  return IntermediateEnclosure(enclosure=MixedIntervalPolynomial.create(jnp.expand_dims(val, axis=0), Interval(jnp.array([]), jnp.array([]))),
-                                trust_region=Interval(val, val))
+  # Pin empty interval-coeff arrays to val's dtype: under x64=True with
+  # fp32 input, jnp.array([]) defaults to fp64 and the dtype mismatch
+  # propagates through downstream concatenations (e.g. Group A inner_real
+  # construction in enclosure_arithmetic), breaking mixed-precision
+  # dispatch.
+  empty = jnp.array([], dtype=val.dtype)
+  return IntermediateEnclosure(
+      enclosure=MixedIntervalPolynomial.create(
+          jnp.expand_dims(val, axis=0),
+          Interval(empty, empty)),
+      trust_region=Interval(val, val))
 
 
 def _conv_general_dilated_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic):

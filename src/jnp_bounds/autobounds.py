@@ -68,6 +68,7 @@ def taylor_bounds(
     max_degree: int,
     propagate_trust_regions: bool = False,
     use_warp: bool = False,
+    precision_mode: Optional[str] = None,
 ) -> Callable[[jnp.ndarray, Optional[Interval], Optional[jnp.ndarray]], TaylorBounds]:
   """Returns version of f that returns a TaylorBounds object.
 
@@ -78,6 +79,19 @@ def taylor_bounds(
     propagate_trust_regions: if True, trust regions are propagated through the
       Jaxpr, rather than being computed from higher-degree enclosures.  This
       results in tighter bounds at the cost of additional memory.
+    use_warp: if True, route compose ops through Warp GPU kernels.
+    precision_mode: only meaningful when ``use_warp=True``. One of:
+
+      * ``None`` (default): compute_dtype matches storage dtype — current
+        behaviour. Works for fp32 or fp64 input.
+      * ``"fp32"``: storage = fp32, compute = fp32. Errors on fp64 input.
+      * ``"mixed"``: storage = fp32, compute = fp64 — strictly tighter
+        bounds than ``"fp32"`` at ~30–50% kernel cost on consumer GPUs.
+        Errors on fp64 input (use ``"fp64"`` for fp64-everywhere).
+      * ``"fp64"``: storage = fp64, compute = fp64. Errors on fp32 input.
+
+      ``ValueError`` is raised on mode/dtype mismatches — no silent
+      demotion.
 
   Returns:
     a function that takes as input a jnp.ndarray x0, and either a trust region
@@ -112,7 +126,10 @@ def taylor_bounds(
     else:
         raise ValueError("Either x_trust_region or trust_region_size must be provided")
 
-    arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(max_degree, trust_region, use_warp_enclosure=use_warp)
+    arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(
+        max_degree, trust_region,
+        use_warp_enclosure=use_warp,
+        precision_mode=precision_mode)
     primitive_to_enclosure_fun = intermediate_enclosures.pushforward_funs(arithmetic)
 
     #degree_0_arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(0, trust_region, use_warp_enclosure=use_warp)
@@ -125,16 +142,23 @@ def taylor_bounds(
       for var, val in zip(jaxpr.constvars, closed_jaxpr.consts)
     }
 
+    # Pin all created arrays to x0's dtype. Otherwise under x64=True with
+    # fp32 input, jnp.array([]) defaults to fp64 and silently widens
+    # downstream concatenations — broke mixed-precision dispatch since
+    # the warp kernel expected fp32 storage but received fp64.
     if x0.ndim == 0:
-      identity = jnp.asarray(1.)
+      identity = jnp.asarray(1., dtype=x0.dtype)
     elif x0.ndim == 1:
-      identity = jnp.asarray(dim_degree_to_exponents_cache.static[(x0.shape[0], 1)][0][1:])
+      identity = jnp.asarray(
+          dim_degree_to_exponents_cache.static[(x0.shape[0], 1)][0][1:],
+          dtype=x0.dtype)
     else:
       raise NotImplementedError(x0.ndim)
     if max_degree > 0:
       x0_enclosure = MixedIntervalPolynomial.create(
         real_coeffs=jnp.vstack((x0, identity)),
-        interval_coeffs=Interval(jnp.array([]), jnp.array([])),
+        interval_coeffs=Interval(jnp.array([], dtype=x0.dtype),
+                                  jnp.array([], dtype=x0.dtype)),
         dim=x0.shape[0] if x0.ndim > 0 else 1
       )
     else:
@@ -325,6 +349,7 @@ def taylor_bounds_mlp(
     matmul_kind: str = "bf16x9_ozaki",
     d_hidden: int = None,
     use_fused: bool = False,
+    precision_mode: Optional[str] = None,
 ) -> Callable[[jnp.ndarray, Interval], TaylorBounds]:
   """Batched MLP-only entry point for Taylor bounds.
 
@@ -352,6 +377,10 @@ def taylor_bounds_mlp(
       fallback, any ``jax.nn.*`` name.
     use_tinynn: opt into the fast path. False → general-purpose path.
     eps_widening_bits: only used by the fast path. γ_k = d_hidden·2^-bits.
+    precision_mode: forwarded to ``taylor_bounds`` on the general-purpose
+      path. Ignored by the TinyNN fast path (which has its own
+      ``matmul_kind`` precision selector); a non-None value with
+      ``use_tinynn=True`` raises ``ValueError`` to flag the misuse.
 
   Returns:
     ``bound_fn(x_batch, trust_region) -> TaylorBounds`` where
@@ -360,6 +389,11 @@ def taylor_bounds_mlp(
     has batch dimension baked into ``x0`` and ``polynomial_enclosure``.
   """
   if use_tinynn:
+    if precision_mode is not None:
+      raise ValueError(
+          "precision_mode is not supported by the TinyNN fast path; "
+          "the TinyNN path uses ``matmul_kind`` for precision control. "
+          "Pass precision_mode only with use_tinynn=False.")
     detected_d_hidden = _autodetect_d_hidden(params)
     if d_hidden is None:
       d_hidden = detected_d_hidden
@@ -405,7 +439,8 @@ def taylor_bounds_mlp(
   # to (n_coef, B, d_out) to match the TinyNN fast path. Callers see
   # one consistent shape regardless of which backend ran.
   def f(x): return _apply_mlp(params, x, activation)
-  per_sample = taylor_bounds(f, max_degree, propagate_trust_regions=False, use_warp=True)
+  per_sample = taylor_bounds(f, max_degree, propagate_trust_regions=False,
+                              use_warp=True, precision_mode=precision_mode)
   batched = jax.jit(jax.vmap(per_sample, in_axes=(0, None, None)))
 
   def bound_fn(x_batch: jnp.ndarray, trust_region: Interval) -> TaylorBounds:
