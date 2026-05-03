@@ -36,6 +36,7 @@ def build_compose_kernel(
     outer_degree: int,
     function_index: Optional[int] = None,
     return_jax_ffi_flag: bool = True,
+    compute_dtype=None,
     **kwargs,
 ):
     """
@@ -50,7 +51,7 @@ def build_compose_kernel(
 
     Args:
         data_shape: Batch dimensions (e.g., (), (1024,), (32, 32)).
-        jnp_dtype: JAX data type (e.g., jnp.float32, jnp.float64).
+        jnp_dtype: JAX data type (storage dtype: jnp.float32 or jnp.float64).
         dim: Dimension of the polynomial input space.
         inner_degree: Degree of the inner polynomial (1, 2, or 3).
         outer_degree: Degree of the outer enclosure (1, 2, or 3).
@@ -58,6 +59,10 @@ def build_compose_kernel(
             elementwise enclosure internally. If None, builds a standalone
             compose kernel that takes pre-computed outer coefficients.
         return_jax_ffi_flag: If True, returns JAX FFI wrapper.
+        compute_dtype: in-register / arithmetic dtype. Defaults to
+            ``jnp_dtype`` (no-op refactor). Set to ``jnp.float64`` while
+            ``jnp_dtype == jnp.float32`` to enable mixed precision: storage
+            stays fp32, all per-thread arithmetic happens in fp64.
         **kwargs: Passed to the underlying kernel factory (debug flags, etc.).
 
     Returns:
@@ -75,6 +80,7 @@ def build_compose_kernel(
                 data_shape, jnp_dtype, dim,
                 outer_degree=outer_degree,
                 function_index=function_index,
+                compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
                 **kwargs,
             )
@@ -85,6 +91,7 @@ def build_compose_kernel(
             return kernel_compose_inner_deg1_polynomials(
                 data_shape, jnp_dtype, dim,
                 outer_degree=outer_degree,
+                compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
                 **kwargs,
             )
@@ -106,6 +113,7 @@ def build_compose_kernel(
             return kernel_fused_elementwise_compose_degree1(
                 data_shape, jnp_dtype, dim,
                 function_index=function_index,
+                compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
                 **kwargs,
             )
@@ -115,6 +123,7 @@ def build_compose_kernel(
             )
             return kernel_compose_degree1_polynomials(
                 data_shape, jnp_dtype, dim,
+                compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
                 **kwargs,
             )
@@ -127,6 +136,7 @@ def build_compose_kernel(
             return kernel_fused_elementwise_compose_degree2(
                 data_shape, jnp_dtype, dim,
                 function_index=function_index,
+                compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
                 **kwargs,
             )
@@ -136,6 +146,7 @@ def build_compose_kernel(
             )
             return kernel_compose_degree2_polynomials(
                 data_shape, jnp_dtype, dim,
+                compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
                 **kwargs,
             )
@@ -148,6 +159,7 @@ def build_compose_kernel(
             return kernel_fused_elementwise_compose_degree3(
                 data_shape, jnp_dtype, dim,
                 function_index=function_index,
+                compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
                 **kwargs,
             )
@@ -157,6 +169,7 @@ def build_compose_kernel(
             )
             return kernel_compose_degree3_polynomials(
                 data_shape, jnp_dtype, dim,
+                compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
                 **kwargs,
             )

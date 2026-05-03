@@ -27,6 +27,50 @@ from jnp_bounds.utils.dim_degree_coefficients import dim_coeff_len_to_degree_cac
 from jnp_bounds.warp_kernels.compose_polynomials.builder import build_compose_kernel
 
 
+# Mixed-precision modes accepted by ``TaylorEnclosureArithmetic``:
+#   "fp32"   storage = fp32, compute = fp32 (current fp32 path)
+#   "mixed"  storage = fp32, compute = fp64 (per-thread arithmetic in fp64,
+#                                           strictly tighter than "fp32"
+#                                           at modest cost)
+#   "fp64"   storage = fp64, compute = fp64 (current fp64 path)
+# When ``precision_mode is None`` (the default), compute_dtype is chosen
+# to match storage dtype — no behavioural change vs. pre-mixed-precision
+# code.
+_PRECISION_MODES = ("fp32", "mixed", "fp64")
+
+
+def _resolve_compute_dtype(precision_mode, storage_dtype):
+    """Map (precision_mode, storage_dtype) -> compute_dtype, validating combos.
+
+    None and matching modes return ``storage_dtype`` (no-op refactor).
+    "mixed" requires fp32 storage and returns fp64. Mode/dtype mismatches
+    raise ValueError — no silent demotion (per the design doc).
+    """
+    is_f32 = jnp.issubdtype(storage_dtype, jnp.float32)
+    is_f64 = jnp.issubdtype(storage_dtype, jnp.float64)
+    if precision_mode is None:
+        return storage_dtype
+    if precision_mode == "fp32":
+        if not is_f32:
+            raise ValueError(
+                f"precision_mode='fp32' requires fp32 input, got {storage_dtype}")
+        return jnp.float32
+    if precision_mode == "fp64":
+        if not is_f64:
+            raise ValueError(
+                f"precision_mode='fp64' requires fp64 input, got {storage_dtype}")
+        return jnp.float64
+    if precision_mode == "mixed":
+        if not is_f32:
+            raise ValueError(
+                f"precision_mode='mixed' requires fp32 storage; "
+                f"got {storage_dtype}. Use 'fp64' for fp64-everywhere.")
+        return jnp.float64
+    raise ValueError(
+        f"unknown precision_mode {precision_mode!r}; "
+        f"expected one of {_PRECISION_MODES} or None")
+
+
 class TaylorEnclosureArithmetic:
   """Taylor enclosure arithmetic via jax.numpy backend.
 
@@ -54,19 +98,32 @@ class TaylorEnclosureArithmetic:
     )  # ==> quadratic TaylorEnclosure of x**4, valid for x in trust_region
   """
 
-  def __init__(self, max_degree: int, trust_region: Interval, use_warp_enclosure: bool = False):
+  def __init__(self, max_degree: int, trust_region: Interval,
+               use_warp_enclosure: bool = False,
+               precision_mode: Optional[str] = None):
     """Initializer.
 
     Args:
       max_degree: the maximum degree polynomial output by any of the functions
         in this class
       trust_region: an interval that contains x-x0 (not x!).
+      use_warp_enclosure: route compose ops through warp kernels.
+      precision_mode: one of "fp32", "mixed", "fp64", or None (default,
+        compute_dtype = storage_dtype — no behavioural change). "mixed"
+        runs all per-thread arithmetic in fp64 while keeping fp32 storage
+        — strictly tighter bounds than "fp32" at ~30–50% kernel cost.
+        Only used when ``use_warp_enclosure=True``; ignored otherwise.
     """
     self.max_degree = max_degree
     self.trust_region = trust_region
     self.use_warp_enclosure = use_warp_enclosure
+    if precision_mode is not None and precision_mode not in _PRECISION_MODES:
+      raise ValueError(
+          f"unknown precision_mode {precision_mode!r}; "
+          f"expected one of {_PRECISION_MODES} or None")
+    self.precision_mode = precision_mode
     if self.use_warp_enclosure:
-      print("Using WARP for Taylor Enclosure Arithmetic")
+      print(f"Using WARP for Taylor Enclosure Arithmetic (precision_mode={precision_mode})")
 
     
   @property
@@ -195,7 +252,11 @@ class TaylorEnclosureArithmetic:
         inner_real = kept
         inner_intv_lo = promoted_lo
         inner_intv_hi = promoted_hi
-      compose_kernel = get_compose_kernel(data_shape=arg_enclosure.data_shape, dtype=arg_enclosure.dtype, dim=self.dim, max_degree=self.max_degree)
+      compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
+      compose_kernel = get_compose_kernel(
+          data_shape=arg_enclosure.data_shape, dtype=arg_enclosure.dtype,
+          dim=self.dim, max_degree=self.max_degree,
+          compute_dtype=compute_dtype)
       new_real, new_lo, new_hi = compose_kernel(
         self.trust_region.lower,
         self.trust_region.upper,
@@ -212,9 +273,11 @@ class TaylorEnclosureArithmetic:
       )
 
     if self.use_warp_enclosure and arg_enclosure.degree(dim=self.dim) == 1 and self.max_degree > 1:
+      compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
       kernel = get_group_a_kernel(
           data_shape=arg_enclosure.data_shape, dtype=arg_enclosure.dtype,
-          dim=self.dim, outer_degree=self.max_degree)
+          dim=self.dim, outer_degree=self.max_degree,
+          compute_dtype=compute_dtype)
       # Pack inner as all-real: [c0, c1_1, ..., c1_dim]
       # Degree-1 inner has real constant + interval linear terms that are
       # degenerate (lower == upper) by construction (identity polynomial).
@@ -280,6 +343,8 @@ class TaylorEnclosureArithmetic:
 
         # Group B: inner_degree == outer_degree == max_degree (≥ 2).
         if inner_degree == self.max_degree and inner_degree >= 2:
+          compute_dtype = _resolve_compute_dtype(
+              self.precision_mode, arg_enclosure.dtype)
           kernel = _get_fused_compose_kernel_cached(
               data_shape=arg_enclosure.data_shape,
               dtype=arg_enclosure.dtype,
@@ -287,6 +352,7 @@ class TaylorEnclosureArithmetic:
               inner_degree=inner_degree,
               outer_degree=self.max_degree,
               function_index=fused_function_index,
+              compute_dtype=compute_dtype,
           )
           r, il, iu = kernel(
               self.trust_region.lower, self.trust_region.upper,
@@ -313,6 +379,8 @@ class TaylorEnclosureArithmetic:
               arg_enclosure.real_coeffs,
               jnp.flip(arg_enclosure.interval_coeffs.lower, axis=0),
           ], axis=0)
+          compute_dtype = _resolve_compute_dtype(
+              self.precision_mode, arg_enclosure.dtype)
           kernel = _get_fused_compose_kernel_cached(
               data_shape=arg_enclosure.data_shape,
               dtype=arg_enclosure.dtype,
@@ -320,6 +388,7 @@ class TaylorEnclosureArithmetic:
               inner_degree=1,
               outer_degree=self.max_degree,
               function_index=fused_function_index,
+              compute_dtype=compute_dtype,
           )
           num_real_out = dim_degree_to_coeff_len_cache[
               (self.dim, self.max_degree - 1)]
@@ -428,24 +497,28 @@ def map_over_enclosure(
 
 
 @lru_cache(maxsize=None)
-def get_group_a_kernel(data_shape: Tuple[int, ...], dtype, dim: int, outer_degree: int) -> Callable:
+def get_group_a_kernel(data_shape: Tuple[int, ...], dtype, dim: int,
+                       outer_degree: int, compute_dtype=None) -> Callable:
   return build_compose_kernel(
     data_shape=data_shape,
     jnp_dtype=dtype,
     dim=dim,
     inner_degree=1,
     outer_degree=outer_degree,
+    compute_dtype=compute_dtype,
   )
 
 
 @lru_cache(maxsize=None)
-def get_compose_kernel(data_shape: Tuple[int, ...], dtype, dim: int, max_degree: int) -> Callable:
+def get_compose_kernel(data_shape: Tuple[int, ...], dtype, dim: int,
+                       max_degree: int, compute_dtype=None) -> Callable:
   return build_compose_kernel(
     data_shape=data_shape,
     jnp_dtype=dtype,
     dim=dim,
     inner_degree=max_degree,
     outer_degree=max_degree,
+    compute_dtype=compute_dtype,
   )
 
 
@@ -482,6 +555,7 @@ def _get_fused_compose_kernel_cached(
     inner_degree: int,
     outer_degree: int,
     function_index: int,
+    compute_dtype=None,
 ) -> Callable:
     """Build+cache a JAX FFI wrapping the fused elementwise+compose kernel.
 
@@ -497,5 +571,6 @@ def _get_fused_compose_kernel_cached(
         inner_degree=inner_degree,
         outer_degree=outer_degree,
         function_index=function_index,
+        compute_dtype=compute_dtype,
     )
 
