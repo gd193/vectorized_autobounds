@@ -21,7 +21,7 @@ def eval(poly: MixedIntervalPolynomial, x: IntervalInput) -> IntervalInput:
     Returns:
         The resulting interval after evaluating the polynomial at x.
     """
-    result = jnp.zeros(poly.data_shape)
+    result = jnp.zeros(poly.data_shape, dtype=poly.dtype)
     dim = x.shape[0] if x.shape != () else 1
     degree = dim_coeff_len_to_degree_cache[(dim, poly.num_coeffs)]
     exponents = jnp.asarray(dim_degree_to_exponents_cache.static[(dim, degree)][0])

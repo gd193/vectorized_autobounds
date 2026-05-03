@@ -271,7 +271,10 @@ def bounded_derivative_enclosure(
 ) -> ElementwiseTaylorEnclosure:
   if len(taylor_coefficients_at_x0) != degree:
     raise ValueError()
-  degree_factorial = elementwise_functions.FACTORIALS[degree]
+  # Cast FACTORIALS (module-global fp64 under x64=True) to the input dtype
+  # so the division doesn't widen interval_coeffs back to fp64.
+  out_dtype = taylor_coefficients_at_x0.dtype
+  degree_factorial = elementwise_functions.FACTORIALS[degree].astype(out_dtype)
 
   return combine_coefficients_and_interval(
       taylor_coefficents=taylor_coefficients_at_x0,
@@ -399,5 +402,8 @@ def taylor_remainder_ratio(
   denom = jnp.pow(x - x0, degree)
   # Return r_k * 1 / denom, capping the magnitude of 1 / denom at 1e12.
   # TODO(mstreeter): this results in an enclosure that's  not strictly valid when denom is very small.
-  return taylor_coefficients_at_x0[degree] +  r_k * jnp.sign(denom) / (jnp.maximum(1e-12, jnp.abs(denom)))
+  # 1e-12 is a Python float — under x64=True with fp32 input, jnp.maximum
+  # silently upcasts the result to fp64. Pin to x's dtype.
+  eps = jnp.asarray(1e-12, dtype=x.dtype)
+  return taylor_coefficients_at_x0[degree] + r_k * jnp.sign(denom) / jnp.maximum(eps, jnp.abs(denom))
 

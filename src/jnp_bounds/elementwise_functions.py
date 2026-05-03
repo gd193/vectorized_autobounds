@@ -210,7 +210,16 @@ def get_function(function_id: FunctionId) -> Callable[[jnp.ndarray], jnp.ndarray
   ]
 
   def return_fn(x: jax_NDArray) -> jax_NDArray:
-    return jax.lax.switch(function_index, switch_branches, x)
+    # Some branches (e.g. get_log_fn for derivative_order >= 1) multiply by
+    # FACTORIALS, which is created at module-import time and may be fp64
+    # under x64=True. With fp32 x, those branches return fp64 while others
+    # return fp32, breaking jax.lax.switch's "all branches must have equal
+    # output types" contract. Upcast to fp64 inside the switch, then
+    # downcast back. Cost: two cvt instructions per call.
+    x_dtype = x.dtype
+    x64 = x.astype(jnp.float64)
+    result = jax.lax.switch(function_index, switch_branches, x64)
+    return result.astype(x_dtype)
   return return_fn
 
 
@@ -245,7 +254,12 @@ def get_taylor_polynomial_coefficients(function_id: FunctionId, degree: int, x0:
   """
   def compute_coeff(i: int) -> jnp.ndarray:
     f_deriv = get_function(function_id.derivative_id(i))
-    return f_deriv(x0) / FACTORIALS[i]
+    # FACTORIALS is module-global and may be fp64 under x64=True. Cast to
+    # x0's dtype so the division doesn't silently widen the result back to
+    # fp64 — would otherwise break the dtype contract for downstream
+    # MixedIntervalPolynomial construction (interval_coeffs would land
+    # in fp64 even when the rest of the enclosure is fp32).
+    return f_deriv(x0) / FACTORIALS[i].astype(x0.dtype)
   
   if x0.shape == ():
     coefficients = jnp.zeros((degree + 1,), dtype=x0.dtype)
@@ -309,12 +323,15 @@ def get_range(function_id: FunctionId, trust_region: Interval) -> Interval:
   """Returns exact range of specified function over `trust_region`."""
   f = get_function(function_id)
   function_data = get_function_data(function_id)
+  # local_minima/maxima are Python floats; jnp.asarray defaults to fp64 under
+  # x64=True, which silently widens the returned interval. Pin to trust_region's dtype.
+  out_dtype = trust_region.lower.dtype
   return Interval(*_get_range(
     f,
     trust_region.lower,
     trust_region.upper,
-    jnp.asarray(function_data.local_minima),
-    jnp.asarray(function_data.local_maxima),
+    jnp.asarray(function_data.local_minima, dtype=out_dtype),
+    jnp.asarray(function_data.local_maxima, dtype=out_dtype),
   ))
 
 
