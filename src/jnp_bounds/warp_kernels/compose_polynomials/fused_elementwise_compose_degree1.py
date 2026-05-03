@@ -27,31 +27,36 @@ def kernel_fused_elementwise_compose_degree1(
     dim: int,
     function_index: int,
     return_jax_ffi_flag: bool = True,
+    compute_dtype=None,
     **kwargs,
 ):
-    wp_dtype = wp.dtype_from_jax(jnp_dtype)
+    if compute_dtype is None:
+        compute_dtype = jnp_dtype
+    storage_wp_dtype = wp.dtype_from_jax(jnp_dtype)
+    compute_wp_dtype = wp.dtype_from_jax(compute_dtype)
     batch_ndim = len(data_shape)
     ndim_jaxarrays = batch_ndim + 1
-    wp_ndarray_t = ndim_array_from_shape_dtype(ndim_jaxarrays, wp_dtype)
-    interval_t = dtype_to_vec2_map[wp_dtype]
+    wp_ndarray_t = ndim_array_from_shape_dtype(ndim_jaxarrays, storage_wp_dtype)
+    interval_t = dtype_to_vec2_map[compute_wp_dtype]
 
     num_real = 1       # constant only
     num_intv = dim     # one interval per dimension
 
     # --- IO + Register types ---
-    inner_io = create_mixed_coeff_io(ndim_jaxarrays, 1, dim, wp_dtype, data_shape)
+    inner_io = create_mixed_coeff_io(ndim_jaxarrays, 1, dim, storage_wp_dtype,
+                                      data_shape, compute_dtype=compute_wp_dtype)
 
     read_real, read_intv_l, read_intv_u = inner_io.read_real, inner_io.read_intv_l, inner_io.read_intv_u
     write_real, write_intv_l, write_intv_u = inner_io.write_real, inner_io.write_intv_l, inner_io.write_intv_u
     inner_real_t, inner_intv_t = inner_io.real_t, inner_io.intv_t
     result_real_t, result_intv_t = inner_io.real_t, inner_io.intv_t
-    tr_vector_t = wp.types.vector(length=2 * dim, dtype=wp_dtype)
+    tr_vector_t = wp.types.vector(length=2 * dim, dtype=compute_wp_dtype)
 
-    ia = IntervalArithmetic(wp_dtype)
+    ia = IntervalArithmetic(compute_wp_dtype)
     interval_mul_ii = ia.mul_ii
 
     from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import get_elementwise_enclosures
-    enclosure_registry = get_elementwise_enclosures(wp_dtype, degree=1)
+    enclosure_registry = get_elementwise_enclosures(compute_wp_dtype, degree=1)
 
     if function_index not in enclosure_registry:
         raise ValueError(f"Unsupported function index: {function_index}")
@@ -59,19 +64,19 @@ def kernel_fused_elementwise_compose_degree1(
 
     @wp.kernel(enable_backward=False)
     def fused_compose_kernel(
-        tr_lower: wp.array1d(dtype=wp_dtype),
-        tr_upper: wp.array1d(dtype=wp_dtype),
+        tr_lower: wp.array1d(dtype=storage_wp_dtype),
+        tr_upper: wp.array1d(dtype=storage_wp_dtype),
         inner_real_io: wp_ndarray_t,
         inner_intv_l_io: wp_ndarray_t,
         inner_intv_u_io: wp_ndarray_t,
     ):
         tid = wp.tid()
 
-        # Load trust region
+        # Load trust region (storage dtype) into a compute-dtype packed vector.
         tr_bases = tr_vector_t()
         for d in range(wp.static(dim)):
-            tr_bases[wp.static(2 * d)] = tr_lower[wp.static(d)]
-            tr_bases[wp.static(2 * d + 1)] = tr_upper[wp.static(d)]
+            tr_bases[wp.static(2 * d)]     = compute_wp_dtype(tr_lower[wp.static(d)])
+            tr_bases[wp.static(2 * d + 1)] = compute_wp_dtype(tr_upper[wp.static(d)])
 
         # Load inner polynomial
         inner_real = inner_real_t()

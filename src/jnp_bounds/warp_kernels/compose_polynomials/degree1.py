@@ -30,6 +30,7 @@ def kernel_compose_degree1_polynomials(
     dim: int,
     return_jax_ffi_flag: bool = True,
     debug_kernel_flag: bool = False,
+    compute_dtype=None,
     **kwargs,
 ):
     """
@@ -37,22 +38,29 @@ def kernel_compose_degree1_polynomials(
 
     Args:
         data_shape: Batch dimensions (e.g., (), (1024,), (32, 32)).
-        jnp_dtype: JAX data type.
+        jnp_dtype: JAX data type (storage).
         dim: Dimension of the polynomial input space.
         return_jax_ffi_flag: If True, returns JAX FFI wrapper.
+        compute_dtype: in-register / arithmetic dtype. Defaults to
+            ``jnp_dtype``. See ``fused_elementwise_compose_degree2.py``.
     """
-    wp_dtype = wp.dtype_from_jax(jnp_dtype)
+    if compute_dtype is None:
+        compute_dtype = jnp_dtype
+    storage_wp_dtype = wp.dtype_from_jax(jnp_dtype)
+    compute_wp_dtype = wp.dtype_from_jax(compute_dtype)
     batch_ndim = len(data_shape)
     ndim_jaxarrays = batch_ndim + 1
-    wp_ndarray_t = ndim_array_from_shape_dtype(ndim_jaxarrays, wp_dtype)
-    interval_t = dtype_to_vec2_map[wp_dtype]
+    wp_ndarray_t = ndim_array_from_shape_dtype(ndim_jaxarrays, storage_wp_dtype)
+    interval_t = dtype_to_vec2_map[compute_wp_dtype]
 
     num_real = 1          # constant term only
     num_intv = dim        # one interval per dimension
 
     # --- IO + Register types ---
-    outer_io = create_mixed_coeff_io(ndim_jaxarrays, 1, 1, wp_dtype, data_shape)
-    inner_io = create_mixed_coeff_io(ndim_jaxarrays, 1, dim, wp_dtype, data_shape)
+    outer_io = create_mixed_coeff_io(ndim_jaxarrays, 1, 1, storage_wp_dtype,
+                                      data_shape, compute_dtype=compute_wp_dtype)
+    inner_io = create_mixed_coeff_io(ndim_jaxarrays, 1, dim, storage_wp_dtype,
+                                      data_shape, compute_dtype=compute_wp_dtype)
 
     read_outer_real = outer_io.read_real
     read_outer_intv_l, read_outer_intv_u = outer_io.read_intv_l, outer_io.read_intv_u
@@ -62,13 +70,13 @@ def kernel_compose_degree1_polynomials(
     outer_real_t, outer_intv_t = outer_io.real_t, outer_io.intv_t
     inner_real_t, inner_intv_t = inner_io.real_t, inner_io.intv_t
 
-    ia = IntervalArithmetic(wp_dtype)
+    ia = IntervalArithmetic(compute_wp_dtype)
     interval_mul_ii = ia.mul_ii
 
     @wp.kernel(enable_backward=False)
     def compose_kernel(
-        tr_lower: wp.array1d(dtype=wp_dtype),
-        tr_upper: wp.array1d(dtype=wp_dtype),
+        tr_lower: wp.array1d(dtype=storage_wp_dtype),
+        tr_upper: wp.array1d(dtype=storage_wp_dtype),
         outer_real_in: wp_ndarray_t,
         outer_intv_l_in: wp_ndarray_t,
         outer_intv_u_in: wp_ndarray_t,

@@ -13,12 +13,13 @@ from jnp_bounds.utils.integer_power import integer_power_helper_cache
 from jnp_bounds.warp_kernels.utils.task_metadata import build_grouped_tasks
 
 
-def kernel_compose_degree2_polynomials(data_shape: Tuple[int, ...], jnp_dtype, dim: int, 
+def kernel_compose_degree2_polynomials(data_shape: Tuple[int, ...], jnp_dtype, dim: int,
                                        return_jax_ffi_flag: bool = True,
                                        debug_compute_flag: bool = False,
                                        debug_kernel_flag: bool = False,
                                        debug_read_flag: bool = False,
                                        debug_write_flag: bool = False,
+                                       compute_dtype=None,
                                        **kwargs):
     """
     Computes the composition of two mixed interval polynomials of degree 2 using Warp.
@@ -48,11 +49,14 @@ def kernel_compose_degree2_polynomials(data_shape: Tuple[int, ...], jnp_dtype, d
     Returns:
         The JAX FFI kernel or Warp kernel object depending on return_jax_ffi_flag.
     """
-    wp_dtype = wp.dtype_from_jax(jnp_dtype)
+    if compute_dtype is None:
+        compute_dtype = jnp_dtype
+    storage_wp_dtype = wp.dtype_from_jax(jnp_dtype)
+    compute_wp_dtype = wp.dtype_from_jax(compute_dtype)
     batch_ndim = len(data_shape)
     ndim_jaxarrays = batch_ndim + 1  # +1 for the coefficient dimension
-    wp_ndarray_t = ndim_array_from_shape_dtype(ndim_jaxarrays, wp_dtype)
-    interval_t = dtype_to_vec2_map[wp_dtype]
+    wp_ndarray_t = ndim_array_from_shape_dtype(ndim_jaxarrays, storage_wp_dtype)
+    interval_t = dtype_to_vec2_map[compute_wp_dtype]
 
     num_real_inner_coeffs = dim_degree_to_coeff_len_cache[(dim, 1)]
     num_total_inner_coeffs = dim_degree_to_coeff_len_cache[(dim, 2)]
@@ -78,39 +82,44 @@ def kernel_compose_degree2_polynomials(data_shape: Tuple[int, ...], jnp_dtype, d
     INNER_COEFF_LEN_MINUS_1 = num_total_inner_coeffs - 1
 
     # --- IO + Register types ---
-    inner_io = create_mixed_coeff_io(ndim_jaxarrays, num_real_inner_coeffs, num_interval_inner_coeffs, wp_dtype, data_shape, print_debug=debug_read_flag or debug_write_flag)
-    outer_io = create_mixed_coeff_io(ndim_jaxarrays, 2, 1, wp_dtype, data_shape, print_debug=debug_read_flag)
+    inner_io = create_mixed_coeff_io(ndim_jaxarrays, num_real_inner_coeffs, num_interval_inner_coeffs,
+                                      storage_wp_dtype, data_shape,
+                                      compute_dtype=compute_wp_dtype,
+                                      print_debug=debug_read_flag or debug_write_flag)
+    outer_io = create_mixed_coeff_io(ndim_jaxarrays, 2, 1, storage_wp_dtype, data_shape,
+                                      compute_dtype=compute_wp_dtype,
+                                      print_debug=debug_read_flag)
 
     read_real_inner, read_intv_lower, read_intv_upper = inner_io.read_real, inner_io.read_intv_l, inner_io.read_intv_u
     write_real_inner, write_intv_lower, write_intv_upper = inner_io.write_real, inner_io.write_intv_l, inner_io.write_intv_u
     read_real_outer, read_intv_lower_outer, read_intv_upper_outer = outer_io.read_real, outer_io.read_intv_l, outer_io.read_intv_u
 
-    tr_vector_t = wp.types.vector(length=2*dim, dtype=wp_dtype)
+    tr_vector_t = wp.types.vector(length=2*dim, dtype=compute_wp_dtype)
     inner_coeffs_real_t, inner_coeffs_intv_t = inner_io.real_t, inner_io.intv_t
     outer_coeffs_real_t, outer_coeffs_intv_t = outer_io.real_t, outer_io.intv_t
     result_real_t, result_intv_t = inner_io.real_t, inner_io.intv_t
 
     # --- Interval Arithmetic Primitives ---
-    ia = IntervalArithmetic(wp_dtype)
+    ia = IntervalArithmetic(compute_wp_dtype)
     interval_mul_si = ia.mul_si
     interval_mul_ii = ia.mul_ii
     interval_square_i = ia.square_i
 
     @wp.kernel(enable_backward=False)
     def compose_kernel(
-        tr_lower: wp.array1d(dtype=wp_dtype), tr_upper: wp.array1d(dtype=wp_dtype),
-        outer_real_coeffs_in: wp_ndarray_t, 
+        tr_lower: wp.array1d(dtype=storage_wp_dtype), tr_upper: wp.array1d(dtype=storage_wp_dtype),
+        outer_real_coeffs_in: wp_ndarray_t,
         outer_intv_lower_in: wp_ndarray_t, outer_intv_upper_in: wp_ndarray_t,
-        inner_real_coeffs_io: wp_ndarray_t, 
+        inner_real_coeffs_io: wp_ndarray_t,
         inner_intv_lower_io: wp_ndarray_t, inner_intv_upper_io: wp_ndarray_t,
     ):
         tid = wp.tid() # Unified 1D thread ID
-        
-        # 1. Load Trust Region Monomial Bases
+
+        # 1. Load Trust Region (storage dtype) into compute-dtype packed vector.
         tr_bases = tr_vector_t()
         for d in range(wp.static(dim)):
-            tr_bases[wp.static(2*d)] = tr_lower[wp.static(d)]
-            tr_bases[wp.static(2*d+1)] = tr_upper[wp.static(d)]
+            tr_bases[wp.static(2*d)]   = compute_wp_dtype(tr_lower[wp.static(d)])
+            tr_bases[wp.static(2*d+1)] = compute_wp_dtype(tr_upper[wp.static(d)])
 
         # 2. Universal Batch Loading via Accessors
         outer_coeffs_real = outer_coeffs_real_t()
@@ -128,7 +137,7 @@ def kernel_compose_degree2_polynomials(data_shape: Tuple[int, ...], jnp_dtype, d
         # Constant term inner forced to 0
         p0_outer, p1_outer = outer_coeffs_real[0], outer_coeffs_real[1]
         p2_outer = interval_t(outer_coeffs_intv[0], outer_coeffs_intv[1])
-        inner_coeffs_real[0] = wp_dtype(0)
+        inner_coeffs_real[0] = compute_wp_dtype(0)
 
         # Debug Trace for IO
         if wp.static(debug_kernel_flag):
@@ -152,12 +161,12 @@ def kernel_compose_degree2_polynomials(data_shape: Tuple[int, ...], jnp_dtype, d
 
         # 4. Process Degree 2 Task Graph (from Outer P2 * (Inner)^2 Enclosed)
         for t in range(wp.static(NUM_TASKS)):
-            acc_l, acc_u = wp_dtype(0), wp_dtype(0)
-            
+            acc_l, acc_u = compute_wp_dtype(0), compute_wp_dtype(0)
+
             # Loop over multinomial terms for this task-group
             for term_idx in range(wp.static(task_start_offsets[t]), wp.static(task_start_offsets[t+1])):
-                mult_coeff = wp_dtype(wp.static(task_multinomial_coeffs[term_idx]))
-                prod_enclosure = interval_t(wp_dtype(1), wp_dtype(1))
+                mult_coeff = compute_wp_dtype(wp.static(task_multinomial_coeffs[term_idx]))
+                prod_enclosure = interval_t(compute_wp_dtype(1), compute_wp_dtype(1))
                 
                 # INLINE Inner Product Calculation
                 for j in range(wp.static(INNER_COEFF_LEN_MINUS_1)):

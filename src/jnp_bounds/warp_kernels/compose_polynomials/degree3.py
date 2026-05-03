@@ -33,17 +33,21 @@ def kernel_compose_degree3_polynomials(
     debug_kernel_flag: bool = False,
     debug_read_flag: bool = False,
     debug_write_flag: bool = False,
+    compute_dtype=None,
     **kwargs,
 ):
     """
     Build a Warp kernel for composing two degree-3 mixed interval polynomials.
     Result = p0 + p1*inner + p2*inner^2 + [p3]*inner^3, reduced to degree 3.
     """
-    wp_dtype = wp.dtype_from_jax(jnp_dtype)
+    if compute_dtype is None:
+        compute_dtype = jnp_dtype
+    storage_wp_dtype = wp.dtype_from_jax(jnp_dtype)
+    compute_wp_dtype = wp.dtype_from_jax(compute_dtype)
     batch_ndim = len(data_shape)
     ndim_jaxarrays = batch_ndim + 1
-    wp_ndarray_t = ndim_array_from_shape_dtype(ndim_jaxarrays, wp_dtype)
-    interval_t = dtype_to_vec2_map[wp_dtype]
+    wp_ndarray_t = ndim_array_from_shape_dtype(ndim_jaxarrays, storage_wp_dtype)
+    interval_t = dtype_to_vec2_map[compute_wp_dtype]
 
     num_real_inner = dim_degree_to_coeff_len_cache[(dim, 2)]   # deg 0-2 are real
     num_total_inner = dim_degree_to_coeff_len_cache[(dim, 3)]  # total
@@ -89,19 +93,24 @@ def kernel_compose_degree3_polynomials(
     # =====================================================================
     # IO + Register types
     # =====================================================================
-    inner_io = create_mixed_coeff_io(ndim_jaxarrays, num_real_inner, num_intv_inner, wp_dtype, data_shape, print_debug=debug_read_flag or debug_write_flag)
-    outer_io = create_mixed_coeff_io(ndim_jaxarrays, 3, 1, wp_dtype, data_shape, print_debug=debug_read_flag)
+    inner_io = create_mixed_coeff_io(ndim_jaxarrays, num_real_inner, num_intv_inner,
+                                      storage_wp_dtype, data_shape,
+                                      compute_dtype=compute_wp_dtype,
+                                      print_debug=debug_read_flag or debug_write_flag)
+    outer_io = create_mixed_coeff_io(ndim_jaxarrays, 3, 1, storage_wp_dtype, data_shape,
+                                      compute_dtype=compute_wp_dtype,
+                                      print_debug=debug_read_flag)
 
     read_real, read_intv_l, read_intv_u = inner_io.read_real, inner_io.read_intv_l, inner_io.read_intv_u
     write_real, write_intv_l, write_intv_u = inner_io.write_real, inner_io.write_intv_l, inner_io.write_intv_u
     read_outer_real, read_outer_intv_l, read_outer_intv_u = outer_io.read_real, outer_io.read_intv_l, outer_io.read_intv_u
 
-    tr_vector_t = wp.types.vector(length=2 * dim, dtype=wp_dtype)
+    tr_vector_t = wp.types.vector(length=2 * dim, dtype=compute_wp_dtype)
     inner_real_t, inner_intv_t = inner_io.real_t, inner_io.intv_t
     outer_real_t, outer_intv_t = outer_io.real_t, outer_io.intv_t
     result_real_t, result_intv_t = inner_io.real_t, inner_io.intv_t
 
-    ia = IntervalArithmetic(wp_dtype)
+    ia = IntervalArithmetic(compute_wp_dtype)
     interval_mul_si = ia.mul_si
     interval_mul_ii = ia.mul_ii
     interval_square_i = ia.square_i
@@ -121,8 +130,8 @@ def kernel_compose_degree3_polynomials(
 
     @wp.kernel(enable_backward=False)
     def compose_kernel(
-        tr_lower: wp.array1d(dtype=wp_dtype),
-        tr_upper: wp.array1d(dtype=wp_dtype),
+        tr_lower: wp.array1d(dtype=storage_wp_dtype),
+        tr_upper: wp.array1d(dtype=storage_wp_dtype),
         outer_real_in: wp_ndarray_t,
         outer_intv_l_in: wp_ndarray_t,
         outer_intv_u_in: wp_ndarray_t,
@@ -132,11 +141,11 @@ def kernel_compose_degree3_polynomials(
     ):
         tid = wp.tid()
 
-        # --- Load trust region ---
+        # --- Load trust region (storage dtype) into compute-dtype packed vector. ---
         tr_bases = tr_vector_t()
         for d in range(wp.static(dim)):
-            tr_bases[wp.static(2 * d)] = tr_lower[wp.static(d)]
-            tr_bases[wp.static(2 * d + 1)] = tr_upper[wp.static(d)]
+            tr_bases[wp.static(2 * d)]     = compute_wp_dtype(tr_lower[wp.static(d)])
+            tr_bases[wp.static(2 * d + 1)] = compute_wp_dtype(tr_upper[wp.static(d)])
 
         # --- Load coefficients ---
         outer_real = outer_real_t()
@@ -156,7 +165,7 @@ def kernel_compose_degree3_polynomials(
         p2 = outer_real[2]
         p3 = interval_t(outer_intv[0], outer_intv[1])
 
-        inner_real[0] = wp_dtype(0)  # force constant to 0
+        inner_real[0] = compute_wp_dtype(0)  # force constant to 0
 
         # =================================================================
         # Step 1: p0 + p1 * inner -> result_real, result_intv
@@ -179,14 +188,14 @@ def kernel_compose_degree3_polynomials(
         # Step 2a: p2 * (linear inner)^2 -> degree-2 result_real
         # =================================================================
         for m in range(wp.static(num_deg2)):
-            prod = wp_dtype(1.0)
+            prod = compute_wp_dtype(1.0)
             for j in range(wp.static(dim)):
                 if wp.static(deg2_exps[m][j] == 1):
                     prod = prod * inner_real[wp.static(j + 1)]
                 elif wp.static(deg2_exps[m][j] == 2):
                     c = inner_real[wp.static(j + 1)]
                     prod = prod * c * c
-            scalar = wp_dtype(wp.static(deg2_mcs[m])) * prod
+            scalar = compute_wp_dtype(wp.static(deg2_mcs[m])) * prod
             result_real[wp.static(deg2_start + m)] = (
                 result_real[wp.static(deg2_start + m)] + p2 * scalar)
 
@@ -194,12 +203,12 @@ def kernel_compose_degree3_polynomials(
         # Step 2b: p2 * inner^2 degree 3+ -> grouped tasks -> result_intv
         # =================================================================
         for t in range(wp.static(NUM_P2_TASKS)):
-            acc_l = wp_dtype(0)
-            acc_u = wp_dtype(0)
+            acc_l = compute_wp_dtype(0)
+            acc_u = compute_wp_dtype(0)
 
             for term_idx in range(wp.static(p2_starts[t]), wp.static(p2_starts[t + 1])):
-                mult_coeff = wp_dtype(wp.static(p2_mcs[term_idx]))
-                prod_enc = interval_t(wp_dtype(1), wp_dtype(1))
+                mult_coeff = compute_wp_dtype(wp.static(p2_mcs[term_idx]))
+                prod_enc = interval_t(compute_wp_dtype(1), compute_wp_dtype(1))
 
                 for j in range(wp.static(INNER_LEN_M1)):
                     exp = wp.static(p2_k_flat[term_idx * INNER_LEN_M1 + j])
@@ -252,12 +261,12 @@ def kernel_compose_degree3_polynomials(
         # Step 3: [p3] * inner^3 -> grouped tasks -> result_intv
         # =================================================================
         for t in range(wp.static(NUM_P3_TASKS)):
-            acc_l = wp_dtype(0)
-            acc_u = wp_dtype(0)
+            acc_l = compute_wp_dtype(0)
+            acc_u = compute_wp_dtype(0)
 
             for term_idx in range(wp.static(p3_starts[t]), wp.static(p3_starts[t + 1])):
-                mult_coeff = wp_dtype(wp.static(p3_mcs[term_idx]))
-                prod_enc = interval_t(wp_dtype(1), wp_dtype(1))
+                mult_coeff = compute_wp_dtype(wp.static(p3_mcs[term_idx]))
+                prod_enc = interval_t(compute_wp_dtype(1), compute_wp_dtype(1))
 
                 for j in range(wp.static(INNER_LEN_M1)):
                     exp = wp.static(p3_k_flat[term_idx * INNER_LEN_M1 + j])
