@@ -140,7 +140,7 @@ def kernel_fused_elementwise_compose_degree2(
             acc_u += prod[1]
         return interval_t(acc_l, acc_u)
 
-    @wp.kernel(enable_backward=False)
+    @wp.kernel(enable_backward=False, launch_bounds=(256, 4))
     def fused_compose_kernel(
         tr_lower: wp.array1d(dtype=storage_wp_dtype), tr_upper: wp.array1d(dtype=storage_wp_dtype),
         inner_real_coeffs_io: wp_ndarray_t,
