@@ -36,6 +36,7 @@ import warp as wp
 
 from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
 from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import get_elementwise_enclosures
+from jnp_bounds.warp_kernels.utils.types import get_enclosure_types
 
 # Clear warp cache before any compilation to avoid diagnosing stale artifacts
 _warp_cache = os.path.expanduser(f"~/.cache/warp/{wp.__version__}")
@@ -63,27 +64,26 @@ def compile_kernel(func_name, degree, wp_dtype):
     encs = get_elementwise_enclosures(wp_dtype, degree)
     enc_fn = encs[func_id]
 
-    vec3_t = wp.types.vector(length=3, dtype=wp_dtype)
-    vec4_t = wp.types.vector(length=4, dtype=wp_dtype)
+    LinearEnc, QuadraticEnc, _CubicEnc = get_enclosure_types(wp_dtype)
 
     if degree == 1:
         @wp.kernel(enable_backward=False)
         def kern(x0: wp.array(dtype=wp_dtype),
                  arg_l: wp.array(dtype=wp_dtype),
                  arg_u: wp.array(dtype=wp_dtype),
-                 out: wp.array(dtype=vec3_t)):
+                 out: wp.array(dtype=LinearEnc)):
             tid = wp.tid()
             out[tid] = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
-        out = wp.zeros(1, dtype=vec3_t)
+        out = wp.zeros(1, dtype=LinearEnc)
     elif degree == 2:
         @wp.kernel(enable_backward=False)
         def kern(x0: wp.array(dtype=wp_dtype),
                  arg_l: wp.array(dtype=wp_dtype),
                  arg_u: wp.array(dtype=wp_dtype),
-                 out: wp.array(dtype=vec4_t)):
+                 out: wp.array(dtype=QuadraticEnc)):
             tid = wp.tid()
             out[tid] = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
-        out = wp.zeros(1, dtype=vec4_t)
+        out = wp.zeros(1, dtype=QuadraticEnc)
     else:  # degree 3
         @wp.kernel(enable_backward=False)
         def kern(x0: wp.array(dtype=wp_dtype),
@@ -171,10 +171,11 @@ def run_ptxas(cache_dir, arch):
 
     ptx_path = ptx_files[0]
 
-    # Strip trailing null bytes and whitespace (warp PTX quirk)
+    # Strip trailing null bytes and whitespace, then re-add a final newline
+    # — ptxas (CUDA 12.9+) errors on EOF without a trailing line break.
     with open(ptx_path, "rb") as f:
         raw = f.read()
-    cleaned = raw.rstrip(b"\x00\r\n\t ")
+    cleaned = raw.rstrip(b"\x00\r\n\t ") + b"\n"
 
     tmp_ptx = tempfile.NamedTemporaryFile(suffix=".ptx", delete=False)
     tmp_cubin = tempfile.NamedTemporaryFile(suffix=".cubin", delete=False)
@@ -182,9 +183,13 @@ def run_ptxas(cache_dir, arch):
     tmp_ptx.close()
     tmp_cubin.close()
 
+    # Resolve ptxas: bare name may not be on PATH — fall back to the JAX
+    # env install (CUDA 12.9) which is the only one new enough for sm_120.
+    ptxas_bin = shutil.which("ptxas") or "/system/apps/userenv/volkmann/jax_env/bin/ptxas"
+
     try:
         result = subprocess.run(
-            ["ptxas", "-v", f"-arch=sm_{arch}", tmp_ptx.name, "-o", tmp_cubin.name],
+            [ptxas_bin, "-v", f"-arch=sm_{arch}", tmp_ptx.name, "-o", tmp_cubin.name],
             capture_output=True, text=True, timeout=60
         )
         output = result.stdout + result.stderr
