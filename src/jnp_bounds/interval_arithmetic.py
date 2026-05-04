@@ -147,19 +147,30 @@ def arbitrary_product_bilinear(a: IntervalInput,
 
 
 def matrix_multiplication(a: IntervalInput, b: jax_NDMatrix, **params: Dict[Any, Any]) -> IntervalInput:
-    """Interval matrix multiplication."""
+    """Interval @ matrix via LU-form (split rhs into positive/negative parts).
+
+    Mathematically identical to the (mean, radius)-form
+    ``mean@b ± radius@|b|`` and to a 4-corner enumeration. fp32 ordering
+    differs by ~1 ulp. At small D (the MLP-hidden regime) LU avoids the
+    activation recast that the (mid, rad) form pays every layer; XLA
+    fuses ``lo @ W±`` to read ``lo`` once.
+    """
     if not isinstance(a, Interval):
         return jax.lax.dot_general(a, b, **params) # type: ignore
-    mean_a = (a.lower + a.upper) * 0.5
-    radius_a = (a.upper - a.lower) * 0.5
     if WIDEN_MATMUL:
-        dtype = radius_a.dtype
-        eps = jnp.finfo(dtype).eps
-        padding = (jnp.abs(mean_a) + radius_a) * eps * 2
-        radius_a = radius_a + padding
-    mean_product = jax.lax.dot_general(mean_a, b, **params) # type: ignore
-    radius_product = jax.lax.dot_general(radius_a, jnp.abs(b), **params) # type: ignore
-    return Interval(mean_product - radius_product, mean_product + radius_product)
+        eps = jnp.finfo(a.lower.dtype).eps
+        # max(|lo|, |hi|) == |mean| + radius identically — match the prior
+        # (|mean| + radius) * 2eps widening on the radius, expressed as a
+        # symmetric pre-widen of [lo, hi].
+        pad = jnp.maximum(jnp.abs(a.lower), jnp.abs(a.upper)) * eps * 2
+        a = Interval(a.lower - pad, a.upper + pad)
+    b_pos = jnp.where(b > 0, b, jnp.zeros_like(b))
+    b_neg = jnp.where(b < 0, b, jnp.zeros_like(b))
+    out_lo = (jax.lax.dot_general(a.lower, b_pos, **params)  # type: ignore
+              + jax.lax.dot_general(a.upper, b_neg, **params))  # type: ignore
+    out_hi = (jax.lax.dot_general(a.upper, b_pos, **params)  # type: ignore
+              + jax.lax.dot_general(a.lower, b_neg, **params))  # type: ignore
+    return Interval(out_lo, out_hi)
 
 
 @functools.partial(jax.jit, static_argnames=("bilinear", "assume_product"))
