@@ -81,8 +81,20 @@ def _register_elementwise_function(
   p = jex.core.Primitive(name)
   p.def_abstract_eval(
       lambda x: jax.core.ShapedArray(x.shape, x.dtype))
-  rule = lambda: (jax.make_jaxpr(f)(jnp.array([0.])).jaxpr, jax.make_jaxpr(p.bind)(jnp.array([0.])).jaxpr)
-  _JAXPR_REWRITE_RULES.append(rule)
+  # Register one rewrite rule per supported dtype. Under x64=True with
+  # fp32 input (the mixed-precision case), the default `jnp.array([0.])`
+  # prototype lands at fp64 and the resulting jaxpr only pattern-matches
+  # fp64 inputs — fp32 softplus stays as `jit_p` and the bound walker
+  # falls into NotImplementedError. Generating both fp32 and fp64
+  # variants makes pattern-matching dtype-aware.
+  for _dt in (jnp.float32, jnp.float64):
+    proto = jnp.array([0.0], dtype=_dt)
+    _JAXPR_REWRITE_RULES.append(
+        lambda f=f, p=p, x=proto: (
+            jax.make_jaxpr(f)(x).jaxpr,
+            jax.make_jaxpr(p.bind)(x).jaxpr,
+        )
+    )
   register_elementwise_primitive(p, get_enclosure)
 
 
