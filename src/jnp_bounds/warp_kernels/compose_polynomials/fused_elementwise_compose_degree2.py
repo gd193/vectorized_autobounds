@@ -140,6 +140,16 @@ def kernel_fused_elementwise_compose_degree2(
             acc_u += prod[1]
         return interval_t(acc_l, acc_u)
 
+    # Occupancy tuning notes (sm_120, B=32, d_hidden=32, dim=3):
+    #   - default (no LB):     95 regs/thread, 25% occupancy (1 block/SM)
+    #   - launch_bounds(256,4): 64 regs/thread, 50% occupancy, 0 spills  ← shipped
+    #   - launch_bounds(256,6): 40 regs/thread, 75% occupancy, 164 B spills
+    #     → fp32 1.15x slower at B=1M; mixed/fp64 unchanged. Not a win.
+    # Pushing past 50% requires shedding live state, not just relaxing the
+    # register hint. The dominant live state is 12 regs of inner_coeffs_intv
+    # plus 12 regs of result_intv accumulator (24 regs of polynomial-coeff
+    # state). Restructuring the task loop to write result_intv elements one
+    # at a time would help, but is risky against bunny test tolerances.
     @wp.kernel(enable_backward=False, launch_bounds=(256, 4))
     def fused_compose_kernel(
         tr_lower: wp.array1d(dtype=storage_wp_dtype), tr_upper: wp.array1d(dtype=storage_wp_dtype),
