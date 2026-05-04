@@ -110,6 +110,15 @@ def taylor_bounds(
     (last is ``x0``), plus ``x_trust_region`` / ``trust_region_size``
     keywords. Returns a ``TaylorBounds`` such that
     ``f(*params, x) in bound(x - x0)`` for all ``x`` in the trust region.
+
+  Note on numerical equivalence:
+    With params closed-over (``f(x)``), JAX const-folds matmuls against
+    them. With params lifted (``f(p, x)``), matmuls happen at runtime —
+    on Ampere+/Blackwell GPUs JAX defaults to TF32 for fp32 dot_general,
+    which differs from the const-folded fp32 path by ~1e-3 relative.
+    For bit-equivalent bounds, set
+    ``jax.config.update('jax_default_matmul_precision', 'highest')``
+    or use ``precision_mode='mixed'`` (storage fp32, compute fp64).
   """
   if max_degree < 0:
     raise ValueError(max_degree)
