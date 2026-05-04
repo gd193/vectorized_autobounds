@@ -14,16 +14,41 @@ Usage:
     python benchmark_compose_kernel.py
     python benchmark_compose_kernel.py --batch-sizes 1,100,10000
     python benchmark_compose_kernel.py --d-hidden 128
+    python benchmark_compose_kernel.py --precision-mode mixed   # fp32 storage, fp64 compute
+    python benchmark_compose_kernel.py --precision-mode fp64    # fp64 everywhere
+
+Note: ``--precision-mode`` is process-wide (sets ``jax_enable_x64`` for
+mixed/fp64). To compare modes side-by-side, run three separate
+invocations.
 """
 
 import argparse
 import os
+import sys
 import time
 from typing import Callable
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.9")
 
+# Parse precision-mode early so we can set jax_enable_x64 before jax import.
+_pm_argv = [a for a in sys.argv if a.startswith("--precision-mode")]
+if _pm_argv:
+    if "=" in _pm_argv[0]:
+        _PRECISION_MODE = _pm_argv[0].split("=", 1)[1]
+    else:
+        i = sys.argv.index(_pm_argv[0])
+        _PRECISION_MODE = sys.argv[i + 1] if i + 1 < len(sys.argv) else "fp32"
+else:
+    _PRECISION_MODE = "fp32"
+if _PRECISION_MODE not in ("fp32", "mixed", "fp64"):
+    raise SystemExit(f"--precision-mode must be one of fp32/mixed/fp64; got {_PRECISION_MODE!r}")
+
 import jax
+if _PRECISION_MODE in ("mixed", "fp64"):
+    jax.config.update("jax_enable_x64", True)
+if _PRECISION_MODE == "mixed":
+    jax.config.update("jax_default_matmul_precision", "highest")
+
 import jax.numpy as jnp
 
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
@@ -99,12 +124,22 @@ def main():
     parser.add_argument("--d-hidden", type=int, default=256)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iters", type=int, default=20)
+    parser.add_argument(
+        "--precision-mode", type=str, default="fp32",
+        choices=("fp32", "mixed", "fp64"),
+        help="storage/compute dtypes for the warp kernel: fp32=storage+compute fp32, "
+             "mixed=fp32 storage with fp64 compute, fp64=both fp64")
     args = parser.parse_args()
+
+    storage_dt = jnp.float64 if args.precision_mode == "fp64" else jnp.float32
+    compute_dt = jnp.float64 if args.precision_mode in ("mixed", "fp64") else jnp.float32
 
     batch_sizes = [int(b) for b in args.batch_sizes.split(",") if b]
     print(f"Device: {jax.devices()[0]}")
     print(f"dim={DIM}  max_degree={MAX_DEGREE}  d_hidden={args.d_hidden}  "
           f"warmup={args.warmup}  iters={args.iters}")
+    print(f"precision_mode={args.precision_mode}  storage={storage_dt.__name__}  "
+          f"compute={compute_dt.__name__}")
     print()
 
     cols = ["Batch", "N_elem",
@@ -117,13 +152,14 @@ def main():
     key = jax.random.PRNGKey(0)
 
     for batch in batch_sizes:
-        outer, inner, tr = _make_inputs(batch, args.d_hidden, key)
+        outer, inner, tr = _make_inputs(batch, args.d_hidden, key, dtype=storage_dt)
 
         # Build fresh kernel for this data_shape (lru-cached in real usage).
         kernel = build_compose_kernel(
             data_shape=(batch, args.d_hidden),
-            jnp_dtype=jnp.float32,
+            jnp_dtype=storage_dt,
             dim=DIM, inner_degree=MAX_DEGREE, outer_degree=MAX_DEGREE,
+            compute_dtype=compute_dt,
         )
 
         # Both paths are jitted so we compare steady-state kernel cost, not
