@@ -112,6 +112,61 @@ def host_prep_weights(kind: str, W_fp32: np.ndarray) -> dict:
     raise ValueError(f"unknown matmul kind {kind!r}")
 
 
+def host_prep_weights_jax(kind: str, W_fp32):
+    """JAX-traceable equivalent of ``host_prep_weights``.
+
+    Operates on jnp arrays so the prep can sit inside a ``jax.jit``
+    envelope alongside the rest of the TinyNN forward — runtime params
+    can be lifted to bound_fn arguments without paying a host-side
+    bit-twiddling cost per call.
+
+    Bit-for-bit identical to the numpy path (same RTZ bf16 truncation
+    via uint32 bitcast).
+    """
+    import jax
+    import jax.numpy as jnp
+    if kind == "fp16_tc":
+        W_f32 = W_fp32.astype(jnp.float32)
+        return {"W": W_f32.astype(jnp.float16),
+                "absW": jnp.abs(W_f32).astype(jnp.float16)}
+    if kind == "bf16x9_ozaki":
+        W_pack = _split_bf16x3_jax(W_fp32).reshape(
+            3 * W_fp32.shape[0], W_fp32.shape[1])
+        aW_pack = _split_bf16x3_jax(jnp.abs(W_fp32)).reshape(
+            3 * W_fp32.shape[0], W_fp32.shape[1])
+        return {"W": W_pack, "absW": aW_pack}
+    raise ValueError(f"unknown matmul kind {kind!r}")
+
+
+def _split_bf16x3_jax(v_fp32):
+    """JAX-traceable equivalent of ``_split_bf16x3``.
+
+    Returns shape ``(3, *v.shape)``, dtype ``jnp.float16`` storage but
+    containing raw bf16 bit patterns. Truncation is round-toward-zero
+    (matches the host numpy path)."""
+    import jax
+    import jax.numpy as jnp
+    v32 = v_fp32.astype(jnp.float32)
+    scale_up = jnp.float32(2 ** _BF16X9_SCALE_LOG2)
+
+    def _bf16_trunc(x32):
+        bits = jax.lax.bitcast_convert_type(x32, jnp.uint32)
+        return (bits >> 16).astype(jnp.uint16)
+
+    def _bf16_to_fp32(b16):
+        bits = b16.astype(jnp.uint32) << jnp.uint32(16)
+        return jax.lax.bitcast_convert_type(bits, jnp.float32)
+
+    hi = _bf16_trunc(v32)
+    r1 = (v32 - _bf16_to_fp32(hi)) * scale_up
+    mid = _bf16_trunc(r1)
+    r2 = (r1 - _bf16_to_fp32(mid)) * scale_up
+    lo = _bf16_trunc(r2)
+
+    pack = jnp.stack([hi, mid, lo], axis=0)
+    return jax.lax.bitcast_convert_type(pack, jnp.float16)
+
+
 def _split_bf16x3(v_fp32: np.ndarray) -> np.ndarray:
     """Split fp32 array into 3 stacked bf16 components.
 

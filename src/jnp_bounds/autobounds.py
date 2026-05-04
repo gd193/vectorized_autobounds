@@ -15,6 +15,7 @@
 """Code for computing Taylor enclosures in JAX."""
 
 import dataclasses
+import inspect
 from typing import Callable, Tuple, Optional
 
 from jnp_bounds import interval_arithmetic
@@ -64,18 +65,29 @@ tree_util.register_pytree_node_class(TaylorBounds)
 
 
 def taylor_bounds(
-    f: Callable[[jnp.ndarray], jnp.ndarray],
+    f: Callable,
     max_degree: int,
     propagate_trust_regions: bool = False,
     use_warp: bool = False,
     precision_mode: Optional[str] = None,
-) -> Callable[[jnp.ndarray, Optional[Interval], Optional[jnp.ndarray]], TaylorBounds]:
+) -> Callable:
   """Returns version of f that returns a TaylorBounds object.
 
   Args:
-    f: a function that takes a jnp.ndarray as input, and returns a jnp.array
-    max_degree: the maximum degree TaylorEnclosure for the returned function to
-      return
+    f: function whose **last positional argument** is the bounded input ``x``.
+      Earlier positional arguments (e.g. ``params``) are treated as runtime
+      constants of the bound walk — they are passed through to the returned
+      ``bound_fn`` and become invars of the traced jaxpr, so the same
+      ``bound_fn`` works for any param value at the same shape without
+      retracing or XLA recompile. Either signature works:
+
+        ``f(x)``                 → ``bound_fn(x0, x_trust_region=...)``
+        ``f(params, x)``         → ``bound_fn(params, x0, x_trust_region=...)``
+        ``f(p1, p2, ..., x)``    → ``bound_fn(p1, ..., x0, x_trust_region=...)``
+
+      ``params`` may be any pytree; it is flattened to leaves before being
+      handed to the bound walk.
+    max_degree: the maximum degree TaylorEnclosure for the returned function
     propagate_trust_regions: if True, trust regions are propagated through the
       Jaxpr, rather than being computed from higher-degree enclosures.  This
       results in tighter bounds at the cost of additional memory.
@@ -94,24 +106,55 @@ def taylor_bounds(
       demotion.
 
   Returns:
-    a function that takes as input a jnp.ndarray x0, and either a trust region
-    Interval(min_vals, max_vals) or a trust region size jnp.ndarray, and return a TaylorBounds object `bound` such that
-    `bound.polynomial_enclosure` is a TaylorEnclosure g of degree at most max_degree,
-    such that:
-        f(x) in g(x-x0) for all x with min_vals <= x <= max_vals
+    A function ``bound_fn`` whose positional args mirror those of ``f``
+    (last is ``x0``), plus ``x_trust_region`` / ``trust_region_size``
+    keywords. Returns a ``TaylorBounds`` such that
+    ``f(*params, x) in bound(x - x0)`` for all ``x`` in the trust region.
   """
   if max_degree < 0:
     raise ValueError(max_degree)
   if max_degree == 0 and propagate_trust_regions:
     raise ValueError((max_degree, propagate_trust_regions))
 
-  jaxpr_factory = jax.make_jaxpr(f)
+  # Count how many positional params ``f`` declares; all but the last are
+  # runtime constants (``params``) of the bound walk. ``n_f_param_args=0``
+  # means the legacy single-arg ``f(x)`` case — bound_fn keeps the
+  # original ``(x0, x_trust_region, trust_region_size)`` calling
+  # convention. With ``f(params, x)``, bound_fn becomes
+  # ``(params, x0, x_trust_region=, trust_region_size=)``.
+  try:
+    _sig = inspect.signature(f)
+    _n_f_pos = sum(
+        1 for p in _sig.parameters.values()
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD))
+    n_f_param_args = max(0, _n_f_pos - 1)
+  except (ValueError, TypeError):
+    n_f_param_args = 0  # safe fallback for builtins / C funcs
 
+  def bound_fun(*pos_args, x_trust_region: Optional[Interval] = None,
+                trust_region_size: Optional[jnp.ndarray] = None) -> TaylorBounds:
+    """Computes Taylor bounds on f around x0 over the given trust region.
 
+    Positional layout: ``(params..., x0[, x_trust_region[, trust_region_size]])``.
+    For legacy ``f(x)``, ``params...`` is empty so ``bound_fn(x0, x_tr, ts)``
+    is unchanged.
+    """
+    if len(pos_args) < n_f_param_args + 1:
+      raise ValueError(
+          f"bound_fn expected at least {n_f_param_args + 1} positional args "
+          f"({n_f_param_args} param(s) + x0), got {len(pos_args)}")
+    f_param_args = pos_args[:n_f_param_args]
+    x0 = pos_args[n_f_param_args]
+    # Allow trust_region kwargs to also be passed positionally for
+    # backwards compat (legacy `bound_fn(x0, x_tr, ts)` calls).
+    extras = pos_args[n_f_param_args + 1:]
+    if len(extras) >= 1 and x_trust_region is None:
+      x_trust_region = extras[0]
+    if len(extras) >= 2 and trust_region_size is None:
+      trust_region_size = extras[1]
+    if len(extras) > 2:
+      raise ValueError(f"too many positional args: {len(pos_args)}")
 
-  def bound_fun(x0: jax_NDArray, x_trust_region: Optional[Interval] = None, trust_region_size: Optional[jnp.ndarray] = None) -> TaylorBounds:
-    """Computes Taylor bounds on f around x0 over the given trust region."""
-  
     if trust_region_size is not None and x_trust_region is not None:
         raise ValueError("Only one of x_trust_region or trust_region_size should be provided")
     elif trust_region_size is not None:
@@ -135,12 +178,31 @@ def taylor_bounds(
     #degree_0_arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(0, trust_region, use_warp_enclosure=use_warp)
     #primitive_to_enclosure_fun0 = intermediate_enclosures.pushforward_funs(degree_0_arithmetic)
 
-    closed_jaxpr = jaxpr_factory(x0)
+    closed_jaxpr = jax.make_jaxpr(f)(*f_param_args, x0)
     jaxpr = _rewrite_jaxpr(closed_jaxpr.jaxpr)
+
+    # Constvars: anything ``f`` still closes over (rare once params are
+    # lifted to runtime args, but supported for completeness).
     var_to_intermediate = {
       var: intermediate_enclosures.constant_intermediate_enclosure(jnp.asarray(val))
       for var, val in zip(jaxpr.constvars, closed_jaxpr.consts)
     }
+    # All invars except the last correspond to runtime ``f_param_args``
+    # (flattened across pytrees). They are treated as constant intermediate
+    # enclosures of the bound walk — same role as constvars in the legacy
+    # path, but their values come from ``bound_fn`` arguments rather than
+    # being baked into the trace, so changing them does not retrigger any
+    # XLA compile.
+    flat_param_leaves, _ = jax.tree_util.tree_flatten(f_param_args)
+    n_param_invars = len(jaxpr.invars) - 1
+    if n_param_invars != len(flat_param_leaves):
+      raise ValueError(
+          f"jaxpr has {len(jaxpr.invars)} invars (expected "
+          f"{len(flat_param_leaves)} param leaves + 1 for x0); "
+          f"f signature mismatch")
+    for var, val in zip(jaxpr.invars[:-1], flat_param_leaves):
+      var_to_intermediate[var] = (
+          intermediate_enclosures.constant_intermediate_enclosure(jnp.asarray(val)))
 
     # Pin all created arrays to x0's dtype. Otherwise under x64=True with
     # fp32 input, jnp.array([]) defaults to fp64 and silently widens
@@ -166,7 +228,8 @@ def taylor_bounds(
       #x0_enclosure = MixedIntervalPolynomial.create(trust_region.reshape(1, *trust_region.shape), trust_region.shape[-1])
 
     assert len(closed_jaxpr.consts) == len(jaxpr.constvars)
-    var_to_intermediate[jaxpr.invars[0]] = intermediate_enclosures.IntermediateEnclosure(enclosure=TaylorEnclosure(x0_enclosure))
+    # x0 is the LAST invar (param invars precede it); bind its enclosure here.
+    var_to_intermediate[jaxpr.invars[-1]] = intermediate_enclosures.IntermediateEnclosure(enclosure=TaylorEnclosure(x0_enclosure))
 
     for eqn in jaxpr.eqns:
       invar_intermediates = [intermediate_enclosures.get_intermediate(invar, var_to_intermediate) for invar in eqn.invars]
@@ -383,10 +446,13 @@ def taylor_bounds_mlp(
       ``use_tinynn=True`` raises ``ValueError`` to flag the misuse.
 
   Returns:
-    ``bound_fn(x_batch, trust_region) -> TaylorBounds`` where
+    ``bound_fn(params, x_batch, trust_region) -> TaylorBounds`` where
     ``x_batch.shape == (batch_size, dim)`` and ``trust_region`` is an
-    :class:`Interval` over the input dim. The returned ``TaylorBounds``
-    has batch dimension baked into ``x0`` and ``polynomial_enclosure``.
+    :class:`Interval` over the input dim. ``params`` is a runtime input
+    of the same pytree structure as the ``params`` passed at builder
+    time — swap it freely between calls without paying any XLA recompile
+    or host-side weight-prep cost. The returned ``TaylorBounds`` has
+    batch dimension baked into ``x0`` and ``polynomial_enclosure``.
   """
   if use_tinynn:
     if precision_mode is not None:
@@ -403,30 +469,29 @@ def taylor_bounds_mlp(
           f"{detected_d_hidden} from params.weights[1].shape"
       )
     _validate_tinynn_contract(params, depth, max_degree, activation, d_hidden)
-    # Local import to avoid hard-coupling autobounds.py to the warp
-    # kernel module (which pulls in warp + cuda init at import time).
-    from jnp_bounds.warp_kernels.fused_neural_field_tc.tinynn_pipeline_jit import (
-        prepare_weights_tinynn_jit,
-    )
-    w = prepare_weights_tinynn_jit(
-        params, depth, matmul_kind=matmul_kind, d_hidden=d_hidden,
-    )
 
     # use_fused=True selects the single-launch fused-MLP path. It falls
     # back to the per-layer path internally for unsupported (d_hidden,
     # matmul_kind) combos. Default False keeps today's behavior.
+    #
+    # Both backends route through their *runtime-params* entry: weight
+    # packing happens inside the same jit envelope as the forward, so
+    # swapping params at call time costs no host-side prep and no XLA
+    # recompile. Wrap the returned bound_fn in jax.jit for zero per-call
+    # Python overhead after first compile.
     if use_fused:
       from jnp_bounds.warp_kernels.fused_neural_field_tc.tinynn_fused_pipeline import (
-          fused_taylor_bounds_tinynn_jit_fused as _bounds_impl,
+          fused_taylor_bounds_tinynn_jit_fused_runtime_params as _bounds_impl,
       )
     else:
       from jnp_bounds.warp_kernels.fused_neural_field_tc.tinynn_pipeline_jit import (
-          fused_taylor_bounds_tinynn_jit as _bounds_impl,
+          fused_taylor_bounds_tinynn_jit_runtime_params as _bounds_impl,
       )
 
-    def bound_fn(x_batch: jnp.ndarray, trust_region: Interval) -> TaylorBounds:
+    def bound_fn(params_runtime, x_batch: jnp.ndarray,
+                 trust_region: Interval) -> TaylorBounds:
       mip = _bounds_impl(
-          w, x_batch, trust_region, batch_size, depth,
+          params_runtime, x_batch, trust_region, batch_size, depth,
           activation=activation, eps_widening_bits=eps_widening_bits,
           matmul_kind=matmul_kind, d_hidden=d_hidden,
       )
@@ -434,17 +499,24 @@ def taylor_bounds_mlp(
 
     return bound_fn
 
-  # Fallback: general-purpose path under jit+vmap. We transpose the
-  # polynomial-enclosure axes from vmap's natural (B, n_coef, d_out)
-  # to (n_coef, B, d_out) to match the TinyNN fast path. Callers see
-  # one consistent shape regardless of which backend ran.
-  def f(x): return _apply_mlp(params, x, activation)
+  # Fallback: general-purpose path under jit+vmap. params is lifted to a
+  # runtime arg of the inner per-sample bound_fn (so swapping params does
+  # not retrigger an XLA recompile). We transpose the polynomial-enclosure
+  # axes from vmap's natural (B, n_coef, d_out) to (n_coef, B, d_out) to
+  # match the TinyNN fast path. Callers see one consistent shape
+  # regardless of which backend ran.
+  def f(p, x): return _apply_mlp(p, x, activation)
   per_sample = taylor_bounds(f, max_degree, propagate_trust_regions=False,
                               use_warp=True, precision_mode=precision_mode)
-  batched = jax.jit(jax.vmap(per_sample, in_axes=(0, None, None)))
 
-  def bound_fn(x_batch: jnp.ndarray, trust_region: Interval) -> TaylorBounds:
-    raw = batched(x_batch, trust_region, None)
+  def _per_sample_pos(p, x0, x_tr):
+    return per_sample(p, x0, x_trust_region=x_tr)
+
+  batched = jax.jit(jax.vmap(_per_sample_pos, in_axes=(None, 0, None)))
+
+  def bound_fn(params_runtime, x_batch: jnp.ndarray,
+               trust_region: Interval) -> TaylorBounds:
+    raw = batched(params_runtime, x_batch, trust_region)
     enc = raw.polynomial_enclosure
     real_t = jnp.swapaxes(enc.real_coeffs, 0, 1)
     lo_t = jnp.swapaxes(enc.interval_coeffs.lower, 0, 1)

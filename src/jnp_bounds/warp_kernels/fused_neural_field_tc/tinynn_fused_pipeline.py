@@ -25,6 +25,7 @@ from jnp_bounds.warp_kernels.fused_neural_field_tc.tinynn_pipeline_jit import (
     TinyNNJitWeights,
     prepare_weights_tinynn_jit,
     fused_taylor_bounds_tinynn_jit,
+    fused_taylor_bounds_tinynn_jit_runtime_params,
     D_HIDDEN as _DEFAULT_D_HIDDEN,
 )
 from jnp_bounds.warp_kernels.fused_neural_field_tc.tinynn_fused_mlp import (
@@ -71,6 +72,32 @@ def fused_taylor_bounds_tinynn_jit_fused(
     # use_fused=True get a working path while the kernel is being built).
     return fused_taylor_bounds_tinynn_jit(
         w, x0, trust_region, batch_size, depth,
+        activation=activation, eps_widening_bits=eps_widening_bits,
+        matmul_kind=matmul_kind, d_hidden=d_hidden,
+        absW_in_smem=absW_in_smem, W_in_smem=W_in_smem,
+    )
+
+
+def fused_taylor_bounds_tinynn_jit_fused_runtime_params(
+    params,
+    x0,
+    trust_region: Interval,
+    batch_size: int,
+    depth: int,
+    activation: str = "swish",
+    eps_widening_bits=None,
+    matmul_kind: str = "bf16x9_ozaki",
+    d_hidden: int = _DEFAULT_D_HIDDEN,
+    absW_in_smem: bool = True,
+    W_in_smem: bool = True,
+) -> MixedIntervalPolynomial:
+    """Runtime-params variant of ``fused_taylor_bounds_tinynn_jit_fused``.
+
+    Phase 0: forwards to the per-layer runtime-params entry. Phase 1+
+    will route to a real fused kernel for supported configs.
+    """
+    return fused_taylor_bounds_tinynn_jit_runtime_params(
+        params, x0, trust_region, batch_size, depth,
         activation=activation, eps_widening_bits=eps_widening_bits,
         matmul_kind=matmul_kind, d_hidden=d_hidden,
         absW_in_smem=absW_in_smem, W_in_smem=W_in_smem,
