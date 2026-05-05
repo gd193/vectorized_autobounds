@@ -100,7 +100,8 @@ class TaylorEnclosureArithmetic:
 
   def __init__(self, max_degree: int, trust_region: Interval,
                use_warp_enclosure: bool = False,
-               precision_mode: Optional[str] = None):
+               precision_mode: Optional[str] = None,
+               policy: Optional[DtypePolicy] = None):
     """Initializer.
 
     Args:
@@ -113,6 +114,9 @@ class TaylorEnclosureArithmetic:
         runs all per-thread arithmetic in fp64 while keeping fp32 storage
         — strictly tighter bounds than "fp32" at ~30–50% kernel cost.
         Only used when ``use_warp_enclosure=True``; ignored otherwise.
+      policy: dtype policy threaded through allocation sites in the bound
+        walk. If None, derived from ``trust_region.lower.dtype`` and
+        ``precision_mode``.
     """
     self.max_degree = max_degree
     self.trust_region = trust_region
@@ -122,6 +126,9 @@ class TaylorEnclosureArithmetic:
           f"unknown precision_mode {precision_mode!r}; "
           f"expected one of {_PRECISION_MODES} or None")
     self.precision_mode = precision_mode
+    if policy is None:
+      policy = DtypePolicy.from_x0(trust_region.lower, precision_mode)
+    self.policy = policy
     if self.use_warp_enclosure:
       print(f"Using WARP for Taylor Enclosure Arithmetic (precision_mode={precision_mode})")
 

@@ -1,5 +1,6 @@
 """Core types used in this package."""
-from typing import NewType, Union, Optional, Callable, Sequence, Tuple
+import dataclasses
+from typing import NewType, Union, Optional, Callable, Sequence, Tuple, Protocol, Literal
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache, dim_coeff_len_to_degree_cache
 from jax.tree_util import register_pytree_node_class
 import jax.numpy as jnp
@@ -14,6 +15,100 @@ Numeric = Union[Number, jax_NDArray]
 IntervalInput = Union['Interval', jax_NDArray]
 IndexInput = Union[int, slice, jax_IndexArray]
 Axis = Union[int, Sequence[int], None]
+
+
+# ─── Dtype policy ─────────────────────────────────────────────────────
+#
+# Single source of truth for storage/compute dtypes through the bound
+# walk. Construct once at the bound-fun entry; thread through allocation
+# sites via the `arithmetic` object; all `jnp.zeros`/`jnp.array([])`
+# inside the walk go through `.zeros()`/`.empty()` instead of bare jax
+# calls. This kills the `jnp.array([])` → fp64 leak class under
+# x64=True by construction.
+
+@dataclasses.dataclass(frozen=True)
+class DtypePolicy:
+    """Storage and compute dtypes for the bound walk.
+
+    storage_dtype: dtype of arrays held between bound-walk steps and
+        passed to/from warp kernels. fp32 in mixed mode, fp32/fp64
+        otherwise.
+    compute_dtype: dtype of in-register arithmetic inside warp compose
+        kernels. fp64 in mixed mode (with fp32 storage), else equals
+        storage_dtype.
+    """
+    storage_dtype: jnp.dtype
+    compute_dtype: jnp.dtype
+
+    def zeros(self, shape) -> jnp.ndarray:
+        return jnp.zeros(shape, dtype=self.storage_dtype)
+
+    def empty(self) -> jnp.ndarray:
+        return jnp.array([], dtype=self.storage_dtype)
+
+    def array(self, val) -> jnp.ndarray:
+        return jnp.asarray(val, dtype=self.storage_dtype)
+
+    def cast_compute(self, x: jnp.ndarray) -> jnp.ndarray:
+        return x.astype(self.compute_dtype)
+
+    def cast_storage(self, x: jnp.ndarray) -> jnp.ndarray:
+        return x.astype(self.storage_dtype)
+
+    @classmethod
+    def from_x0(cls, x0: jnp.ndarray,
+                precision_mode: Optional[str] = None) -> "DtypePolicy":
+        """Build a policy from x0's dtype + the precision_mode flag.
+
+        precision_mode='mixed' → storage=x0.dtype (must be fp32),
+        compute=fp64. Else storage=compute=x0.dtype.
+        """
+        storage = jnp.dtype(x0.dtype)
+        if precision_mode == "mixed":
+            if storage != jnp.dtype(jnp.float32):
+                raise ValueError(
+                    f"precision_mode='mixed' requires fp32 input; got {storage}")
+            compute = jnp.dtype(jnp.float64)
+        else:
+            compute = storage
+        return cls(storage_dtype=storage, compute_dtype=compute)
+
+
+# ─── Polynomial-basis tag ─────────────────────────────────────────────
+#
+# Reserved string-typed enum carried on `MixedIntervalPolynomial`. Only
+# "monomial" is implemented today; the tag exists so future Bernstein /
+# Chebyshev impls can register parallel compose kernels keyed on basis
+# without disturbing the monomial path.
+
+PolynomialBasis = Literal["monomial", "bernstein", "chebyshev"]
+
+
+# ─── Structural protocols ─────────────────────────────────────────────
+#
+# Document the bound walk's data contract via mypy-checkable protocols.
+# `Interval` (below) and `MixedIntervalPolynomial` (below) satisfy these
+# structurally without inheritance; future representations slot in by
+# implementing the same shape.
+
+class IntervalRep(Protocol):
+    """Object exposing .lower/.upper accessors for an interval-valued
+    tensor. The default `Interval` NamedTuple-like class satisfies this
+    structurally; future (center, radius)-storage variants implement it
+    with computed lower/upper.
+    """
+    lower: jax_NDArray
+    upper: jax_NDArray
+
+
+class PolynomialEnclosureRep(Protocol):
+    """Polynomial enclosure: real coefficients, interval-valued
+    coefficients, plus a basis tag for dispatch. Satisfied
+    structurally by `MixedIntervalPolynomial`.
+    """
+    real_coeffs: jax_NDArray
+    interval_coeffs: 'IntervalRep'
+    basis: PolynomialBasis
 
 
 # An interval is represented as a pair (a, b) of jax arrays of the same shape.
@@ -111,28 +206,38 @@ class MixedIntervalPolynomial:
     # Define attributes for type checker
     real_coeffs: jax_NDArray
     interval_coeffs: Interval
+    basis: PolynomialBasis
 
-    def __init__(self, real_coeffs: jax_NDArray, interval_coeffs: Interval):
+    def __init__(self, real_coeffs: jax_NDArray, interval_coeffs: Interval,
+                 basis: PolynomialBasis = "monomial"):
         self.real_coeffs = real_coeffs
         self.interval_coeffs = interval_coeffs
+        self.basis = basis
 
     def __repr__(self):
         # Use a context manager to temporarily set numpy print options for clarity
         with jnp.printoptions(precision=3, suppress=True):
-            return (f"MixedIntervalPolynomial(real_coeffs={self.real_coeffs}, interval_coeffs={self.interval_coeffs})")
+            return (f"MixedIntervalPolynomial(real_coeffs={self.real_coeffs}, "
+                    f"interval_coeffs={self.interval_coeffs}, basis={self.basis!r})")
 
     # --- JAX PyTree registration methods ---
     def tree_flatten(self):
-        """Specifies how to flatten the class for JAX."""
+        """Specifies how to flatten the class for JAX. ``basis`` is a
+        static string tag, carried as auxiliary data (not a child)."""
         children = (self.real_coeffs, self.interval_coeffs)
-        aux_data = None
+        aux_data = {"basis": self.basis}
         return (children, aux_data)
 
     @classmethod
-    def tree_unflatten(cls, aux_data: None, children: tuple[jax_NDArray, Interval]):
-        """Specifies how to re-create the class from flattened data."""
+    def tree_unflatten(cls, aux_data, children: tuple[jax_NDArray, Interval]):
+        """Recreate from flattened data. Tolerates older pickles with
+        aux_data=None by defaulting basis to 'monomial'."""
+        basis = "monomial"
+        if isinstance(aux_data, dict):
+            basis = aux_data.get("basis", "monomial")
         # Order must match tree_flatten
-        return cls(real_coeffs=children[0], interval_coeffs=children[1])
+        return cls(real_coeffs=children[0], interval_coeffs=children[1],
+                   basis=basis)
 
     @property
     def num_coeffs(self) -> int:

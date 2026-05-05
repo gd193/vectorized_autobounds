@@ -108,6 +108,19 @@ in your process.
   `relu`, …) are hooked via a custom-primitive rewrite at module load time, so
   `f` can use plain `jax.nn.softplus(...)` rather than a special-cased call.
   Adding new activations: extend `intermediate_enclosures._JAXPR_REWRITE_RULES`.
+- **Type seams (extension points).** The bound walk operates on objects
+  satisfying two `typing.Protocol` declarations in `jnp_bounds.types`:
+  `IntervalRep` (any `.lower` / `.upper` accessor object — the default
+  `Interval` satisfies it; a future `(center, radius)` storage variant
+  would too) and `PolynomialEnclosureRep` (`.real_coeffs`,
+  `.interval_coeffs`, `.basis`). `MixedIntervalPolynomial.basis` defaults
+  to `"monomial"`; the tag is reserved for future Bernstein/Chebyshev
+  parallel implementations registered against the same dispatcher.
+  Allocations inside the bound walk go through
+  `arithmetic.policy.{empty,zeros,array}` (a `DtypePolicy` that pins
+  storage dtype) — kills the `jnp.array([])` → fp64 leak class under
+  x64=True. Protocols are mypy-checked only; runtime safety comes from
+  `DtypePolicy` discipline, not annotations.
 
 ---
 

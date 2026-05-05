@@ -178,10 +178,16 @@ def taylor_bounds(
     else:
         raise ValueError("Either x_trust_region or trust_region_size must be provided")
 
+    # Build a single dtype policy at the bound-walk entry; arithmetic
+    # carries it on .policy for allocation sites downstream to use
+    # instead of bare `jnp.array([])` / `jnp.zeros(...)` calls. Closes
+    # the dtype-leak class (fp64 leak under x64=True with fp32 input).
+    policy = DtypePolicy.from_x0(x0, precision_mode=precision_mode)
     arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(
         max_degree, trust_region,
         use_warp_enclosure=use_warp,
-        precision_mode=precision_mode)
+        precision_mode=precision_mode,
+        policy=policy)
     primitive_to_enclosure_fun = intermediate_enclosures.pushforward_funs(arithmetic)
 
     #degree_0_arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(0, trust_region, use_warp_enclosure=use_warp)
