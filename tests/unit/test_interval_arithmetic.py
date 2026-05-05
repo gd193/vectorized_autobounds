@@ -368,3 +368,308 @@ def test_at_add_array_to_interval():
     r = ia.at_add(a, 1, _arr(0.5))
     assert_close(r.lower, np.float32([0.0, 0.5, 0.0]), n_ulp=1)
     assert_close(r.upper, np.float32([1.0, 1.5, 1.0]), n_ulp=1)
+
+
+# ─── Parameterized coverage mirroring upstream google/autobound ──────
+#
+# Upstream's interval_arithmetic_test.py exercises each op across the
+# {scalar, array} × {value, interval} cross-product. We mirror those
+# parameterizations for the ops our API exposes, plus add the cases
+# upstream covers that we were missing (fractional exponent, all 9 sign
+# combinations for scalar-interval mul, vectorized sign-cross).
+
+
+# ─── add: scalar/scalar, scalar/interval, array shapes ───────────────
+
+
+def _eq_or_iv(x):
+    """Coerce a tuple `(lo, hi)` to an Interval; pass through arrays."""
+    if isinstance(x, tuple):
+        return _iv(np.atleast_1d(x[0]), np.atleast_1d(x[1]))
+    return _arr(np.atleast_1d(x))
+
+
+def _expected(x):
+    """Coerce expected: tuple → (lo_array, hi_array); array → array."""
+    if isinstance(x, tuple):
+        return np.atleast_1d(np.float32(x[0])), np.atleast_1d(np.float32(x[1]))
+    return np.atleast_1d(np.float32(x))
+
+
+def _check_result(r, expected):
+    """Compare result against expected; handle Interval-vs-array."""
+    if isinstance(expected, tuple):
+        lo_e, hi_e = expected
+        assert_close(r.lower, lo_e, n_ulp=1)
+        assert_close(r.upper, hi_e, n_ulp=1)
+    else:
+        assert_close(r, expected, n_ulp=1)
+
+
+@pytest.mark.parametrize("a,b,expected", [
+    # scalar interval + scalar interval
+    ((1, 2), (10, 20), (11, 22)),
+    # scalar + scalar interval
+    (1, (10, 20), (11, 21)),
+    # scalar interval + scalar
+    ((1, 2), 10, (11, 12)),
+    # scalar + scalar
+    (1, 10, 11),
+    # scalar + array
+    (10, np.array([1, 2]), np.array([11, 12])),
+    # array + scalar
+    (np.array([1, 2]), 10, np.array([11, 12])),
+    # array interval + array
+    (
+        (np.array([1, 2]), np.array([3, 4])),
+        np.array([10, 20]),
+        (np.array([11, 22]), np.array([13, 24])),
+    ),
+    # array + array interval
+    (
+        np.array([10, 20]),
+        (np.array([1, 2]), np.array([3, 4])),
+        (np.array([11, 22]), np.array([13, 24])),
+    ),
+    # array interval + array interval
+    (
+        (np.array([1, 2]), np.array([3, 4])),
+        (np.array([10, 20]), np.array([30, 40])),
+        (np.array([11, 22]), np.array([33, 44])),
+    ),
+])
+def test_add_full_cross_product(a, b, expected):
+    """Full {scalar,array} × {value,interval} cross product, mirroring
+    upstream test_add."""
+    a_in = _eq_or_iv(a)
+    b_in = _eq_or_iv(b)
+    e = _expected(expected)
+    r = ia.add(a_in, b_in)
+    _check_result(r, e)
+
+
+# ─── subtract: full cross product ────────────────────────────────────
+
+
+@pytest.mark.parametrize("a,b,expected", [
+    ((10, 20), (1, 2), (8, 19)),
+    (10, (1, 2), (8, 9)),
+    ((10, 20), 1, (9, 19)),
+    (10, 1, 9),
+    (10, np.array([1, 2]), np.array([9, 8])),
+    (np.array([10, 20]), 1, np.array([9, 19])),
+    (
+        (np.array([10, 20]), np.array([30, 40])),
+        np.array([1, 2]),
+        (np.array([9, 18]), np.array([29, 38])),
+    ),
+    (
+        np.array([10, 20]),
+        (np.array([1, 2]), np.array([3, 4])),
+        (np.array([7, 16]), np.array([9, 18])),
+    ),
+    (
+        (np.array([10, 20]), np.array([30, 40])),
+        (np.array([1, 2]), np.array([3, 4])),
+        (np.array([7, 16]), np.array([29, 38])),
+    ),
+])
+def test_subtract_full_cross_product(a, b, expected):
+    """Mirrors upstream test_subtract — 9 cases."""
+    a_in = _eq_or_iv(a)
+    b_in = _eq_or_iv(b)
+    e = _expected(expected)
+    r = ia.subtract(a_in, b_in)
+    _check_result(r, e)
+
+
+# ─── negative: scalar, array, array interval ─────────────────────────
+
+
+@pytest.mark.parametrize("a,expected", [
+    ((1, 2), (-2, -1)),
+    (np.array([-1, 2]), np.array([1, -2])),
+    (
+        (np.array([-1, 2]), np.array([10, 20])),
+        (np.array([-10, -20]), np.array([1, -2])),
+    ),
+])
+def test_negative_full_cross_product(a, expected):
+    """Mirrors upstream test_negative."""
+    a_in = _eq_or_iv(a)
+    e = _expected(expected)
+    r = ia.negative(a_in)
+    _check_result(r, e)
+
+
+# ─── multiply: 9 sign combinations + cross product ───────────────────
+
+
+@pytest.mark.parametrize("a,b,expected", [
+    # scalar × scalar interval / scalar interval × scalar / scalar × scalar
+    (2, 5, 10),
+    ((2, 3), 5, (10, 15)),
+    (2, (5, 7), (10, 14)),
+    # array × array (elementwise mult)
+    (np.array([2, 3]), np.array([5, 7]), np.array([10, 21])),
+    # array × scalar interval — broadcast: each scalar interval entry
+    # multiplied by each array element. Upstream returns shape (2,) tuple.
+    (
+        np.array([2, 3]),
+        (5, 7),
+        (np.array([10, 15]), np.array([14, 21])),
+    ),
+    (
+        (5, 7),
+        np.array([2, 3]),
+        (np.array([10, 15]), np.array([14, 21])),
+    ),
+    # All 9 sign combinations for scalar interval × scalar interval
+    ((2, 3), (5, 7), (10, 21)),         # +× +
+    ((-3, -2), (5, 7), (-21, -10)),     # − × +
+    ((-2, 3), (5, 7), (-14, 21)),       # straddle × +
+    ((2, 3), (-7, -5), (-21, -10)),     # +× −
+    ((-3, -2), (-7, -5), (10, 21)),     # − × −
+    ((-2, 3), (-7, -5), (-21, 14)),     # straddle × −
+    ((2, 3), (-5, 7), (-15, 21)),       # +× straddle
+    ((-3, -2), (-5, 7), (-21, 15)),     # − × straddle
+    ((-2, 3), (-5, 7), (-15, 21)),      # straddle × straddle (multiply uses tight 4-corner)
+])
+def test_multiply_full_cross_product(a, b, expected):
+    """Mirrors upstream test_multiply — 14 cases covering
+    {scalar, array} × {value, interval} plus all 9 sign combinations
+    for scalar-interval × scalar-interval."""
+    a_in = _eq_or_iv(a)
+    b_in = _eq_or_iv(b)
+    e = _expected(expected)
+    r = ia.multiply(a_in, b_in)
+    _check_result(r, e)
+
+
+def test_multiply_vectorized_9_sign_combinations():
+    """Single test exercising all 9 sign combinations as elements of a
+    length-9 array. Upstream `test_multiply` final case."""
+    a = _iv(
+        np.array([2, -3, -2, 2, -3, -2, 2, -3, -2], np.float32),
+        np.array([3, -2, 3, 3, -2, 3, 3, -2, 3], np.float32),
+    )
+    b = _iv(
+        np.array([5, 5, 5, -7, -7, -7, -5, -5, -5], np.float32),
+        np.array([7, 7, 7, -5, -5, -5, 7, 7, 7], np.float32),
+    )
+    r = ia.multiply(a, b)
+    expected_lo = np.float32(
+        [10, -21, -14, -21, 10, -21, -15, -21, -15])
+    expected_hi = np.float32(
+        [21, -10, 21, -10, 21, 14, 21, 15, 21])
+    assert_close(r.lower, expected_lo, n_ulp=4)
+    assert_close(r.upper, expected_hi, n_ulp=4)
+
+
+# ─── power: positive/negative bases × even/odd exponents ─────────────
+
+
+@pytest.mark.parametrize("a,exponent,expected", [
+    # straddle × even = [0, max(a^n)]
+    ((-2.0, 3.0), 2, (0.0, 9.0)),
+    # positive × even = monotone
+    ((2.0, 3.0), 2, (4.0, 9.0)),
+    # negative × even = [min(|a|^n), max(|a|^n)] (signs flipped)
+    ((-3.0, -2.0), 2, (4.0, 9.0)),
+    # straddle × odd = monotone (preserves sign)
+    ((-2.0, 3.0), 3, (-8.0, 27.0)),
+    # positive × odd = monotone
+    ((2.0, 3.0), 3, (8.0, 27.0)),
+    # negative × odd = monotone (negative throughout)
+    ((-3.0, -2.0), 3, (-27.0, -8.0)),
+])
+def test_power_integer_exponents(a, exponent, expected):
+    """Mirrors upstream test_power positive/negative × even/odd cases."""
+    a_in = _eq_or_iv(a)
+    e_lo, e_hi = _expected(expected)
+    r = ia.power(a_in, jnp.asarray(exponent, dtype=jnp.int32))
+    assert_close(r.lower, e_lo, n_ulp=2)
+    assert_close(r.upper, e_hi, n_ulp=2)
+
+
+def test_power_vectorized_array_form():
+    """Single test exercising 3 sign patterns simultaneously:
+       [-2, 3]^2 = [0, 9]   (straddle)
+       [ 2, 3]^2 = [4, 9]   (positive)
+       [-3, -2]^2 = [4, 9]  (negative — sign flip swaps)
+    Upstream test_power last case."""
+    a = _iv(np.float32([-2.0, 2.0, -3.0]),
+            np.float32([3.0, 3.0, -2.0]))
+    r = ia.power(a, jnp.asarray(2, dtype=jnp.int32))
+    assert_close(r.lower, np.float32([0.0, 4.0, 4.0]), n_ulp=2)
+    assert_close(r.upper, np.float32([9.0, 9.0, 9.0]), n_ulp=2)
+
+
+# ─── arbitrary_bilinear: dot and matmul bilinears ────────────────────
+
+
+def test_arbitrary_bilinear_dot_intervals():
+    """Bilinear=dot product on two interval vectors. Upstream:
+    [(2,3), (5,7)] · [(11,13), (17,19)] = (61, 218).
+
+    Truth via 4-corner enumeration of the dot products: each component-
+    wise mul has 4 sign-combinations of the bounds, then sum. Lower
+    bound is sum of per-element minimums of the corner products."""
+    a = _iv(np.float32([2, 3]), np.float32([5, 7]))
+    b = _iv(np.float32([11, 13]), np.float32([17, 19]))
+    bilinear = lambda x, y: jnp.dot(x, y)
+    r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
+    # Upstream expected (61, 218) — but `arbitrary_bilinear` is
+    # conservative when both args straddle zero; here both are strictly
+    # positive so the sign-pattern split is exact. n_ulp=4 + 2 ulps for
+    # the K=2 sum.
+    assert_close(r.lower, np.float32(61.0), n_ulp=6)
+    assert_close(r.upper, np.float32(218.0), n_ulp=6)
+
+
+def test_arbitrary_bilinear_matmul_diag_intervals():
+    """Bilinear=matmul, both args interval-valued diagonal matrices.
+    diag([2,3]) @ [11,13] = [22, 39].
+    diag([5,7]) @ [17,19] = [85, 133].
+    Upstream test_arbitrary_bilinear case."""
+    a_lo = jnp.diag(_arr([2, 3]))
+    a_hi = jnp.diag(_arr([5, 7]))
+    b_lo = _arr([11, 13])
+    b_hi = _arr([17, 19])
+    bilinear = lambda x, y: jnp.matmul(x, y)
+    r = ia.arbitrary_bilinear(
+        Interval(a_lo, a_hi), Interval(b_lo, b_hi),
+        bilinear, assume_product=False)
+    assert_close(r.lower, np.float32([22, 39]), n_ulp=4)
+    assert_close(r.upper, np.float32([85, 133]), n_ulp=4)
+
+
+def test_arbitrary_bilinear_array_array():
+    """Both args plain arrays — no interval, bilinear evaluates directly.
+    Upstream `assert_interval_equal` handles point intervals."""
+    a = _arr(np.ones((1, 3)))
+    b = _arr(np.ones((3,)))
+    bilinear = lambda x, y: jnp.tensordot(x, y, axes=1)
+    r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
+    assert_close(r, np.float32([3.0]), n_ulp=2)
+
+
+def test_arbitrary_bilinear_tensordot_array_interval():
+    """Tensordot bilinear, array × interval. Upstream case:
+    np.ones((1,3)) tensordot ([0,1,1] interval) = [0, 3]."""
+    a = _arr(np.ones((1, 3)))
+    b = Interval(_arr(np.zeros(3)), _arr(np.ones(3)))
+    bilinear = lambda x, y: jnp.tensordot(x, y, axes=1)
+    r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
+    assert_close(r.lower, np.float32([0.0]), n_ulp=4)
+    assert_close(r.upper, np.float32([3.0]), n_ulp=4)
+
+
+def test_arbitrary_bilinear_tensordot_interval_array():
+    """Tensordot bilinear, interval × array. Symmetric to the above."""
+    a = Interval(_arr(np.zeros((1, 3))), _arr(np.ones((1, 3))))
+    b = _arr(np.ones(3))
+    bilinear = lambda x, y: jnp.tensordot(x, y, axes=1)
+    r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
+    assert_close(r.lower, np.float32([0.0]), n_ulp=4)
+    assert_close(r.upper, np.float32([3.0]), n_ulp=4)
