@@ -294,17 +294,24 @@ class MixedIntervalPolynomial:
         return cls(real_coeffs=real_coeffs, interval_coeffs=interval_coeffs)
 
 
-ElementwiseTaylorEnclosure = NewType('ElementwiseTaylorEnclosure', MixedIntervalPolynomial)
+# Type aliases for documentation. Both resolve to MixedIntervalPolynomial;
+# previously these were `NewType` wrappers, but NewType has no runtime
+# semantics — every call site had to write `TaylorEnclosure(mip)` as a
+# no-op wrap, which added clutter without adding any check. The aliases
+# stay as names so type annotations like `: TaylorEnclosure` keep
+# documenting intent; constructions go through `MixedIntervalPolynomial`
+# directly.
+ElementwiseTaylorEnclosure = MixedIntervalPolynomial
+TaylorEnclosure = MixedIntervalPolynomial
+
 # Type for functions that generate enclosures for primitive elementwise
-# functions.  The callable takes arguments x0, trust_region, and degree,
+# functions. The callable takes arguments x0, trust_region, and degree,
 # and returns an ElementwiseTaylorEnclosure (see examples in
 # primitive_enclosures.py).
 ElementwiseEnclosureGeneratingFunction = Callable[
     [jnp.ndarray, Interval, int],
     ElementwiseTaylorEnclosure
 ]
-
-TaylorEnclosure = NewType('TaylorEnclosure', MixedIntervalPolynomial)
 
 
 @register_pytree_node_class

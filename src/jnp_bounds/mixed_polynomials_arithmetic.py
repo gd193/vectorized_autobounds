@@ -231,7 +231,9 @@ def integer_power(mixed_intv_poly: MixedIntervalPolynomial,
     new_poly_intv_coeffs_upper = jnp.zeros((len(unique_exponents) - n_real_coeffs, ) + mixed_intv_poly.data_shape, dtype=_ip_dtype)
 
     for i in range(0, len(k_vecs)):
-        new_coeff = jnp.array(1.0)
+        # Pin to poly dtype: bare jnp.array(1.0) is fp64 under x64=True
+        # and silently widens the mul chain, leaking back into output.
+        new_coeff = jnp.array(1.0, dtype=_ip_dtype)
         index_to_add_at = inverse_indices[i]
         if index_to_add_at < n_real_coeffs:
             for j in range(0, min(n_real_coeffs, len(k_vecs[i]))):

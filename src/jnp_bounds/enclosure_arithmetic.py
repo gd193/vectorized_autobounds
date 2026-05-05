@@ -367,10 +367,10 @@ class TaylorEnclosureArithmetic:
               arg_enclosure.interval_coeffs.lower,
               arg_enclosure.interval_coeffs.upper,
           )
-          return TaylorEnclosure(MixedIntervalPolynomial(
+          return MixedIntervalPolynomial(
               real_coeffs=r,
               interval_coeffs=Interval(lower=il, upper=iu),
-          ))
+          )
 
         # Group A: inner_degree == 1, outer_degree == max_degree > 1.
         # Kernels (fused + non-fused) now use the correct grlex
@@ -411,10 +411,10 @@ class TaylorEnclosureArithmetic:
               inner_real,
               out_r_buf, out_il_buf, out_iu_buf,
           )
-          return TaylorEnclosure(MixedIntervalPolynomial(
+          return MixedIntervalPolynomial(
               real_coeffs=r,
               interval_coeffs=Interval(lower=il, upper=iu),
-          ))
+          )
 
       # ── Fallback: original pure-JAX + non-fused-Warp-compose path ──
       if arg_trust_region is None:
@@ -451,12 +451,10 @@ class TaylorEnclosureArithmetic:
   def negative(self, a: TaylorEnclosure) -> TaylorEnclosure:
     """Returns the negative of a TaylorEnclosure."""
     self._validate_taylor_enclosure(a)
-    return TaylorEnclosure(
-        MixedIntervalPolynomial.create(
-          real_coeffs=-a.real_coeffs,
-          interval_coeffs=interval_arithmetic.negative(a.interval_coeffs)
-        )
-      )
+    return MixedIntervalPolynomial.create(
+        real_coeffs=-a.real_coeffs,
+        interval_coeffs=interval_arithmetic.negative(a.interval_coeffs)
+    )
 
 
   def power(self, a: TaylorEnclosure, p: float) -> TaylorEnclosure:
@@ -476,11 +474,8 @@ class TaylorEnclosureArithmetic:
 
 
   def _truncate_if_necessary(self, a: MixedIntervalPolynomial) -> TaylorEnclosure:
-    return TaylorEnclosure(
-      ipoly.enclose_in_trust_region(
-        a, self.trust_region, self.max_degree
-      )
-    )
+    return ipoly.enclose_in_trust_region(
+        a, self.trust_region, self.max_degree)
 
 
   def _validate_taylor_enclosure(self, a: TaylorEnclosure):
@@ -497,10 +492,10 @@ def map_over_enclosure(
   new_interval_lower = jax.vmap(fun)(a.interval_coeffs.lower)
   new_interval_upper = jax.vmap(fun)(a.interval_coeffs.upper)
   new_interval_coeffs = Interval(new_interval_lower, new_interval_upper)
-  return TaylorEnclosure(MixedIntervalPolynomial.create(
+  return MixedIntervalPolynomial.create(
       real_coeffs=new_real_coeffs,
       interval_coeffs=new_interval_coeffs
-  ))
+  )
 
 
 @lru_cache(maxsize=None)

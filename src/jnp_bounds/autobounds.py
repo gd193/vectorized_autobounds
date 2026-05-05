@@ -244,7 +244,7 @@ def taylor_bounds(
 
     assert len(closed_jaxpr.consts) == len(jaxpr.constvars)
     # x0 is the LAST invar (param invars precede it); bind its enclosure here.
-    var_to_intermediate[jaxpr.invars[-1]] = intermediate_enclosures.IntermediateEnclosure(enclosure=TaylorEnclosure(x0_enclosure))
+    var_to_intermediate[jaxpr.invars[-1]] = intermediate_enclosures.IntermediateEnclosure(enclosure=x0_enclosure)
 
     for eqn in jaxpr.eqns:
       invar_intermediates = [intermediate_enclosures.get_intermediate(invar, var_to_intermediate) for invar in eqn.invars]
@@ -413,7 +413,7 @@ def _apply_mlp(params, x, activation):
 
 def _mip_to_taylor_bounds(mip: 'MixedIntervalPolynomial', x0_batch) -> 'TaylorBounds':
   """Wrap a batched MixedIntervalPolynomial as a TaylorBounds."""
-  return TaylorBounds(x0=x0_batch, polynomial_enclosure=TaylorEnclosure(mip))
+  return TaylorBounds(x0=x0_batch, polynomial_enclosure=mip)
 
 
 def taylor_bounds_mlp(
@@ -540,7 +540,7 @@ def taylor_bounds_mlp(
         real_coeffs=real_t,
         interval_coeffs=Interval(lower=lo_t, upper=hi_t),
     )
-    return TaylorBounds(x0=raw.x0, polynomial_enclosure=TaylorEnclosure(new_mip))
+    return TaylorBounds(x0=raw.x0, polynomial_enclosure=new_mip)
 
   return bound_fn
 

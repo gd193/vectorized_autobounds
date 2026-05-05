@@ -29,31 +29,35 @@ from jnp_bounds.types import *
 
 
 
+def _select_3way_per_index(decreasing_val: jax_NDArray,
+                           increasing_val: jax_NDArray,
+                           fallback_val: jax_NDArray,
+                           decreasing_mask: jax_NDArray,
+                           increasing_mask: jax_NDArray) -> jax_NDArray:
+  """Per-index pick: decreasing_mask → decreasing_val,
+  else increasing_mask → increasing_val, else fallback_val."""
+  return jnp.where(
+      decreasing_mask, decreasing_val,
+      jnp.where(increasing_mask, increasing_val, fallback_val))
+
+
 def endpoint(
         enclosure_if_decreasing: ElementwiseTaylorEnclosure,
         enclosure_if_increasing: ElementwiseTaylorEnclosure,
         fallback_enclosure: ElementwiseTaylorEnclosure,
         decreasing: jax_NDArray,
-        increasing: jax_NDArray,):
-  
-  lower = jnp.where(
-          decreasing,
-          enclosure_if_decreasing[-1].lower,
-          jnp.where(
-              increasing,
-              enclosure_if_increasing[-1].lower,
-              fallback_enclosure[-1].lower
-          )
-      )
-  upper = jnp.where(
-          decreasing,
-          enclosure_if_decreasing[-1].upper,
-          jnp.where(
-              increasing,
-              enclosure_if_increasing[-1].upper,
-              fallback_enclosure[-1].upper
-          )
-      )
+        increasing: jax_NDArray,) -> Interval:
+  """Pick per-index between three candidate enclosures' last
+  (interval-coeff) slot using monotonicity masks."""
+  pick = functools.partial(
+      _select_3way_per_index,
+      decreasing_mask=decreasing, increasing_mask=increasing)
+  lower = pick(enclosure_if_decreasing[-1].lower,
+               enclosure_if_increasing[-1].lower,
+               fallback_enclosure[-1].lower)
+  upper = pick(enclosure_if_decreasing[-1].upper,
+               enclosure_if_increasing[-1].upper,
+               fallback_enclosure[-1].upper)
   return Interval(lower, upper)
 
 #@functools.partial(jax.jit, static_argnames=('function_id', 'degree'))
@@ -241,11 +245,13 @@ def pow_enclosure(exponent: float, x0: jax_NDArray, trust_region: Interval, degr
     enc_pos = enc_decreasing
 
   if int(exponent) != exponent:
-    enc_neg = ElementwiseTaylorEnclosure(MixedIntervalPolynomial.create(
-      real_coeffs=jnp.array([]),
-      interval_coeffs=Interval(jnp.full((degree + 1,), -jnp.inf), jnp.full((degree + 1,), jnp.inf)),
-      dim=1
-    ))
+    enc_neg = MixedIntervalPolynomial.create(
+        real_coeffs=jnp.array([]),
+        interval_coeffs=Interval(
+            jnp.full((degree + 1,), -jnp.inf),
+            jnp.full((degree + 1,), jnp.inf)),
+        dim=1
+    )
   else:
     _deriv_sign_neg = pow_kth_deriv_sign(-1, exponent, degree+1)
     if _deriv_sign_neg >= 0:
@@ -295,14 +301,14 @@ def combine_coefficients_and_interval(taylor_coefficents: jax_NDArray,
     final_interval_coeff_lower = jnp.expand_dims(final_interval_coeff_lower, axis=-1)
     final_interval_coeff_upper = jnp.expand_dims(final_interval_coeff_upper, axis=-1)
 
-  return ElementwiseTaylorEnclosure(MixedIntervalPolynomial.create(
-    real_coeffs=taylor_coefficents,
-    interval_coeffs=Interval(
-        final_interval_coeff_lower,
-        final_interval_coeff_upper
-    ),
-    dim=1
-  ))
+  return MixedIntervalPolynomial.create(
+      real_coeffs=taylor_coefficents,
+      interval_coeffs=Interval(
+          final_interval_coeff_lower,
+          final_interval_coeff_upper
+      ),
+      dim=1
+  )
 
 
 def sharp_enclosure_monotonic_derivative(
