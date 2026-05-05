@@ -1,0 +1,44 @@
+# vectorized_autobounds — test/bench/diagnostic targets.
+#
+# Layered test invocation:
+#
+#   make test-fast       — unit + property tests (target: a few minutes,
+#                          fast enough for the pre-commit / iteration loop).
+#   make test            — fast tier + integration (target: ~10 min).
+#   make test-all        — adds the e2e tier (bunny suites, ~10-20 min more).
+#
+# Benchmarks and diagnostics are NOT run by any test target — they're
+# tools, not gates.
+
+PY ?= python
+PYTEST ?= pytest
+PYTEST_ARGS ?= -n auto
+PYTHONPATH := $(CURDIR)/src
+export PYTHONPATH
+
+.PHONY: test-fast test test-all benchmarks diagnostics typecheck clean help
+
+help:
+	@echo "Targets:"
+	@echo "  test-fast    — unit + property tests"
+	@echo "  test         — fast tier + integration"
+	@echo "  test-all     — full suite (fast + integration + e2e)"
+	@echo "  typecheck    — mypy on src/jnp_bounds/"
+	@echo "  benchmarks/  — directory with bench scripts (not a make target)"
+	@echo "  diagnostics/ — directory with diagnostic scripts (not a make target)"
+
+test-fast:
+	$(PYTEST) tests/unit tests/property $(PYTEST_ARGS)
+
+test:
+	$(PYTEST) tests/unit tests/property tests/integration $(PYTEST_ARGS)
+
+test-all:
+	$(PYTEST) tests $(PYTEST_ARGS)
+
+typecheck:
+	mypy src/jnp_bounds/ || true
+
+clean:
+	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+	find . -type d -name .pytest_cache -exec rm -rf {} + 2>/dev/null || true

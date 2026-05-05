@@ -258,7 +258,7 @@ def run_worker(args):
         # already shows fp32 is clean at deg=1 (no validity violations); the
         # win for "mixed" mode lives at deg=2 where round-to-nearest fp32
         # compose accumulates visible drift across 3 softplus layers.
-        radii = [0.005, 0.02, 0.05]; degs = [2]; n_x0 = 16; n_uniform = 4096
+        radii = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1]; degs = [2]; n_x0 = 16; n_uniform = 4096
 
     fwd = load_bunny_mlp(dt)
     x0_b = load_x0_batch(n_x0, dt)

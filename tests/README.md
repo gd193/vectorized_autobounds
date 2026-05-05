@@ -1,0 +1,51 @@
+# Tests
+
+Three tiers, by speed and scope:
+
+```
+tests/
+├── unit/         — single-function tests, <1s each. Fast iteration loop.
+├── property/     — Hypothesis property-based tests on enclosure validity, etc.
+├── integration/  — multi-component tests: precision matrix, dispatch routing,
+│                   compose-kernel parity vs JAX reference. 1-30s each.
+└── e2e/          — end-to-end on real models (bunny). 10+ min total.
+```
+
+## Running
+
+```bash
+make test-fast   # unit + property
+make test        # adds integration
+make test-all    # adds e2e
+```
+
+Or directly:
+```bash
+pytest tests/unit -n auto                        # parallel
+pytest tests/integration/test_precision_matrix.py -v
+```
+
+## Adding tests
+
+- A test that exercises **one function/method**: `tests/unit/`.
+- A test of a **mathematical property** (∀x: bound encloses f(x), associativity, etc.): `tests/property/`.
+- A test that **glues 2+ subsystems** (bound walk + compose kernels + dispatch):
+  `tests/integration/`.
+- A test that **runs against a real saved model**: `tests/e2e/`.
+
+Tests must:
+1. Use `pytest.fixture` for setup, not module-level globals.
+2. Pin dtypes explicitly — never rely on `jnp.array(0.0)` defaulting correctly.
+3. Run independently (no inter-test dependencies).
+4. Complete within the tier's wall-clock budget.
+
+## Tier budgets
+
+| tier | budget per file | total wall clock |
+|---|---|---|
+| unit | <30s | <3 min |
+| property | <60s | <5 min |
+| integration | <2 min | <10 min |
+| e2e | unbounded | <30 min |
+
+If a unit test exceeds 30s, move it to `integration/`. If `integration/` exceeds 2 min/file, move to `e2e/`.
