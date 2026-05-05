@@ -1,4 +1,6 @@
 import functools
+import os
+import warnings
 from typing import Callable, Sequence, Union, Tuple, Any, cast, overload, Dict
 import inspect
 
@@ -7,6 +9,29 @@ import jax
 import jax.numpy as jnp
 
 WIDEN_MATMUL = True  # Whether to use the mean-radius method for matmul
+
+
+class ConservativeBilinearWarning(UserWarning):
+    """Emitted when ``arbitrary_bilinear(assume_product=False)`` is called
+    with two interval operands.
+
+    The result implements Theorem 3 of `autobounds.pdf` (§3.2.1) — a
+    sign-split bilinear extension that is sound but **strictly looser**
+    than the 4-corner truth when entries of both operands straddle zero.
+    For separable bilinears (matmul, dot, tensordot, conv), a tight
+    per-element 4-corner alternative exists at K× memory + ~10×
+    throughput cost (custom kernel; see the cost analysis in commit
+    history). The current path is the documented portable choice.
+
+    Set the env var ``JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=1``
+    to silence, or use ``warnings.filterwarnings`` /
+    ``pytest.mark.filterwarnings`` for finer control.
+    """
+    pass
+
+
+_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING = bool(int(
+    os.environ.get("JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING", "0")))
 
 
 def unary_interval_operator(unary_op: Callable[..., jax_NDArray], interval_arg: int = 0):
@@ -174,13 +199,43 @@ def matrix_multiplication(a: IntervalInput, b: jax_NDMatrix, **params: Dict[Any,
 
 
 @functools.partial(jax.jit, static_argnames=("bilinear", "assume_product"))
-def arbitrary_bilinear(a: IntervalInput, 
-                       b: IntervalInput, 
+def arbitrary_bilinear(a: IntervalInput,
+                       b: IntervalInput,
                        bilinear: Callable[[jax_NDArray, jax_NDArray], jax_NDArray], assume_product: bool) -> IntervalInput:
-    """Arbitrary bilinear operation."""
+    """Arbitrary bilinear operation.
+
+    With ``assume_product=False`` AND both operands as intervals, this
+    runs the Theorem-3 sign-split bilinear extension (autobounds.pdf
+    §3.2.1) — a sound but **conservative** bound that may be strictly
+    looser than 4-corner truth when entries straddle zero. A
+    `ConservativeBilinearWarning` is emitted at trace time (once per
+    JIT specialization) so accidental routing through this path is
+    visible. Suppress via the env var
+    ``JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=1`` or
+    `warnings.filterwarnings` if intentional.
+    """
     if assume_product:
         return arbitrary_product_bilinear(a, b, bilinear)
     else:
+        # Warn at trace time when the conservative interval×interval
+        # path actually fires. (Mixed array/interval routes through the
+        # `binary_interval_operator` decorator's tighter path; arrays-only
+        # is exact via direct bilinear application.)
+        if (not _SUPPRESS_CONSERVATIVE_BILINEAR_WARNING
+                and isinstance(a, Interval) and isinstance(b, Interval)):
+            warnings.warn(
+                "arbitrary_bilinear(assume_product=False) on two "
+                "interval operands uses the Theorem-3 sign-split bound "
+                "(autobounds.pdf §3.2.1). Result is conservative when "
+                "entries straddle zero — strictly looser than 4-corner "
+                "truth in that regime. If the bilinear factors as a "
+                "scalar product (and rhs has scalar fibers), pass "
+                "assume_product=True for an exact bound. Set "
+                "JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=1 "
+                "to silence.",
+                category=ConservativeBilinearWarning,
+                stacklevel=2,
+            )
         def positive_and_negative_parts(x: jax_NDArray) -> Interval:
             return Interval(jnp.where(x > 0, x, 0.), jnp.where(x < 0, x, 0.))
 
