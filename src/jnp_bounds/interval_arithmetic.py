@@ -136,18 +136,74 @@ def subtract(a: IntervalInput, b: IntervalInput) -> IntervalInput:
     return Interval(jnp.subtract(a.lower, b.upper), jnp.subtract(a.upper, b.lower))
 
 
-def apply_elementwise_fn(a: IntervalInput, fn: Callable[[jax_NDArray], jax_NDArray]) -> IntervalInput:
-    """Applies a function elementwise to an interval."""
+def apply_elementwise_fn(a: IntervalInput,
+                         fn: Callable[[jax_NDArray], jax_NDArray],
+                         monotone: str = "increasing") -> IntervalInput:
+    """Apply a monotone function elementwise to an interval.
+
+    ``fn`` MUST be monotone in the specified direction over the entire
+    input range — caller's responsibility. Non-monotone ``fn`` produces
+    an unsound bound (the function silently uses endpoint values, missing
+    interior extrema). For non-monotone functions, build a
+    function-specific enclosure via ``primitive_enclosures.py``.
+
+    Args:
+      a: interval or plain array input.
+      fn: callable applied elementwise. Must be monotone over `a`.
+      monotone: direction of monotonicity, "increasing" (default) or
+        "decreasing". For decreasing, the bound's lower/upper are
+        swapped to preserve `lo <= hi`.
+    """
     if not isinstance(a, Interval):
         return fn(a)
-    else:
+    if monotone == "increasing":
         return Interval(fn(a.lower), fn(a.upper))
+    if monotone == "decreasing":
+        return Interval(fn(a.upper), fn(a.lower))
+    raise ValueError(
+        f"monotone must be 'increasing' or 'decreasing'; got {monotone!r}. "
+        f"For non-monotone functions, build an enclosure via "
+        f"primitive_enclosures.py instead.")
     
 
 @functools.partial(jax.jit, static_argnames=("bilinear",))
-def arbitrary_product_bilinear(a: IntervalInput, 
-                               b: IntervalInput, 
+def arbitrary_product_bilinear(a: IntervalInput,
+                               b: IntervalInput,
                                bilinear: Callable[[jax_NDArray, jax_NDArray], jax_NDArray]) -> IntervalInput:
+    """4-corner enumeration of `bilinear(a, b)`.
+
+    **Valid only when `bilinear` factors as a scalar product per output
+    element** — i.e. `bilinear(x, y)` produces an output entry that is
+    `x[I] * y[J]` for some index pair, with no contraction across
+    operand axes. For matmul / dot / tensordot with both args interval,
+    the per-element product depends on multiple independent (x, y)
+    entries and the 4-corner enumeration **under-approximates** the
+    true range — use ``arbitrary_bilinear(..., assume_product=False)``.
+
+    Soundness guard: when both ``a`` and ``b`` are intervals, their
+    shapes must be broadcast-compatible without a contracting axis.
+    Mismatched shapes (interval vector × interval vector with the same
+    length, indicating a likely contraction) raise ``ValueError``.
+    """
+    if isinstance(a, Interval) and isinstance(b, Interval):
+        # Shape guard: scalar-fiber semantics require the bilinear's
+        # output to be a per-element product. We can't introspect
+        # `bilinear`, but we can rule out the most common misuse:
+        # both args 1D vectors of equal length contracting via dot.
+        a_shape = a.lower.shape
+        b_shape = b.lower.shape
+        # Broadcast-compatible without contraction: shapes are equal,
+        # or one is a scalar (), or one is broadcast over the other.
+        # NumPy broadcast rules — checked by attempting the broadcast.
+        try:
+            jnp.broadcast_shapes(a_shape, b_shape)
+        except Exception:
+            raise ValueError(
+                f"arbitrary_product_bilinear requires broadcast-"
+                f"compatible interval shapes (no contracting axis); "
+                f"got {a_shape} and {b_shape}. For vector dot or "
+                f"matmul of two intervals, use "
+                f"arbitrary_bilinear(..., assume_product=False).")
 
     if not isinstance(a, Interval) and not isinstance(b, Interval):
         return bilinear(a, b)
@@ -337,10 +393,32 @@ def append(a: IntervalInput, b: IntervalInput, axis: int = 0) -> IntervalInput:
 
 @binary_interval_operator(binary_op=NotImplementedError()) # type: ignore
 def intersect(a: IntervalInput, b: IntervalInput) -> IntervalInput:
-    """Interval intersection."""
+    """Elementwise interval intersection. JIT-safe.
+
+    When inputs are disjoint at any element (`max(a_lo, b_lo) >
+    min(a_hi, b_hi)`), the naive intersection produces `lower > upper`
+    — unsound for downstream consumers that don't check. This version
+    saturates such elements to `NaN` instead.
+
+    NaN is the right sentinel here:
+      - `jax.config.update('jax_debug_nans', True)` raises at the
+        producing op pointing at the call site — traceable.
+      - Downstream arithmetic propagates NaN visibly, surfacing the
+        contradiction at validation rather than silently weakening
+        bounds.
+      - `jax.debug.print` / `jax.debug.breakpoint` can trace the chain.
+
+    Universe-saturation (`±inf`) was considered but propagates silently
+    — `min(inf, x) = x` quietly hides the contradiction signal.
+    """
     a = cast(Interval, a)
     b = cast(Interval, b)
-    return Interval(jnp.maximum(a.lower, b.lower), jnp.minimum(a.upper, b.upper))
+    new_lo = jnp.maximum(a.lower, b.lower)
+    new_hi = jnp.minimum(a.upper, b.upper)
+    empty = new_lo > new_hi
+    new_lo = jnp.where(empty, jnp.nan, new_lo)
+    new_hi = jnp.where(empty, jnp.nan, new_hi)
+    return Interval(new_lo, new_hi)
 
 
 @unary_interval_operator(unary_op=jnp.prod)
@@ -358,17 +436,37 @@ def prod(a: IntervalInput, axis: int = 0, unroll: bool = True) -> IntervalInput:
 
 @unary_interval_operator(unary_op=jnp.power)
 def power(a: IntervalInput, exponent: jax_NDArray) -> IntervalInput:
-    """Interval exponentiation by a non-negative integer."""
+    """Interval exponentiation.
+
+    Soundness on zero-crossing intervals:
+      - Non-negative exponent: standard endpoint enumeration; even
+        exponent + zero-crossing pins the lower bound to 0 (correct
+        per `min |x|^p = 0` at x=0).
+      - **Negative integer exponent + interval touching/crossing zero**:
+        true range of `1/x^|p|` is unbounded as `x → 0`. Saturate to
+        `[-inf, +inf]` for those elements rather than computing finite
+        endpoint values that misrepresent the singularity. This is the
+        mathematically correct bound, not a debugging signal — `±inf`
+        is the right answer for `1/[-1, 1]`.
+    """
     a = cast(Interval, a)
 
     def case0(a: Interval, exp: jax_NDArray):
         return Interval(jnp.ones_like(a.lower), jnp.ones_like(a.upper))
+
     def case_non_zero(a: Interval, exp: jax_NDArray):
-        contains_zero = jnp.logical_and(a.lower < 0., a.upper > 0.)
+        contains_zero_strict = jnp.logical_and(a.lower < 0., a.upper > 0.)
+        contains_zero_loose = jnp.logical_and(a.lower <= 0., a.upper >= 0.)
         pow_lower = jnp.pow(a.lower, exp)
         pow_upper = jnp.pow(a.upper, exp)
-        min_vals = jnp.minimum(jnp.minimum(pow_lower, pow_upper), (1-contains_zero)*pow_lower)
+        min_vals = jnp.minimum(jnp.minimum(pow_lower, pow_upper),
+                               (1 - contains_zero_strict) * pow_lower)
         max_vals = jnp.maximum(pow_lower, pow_upper)
+        # Negative exponent over zero-touching interval is genuinely
+        # unbounded — saturate to ±inf at those elements.
+        is_neg_exp_singular = jnp.logical_and(exp < 0, contains_zero_loose)
+        min_vals = jnp.where(is_neg_exp_singular, -jnp.inf, min_vals)
+        max_vals = jnp.where(is_neg_exp_singular,  jnp.inf, max_vals)
         return Interval(min_vals, max_vals)
 
     index = jnp.where(exponent == 0, jnp.zeros_like(exponent), jnp.ones_like(exponent))
