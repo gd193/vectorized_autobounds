@@ -1,15 +1,23 @@
 """Validity tests for mixed_polynomials_arithmetic ops.
 
-Existing test_mixed_polynomial.py covers construction + a few specific
-cases at dim=1. This file extends to:
+Test strategy:
 
-  - multivariate (dim ∈ {1, 2, 3}) coverage
-  - random-sampling validity for each op
-  - polynomials with interval coefficients (not just real-only)
+  - **Algebraic ops with real-only inputs** (add, scalar_multiply,
+    integer_power, compose_polynomials, multiply_interval_polynomials):
+    structural comparison vs sympy-computed exact truth. Coefficient-
+    by-coefficient equality up to ulp tolerance. This catches bugs
+    where the result polynomial happens to agree with truth at sampled
+    points but is structurally different (e.g., the
+    `multiply_interval_polynomials` slot-assignment bug we found by
+    sampling-luck — one symbolic comparison would have surfaced it
+    instantly).
 
-Validity pattern: build polynomial(s) with random coefficients, sample
-N points x ∈ trust_region, assert the enclosure brackets the truth at
-each sample. Per-element ulp-scaled tolerance via assert_brackets.
+  - **Bounds-related ops** (eval at interval input,
+    enclose_in_trust_region, eval with interval coeffs): random
+    sampling. Sympy's algebra over interval coefficients isn't
+    well-developed; sampling matches the bound semantics.
+
+  - **Multivariate** (dim ∈ {1, 2, 3}) coverage throughout.
 
 No Hypothesis — fixed-seed `np.random.default_rng` + pytest
 parameterize over (dim, degree) is cleaner than strategy plumbing for
@@ -19,6 +27,7 @@ import os
 import sys
 import numpy as np
 import pytest
+import sympy as sp
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -151,6 +160,105 @@ def _eval_bound_at(p, x_jnp):
     return arr, arr
 
 
+# ─── sympy ground-truth helpers ──────────────────────────────────────
+
+
+def _sympy_syms(dim):
+    """Return a tuple of sympy symbols (x0, x1, ..., x{dim-1})."""
+    return sp.symbols(f"_x0:{dim}", real=True)
+
+
+def _real_mip_to_sympy(mip, dim):
+    """Convert a real-only MIP into a sympy expression. Returns
+    (expr, syms). Caller must ensure mip.num_interval_coeffs == 0."""
+    if mip.num_interval_coeffs != 0:
+        raise ValueError("Use _mixed_mip_to_sympy_for_corner for MIPs "
+                         "with interval coefficients.")
+    syms = _sympy_syms(dim)
+    degree = dim_degree_to_coeff_len_cache[(dim, mip.num_coeffs)]
+    exps = np.asarray(dim_degree_to_exponents_cache.np[(dim, degree)][0])
+    coeffs = np.asarray(mip.real_coeffs).flatten()
+    expr = sp.Integer(0)
+    for c, row in zip(coeffs, exps):
+        m = sp.Integer(1)
+        for d, e in enumerate(row):
+            if int(e) > 0:
+                m *= syms[d]**int(e)
+        expr += sp.nsimplify(float(c), rational=False) * m
+    return sp.expand(expr), syms
+
+
+def _sympy_coeff_at(expr, syms, exponents):
+    """Coefficient of monomial x_0^e_0 * x_1^e_1 * ... in `expr`."""
+    poly = sp.Poly(sp.expand(expr), *syms)
+    try:
+        c = poly.coeff_monomial(tuple(int(e) for e in exponents))
+    except (sp.PolynomialError, KeyError):
+        c = sp.Integer(0)
+    return float(c)
+
+
+def _assert_mip_equals_sympy(mip, expected_expr, dim, expected_degree,
+                             n_ulp=8, msg=""):
+    """Coefficient-by-coefficient equality between a MIP result and a
+    sympy ground-truth expression.
+
+    Handles both real-only result (interval slots empty) and the split
+    layout where some output slots land in interval_coeffs as
+    degenerate point intervals (relevant for ops like
+    multiply_interval_polynomials).
+    """
+    syms = _sympy_syms(dim)
+    expected_expr = sp.expand(expected_expr)
+    exps = np.asarray(dim_degree_to_exponents_cache.np[(dim, expected_degree)][0])
+    expected = np.array([_sympy_coeff_at(expected_expr, syms, row)
+                         for row in exps], dtype=np.float64)
+
+    n_real = mip.num_real_coeffs
+    n_intv = mip.num_interval_coeffs
+    if n_real + n_intv != len(expected):
+        raise AssertionError(
+            f"{msg}MIP has {n_real}+{n_intv} = {n_real + n_intv} coeffs "
+            f"but expected polynomial has {len(expected)} monomials "
+            f"(dim={dim}, degree={expected_degree})")
+
+    actual_real = np.asarray(mip.real_coeffs).flatten().astype(np.float64)
+    eps = np.finfo(np.float32).eps
+    real_tol = n_ulp * eps * np.maximum(np.abs(expected[:n_real]), 1.0)
+    diff_real = np.abs(actual_real - expected[:n_real])
+    bad_real = diff_real > real_tol
+    if np.any(bad_real):
+        idx = int(np.argmax(diff_real - real_tol))
+        raise AssertionError(
+            f"{msg}real-coeff mismatch at slot {idx} (monomial "
+            f"exponents {tuple(exps[idx].tolist())}):\n"
+            f"  actual   = {actual_real[idx]!r}\n"
+            f"  expected = {expected[idx]!r}\n"
+            f"  diff = {float(diff_real[idx]):.3e}, "
+            f"tol = {float(real_tol[idx]):.3e}")
+
+    if n_intv > 0:
+        actual_lo = np.asarray(mip.interval_coeffs.lower).flatten().astype(np.float64)
+        actual_hi = np.asarray(mip.interval_coeffs.upper).flatten().astype(np.float64)
+        intv_expected = expected[n_real:]
+        intv_tol = n_ulp * eps * np.maximum(np.abs(intv_expected), 1.0)
+        # Interval slot must contain the expected value; for real-only
+        # ops the interval is degenerate (lower == upper == expected).
+        below = (intv_expected - actual_hi) > intv_tol
+        above = (actual_lo - intv_expected) > intv_tol
+        bad_intv = below | above
+        if np.any(bad_intv):
+            idx = int(np.argmax(np.maximum(intv_expected - actual_hi,
+                                           actual_lo - intv_expected)))
+            raise AssertionError(
+                f"{msg}interval slot {idx} doesn't contain expected "
+                f"(monomial exponents "
+                f"{tuple(exps[n_real + idx].tolist())}):\n"
+                f"  actual   = [{actual_lo[idx]!r}, {actual_hi[idx]!r}]\n"
+                f"  expected = {intv_expected[idx]!r}\n"
+                f"  tol = {float(intv_tol[idx]):.3e}")
+
+
 # ─── 1. eval validity (multivariate, with interval coeffs) ───────────
 
 
@@ -171,16 +279,19 @@ def _assert_bracket(bound_lo, bound_hi, truth, n_ulp, msg=""):
 ])
 def test_eval_real_only_validity(dim, degree, n_samples):
     """For a real-only MIP, eval(p, x) at each sampled x must enclose
-    the direct monomial sum at x. eval uses interval-arithmetic
-    accumulation internally, so the result is an Interval bracketing
-    the (real) truth, not equal to it."""
+    the sympy-computed exact polynomial value at x. eval uses
+    interval-arithmetic accumulation internally — the result is an
+    Interval bracketing the (real) truth, not equal to it."""
     rng = np.random.default_rng(dim * 100 + degree)
     p = _random_real_poly(dim, degree, rng)
+    expr, syms = _real_mip_to_sympy(p, dim)
     samples = _sample_box(-0.5, 0.5, n_samples, rng, dim)
     n_ulp = _num_real_coeffs(dim, degree) * 4 + 4
     for x in samples:
         bound_lo, bound_hi = _eval_bound_at(p, jnp.asarray(x))
-        truth = _eval_truth_real(p, x)
+        # Sympy exact ground truth at this sample
+        truth = float(expr.subs({s: float(xi)
+                                 for s, xi in zip(syms, x)}))
         _assert_bracket(bound_lo, bound_hi, truth, n_ulp,
                         msg=f"dim={dim}, degree={degree}: ")
 
@@ -208,31 +319,29 @@ def test_eval_interval_coeffs_brackets_corners(dim, degree):
                 f"truth={truth} not in [{bound_lo}, {bound_hi}]")
 
 
-# ─── 2. add validity ──────────────────────────────────────────────────
+# ─── 2. add — structural (sympy) ─────────────────────────────────────
 
 
 @pytest.mark.parametrize("dim,degree", [
     (1, 1), (1, 2), (2, 2), (3, 2),
 ])
-def test_add_validity(dim, degree):
-    """∀ x: add(pa, pb)(x) brackets pa(x) + pb(x) at midpoint corner."""
+def test_add_real_only_structural(dim, degree):
+    """For real-only inputs: add(pa, pb) must produce a polynomial
+    whose coefficients exactly match sympy's `expand(pa + pb)` per
+    monomial slot, modulo ulp."""
     rng = np.random.default_rng(dim * 7 + degree)
-    pa = _random_mixed_poly(dim, degree, rng, intv_radius=0.05)
-    pb = _random_mixed_poly(dim, degree, rng, intv_radius=0.05)
+    pa = _random_real_poly(dim, degree, rng)
+    pb = _random_real_poly(dim, degree, rng)
     pr = ipoly.add(pa, pb, dim=dim)
-    samples = _sample_box(-0.3, 0.3, 30, rng, dim)
-    for x in samples:
-        bound_lo, bound_hi = _eval_bound_at(pr, jnp.asarray(x))
-        truth = _eval_truth_at_corner(pa, x, "midpoint") + \
-                _eval_truth_at_corner(pb, x, "midpoint")
-        # add: 2× the eval depth
-        n_ulp = (_num_coeffs(dim, degree) * 2 + 4) * 2
-        tol = n_ulp * np.finfo(np.float32).eps * max(abs(truth), 1.0)
-        assert bound_lo - tol <= truth <= bound_hi + tol, (
-            f"dim={dim}, degree={degree}: midpoint truth not bracketed")
+    expr_a, _ = _real_mip_to_sympy(pa, dim)
+    expr_b, _ = _real_mip_to_sympy(pb, dim)
+    expected = sp.expand(expr_a + expr_b)
+    _assert_mip_equals_sympy(pr, expected, dim, expected_degree=degree,
+                             n_ulp=4,
+                             msg=f"add[dim={dim}, degree={degree}]: ")
 
 
-# ─── 3. scalar_multiply validity ─────────────────────────────────────
+# ─── 3. scalar_multiply — structural (sympy) ─────────────────────────
 
 
 @pytest.mark.parametrize("dim,degree,scalar", [
@@ -241,22 +350,23 @@ def test_add_validity(dim, degree):
     (2, 2,  3.0),
     (3, 2, -1.5),
 ])
-def test_scalar_multiply_validity(dim, degree, scalar):
-    """scalar_multiply(p, s)(x) brackets s * p(x) at midpoint corner."""
+def test_scalar_multiply_real_only_structural(dim, degree, scalar):
+    """scalar_multiply(p, s) must produce coefficients exactly matching
+    `s * p_i` per monomial slot (sign-flip semantics for negative s
+    swap interval lower/upper, but for real-only inputs the result is
+    real-only and the comparison is direct)."""
     rng = np.random.default_rng(dim * 13 + degree + int(abs(scalar) * 100))
-    p = _random_mixed_poly(dim, degree, rng, intv_radius=0.05)
+    p = _random_real_poly(dim, degree, rng)
     pr = ipoly.scalar_multiply(p, jnp.asarray(scalar, dtype=jnp.float32))
-    samples = _sample_box(-0.3, 0.3, 30, rng, dim)
-    for x in samples:
-        bound_lo, bound_hi = _eval_bound_at(pr, jnp.asarray(x))
-        truth = scalar * _eval_truth_at_corner(p, x, "midpoint")
-        n_ulp = _num_coeffs(dim, degree) * 2 + 4
-        tol = n_ulp * np.finfo(np.float32).eps * max(abs(truth), 1.0)
-        assert bound_lo - tol <= truth <= bound_hi + tol, (
-            f"dim={dim}, degree={degree}, s={scalar}: scaled truth not bracketed")
+    expr, _ = _real_mip_to_sympy(p, dim)
+    expected = sp.expand(sp.nsimplify(scalar, rational=False) * expr)
+    _assert_mip_equals_sympy(pr, expected, dim, expected_degree=degree,
+                             n_ulp=4,
+                             msg=f"scalar_multiply[dim={dim}, "
+                                 f"degree={degree}, s={scalar}]: ")
 
 
-# ─── 4. integer_power validity ───────────────────────────────────────
+# ─── 4. integer_power — structural (sympy) ───────────────────────────
 
 
 @pytest.mark.parametrize("dim,degree,power", [
@@ -264,25 +374,25 @@ def test_scalar_multiply_validity(dim, degree, scalar):
     (1, 2, 2),
     (2, 1, 2),
 ])
-def test_integer_power_validity(dim, degree, power):
-    """integer_power(p, k)(x) brackets p(x)^k at midpoint corner."""
+def test_integer_power_real_only_structural(dim, degree, power):
+    """integer_power(p, k) must produce coefficients matching sympy's
+    `expand(p**k)` per monomial slot of the result polynomial."""
     rng = np.random.default_rng(dim * 17 + degree * 100 + power)
     p = _random_real_poly(dim, degree, rng, scale=0.3)
     pr = ipoly.integer_power(p, power=power, dim=dim)
-    samples = _sample_box(-0.3, 0.3, 30, rng, dim)
-    for x in samples:
-        bound_lo, bound_hi = _eval_bound_at(pr, jnp.asarray(x))
-        truth = _eval_truth_real(p, x) ** power
-        # integer_power expansion + eval depth
-        result_degree = degree * power
-        n_ulp = _num_coeffs(dim, min(result_degree, 3)) * 2 + 8
-        tol = n_ulp * np.finfo(np.float32).eps * max(abs(truth), 1.0)
-        assert bound_lo - tol <= truth <= bound_hi + tol, (
-            f"dim={dim}, degree={degree}, power={power}: "
-            f"truth={truth} not in [{bound_lo}, {bound_hi}]")
+    expr, _ = _real_mip_to_sympy(p, dim)
+    expected = sp.expand(expr**power)
+    result_degree = degree * power
+    # integer_power's multinomial expansion accumulates one mult per
+    # multi-index term — bound n_ulp generously.
+    n_ulp = _num_coeffs(dim, min(result_degree, 3)) * 4 + 8
+    _assert_mip_equals_sympy(pr, expected, dim, expected_degree=result_degree,
+                             n_ulp=n_ulp,
+                             msg=f"integer_power[dim={dim}, "
+                                 f"degree={degree}, k={power}]: ")
 
 
-# ─── 5. compose_polynomials validity ─────────────────────────────────
+# ─── 5. compose_polynomials — structural (sympy) ─────────────────────
 
 
 @pytest.mark.parametrize("dim_inner,outer_deg,inner_deg", [
@@ -292,38 +402,31 @@ def test_integer_power_validity(dim, degree, power):
     (3, 2, 1),
     (3, 2, 2),
 ])
-def test_compose_real_real_validity(dim_inner, outer_deg, inner_deg):
-    """Real-only outer ∘ real-only inner: compose(outer, inner)(x)
-    brackets outer(inner_zerod(x)) where inner_zerod has constant=0.
-
-    compose_polynomials zeroes inner's constant term per the Taylor
-    convention (autobounds.pdf §2.3.2 eq. 2.19); truth must match."""
+def test_compose_real_real_structural(dim_inner, outer_deg, inner_deg):
+    """compose(outer, inner) for real-only inputs. compose_polynomials
+    zeroes the inner polynomial's constant term per the Taylor
+    convention (autobounds.pdf §2.3.2 eq. 2.19); ground truth is
+    `outer.subs(x, inner_zerod)`."""
     rng = np.random.default_rng(dim_inner * 23 + outer_deg * 7 + inner_deg)
     outer = _random_real_poly(1, outer_deg, rng, scale=0.5)
     inner = _random_real_poly(dim_inner, inner_deg, rng, scale=0.3)
     pr = ipoly.compose_polynomials(outer, inner, dim_inner=dim_inner)
 
-    # Build inner_zerod: same as inner but real_coeffs[0] = 0
-    inner_zerod_real = np.asarray(inner.real_coeffs).copy()
-    inner_zerod_real[0] = 0.0
-    inner_zerod = MixedIntervalPolynomial.create(
-        real_coeffs=jnp.asarray(inner_zerod_real),
-        interval_coeffs=inner.interval_coeffs,
-        dim=dim_inner,
-    )
+    # Sympy ground truth: outer(inner_zerod), where inner_zerod has
+    # the constant coefficient replaced by 0.
+    outer_expr, outer_syms = _real_mip_to_sympy(outer, 1)
+    inner_expr, inner_syms = _real_mip_to_sympy(inner, dim_inner)
+    inner_zerod_expr = inner_expr - inner_expr.subs(
+        {s: 0 for s in inner_syms})
+    expected = sp.expand(outer_expr.subs(outer_syms[0], inner_zerod_expr))
 
-    samples = _sample_box(-0.2, 0.2, 30, rng, dim_inner)
-    for x in samples:
-        bound_lo, bound_hi = _eval_bound_at(pr, jnp.asarray(x))
-        inner_value = _eval_truth_real(inner_zerod, x)
-        truth = _eval_truth_real(outer, np.array([inner_value]))
-        # Compose ~ outer_deg * inner_deg products + accumulation
-        n_ulp = (outer_deg * inner_deg + 5) * 4
-        tol = n_ulp * np.finfo(np.float32).eps * max(abs(truth), 1.0)
-        assert bound_lo - tol <= truth <= bound_hi + tol, (
-            f"dim_inner={dim_inner}, outer_deg={outer_deg}, "
-            f"inner_deg={inner_deg}: truth={truth} not in "
-            f"[{bound_lo}, {bound_hi}]")
+    result_degree = outer_deg * inner_deg
+    n_ulp = (outer_deg * inner_deg + 5) * 4
+    _assert_mip_equals_sympy(pr, expected, dim_inner,
+                             expected_degree=result_degree, n_ulp=n_ulp,
+                             msg=f"compose[dim_inner={dim_inner}, "
+                                 f"outer_deg={outer_deg}, "
+                                 f"inner_deg={inner_deg}]: ")
 
 
 # ─── 6. enclose_in_trust_region validity ─────────────────────────────
@@ -396,23 +499,22 @@ def test_enclose_in_trust_region_validity(dim, full_degree, max_degree):
 @pytest.mark.parametrize("dim,degree", [
     (1, 1), (1, 2), (2, 1),
 ])
-def test_multiply_interval_polynomials_validity_xfail(dim, degree):
-    """Once the slot-assignment bug is fixed, this validity contract
-    should hold: ∀ x ∈ trust_region, multiply(pa, pb)(x) brackets
-    pa(x) * pb(x) for real-only inputs. Currently fails because the
-    function returns a polynomial whose coefficients land in the wrong
-    monomial slots."""
+def test_multiply_interval_polynomials_real_only_structural_xfail(dim, degree):
+    """Once the slot-assignment bug is fixed, this should hold: the
+    result polynomial's coefficients exactly match sympy's
+    `expand(pa * pb)` per monomial slot. Currently fails because the
+    function routes some pair-products into the wrong result slots."""
     rng = np.random.default_rng(dim * 41 + degree)
     pa = _random_real_poly(dim, degree, rng, scale=0.4)
     pb = _random_real_poly(dim, degree, rng, scale=0.4)
     pr = ipoly.multiply_interval_polynomials(pa, pb, dim=dim)
-    samples = _sample_box(-0.2, 0.2, 30, rng, dim)
-    for x in samples:
-        bound_lo, bound_hi = _eval_bound_at(pr, jnp.asarray(x))
-        truth = _eval_truth_real(pa, x) * _eval_truth_real(pb, x)
-        n_ulp = _num_coeffs(dim, min(degree * 2, 3)) * 4 + 8
-        _assert_bracket(bound_lo, bound_hi, truth, n_ulp,
-                        msg=f"dim={dim}, degree={degree}: ")
+    expr_a, _ = _real_mip_to_sympy(pa, dim)
+    expr_b, _ = _real_mip_to_sympy(pb, dim)
+    expected = sp.expand(expr_a * expr_b)
+    n_ulp = _num_coeffs(dim, degree * 2) * 4 + 8
+    _assert_mip_equals_sympy(pr, expected, dim,
+                             expected_degree=degree * 2, n_ulp=n_ulp,
+                             msg=f"multiply[dim={dim}, degree={degree}]: ")
 
 
 def test_multiply_interval_polynomials_known_bad_case_documents_bug():
