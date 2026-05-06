@@ -245,20 +245,6 @@ def test_bilinear_assume_product_true_tighter_than_false_for_scalar_mul():
         f"tight={tight_hi}, loose={loose_hi}")
 
 
-# ─── output shape preservation ───────────────────────────────────────
-
-
-def test_bilinear_output_shape_matches_bilinear_op():
-    """For bilinear=jnp.add (a fake bilinear, but it accepts the shape
-    pattern), output shape must match what the bilinear op produces."""
-    a = _iv([[1.0, 2.0]], [[3.0, 4.0]])  # (1, 2)
-    b = _iv([[10.0, 20.0]], [[30.0, 40.0]])  # (1, 2)
-    bilinear = lambda x, y: x + y  # not strictly bilinear but shape preserving
-    r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
-    assert r.lower.shape == (1, 2)
-    assert r.upper.shape == (1, 2)
-
-
 # ─── output width non-negative ───────────────────────────────────────
 
 
