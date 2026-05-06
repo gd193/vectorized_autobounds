@@ -251,13 +251,17 @@ def test_compose_polynomials_dtype_preserved():
 
 
 # ─── multiply_interval_polynomials ───────────────────────────────────
-
-
-def test_multiply_interval_polynomials_smoke():
-    """multiply_interval_polynomials runs and returns a higher-degree
-    poly. (Semantic verification deferred to integration vs reference.)"""
-    a = _make_real_poly_1d([1.0, 2.0])
-    b = _make_real_poly_1d([3.0, -1.0])
-    r = ipoly.multiply_interval_polynomials(a, b, dim=1)
-    assert r.num_coeffs == 3
-    assert_dtype(r.real_coeffs, jnp.float32)
+#
+# This op has a known slot-assignment bug in
+# `mixed_polynomials_arithmetic.arbitrary_bilinear` (line ~308):
+# pair-routing uses `flat < min_num_real_coeffs` instead of
+# `inverse_indices_tuple[flat] < min_num_real_coeffs`. Result: the
+# returned polynomial does not equal `pa(x) * pb(x)` for cases where
+# pair (i, j) maps to a real-degree slot but lies past `flat=2` in
+# bilinear-pair order.
+#
+# Validity tests for this op live in
+# `tests/unit/test_polynomial_validity.py` marked `@pytest.mark.xfail`,
+# plus a regression test that locks in the current buggy value. The
+# smoke test that previously lived here was a no-op cheat that did
+# nothing the xfail tests don't already cover. Removed.
