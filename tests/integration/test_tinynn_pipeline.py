@@ -224,5 +224,43 @@ def main():
     return 0 if all_ok else 1
 
 
+import pytest
+
+
+@pytest.mark.parametrize("depth", [3, 5, 9])
+@pytest.mark.parametrize("batch", [32, 1024])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.slow
+def test_tinynn_pipeline_validity_against_mlp_truth(depth, batch, seed):
+    """N2 validity gate: TinyNN bound encloses the MLP at sampled δ.
+
+    Builds a depth-D, hidden=32 MLP, runs ``fused_taylor_bounds_tinynn``
+    to get a degree-2 enclosure E(δ), then samples 200 random δ in the
+    trust region and asserts ``MLP(x0+δ) ∈ [E_lo(δ), E_hi(δ)]`` (within
+    a 1e-4 ulp threshold). Zero violations required.
+
+    Multi-block batches (1024 = 32 blocks) catch the warp jax_kernel
+    block_dim=256 silent-hang bug; single-block (32) is the default
+    fast path.
+    """
+    d_hidden = 32
+    tr = Interval(
+        lower=jnp.array([-0.05, -0.05, -0.05], jnp.float32),
+        upper=jnp.array([0.05, 0.05, 0.05], jnp.float32),
+    )
+    params = _make_mlp(depth, d_hidden, seed)
+    rng = np.random.default_rng(seed + 1000)
+    x0 = rng.uniform(-1.0, 1.0, (batch, 3)).astype(np.float32)
+
+    tgt = run_tinynn(params, x0, tr, depth)
+    max_viol, n_viol, n_samples = validity_check(
+        params, x0, tr, tgt, samples=200, rng_seed=seed * 100 + 1,
+    )
+    assert n_viol == 0, (
+        f"D={depth} B={batch} s={seed}: {n_viol}/{n_samples} samples "
+        f"violated bound; max violation {max_viol:.3e}"
+    )
+
+
 if __name__ == "__main__":
     sys.exit(main())

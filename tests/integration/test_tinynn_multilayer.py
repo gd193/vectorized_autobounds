@@ -142,5 +142,52 @@ def main():
     return 0 if all_ok else 1
 
 
+import pytest
+
+
+# (name, d_hidden, d_out, n_real, n_intv, batch, seed)
+# "eps=0" exercises the zero-widening plumbing path (kernel must
+# produce SGEMM-equivalent intervals when widening is disabled).
+_BASE_CASES = [
+    ("default",   32, 32, 4, 6, 32, 0),
+    ("seed1",     32, 32, 4, 6, 32, 1),
+    ("seed2",     32, 32, 4, 6, 32, 2),
+    ("d_out_16",  32, 16, 4, 6, 32, 5),
+    ("n_real_10", 32, 32, 10, 10, 32, 6),
+    ("eps_zero",  32, 32, 4, 6, 32, 7),
+]
+
+
+@pytest.mark.parametrize(
+    "name,d_hidden,d_out,n_real,n_intv,batch,seed",
+    _BASE_CASES,
+    ids=[c[0] for c in _BASE_CASES],
+)
+def test_tinynn_single_layer_fp16_encloses_simt_reference(
+    name, d_hidden, d_out, n_real, n_intv, batch, seed
+):
+    """A1: TC fp16 single-layer kernel encloses the SIMT K_B' reference.
+
+    TC kernel widens by ``eps_widening = d_hidden * 2**-11`` (γ_k); the
+    SIMT reference does fp32 K_B' without widening. Expected: kernel
+    ``lo`` ≤ reference ``lo`` (and symmetrically for hi) — i.e.
+    ``lo_viol``, ``hi_viol`` ≤ 0 within fp16 noise floor (1e-4 here).
+    """
+    gamma_k = d_hidden * 2 ** -11
+    eps = 0.0 if name == "eps_zero" else gamma_k
+    real_abs, real_rel, lo_viol, hi_viol = run_case(
+        d_hidden, d_out, n_real, n_intv, batch, seed, eps,
+    )
+    assert lo_viol < 1e-4, (
+        f"{name}: TC lo > SIMT lo by {lo_viol:.3e} — bound shrinks below ref"
+    )
+    assert hi_viol < 1e-4, (
+        f"{name}: TC hi < SIMT hi by {hi_viol:.3e} — bound shrinks below ref"
+    )
+    assert real_rel < 3 * gamma_k + 1e-3, (
+        f"{name}: real coeffs drift {real_rel:.3e} > 3·γ_k = {3 * gamma_k:.3e}"
+    )
+
+
 if __name__ == "__main__":
     sys.exit(main())

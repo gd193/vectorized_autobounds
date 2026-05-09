@@ -145,5 +145,36 @@ def main():
     return 0 if all_ok else 1
 
 
+import pytest
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_tinynn_multilayer_raw_matches_per_layer_reference(depth, seed):
+    """A2 raw multi-layer TC kernel vs D-stacked single-layer reference.
+
+    Both apply the same per-layer K_B' formula with widening; only the
+    fragment routing differs. fp16 precision floor accumulates as
+    ``D · γ_k`` for real coeffs; bounds must enclose the reference
+    (lo_viol, hi_viol < D · 5e-4).
+    """
+    batch = 32
+    gamma_k = D_HIDDEN * 2 ** -11
+    eps = gamma_k
+    real_abs, real_rel, lo_viol, hi_viol = run_case(depth, batch, seed, eps)
+
+    fp16_floor = depth * 5e-4
+    assert real_rel < depth * gamma_k + fp16_floor, (
+        f"D={depth} seed={seed}: real_rel {real_rel:.3e} > "
+        f"D·γ_k + floor = {depth * gamma_k + fp16_floor:.3e}"
+    )
+    assert lo_viol < fp16_floor, (
+        f"D={depth} seed={seed}: lo_viol {lo_viol:.3e} > floor {fp16_floor:.3e}"
+    )
+    assert hi_viol < fp16_floor, (
+        f"D={depth} seed={seed}: hi_viol {hi_viol:.3e} > floor {fp16_floor:.3e}"
+    )
+
+
 if __name__ == "__main__":
     sys.exit(main())

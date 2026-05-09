@@ -257,6 +257,45 @@ def run_simt_baseline(total_samples: int = 4000, batch: int = 32, seed: int = 12
     return agg_below, agg_above, nvb, nva
 
 
+import pytest
+
+
+def _current_gpu_arch():
+    try:
+        wp.init()
+        dev = wp.get_device()
+        return int(dev.arch) if dev.is_cuda else None
+    except Exception:
+        return None
+
+
+pytestmark = pytest.mark.skipif(
+    _current_gpu_arch() != 86,
+    reason="k_b_prime_tc_d64 kernel hardcoded to sm_86 (Ampere GA102); "
+           f"current arch=sm_{_current_gpu_arch()}",
+)
+
+
+@pytest.mark.slow
+def test_k_b_prime_tc_chain_validity_against_swish_truth():
+    """M4 sampler: TC affine + compose enclosure ⊇ swish(W·P(δ)+b) at sampled δ.
+
+    Random degree-2 polynomial P, random W/bias, random trust region.
+    Across 5 trials × batch=32 × ≥1 δ samples, the kernel's bound must
+    enclose the true swish output at every sampled δ.
+
+    The ``1e-6`` violation threshold inside ``run_trial`` is the same as
+    the project's `test_fused_neural_field.py`; the gate here is "zero
+    violations" (any positive count = bound shrinks below truth).
+    """
+    wp.init()
+    n_violations = run(total_samples=4000, batch=32)
+    assert n_violations == 0, (
+        f"TC affine+compose enclosure violated by {n_violations} samples "
+        "— the bound shrinks below the true swish output somewhere"
+    )
+
+
 if __name__ == "__main__":
     wp.init()
     run_simt_baseline(total_samples=4000, batch=32)

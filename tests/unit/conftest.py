@@ -5,6 +5,8 @@ production (e.g., `arbitrary_bilinear(assume_product=False)` on two
 intervals → ConservativeBilinearWarning). Those tests verify the
 conservative path's correctness; the warning would just spam pytest
 output. Suppress at the tier level here.
+
+GPU pinning lives in tests/conftest.py so every tier inherits it.
 """
 import warnings
 

@@ -127,5 +127,52 @@ def main():
     return 0 if all_ok else 1
 
 
+import pytest
+
+
+@pytest.mark.parametrize("depth", [3, 5, 9])
+@pytest.mark.parametrize("batch", [32, 1024])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize(
+    "matmul_kind", ["fp16_tc", "bf16x9_ozaki"],
+)
+@pytest.mark.slow
+def test_tinynn_pipeline_jit_validity(depth, batch, seed, matmul_kind):
+    """JIT'd TinyNN pipeline: bound encloses the MLP at sampled δ.
+
+    fp16_tc: ~10-wide bounds, 1e-4 violation threshold (FP32-ulp floor).
+    bf16x9_ozaki: ~1e-2-wide bounds, 5e-4 threshold (matches FP32 ulp
+    accumulated through compose layers).
+
+    Multi-block batches (1024 = 32 blocks) exercise the kernel above
+    the single-block boundary where the warp jax_kernel block_dim=256
+    bug previously caused silent skipping.
+    """
+    d_hidden = 32
+    tr = Interval(
+        lower=jnp.array([-0.05] * 3, jnp.float32),
+        upper=jnp.array([0.05] * 3, jnp.float32),
+    )
+    layer_sizes = [3] + [d_hidden] * (depth - 1) + [1]
+    params = init_params(layer_sizes, jax.random.PRNGKey(seed))
+    rng = np.random.default_rng(seed + 1000)
+    x0 = rng.uniform(-1.0, 1.0, (batch, 3)).astype(np.float32)
+    w = prepare_weights_tinynn_jit(params, depth, matmul_kind=matmul_kind)
+    eps_bits = None if matmul_kind == "bf16x9_ozaki" else 5
+    tgt = fused_taylor_bounds_tinynn_jit(
+        w, x0, tr, batch, depth,
+        matmul_kind=matmul_kind, eps_widening_bits=eps_bits,
+    )
+    threshold = 5e-4 if matmul_kind == "bf16x9_ozaki" else 1e-4
+    max_viol, n_viol, n_samples = validity_check(
+        params, x0, tr, tgt, samples=200,
+        rng_seed=seed * 100 + 1, threshold=threshold,
+    )
+    assert n_viol == 0, (
+        f"D={depth} B={batch} s={seed} kind={matmul_kind}: "
+        f"{n_viol}/{n_samples} violations; max={max_viol:.3e}"
+    )
+
+
 if __name__ == "__main__":
     sys.exit(main())

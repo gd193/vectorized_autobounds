@@ -89,6 +89,39 @@ def _run(batch_size: int, rng):
     return max_abs
 
 
+import pytest
+
+
+def _current_gpu_arch():
+    try:
+        wp.init()
+        dev = wp.get_device()
+        return int(dev.arch) if dev.is_cuda else None
+    except Exception:
+        return None
+
+
+pytestmark = pytest.mark.skipif(
+    _current_gpu_arch() != 86,
+    reason="k_b_prime_affine_d64 kernel hardcoded to sm_86 (Ampere GA102); "
+           f"current arch=sm_{_current_gpu_arch()}",
+)
+
+
+@pytest.mark.parametrize("batch_size", [32, 256, 1024, 4096])
+def test_k_b_prime_affine_d64_matches_fp16_reference(batch_size):
+    """16-slot affine kernel vs fp16-cast numpy reference.
+
+    Reference does fp16→fp32 on the same path as the kernel, so a diff
+    above 1e-2 indicates a slot-routing or |W|-vs-W mix-up rather than
+    fp16 quantization.
+    """
+    wp.init()
+    rng = np.random.default_rng(0xAFFD64 + batch_size)
+    max_abs = _run(batch_size, rng)
+    assert max_abs < 1e-2, f"batch={batch_size} failed: max_abs={max_abs}"
+
+
 if __name__ == "__main__":
     wp.init()
     rng = np.random.default_rng(0)

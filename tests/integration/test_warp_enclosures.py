@@ -1,0 +1,821 @@
+"""Integration sweep for the Warp elementwise enclosure registry.
+
+This is the pytest-collected replacement for the scattered diagnostic at
+``src/jnp_bounds/warp_kernels/enclosures/test_enclosures_unified.py``,
+which had a comprehensive (function × dtype × degree) coverage matrix
+but ran only as a __main__ script. The legacy file is kept in-tree as a
+diagnostic — see its header for the cross-reference — but the validity,
+extreme-case, NaN/Inf, and tightness gates now live here under pytest.
+
+Coverage matrix:
+  * 10 elementwise functions (abs, exp, log, sigmoid, softplus, swish,
+    relu, leaky_relu, gelu, hard_silu)
+  * 3 Taylor degrees (1, 2, 3)
+  * 2 dtypes for the per-cell sweeps (fp32, fp64) — these mirror the
+    ``compute_dtype`` of ``get_elementwise_enclosures`` since the
+    elementwise registry is parameterized on a single ``wp_dtype`` (no
+    storage/compute split inside the elementwise layer itself; the split
+    lives at the compose-kernel I/O boundary, which is exercised by
+    ``test_compose_kernel_storage_compute_matrix`` below).
+
+Test classes:
+  * ``test_warp_random_validity_*`` — Pattern C: 5000-sample bracket
+    over each function's safe domain.
+  * ``test_warp_extreme_validity_*`` — Pattern C on hand-picked
+    boundary inputs (kinks, near-singularities, tiny widths).
+  * ``test_warp_no_nan_inf_*`` — output sanity.
+  * ``test_warp_jax_tightness_deg2`` — width-vs-jax tightness on the
+    sharp-path subset (Pattern A-style structural + tolerance compare).
+  * ``test_compose_kernel_storage_compute_matrix`` — exercise the
+    (storage, compute) dtype combinations of
+    ``build_compose_kernel(..., compute_dtype=...)`` for one fused-deg2
+    representative kernel; locks the bit-identical-at-default invariant
+    (Pattern D) and the "mixed matches fp64 within fp32 ulp" invariant.
+  * ``test_compose_kernel_unsupported_storage_compute_pair_raises`` —
+    Pattern E for the (fp64 storage, fp32 compute) reject path that
+    ``_resolve_compute_dtype`` enforces upstream.
+
+Tolerances are ulp-scaled per dtype. The legacy script's literal
+``1e-4``/``1e-9`` thresholds are converted: the validity slack is
+``8 * eps * max(|f(x)|, 1)`` per sample, which is the standard
+project ulp-scaled bound; deg-3 cells get a degree-multiplier (cubic
+remainder accumulates roughly degree mul-adds inside the kernel).
+"""
+from __future__ import annotations
+
+import math
+import os
+import sys
+
+import numpy as np
+import pytest
+from scipy.special import erf as scipy_erf
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
+
+import jax
+jax.config.update("jax_enable_x64", True)
+import jax.numpy as jnp  # noqa: E402
+
+# Honor any user-set CUDA_VISIBLE_DEVICES (the project pin lives in
+# ``tests/conftest.py``); warp picks up the same device list.
+import warp as wp  # noqa: E402
+
+from jnp_bounds.elementwise_functions import (  # noqa: E402
+    ABS, EXP, LOG, SIGMOID, SOFTPLUS, SWISH,
+    RELU, LEAKY_RELU, GELU, HARD_SILU,
+    FUNCTION_NAME_MAP,
+)
+from jnp_bounds.types import Interval  # noqa: E402
+from jnp_bounds.primitive_enclosures import (  # noqa: E402
+    get_elementwise_taylor_enclosure,
+)
+from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import (  # noqa: E402
+    get_elementwise_enclosures,
+)
+
+
+# Ensure warp is initialised once at import time. Subsequent ``wp.init``
+# calls are no-ops, but the explicit call here makes the device list
+# available before any kernel build.
+wp.init()
+
+
+# Module-level array types so warp's annotation evaluator finds them
+# via ``func.__globals__`` (Python 3.14 / PEP 649 stores annotations as
+# strings; closure-captured ``wp_dtype`` is invisible to the eval since
+# the kernel body never references it).
+_arr_t_f32 = wp.array(dtype=wp.float32)
+_arr_t_f64 = wp.array(dtype=wp.float64)
+
+
+# ---------------------------------------------------------------------------
+# Function registry + ground truth + safe domains
+# ---------------------------------------------------------------------------
+_ALL_FUNCS = [
+    (ABS,        "abs"),
+    (EXP,        "exp"),
+    (LOG,        "log"),
+    (SIGMOID,    "sigmoid"),
+    (SOFTPLUS,   "softplus"),
+    (SWISH,      "swish"),
+    (RELU,       "relu"),
+    (LEAKY_RELU, "leaky_relu"),
+    (GELU,       "gelu"),
+    (HARD_SILU,  "hard_silu"),
+]
+
+_FUNC_NAMES = [n for _, n in _ALL_FUNCS]
+_FID_BY_NAME = {n: fid for fid, n in _ALL_FUNCS}
+
+# Safe input domains: ((x_center_lo, x_center_hi), (width_lo, width_hi))
+# Same as the legacy diagnostic — these were chosen to cover the kink
+# and concavity boundaries of each function without straying outside
+# documented numerical safety (e.g. log singularity at 0, exp overflow).
+_DOMAINS = {
+    "abs":        ((-5.0,  5.0), (0.01, 2.0)),
+    "exp":        ((-4.0,  2.0), (0.01, 1.5)),
+    "log":        (( 0.2,  5.0), (0.01, 0.5)),
+    "sigmoid":    ((-5.0,  5.0), (0.01, 2.0)),
+    "softplus":   ((-5.0,  5.0), (0.01, 2.0)),
+    "swish":      ((-5.0,  5.0), (0.01, 2.0)),
+    "relu":       ((-3.0,  3.0), (0.01, 2.0)),
+    "leaky_relu": ((-3.0,  3.0), (0.01, 2.0)),
+    "gelu":       ((-3.0,  3.0), (0.01, 1.5)),
+    "hard_silu":  ((-4.0,  4.0), (0.01, 1.5)),
+}
+
+_NP_GT = {
+    "abs":        lambda x: np.abs(x),
+    "exp":        lambda x: np.exp(x),
+    "log":        lambda x: np.log(np.maximum(x, 1e-300)),
+    "sigmoid":    lambda x: np.where(x >= 0, 1.0/(1.0+np.exp(-x)),
+                                     np.exp(x)/(1.0+np.exp(x))),
+    "softplus":   lambda x: np.log1p(np.exp(-np.abs(x))) + np.maximum(x, 0.0),
+    "swish":      lambda x: x / (1.0 + np.exp(-x)),
+    "relu":       lambda x: np.maximum(0.0, x),
+    "leaky_relu": lambda x: np.where(x > 0, x, 0.01 * x),
+    "gelu":       lambda x: 0.5 * x * (1.0 + scipy_erf(x / math.sqrt(2.0))),
+    "hard_silu":  lambda x: x * np.clip((x + 3.0) / 6.0, 0.0, 1.0),
+}
+
+
+# Hand-picked extreme inputs per function. (x_center, half_width) pairs
+# cover: domain edges, kinks (relu/leaky_relu/hard_silu), tiny widths
+# (≈ point intervals to stress the L'Hôpital-like remainder branch),
+# and large-magnitude inputs (saturation regions of sigmoid/swish).
+_EXTREME_CASES = {
+    "abs":        [(-5.0, 2.0), (-0.1, 0.05), ( 0.0, 0.001), ( 0.0, 5.0), ( 5.0, 2.0)],
+    "exp":        [(-4.0, 0.5), (-1.0, 0.5),  ( 0.0, 0.001), ( 1.0, 0.5), ( 2.0, 0.3)],
+    "log":        [( 0.05, 0.03), (0.5, 0.2), ( 1.0, 0.5),  ( 5.0, 1.0), (10.0, 2.0)],
+    "sigmoid":    [(-5.0, 2.0), (-1.0, 0.5),  ( 0.0, 0.001), ( 1.0, 0.5), ( 5.0, 2.0)],
+    "softplus":   [(-5.0, 2.0), (-0.5, 0.2),  ( 0.0, 0.001), ( 0.5, 0.2), ( 5.0, 2.0)],
+    "swish":      [(-5.0, 2.0), (-1.0, 0.5),  ( 0.0, 0.001), ( 1.0, 0.5), ( 5.0, 2.0)],
+    "relu":       [(-3.0, 1.5), (-0.1, 0.05), ( 0.0, 0.001), ( 0.0, 2.0), ( 3.0, 1.5)],
+    "leaky_relu": [(-3.0, 1.5), (-0.1, 0.05), ( 0.0, 0.001), ( 0.0, 2.0), ( 3.0, 1.5)],
+    "gelu":       [(-3.0, 1.5), (-0.5, 0.2),  ( 0.0, 0.001), ( 0.5, 0.2), ( 3.0, 1.5)],
+    "hard_silu":  [(-4.0, 1.5), (-3.0, 0.5),  ( 0.0, 0.001), ( 3.0, 0.5), ( 4.0, 1.5)],
+}
+
+
+_DTYPE_SETS = [
+    ("float32", jnp.float32, wp.float32, np.float32),
+    ("float64", jnp.float64, wp.float64, np.float64),
+]
+
+
+# ---------------------------------------------------------------------------
+# Warp launcher factory (degree-aware)
+# ---------------------------------------------------------------------------
+def _make_kernel_f32(degree, enc_fn):
+    if degree == 1:
+        @wp.kernel
+        def kern(x0:      _arr_t_f32,
+                 arg_l:   _arr_t_f32,
+                 arg_u:   _arr_t_f32,
+                 out_p0:  _arr_t_f32,
+                 out_p1l: _arr_t_f32,
+                 out_p1u: _arr_t_f32):
+            tid = wp.tid()
+            res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
+            out_p0[tid] = res.p0
+            out_p1l[tid] = res.p1_l
+            out_p1u[tid] = res.p1_u
+    elif degree == 2:
+        @wp.kernel
+        def kern(x0:      _arr_t_f32,
+                 arg_l:   _arr_t_f32,
+                 arg_u:   _arr_t_f32,
+                 out_p0:  _arr_t_f32,
+                 out_p1:  _arr_t_f32,
+                 out_p2l: _arr_t_f32,
+                 out_p2u: _arr_t_f32):
+            tid = wp.tid()
+            res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
+            out_p0[tid]  = res.p0
+            out_p1[tid]  = res.p1
+            out_p2l[tid] = res.p2_l
+            out_p2u[tid] = res.p2_u
+    else:
+        @wp.kernel
+        def kern(x0:      _arr_t_f32,
+                 arg_l:   _arr_t_f32,
+                 arg_u:   _arr_t_f32,
+                 out_p0:  _arr_t_f32,
+                 out_p1:  _arr_t_f32,
+                 out_p2:  _arr_t_f32,
+                 out_p3l: _arr_t_f32,
+                 out_p3u: _arr_t_f32):
+            tid = wp.tid()
+            res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
+            out_p0[tid]  = res.p0
+            out_p1[tid]  = res.p1
+            out_p2[tid]  = res.p2
+            out_p3l[tid] = res.p3_l
+            out_p3u[tid] = res.p3_u
+    return kern
+
+
+def _make_kernel_f64(degree, enc_fn):
+    if degree == 1:
+        @wp.kernel
+        def kern(x0:      _arr_t_f64,
+                 arg_l:   _arr_t_f64,
+                 arg_u:   _arr_t_f64,
+                 out_p0:  _arr_t_f64,
+                 out_p1l: _arr_t_f64,
+                 out_p1u: _arr_t_f64):
+            tid = wp.tid()
+            res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
+            out_p0[tid] = res.p0
+            out_p1l[tid] = res.p1_l
+            out_p1u[tid] = res.p1_u
+    elif degree == 2:
+        @wp.kernel
+        def kern(x0:      _arr_t_f64,
+                 arg_l:   _arr_t_f64,
+                 arg_u:   _arr_t_f64,
+                 out_p0:  _arr_t_f64,
+                 out_p1:  _arr_t_f64,
+                 out_p2l: _arr_t_f64,
+                 out_p2u: _arr_t_f64):
+            tid = wp.tid()
+            res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
+            out_p0[tid]  = res.p0
+            out_p1[tid]  = res.p1
+            out_p2l[tid] = res.p2_l
+            out_p2u[tid] = res.p2_u
+    else:
+        @wp.kernel
+        def kern(x0:      _arr_t_f64,
+                 arg_l:   _arr_t_f64,
+                 arg_u:   _arr_t_f64,
+                 out_p0:  _arr_t_f64,
+                 out_p1:  _arr_t_f64,
+                 out_p2:  _arr_t_f64,
+                 out_p3l: _arr_t_f64,
+                 out_p3u: _arr_t_f64):
+            tid = wp.tid()
+            res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
+            out_p0[tid]  = res.p0
+            out_p1[tid]  = res.p1
+            out_p2[tid]  = res.p2
+            out_p3l[tid] = res.p3_l
+            out_p3u[tid] = res.p3_u
+    return kern
+
+
+def _make_warp_launch(wp_dtype, degree, enc_fn):
+    """Return ``launch(n, x0, arg_l, arg_u) -> coeffs (n, 5)`` array.
+
+    Coefficient layout (always five columns; pad zeros for unused slots):
+      degree 1: [p0, p1_l, p1_u, 0, 0]
+      degree 2: [p0, p1, p2_l, p2_u, 0]
+      degree 3: [p0, p1, p2, p3_l, p3_u]
+    """
+    if wp_dtype is wp.float32:
+        kern = _make_kernel_f32(degree, enc_fn)
+    else:
+        kern = _make_kernel_f64(degree, enc_fn)
+
+    def launch(n, x0_np, l_np, u_np):
+        wp_x0 = wp.from_numpy(x0_np, dtype=wp_dtype)
+        wp_l  = wp.from_numpy(l_np,  dtype=wp_dtype)
+        wp_u  = wp.from_numpy(u_np,  dtype=wp_dtype)
+        if degree == 1:
+            p0  = wp.zeros(n, dtype=wp_dtype)
+            p1l = wp.zeros(n, dtype=wp_dtype)
+            p1u = wp.zeros(n, dtype=wp_dtype)
+            wp.launch(kern, dim=n, inputs=[wp_x0, wp_l, wp_u, p0, p1l, p1u])
+            wp.synchronize()
+            arr0 = p0.numpy()
+            return np.column_stack([arr0, p1l.numpy(), p1u.numpy(),
+                                    np.zeros((n, 2), dtype=arr0.dtype)])
+        if degree == 2:
+            p0  = wp.zeros(n, dtype=wp_dtype)
+            p1  = wp.zeros(n, dtype=wp_dtype)
+            p2l = wp.zeros(n, dtype=wp_dtype)
+            p2u = wp.zeros(n, dtype=wp_dtype)
+            wp.launch(kern, dim=n, inputs=[wp_x0, wp_l, wp_u, p0, p1, p2l, p2u])
+            wp.synchronize()
+            arr0 = p0.numpy()
+            return np.column_stack([arr0, p1.numpy(), p2l.numpy(),
+                                    p2u.numpy(),
+                                    np.zeros((n, 1), dtype=arr0.dtype)])
+        p0  = wp.zeros(n, dtype=wp_dtype)
+        p1  = wp.zeros(n, dtype=wp_dtype)
+        p2  = wp.zeros(n, dtype=wp_dtype)
+        p3l = wp.zeros(n, dtype=wp_dtype)
+        p3u = wp.zeros(n, dtype=wp_dtype)
+        wp.launch(kern, dim=n,
+                  inputs=[wp_x0, wp_l, wp_u, p0, p1, p2, p3l, p3u])
+        wp.synchronize()
+        return np.column_stack([p0.numpy(), p1.numpy(), p2.numpy(),
+                                p3l.numpy(), p3u.numpy()])
+    return launch
+
+
+# ---------------------------------------------------------------------------
+# Validity checker — sample bracket over [arg_l, arg_u]
+# ---------------------------------------------------------------------------
+def _max_validity_violation(name, x0, arg_l, arg_u, coeffs, degree,
+                            n_samples=200):
+    """Pattern-C bracket: sample n points in each row's [arg_l, arg_u]
+    and verify the enclosure brackets f(x). Returns the maximum
+    violation (zero on success). All math in fp64 to keep the truth
+    independent of the compute dtype."""
+    f = _NP_GT[name]
+    a64 = arg_l.astype(np.float64)
+    b64 = arg_u.astype(np.float64)
+    x64 = x0.astype(np.float64)
+    c64 = coeffs.astype(np.float64)
+
+    ts = np.linspace(0.0, 1.0, n_samples)
+    xs = a64[:, None] + ts[None, :] * (b64 - a64)[:, None]
+    dx = xs - x64[:, None]
+    fv = f(xs)
+
+    p0 = c64[:, 0:1]
+    if degree == 1:
+        b1 = p0 + c64[:, 1:2] * dx
+        b2 = p0 + c64[:, 2:3] * dx
+    elif degree == 2:
+        base = p0 + c64[:, 1:2] * dx
+        b1 = base + c64[:, 2:3] * dx**2
+        b2 = base + c64[:, 3:4] * dx**2
+    else:  # degree 3
+        base = p0 + c64[:, 1:2] * dx + c64[:, 2:3] * dx**2
+        b1 = base + c64[:, 3:4] * dx**3
+        b2 = base + c64[:, 4:5] * dx**3
+
+    lower = np.minimum(b1, b2)
+    upper = np.maximum(b1, b2)
+    viol = np.maximum(0.0, np.maximum(lower - fv, fv - upper))
+    return float(np.max(viol))
+
+
+def _validity_slack(name, np_dt, degree, x0, arg_l, arg_u):
+    """Ulp-scaled validity tolerance.
+
+    Slack = ``8 * degree * eps * max(|f|_max_in_region, 1.0)``
+    where |f|_max is bounded by the function's value at the wider end.
+    The ``8 * degree`` factor is the conservative project standard for
+    a polynomial of that order — each Taylor term contributes a few
+    ulp of rounding, plus one `wp_dtype` round-trip from the kernel
+    boundary to the validity-check fp64 reconstruction.
+    """
+    eps = np.finfo(np_dt).eps
+    # Bound |f| by sampling f at the interval endpoints + center.
+    pts = np.stack([arg_l, x0, arg_u]).astype(np.float64)
+    f_vals = np.abs(_NP_GT[name](pts))
+    f_max = float(np.max(f_vals))
+    return 8.0 * degree * eps * max(f_max, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Tests — random validity (Pattern C)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("name", _FUNC_NAMES)
+@pytest.mark.parametrize("degree", [1, 2, 3])
+@pytest.mark.parametrize("dt_str,jnp_dt,wp_dt,np_dt", _DTYPE_SETS)
+def test_warp_random_validity(name, degree, dt_str, jnp_dt, wp_dt, np_dt):
+    """Pattern C — bracket holds on 5000 random samples per cell."""
+    (x_lo, x_hi), (w_lo, w_hi) = _DOMAINS[name]
+    rng = np.random.default_rng(seed=0xBEEF + degree)
+    n = 5000
+    x0 = rng.uniform(x_lo, x_hi, n).astype(np_dt)
+    w  = rng.uniform(w_lo, w_hi, n).astype(np_dt)
+    arg_l = (x0 - w).astype(np_dt)
+    arg_u = (x0 + w).astype(np_dt)
+    if name == "log":
+        arg_l = np.maximum(arg_l, np_dt(1e-7))
+        x0 = np.maximum(x0, arg_l + np_dt(1e-8))
+
+    enc_fn = get_elementwise_enclosures(wp_dt, degree)[FUNCTION_NAME_MAP[name]]
+    launch = _make_warp_launch(wp_dt, degree, enc_fn)
+    coeffs = launch(n, x0, arg_l, arg_u)
+
+    # The legacy script used a single ``1e-4``/``1e-9`` literal threshold.
+    # Convert to ulp-scaled per-cell slack: each row's slack is bounded
+    # by 8 * degree * eps * max(|f|, 1) — the worst-case slack across
+    # rows is the max we tolerate here.
+    slack = _validity_slack(name, np_dt, degree, x0, arg_l, arg_u)
+    # Sanity floor: keep at least the legacy fp32 threshold for fp32, the
+    # legacy fp64 threshold for fp64; we want strict-or-equal vs legacy.
+    legacy_floor = 1e-4 if np_dt == np.float32 else 1e-9
+    tol = max(slack, legacy_floor)
+
+    v = _max_validity_violation(name, x0, arg_l, arg_u, coeffs, degree,
+                                n_samples=200)
+    assert v <= tol, (
+        f"warp {name} d{degree} {dt_str}: random-sample bracket violated "
+        f"by {v:.3e} > tol={tol:.3e}")
+
+
+@pytest.mark.parametrize("name", _FUNC_NAMES)
+@pytest.mark.parametrize("degree", [1, 2, 3])
+@pytest.mark.parametrize("dt_str,jnp_dt,wp_dt,np_dt", _DTYPE_SETS)
+def test_warp_extreme_validity(name, degree, dt_str, jnp_dt, wp_dt, np_dt):
+    """Pattern C on hand-picked boundary inputs (kinks, near-singularities,
+    tiny widths). The legacy diagnostic ran the same set; we lock it
+    here under per-cell ulp tolerance."""
+    cases = _EXTREME_CASES[name]
+    n = len(cases)
+    x0 = np.array([c[0] for c in cases], dtype=np_dt)
+    w  = np.array([c[1] for c in cases], dtype=np_dt)
+    arg_l = (x0 - w).astype(np_dt)
+    arg_u = (x0 + w).astype(np_dt)
+    if name == "log":
+        arg_l = np.maximum(arg_l, np_dt(1e-8))
+        x0 = np.clip(x0, arg_l + np_dt(1e-9), None)
+
+    enc_fn = get_elementwise_enclosures(wp_dt, degree)[FUNCTION_NAME_MAP[name]]
+    launch = _make_warp_launch(wp_dt, degree, enc_fn)
+    coeffs = launch(n, x0, arg_l, arg_u)
+
+    slack = _validity_slack(name, np_dt, degree, x0, arg_l, arg_u)
+    legacy_floor = 1e-4 if np_dt == np.float32 else 1e-9
+    tol = max(slack, legacy_floor)
+    v = _max_validity_violation(name, x0, arg_l, arg_u, coeffs, degree,
+                                n_samples=200)
+    assert v <= tol, (
+        f"warp {name} d{degree} {dt_str} extreme-inputs: bracket "
+        f"violated by {v:.3e} > tol={tol:.3e}")
+
+
+@pytest.mark.parametrize("name", _FUNC_NAMES)
+@pytest.mark.parametrize("degree", [1, 2, 3])
+@pytest.mark.parametrize("dt_str,jnp_dt,wp_dt,np_dt", _DTYPE_SETS)
+def test_warp_no_nan_or_inf(name, degree, dt_str, jnp_dt, wp_dt, np_dt):
+    """Output sanity: no NaN/Inf in the random or extreme batches."""
+    # Random
+    (x_lo, x_hi), (w_lo, w_hi) = _DOMAINS[name]
+    rng = np.random.default_rng(seed=0xC0DE + degree)
+    n_r = 1024
+    x0r = rng.uniform(x_lo, x_hi, n_r).astype(np_dt)
+    wr  = rng.uniform(w_lo, w_hi, n_r).astype(np_dt)
+    al_r = (x0r - wr).astype(np_dt)
+    au_r = (x0r + wr).astype(np_dt)
+    if name == "log":
+        al_r = np.maximum(al_r, np_dt(1e-7))
+        x0r = np.maximum(x0r, al_r + np_dt(1e-8))
+
+    enc_fn = get_elementwise_enclosures(wp_dt, degree)[FUNCTION_NAME_MAP[name]]
+    launch = _make_warp_launch(wp_dt, degree, enc_fn)
+    coeffs_r = launch(n_r, x0r, al_r, au_r)
+
+    # Extreme
+    cases = _EXTREME_CASES[name]
+    n_e = len(cases)
+    x0e = np.array([c[0] for c in cases], dtype=np_dt)
+    we  = np.array([c[1] for c in cases], dtype=np_dt)
+    al_e = (x0e - we).astype(np_dt)
+    au_e = (x0e + we).astype(np_dt)
+    if name == "log":
+        al_e = np.maximum(al_e, np_dt(1e-8))
+        x0e = np.clip(x0e, al_e + np_dt(1e-9), None)
+    coeffs_e = launch(n_e, x0e, al_e, au_e)
+
+    assert not np.isnan(coeffs_r).any(), \
+        f"warp {name} d{degree} {dt_str} random: NaN in output coeffs"
+    assert not np.isinf(coeffs_r).any(), \
+        f"warp {name} d{degree} {dt_str} random: Inf in output coeffs"
+    assert not np.isnan(coeffs_e).any(), \
+        f"warp {name} d{degree} {dt_str} extreme: NaN in output coeffs"
+    assert not np.isinf(coeffs_e).any(), \
+        f"warp {name} d{degree} {dt_str} extreme: Inf in output coeffs"
+
+
+# ---------------------------------------------------------------------------
+# Sharp-path mask + JAX↔Warp tightness (degree 2 only)
+# ---------------------------------------------------------------------------
+def _sharp_path_mask(name, x0, arg_l, arg_u):
+    """Boolean mask: True where the warp deg-2 enclosure uses the sharp
+    (Theorem 2) path rather than the Lagrange fallback. Tightness is
+    only meaningful on the sharp subset — Lagrange cells are wider by
+    design (correctness requirement)."""
+    if name == "gelu":
+        GHE = 2.0  # GELU_HESSIAN_EXTREMA
+        return ((arg_u <= -GHE)
+                | ((arg_l >= -GHE) & (arg_u <= 0.0))
+                | ((arg_l >= 0.0) & (arg_u <= GHE))
+                | (arg_l >= GHE))
+    if name == "hard_silu":
+        K = 3.0
+        same_quad = (arg_l >= -K) & (arg_u <= K) & (x0 >= -K) & (x0 <= K)
+        same_left = (arg_u <= -K) & (x0 <= -K)
+        same_right = (arg_l >= K) & (x0 >= K)
+        return same_quad | same_left | same_right
+    return np.ones(len(x0), dtype=bool)
+
+
+def _jax_coeffs_deg2(fid, x0, arg_l, arg_u, jnp_dt):
+    """Return (n, 4) [p0, p1, p2_l, p2_u] from the JAX reference."""
+    def single(x0v, l, u):
+        tr = Interval(jnp.array([l]), jnp.array([u]))
+        enc = get_elementwise_taylor_enclosure(
+            fid, jnp.array([x0v]), tr, degree=2)
+        p0   = enc.real_coeffs[0, 0]
+        p1   = enc.real_coeffs[1, 0]
+        p2_l = enc.interval_coeffs.lower[0, 0]
+        p2_u = enc.interval_coeffs.upper[0, 0]
+        return jnp.array([p0, p1, p2_l, p2_u])
+
+    out = jax.vmap(single)(
+        jnp.array(x0,    dtype=jnp_dt),
+        jnp.array(arg_l, dtype=jnp_dt),
+        jnp.array(arg_u, dtype=jnp_dt),
+    )
+    out.block_until_ready()
+    return np.asarray(out)
+
+
+@pytest.mark.parametrize("name", _FUNC_NAMES)
+@pytest.mark.parametrize("dt_str,jnp_dt,wp_dt,np_dt", _DTYPE_SETS)
+def test_warp_jax_tightness_deg2(name, dt_str, jnp_dt, wp_dt, np_dt):
+    """The warp deg-2 enclosure must not be looser than the JAX
+    reference by more than width-tol on more than 1% of the *sharp-path*
+    cells (the legacy diagnostic's tightness gate, lifted into pytest).
+    Lagrange-fallback cells are excluded by design — they are wider on
+    purpose to preserve soundness when the Theorem-2 monotonicity
+    condition fails."""
+    (x_lo, x_hi), (w_lo, w_hi) = _DOMAINS[name]
+    rng = np.random.default_rng(seed=0xD00D + 2)
+    n = 5000
+    x0 = rng.uniform(x_lo, x_hi, n).astype(np_dt)
+    w  = rng.uniform(w_lo, w_hi, n).astype(np_dt)
+    arg_l = (x0 - w).astype(np_dt)
+    arg_u = (x0 + w).astype(np_dt)
+    if name == "log":
+        arg_l = np.maximum(arg_l, np_dt(1e-7))
+        x0 = np.maximum(x0, arg_l + np_dt(1e-8))
+
+    enc_fn = get_elementwise_enclosures(wp_dt, 2)[FUNCTION_NAME_MAP[name]]
+    launch = _make_warp_launch(wp_dt, 2, enc_fn)
+    warp_c = launch(n, x0, arg_l, arg_u)
+    fid = _FID_BY_NAME[name]
+    jax_c  = _jax_coeffs_deg2(fid, x0, arg_l, arg_u, jnp_dt)
+
+    # JAX validity per-row (we only count tightness on rows where JAX is
+    # actually a sound enclosure; otherwise "warp wider than jax" can
+    # mean "warp is correct, jax was loose-broken").
+    jax_padded = np.column_stack([jax_c, np.zeros((n, 1))])
+    jax_viol = _validity_violation_per_row(name, x0, arg_l, arg_u,
+                                           jax_padded, degree=2)
+    legacy_floor = 1e-4 if np_dt == np.float32 else 1e-9
+    jax_valid = jax_viol <= legacy_floor
+
+    sharp = _sharp_path_mask(name, x0, arg_l, arg_u)
+    compare_mask = sharp & jax_valid
+    n_compare = int(np.sum(compare_mask))
+    # The domain configuration is chosen so every function has at least
+    # some sharp-path cells where JAX is also valid; if this assertion
+    # ever fires, the domain or sharp-mask is misconfigured and the
+    # tightness signal would otherwise silently disappear.
+    assert n_compare > 0, (
+        f"{name} {dt_str}: zero sharp-path cells with valid JAX — "
+        f"tightness gate would compare nothing; domain or sharp-mask "
+        f"misconfigured")
+
+    warp_w = warp_c[:, 3] - warp_c[:, 2]
+    jax_w  = jax_c[:, 3]  - jax_c[:, 2]
+    diff_w = warp_w - jax_w
+
+    # Width tolerance: account for warp's wp_dtype-specialised constants
+    # (e.g. erf approximation differs from JAX's by a few ulp-scaled by
+    # |coeff|). The legacy literal was ``max(thresh, 1e-6, max_p0 * 4)``;
+    # convert to ulp-scaled: max(legacy_floor, 4 * |p0|_max).
+    max_p0 = float(np.max(np.abs(warp_c[:, 0] - jax_c[:, 0])))
+    width_tol = max(legacy_floor, max_p0 * 4)
+    looser = int(np.sum(diff_w[compare_mask] > width_tol))
+    cap = int(0.01 * max(n_compare, 1))
+    assert looser <= cap, (
+        f"warp {name} d2 {dt_str}: warp-vs-jax tightness regression — "
+        f"{looser}/{n_compare} sharp cells looser than jax by > "
+        f"{width_tol:.3e} (cap = 1%, i.e. {cap})")
+
+
+def _validity_violation_per_row(name, x0, arg_l, arg_u, coeffs, degree,
+                                n_samples=200):
+    """Per-row max bracket violation; used by the tightness test to
+    exclude rows where JAX was itself out of bracket."""
+    f = _NP_GT[name]
+    a64 = arg_l.astype(np.float64)
+    b64 = arg_u.astype(np.float64)
+    x64 = x0.astype(np.float64)
+    c64 = coeffs.astype(np.float64)
+    ts = np.linspace(0.0, 1.0, n_samples)
+    xs = a64[:, None] + ts[None, :] * (b64 - a64)[:, None]
+    dx = xs - x64[:, None]
+    fv = f(xs)
+    p0 = c64[:, 0:1]
+    if degree == 1:
+        b1 = p0 + c64[:, 1:2] * dx
+        b2 = p0 + c64[:, 2:3] * dx
+    elif degree == 2:
+        base = p0 + c64[:, 1:2] * dx
+        b1 = base + c64[:, 2:3] * dx**2
+        b2 = base + c64[:, 3:4] * dx**2
+    else:
+        base = p0 + c64[:, 1:2] * dx + c64[:, 2:3] * dx**2
+        b1 = base + c64[:, 3:4] * dx**3
+        b2 = base + c64[:, 4:5] * dx**3
+    lower = np.minimum(b1, b2)
+    upper = np.maximum(b1, b2)
+    viol = np.maximum(0.0, np.maximum(lower - fv, fv - upper))
+    return viol.max(axis=1)
+
+
+# ---------------------------------------------------------------------------
+# Compose-kernel storage × compute matrix (Pattern D + cross-impl)
+# ---------------------------------------------------------------------------
+def _compose_deg2_sizes(dim):
+    """Inner degree-2 layout sizes for the fused-deg2 compose kernel.
+
+    Reads from the project's authoritative coefficient-length cache so
+    the test never drifts from kernel layout: ``num_real`` is the count
+    of (1 + linear) coefficients and ``num_intv`` is the count of
+    degree-2 monomial coefficients.
+    """
+    from jnp_bounds.utils.dim_degree_coefficients import (
+        dim_degree_to_coeff_len_cache,
+    )
+    num_real  = dim_degree_to_coeff_len_cache[(dim, 1)]
+    num_total = dim_degree_to_coeff_len_cache[(dim, 2)]
+    return num_real, num_total - num_real
+
+
+def _build_random_input_for_compose(dim, batch, num_real, num_intv, np_dt,
+                                    seed):
+    """Return ``(tr_l, tr_u, real_coeffs, intv_l, intv_u)`` numpy arrays
+    sized for ``kernel_fused_elementwise_compose_degree2``."""
+    rng = np.random.default_rng(seed=seed)
+    tr_l = np.full((dim,), -0.5, dtype=np_dt)
+    tr_u = np.full((dim,),  0.5, dtype=np_dt)
+    real = (rng.normal(size=(num_real, batch)) * 0.1).astype(np_dt)
+    real[0] = 0.0  # x0 = 0 keeps us in the smooth core of the function.
+    intv_mid = (rng.normal(size=(num_intv, batch)) * 0.1).astype(np_dt)
+    intv_hw  = (rng.uniform(size=(num_intv, batch)) * 0.01).astype(np_dt)
+    return tr_l, tr_u, real, (intv_mid - intv_hw).astype(np_dt), \
+        (intv_mid + intv_hw).astype(np_dt)
+
+
+def _run_fused_deg2(jnp_dt, compute_dtype, dim, batch, function_index,
+                    np_inputs):
+    """Build + run a fused-deg2 compose kernel. Returns
+    ``(real_out, il_out, iu_out)`` as numpy arrays (cast to fp64 for
+    cross-storage comparison)."""
+    from jnp_bounds.warp_kernels.compose_polynomials.builder import (
+        build_compose_kernel,
+    )
+
+    fused = build_compose_kernel(
+        (batch,), jnp_dt, dim,
+        inner_degree=2, outer_degree=2,
+        function_index=function_index,
+        compute_dtype=compute_dtype,
+        return_jax_ffi_flag=True,
+    )
+    tr_l_np, tr_u_np, real_np, il_np, iu_np = np_inputs
+    tr_l = jnp.asarray(tr_l_np, dtype=jnp_dt)
+    tr_u = jnp.asarray(tr_u_np, dtype=jnp_dt)
+    real = jnp.asarray(real_np, dtype=jnp_dt)
+    il   = jnp.asarray(il_np,   dtype=jnp_dt)
+    iu   = jnp.asarray(iu_np,   dtype=jnp_dt)
+
+    r, il_o, iu_o = fused(tr_l, tr_u, real, il, iu)
+    r.block_until_ready()
+    return (np.asarray(r).astype(np.float64),
+            np.asarray(il_o).astype(np.float64),
+            np.asarray(iu_o).astype(np.float64))
+
+
+# Cherry-pick a representative function (sigmoid is the project's
+# bunny target and exercises both real and interval coefficient paths).
+_REP_FUNCTION_INDEX = FUNCTION_NAME_MAP["sigmoid"]
+
+
+def test_compose_kernel_default_compute_matches_explicit_storage_fp32():
+    """Pattern D — building with ``compute_dtype=None`` must produce
+    bit-identical output to building with ``compute_dtype=jnp.float32``
+    when storage is fp32. Locks the no-op-refactor invariant from the
+    mixed-precision plan."""
+    dim, batch = 3, 256
+    num_real, num_intv = _compose_deg2_sizes(dim)
+    inputs = _build_random_input_for_compose(
+        dim, batch, num_real, num_intv, np.float32, seed=20240507)
+
+    r_default, il_default, iu_default = _run_fused_deg2(
+        jnp.float32, None, dim, batch, _REP_FUNCTION_INDEX, inputs)
+    r_explicit, il_explicit, iu_explicit = _run_fused_deg2(
+        jnp.float32, jnp.float32, dim, batch, _REP_FUNCTION_INDEX, inputs)
+
+    np.testing.assert_array_equal(r_default,  r_explicit)
+    np.testing.assert_array_equal(il_default, il_explicit)
+    np.testing.assert_array_equal(iu_default, iu_explicit)
+
+
+def test_compose_kernel_default_compute_matches_explicit_storage_fp64():
+    """Pattern D — same invariant at fp64 storage."""
+    dim, batch = 3, 256
+    num_real, num_intv = _compose_deg2_sizes(dim)
+    inputs = _build_random_input_for_compose(
+        dim, batch, num_real, num_intv, np.float64, seed=20240508)
+
+    r_default, il_default, iu_default = _run_fused_deg2(
+        jnp.float64, None, dim, batch, _REP_FUNCTION_INDEX, inputs)
+    r_explicit, il_explicit, iu_explicit = _run_fused_deg2(
+        jnp.float64, jnp.float64, dim, batch, _REP_FUNCTION_INDEX, inputs)
+
+    np.testing.assert_array_equal(r_default,  r_explicit)
+    np.testing.assert_array_equal(il_default, il_explicit)
+    np.testing.assert_array_equal(iu_default, iu_explicit)
+
+
+def test_compose_kernel_mixed_precision_matches_fp64_within_fp32_ulp():
+    """The 'mixed' regime (fp32 storage + fp64 compute) must agree with
+    pure fp64 within fp32 storage ulp — its purpose is to deliver fp64
+    *arithmetic* on fp32 *storage*, so the only error source is the
+    storage-boundary cast (≤ 1 fp32 ulp)."""
+    dim, batch = 3, 256
+    num_real, num_intv = _compose_deg2_sizes(dim)
+
+    # Build both inputs from the same fp64 seed, then cast to fp32 for
+    # the mixed run.
+    inputs64 = _build_random_input_for_compose(
+        dim, batch, num_real, num_intv, np.float64, seed=20240509)
+    inputs32 = tuple(arr.astype(np.float32) for arr in inputs64)
+
+    r64, il64, iu64 = _run_fused_deg2(
+        jnp.float64, jnp.float64, dim, batch, _REP_FUNCTION_INDEX, inputs64)
+    r32m, il32m, iu32m = _run_fused_deg2(
+        jnp.float32, jnp.float64, dim, batch, _REP_FUNCTION_INDEX, inputs32)
+
+    # The mixed run uses fp32 storage; tolerance is fp32 ulp scaled by
+    # the magnitude of each coefficient. We use ``rtol=1e-5`` (~1 fp32
+    # ulp on values of unit magnitude) plus an absolute floor matching
+    # fp32 subnormal precision.
+    np.testing.assert_allclose(r32m,  r64,  rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(il32m, il64, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(iu32m, iu64, rtol=1e-5, atol=1e-6)
+
+
+def test_compose_kernel_unsupported_storage_compute_pair_rejected():
+    """Pattern E — ``(storage=fp64, compute=fp32)`` is not supported.
+    The dispatch layer (``_resolve_compute_dtype``) rejects it with
+    ValueError; the kernel builder itself does not police compute_dtype,
+    but ``TaylorEnclosureArithmetic`` and any user routing through
+    ``precision_mode='fp32'`` on fp64 storage hits this path."""
+    # The reject lives in ``_resolve_compute_dtype`` (covered in detail
+    # by ``tests/unit/test_precision_mode_validation.py``); we surface
+    # it again here for the *integration*-tier audit trail since this
+    # is the path users see when they pick a real compose kernel.
+    from jnp_bounds.enclosure_arithmetic import _resolve_compute_dtype
+    with pytest.raises(ValueError, match="requires fp32 input"):
+        _resolve_compute_dtype("fp32", jnp.float64)
+
+
+# ---------------------------------------------------------------------------
+# Cross-impl numpy ⇄ jax ⇄ warp coefficient agreement (deg 2)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("name", _FUNC_NAMES)
+@pytest.mark.parametrize("dt_str,jnp_dt,wp_dt,np_dt", _DTYPE_SETS)
+def test_warp_taylor_coeffs_match_jax_deg2(name, dt_str, jnp_dt, wp_dt,
+                                           np_dt):
+    """Cross-impl Taylor-coefficient agreement (deg 2 only — warp
+    exposes p0, p1 as deterministic Taylor coefficients; interval-coeff
+    endpoints can legitimately differ because warp uses dtype-specialised
+    interval-arithmetic constants).
+
+    Every warp implementation ought to compute the same f(x0) and
+    f'(x0) the JAX implementation does up to a few ulp.
+    """
+    (x_lo, x_hi), (w_lo, w_hi) = _DOMAINS[name]
+    rng = np.random.default_rng(seed=0xCAFE + 2)
+    n = 256
+    x0 = rng.uniform(x_lo, x_hi, n).astype(np_dt)
+    w  = rng.uniform(w_lo, w_hi, n).astype(np_dt)
+    arg_l = (x0 - w).astype(np_dt)
+    arg_u = (x0 + w).astype(np_dt)
+    if name == "log":
+        arg_l = np.maximum(arg_l, np_dt(1e-7))
+        x0 = np.maximum(x0, arg_l + np_dt(1e-8))
+
+    enc_fn = get_elementwise_enclosures(wp_dt, 2)[FUNCTION_NAME_MAP[name]]
+    launch = _make_warp_launch(wp_dt, 2, enc_fn)
+    warp_c = launch(n, x0, arg_l, arg_u)
+    fid = _FID_BY_NAME[name]
+    jax_c = _jax_coeffs_deg2(fid, x0, arg_l, arg_u, jnp_dt)
+
+    eps = np.finfo(np_dt).eps
+    # 64 ulp slack scales the coefficient magnitude (warp's elementwise
+    # primitives can use slightly different numerically-equivalent
+    # algebraic forms — sigmoid via ``1/(1+exp(-x))`` vs the unconditional
+    # form, etc.). Floor at 1.0 to keep near-zero coefficients
+    # comparable in absolute terms.
+    for k in (0, 1):
+        diff = np.abs(warp_c[:, k] - jax_c[:, k])
+        slack = 64.0 * eps * np.maximum(np.abs(jax_c[:, k]), 1.0)
+        assert np.all(diff <= slack), (
+            f"warp {name} d2 {dt_str} coeff {k}: max diff "
+            f"{float(np.max(diff)):.3e} > 64 ulp slack")

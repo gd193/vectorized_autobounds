@@ -154,6 +154,40 @@ def run(batch: int):
     return max(md_r, md_lo, md_hi)
 
 
+import pytest
+
+
+def _current_gpu_arch():
+    try:
+        wp.init()
+        dev = wp.get_device()
+        return int(dev.arch) if dev.is_cuda else None
+    except Exception:
+        return None
+
+
+pytestmark = pytest.mark.skipif(
+    _current_gpu_arch() != 86,
+    reason="k_b_prime_tc_d64 kernel hardcoded to sm_86 (Ampere GA102); "
+           f"current arch=sm_{_current_gpu_arch()}",
+)
+
+
+@pytest.mark.parametrize("batch_size", [32, 256, 1024, 4096])
+def test_k_b_prime_tc_chain_matches_simt_kb(batch_size):
+    """TC affine + SIMT compose vs SIMT K_B end-to-end.
+
+    Both paths do affine + swish-compose at d=64. fp16-mma in the TC
+    path drifts ~1e-4 on affine; compose amplifies by p2·||δ||² giving
+    ~1e-2 at trust-region 0.5. >2e-2 indicates a real logic divergence
+    — the M4 validity sampler in `validity_k_b_prime_tc_d64.py` is the
+    authoritative correctness gate; this is a regression sentinel.
+    """
+    wp.init()
+    diff = run(batch_size)
+    assert diff < 2e-2, f"batch={batch_size} failed: max_abs={diff}"
+
+
 if __name__ == "__main__":
     wp.init()
     for bs in [32, 256, 1024, 4096]:

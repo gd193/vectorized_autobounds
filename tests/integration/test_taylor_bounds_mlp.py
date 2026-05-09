@@ -62,7 +62,9 @@ def _check_parity(params, depth, x_batch, tr, max_degree=2, atol=1e-6, rtol=1e-6
       params, depth, batch_size=x_batch.shape[0],
       max_degree=max_degree, activation="swish", use_tinynn=False,
   )
-  ours = bound_fn(x_batch, tr)
+  # Post-N5 API: bound_fn takes (params_runtime, x_batch, trust_region) so
+  # callers can swap params at call time without recompiling.
+  ours = bound_fn(params, x_batch, tr)
   ref = _hand_rolled_path(params, depth, x_batch, tr, max_degree=max_degree)
 
   r1, l1, h1 = _bounds_to_lo_hi(ours, x_batch)
@@ -91,8 +93,8 @@ def _check_containment(params, depth, x_batch, tr, eps_widening_bits=5):
       params, depth, batch_size=x_batch.shape[0],
       use_tinynn=False,
   )
-  fast_b = fast(x_batch, tr)
-  slow_b = slow(x_batch, tr)
+  fast_b = fast(params, x_batch, tr)
+  slow_b = slow(params, x_batch, tr)
 
   _, lf, hf = _bounds_to_lo_hi(fast_b, x_batch)
   _, ls, hs = _bounds_to_lo_hi(slow_b, x_batch)
@@ -108,8 +110,8 @@ def _check_containment(params, depth, x_batch, tr, eps_widening_bits=5):
 def _check_tree(params, depth, x_batch, tr):
   fast = ab.taylor_bounds_mlp(params, depth, x_batch.shape[0], use_tinynn=True)
   slow = ab.taylor_bounds_mlp(params, depth, x_batch.shape[0], use_tinynn=False)
-  rf = fast(x_batch, tr)
-  rs = slow(x_batch, tr)
+  rf = fast(params, x_batch, tr)
+  rs = slow(params, x_batch, tr)
   return jax.tree_util.tree_structure(rf) == jax.tree_util.tree_structure(rs)
 
 
@@ -156,6 +158,79 @@ def main():
   print()
   print("OVERALL:", "PASS" if all_ok else "FAIL")
   return 0 if all_ok else 1
+
+
+import pytest
+
+
+_DEPTHS = [3, 5, 9]
+_SEEDS = [0, 1, 2]
+
+
+def _build_case(depth, seed, batch=32, d_hidden=32):
+  layer_sizes = [3] + [d_hidden] * (depth - 1) + [1]
+  params = init_params(layer_sizes, jax.random.PRNGKey(seed))
+  rng = np.random.default_rng(seed + 1000)
+  x_batch = jnp.asarray(rng.uniform(-1.0, 1.0, (batch, 3)).astype(np.float32))
+  tr = Interval(lower=jnp.array([-0.05] * 3, jnp.float32),
+                upper=jnp.array([0.05] * 3, jnp.float32))
+  return params, x_batch, tr
+
+
+@pytest.mark.parametrize("depth", _DEPTHS)
+@pytest.mark.parametrize("seed", _SEEDS)
+@pytest.mark.slow
+def test_taylor_bounds_mlp_parity_with_hand_rolled_path(depth, seed):
+  """``taylor_bounds_mlp(use_tinynn=False)`` ≡ today's hand-rolled
+  ``jit(vmap(taylor_bounds(..., use_warp=True)))`` (post axis-swap).
+  """
+  params, x_batch, tr = _build_case(depth, seed)
+  par_ok, diffs = _check_parity(params, depth, x_batch, tr)
+  assert par_ok, f"D={depth} s={seed} parity drift: {diffs}"
+
+
+@pytest.mark.parametrize("depth", _DEPTHS)
+@pytest.mark.parametrize("seed", _SEEDS)
+@pytest.mark.slow
+def test_taylor_bounds_mlp_tinynn_encloses_slow_path(depth, seed):
+  """TinyNN bounds enclose the slow path's bounds within fp16 widening
+  (γ=1.0) plus a 1e-3 relative slop floor.
+  """
+  params, x_batch, tr = _build_case(depth, seed)
+  cont_ok, fast_b = _check_containment(params, depth, x_batch, tr)
+  assert cont_ok, f"D={depth} s={seed}: TinyNN bound does not enclose slow"
+
+
+@pytest.mark.parametrize("depth", _DEPTHS)
+@pytest.mark.parametrize("seed", _SEEDS)
+@pytest.mark.slow
+def test_taylor_bounds_mlp_tree_structure_matches(depth, seed):
+  """Both backends must return identically-shaped pytrees so callers
+  can flip ``use_tinynn`` without restructuring downstream code.
+  """
+  params, x_batch, tr = _build_case(depth, seed)
+  assert _check_tree(params, depth, x_batch, tr), (
+      f"D={depth} s={seed}: pytree structure differs between backends"
+  )
+
+
+@pytest.mark.parametrize("depth", _DEPTHS)
+@pytest.mark.parametrize("seed", _SEEDS)
+@pytest.mark.slow
+def test_taylor_bounds_mlp_tinynn_validity(depth, seed):
+  """TinyNN bound encloses the underlying MLP at sampled δ
+  (200 samples, 0 violations required).
+  """
+  params, x_batch, tr = _build_case(depth, seed)
+  _, fast_b = _check_containment(params, depth, x_batch, tr)
+  max_viol, n_viol, n_s = validity_check(
+      params, np.asarray(x_batch), tr, fast_b.polynomial_enclosure,
+      samples=200, rng_seed=seed * 100 + 1,
+  )
+  assert n_viol == 0, (
+      f"D={depth} s={seed}: {n_viol}/{n_s} validity violations; "
+      f"max={max_viol:.3e}"
+  )
 
 
 if __name__ == "__main__":

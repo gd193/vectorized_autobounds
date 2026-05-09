@@ -106,6 +106,41 @@ def run(batch: int):
     return md_r, md_lo, md_hi
 
 
+import pytest
+
+
+def _current_gpu_arch():
+    try:
+        wp.init()
+        dev = wp.get_device()
+        return int(dev.arch) if dev.is_cuda else None
+    except Exception:
+        return None
+
+
+pytestmark = pytest.mark.skipif(
+    _current_gpu_arch() != 86,
+    reason="neural_field_forward_tc kernel hardcoded to sm_86 (Ampere "
+           f"GA102); current arch=sm_{_current_gpu_arch()}",
+)
+
+
+@pytest.mark.parametrize("batch_size", [32, 256, 1024])
+def test_full_tc_matches_simt_neural_field(batch_size):
+    """Full 4-layer TC pipeline vs SIMT fused_neural_field at d=64.
+
+    The TC path uses fp16 mma in layers 2-3, amplified through the
+    multinomial compose. Tolerances 5e-2/1e-1 are the expected fp16
+    drift envelope; a wider divergence indicates a logic bug.
+    Authoritative validity is the M4 sampler (`validity_neural_field_tc_full.py`).
+    """
+    wp.init()
+    mdr, mdlo, mdhi = run(batch_size)
+    assert mdr < 5e-2, f"batch={batch_size} real diff {mdr}"
+    assert mdlo < 1e-1, f"batch={batch_size} lo diff {mdlo}"
+    assert mdhi < 1e-1, f"batch={batch_size} hi diff {mdhi}"
+
+
 if __name__ == "__main__":
     wp.init()
     for bs in [32, 256, 1024]:

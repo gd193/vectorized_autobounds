@@ -101,6 +101,40 @@ def run(batch: int):
     return md_r, md_lo, md_hi
 
 
+import pytest
+
+
+def _current_gpu_arch():
+    try:
+        wp.init()
+        dev = wp.get_device()
+        return int(dev.arch) if dev.is_cuda else None
+    except Exception:
+        return None
+
+
+pytestmark = pytest.mark.skipif(
+    _current_gpu_arch() != 86,
+    reason="fused_k_b_prime_tc_single kernel hardcoded to sm_86 "
+           f"(Ampere GA102); current arch=sm_{_current_gpu_arch()}",
+)
+
+
+@pytest.mark.parametrize("batch_size", [32, 256, 1024])
+def test_fused_single_kernel_matches_two_kernel_chain(batch_size):
+    """Single-kernel fused K_B' TC == two-kernel (affine→compose) chain.
+
+    Both paths do identical math (fp16 mma affine + fp32 compose); only
+    fragment→position mapping and vec256 passing differ. A diff above
+    1e-4 indicates a passing/mapping bug, not arithmetic noise.
+    """
+    wp.init()
+    mdr, mdlo, mdhi = run(batch_size)
+    assert mdr < 1e-4, f"batch={batch_size} real diff {mdr}"
+    assert mdlo < 1e-4, f"batch={batch_size} lo diff {mdlo}"
+    assert mdhi < 1e-4, f"batch={batch_size} hi diff {mdhi}"
+
+
 if __name__ == "__main__":
     wp.init()
     for bs in [32, 256, 1024]:

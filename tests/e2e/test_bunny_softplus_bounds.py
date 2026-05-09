@@ -605,5 +605,34 @@ def main():
         run_orchestrator(args)
 
 
+import pytest
+
+
+@pytest.mark.slow
+def test_bunny_softplus_bounds_orchestrated():
+    """End-to-end soundness gate on bunny_softplus.eqx.
+
+    Spawns fp32 + fp64 subprocess workers (forced because the library
+    captures dtype state at import time). Each worker runs:
+      1. Self-consistency (lo<=hi, finite, real(0)==f(x0), monotone width)
+      2. Validity sweep (10k uniform + 26 boundary + 2x16x64 PGD samples)
+      3. Path parity (use_warp=True == use_warp=False)
+    Then a cross-precision pass compares fp32 vs fp64 dumps.
+
+    The orchestrator returns 0 on success and nonzero on any FAIL row;
+    we propagate that as the test's assertion. Uses ``--quick`` to keep
+    runtime ~2-3 min instead of ~15 min — full grid is still
+    invocable via ``python tests/e2e/test_bunny_softplus_bounds.py``.
+    """
+    if not os.path.exists(EQX_PATH):
+        pytest.skip(f"bunny weights not at {EQX_PATH}")
+    cmd = [sys.executable, __file__, "--quick"]
+    rc = subprocess.run(cmd, env=os.environ.copy()).returncode
+    assert rc == 0, (
+        f"bunny_softplus orchestrator returned exit {rc}: at least one "
+        "self-consistency / validity / parity / cross-precision check failed"
+    )
+
+
 if __name__ == "__main__":
     main()

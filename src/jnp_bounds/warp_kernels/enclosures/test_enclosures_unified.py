@@ -1,6 +1,12 @@
 """
 Unified stress test for elementwise enclosures.
 
+NOTE: Superseded by ``tests/integration/test_warp_enclosures.py``
+(pytest-collected, ulp-scaled tolerances). This script is kept as a
+diagnostic — useful for ad-hoc runs that print per-cell stats — but
+the regression gates live in pytest now. Don't add new coverage here;
+extend the pytest version.
+
 Coverage matrix: 10 functions × 2 dtypes (fp32, fp64) × 3 degrees (1, 2, 3)
 
 Per combination:

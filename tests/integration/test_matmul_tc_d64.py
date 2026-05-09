@@ -44,6 +44,42 @@ def _run(batch_size: int, rng):
     return max_abs
 
 
+import pytest
+
+
+def _current_gpu_arch():
+    try:
+        wp.init()
+        dev = wp.get_device()
+        return int(dev.arch) if dev.is_cuda else None
+    except Exception:
+        return None
+
+
+pytestmark = pytest.mark.skipif(
+    _current_gpu_arch() != 86,
+    reason="matmul_tc_d64 kernel hardcoded to sm_86 (Ampere GA102); current "
+           f"arch=sm_{_current_gpu_arch()}",
+)
+
+
+@pytest.mark.parametrize("batch_size", [32, 64, 256, 1024, 4096])
+def test_matmul_tc_d64_against_fp16_reference(batch_size):
+    """fp16 mma with fp32 accumulator vs fp16-cast numpy reference at d=64.
+
+    The reference reproduces the kernel's fp16-on-load cast for `x` and
+    fp16 storage for `W`, so this is a pure logic-bug check, not an
+    fp16-quantization test. Tolerance 1e-2 is the fp32-accumulator floor
+    for K=64; a wider error indicates a fragment/index bug, not noise.
+    """
+    wp.init()
+    # Keep the seed inside the test for determinism (don't share rng
+    # across parametrize cases — that couples them).
+    rng = np.random.default_rng(0xD64 + batch_size)
+    max_abs = _run(batch_size, rng)
+    assert max_abs < 1e-2, f"batch={batch_size} failed: max_abs={max_abs}"
+
+
 if __name__ == "__main__":
     wp.init()
     rng = np.random.default_rng(0)

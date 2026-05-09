@@ -15,11 +15,27 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
+import jax
 import jax.numpy as jnp
+# Enable x64 so fp64 dtype-axis tests can run alongside fp32. Must be set
+# before any jax computation; conftest GPU pin still applies.
+jax.config.update("jax_enable_x64", True)
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.types import Interval
 
 from tests._helpers import assert_close, assert_brackets, assert_dtype
+
+
+# Dtype matrix for parametrize widening. Both fp32 and fp64 must hit the
+# same code paths; fp64 is just a wider dtype, not a different algorithm.
+_DTYPES = [jnp.float32, jnp.float64]
+
+
+def _np_dtype_for(jnp_dtype):
+    """Map jnp dtype to numpy dtype for casts."""
+    if jnp_dtype == jnp.float64:
+        return np.float64
+    return np.float32
 
 
 # ─── helpers ─────────────────────────────────────────────────────────
@@ -257,6 +273,133 @@ def test_sum_along_axis():
     r = ia.sum(a, axis=0)
     assert_close(r.lower, np.float32([4.0, 6.0]), n_ulp=2)
     assert_close(r.upper, np.float32([6.0, 9.0]), n_ulp=2)
+
+
+# ─── segment_sum ─────────────────────────────────────────────────────
+
+
+def test_segment_sum_real_array_passes_through():
+    """If input is a plain array (not an Interval), the unary_interval_operator
+    decorator routes to `jax.ops.segment_sum` directly. Result must equal
+    the bare jnp segment-sum cell-wise. Single fused add chain per
+    segment — n_ulp bound by the per-segment count (here 2)."""
+    import jax
+    data = _arr([1.0, 2.0, 3.0, 4.0])
+    segs = jnp.asarray([0, 0, 1, 1], dtype=jnp.int32)
+    r = ia.segment_sum(data, segs, num_segments=2)
+    expected = jax.ops.segment_sum(data, segs, num_segments=2)
+    assert_close(r, np.asarray(expected), n_ulp=2)
+
+
+def test_segment_sum_interval_lower_upper_independent():
+    """For an interval input, output.lower must equal segment_sum(lower)
+    and output.upper must equal segment_sum(upper). The two endpoints
+    are independent monotone reductions — sum is monotone in each
+    argument, so the bracket is exact (not conservative)."""
+    import jax
+    a_lo = _arr([1.0, 2.0, 3.0, 4.0, 5.0])
+    a_hi = _arr([1.5, 2.5, 3.5, 4.5, 5.5])
+    segs = jnp.asarray([0, 0, 1, 1, 1], dtype=jnp.int32)
+    r = ia.segment_sum(Interval(a_lo, a_hi), segs, num_segments=2)
+    expected_lo = jax.ops.segment_sum(a_lo, segs, num_segments=2)
+    expected_hi = jax.ops.segment_sum(a_hi, segs, num_segments=2)
+    # Per-segment accumulation of up to 3 elements → n_ulp=3.
+    assert_close(r.lower, np.asarray(expected_lo), n_ulp=3)
+    assert_close(r.upper, np.asarray(expected_hi), n_ulp=3)
+
+
+def test_segment_sum_soundness_bracket_via_sampling():
+    """Pattern C: sample N truth points cell-wise from each input
+    interval, compute the truth segment_sum, verify the output bracket
+    contains every sampled truth. Per the implementation, the output is
+    `(segment_sum(lower), segment_sum(upper))` exactly — so the bracket
+    is tight (every sample inside [lower, upper] yields truth inside
+    the output bracket)."""
+    import jax
+    rng = np.random.default_rng(seed=20260507)
+    K = 12  # input length
+    a_lo_n = rng.normal(size=(K,)).astype(np.float32)
+    width = rng.uniform(0.0, 0.3, size=(K,)).astype(np.float32)
+    a_hi_n = a_lo_n + width
+    segs_n = rng.integers(0, 4, size=(K,)).astype(np.int32)
+    a_lo = _arr(a_lo_n)
+    a_hi = _arr(a_hi_n)
+    segs = jnp.asarray(segs_n)
+    out = ia.segment_sum(Interval(a_lo, a_hi), segs, num_segments=4)
+    out_lo = np.asarray(out.lower)
+    out_hi = np.asarray(out.upper)
+
+    # 256 truth samples cell-wise, each within [a_lo, a_hi].
+    eps32 = np.finfo(np.float32).eps
+    for _ in range(256):
+        u = rng.uniform(0.0, 1.0, size=(K,)).astype(np.float32)
+        x = a_lo_n + u * (a_hi_n - a_lo_n)
+        truth = np.asarray(jax.ops.segment_sum(
+            jnp.asarray(x), segs, num_segments=4))
+        # Per-segment ulp slack scales with segment-element count K.
+        slop = (K + 2) * eps32 * np.maximum(np.abs(truth), 1.0)
+        assert np.all(out_lo <= truth + slop), (
+            f"lower bound violated: out_lo={out_lo}, truth={truth}")
+        assert np.all(truth <= out_hi + slop), (
+            f"upper bound violated: out_hi={out_hi}, truth={truth}")
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_segment_sum_dtype_preserved(dtype):
+    """Output dtype matches input dtype for both fp32 and fp64. fp64
+    requires x64=True; enable inside the test (idempotent)."""
+    if dtype == jnp.float64:
+        import jax
+        jax.config.update("jax_enable_x64", True)
+    a_lo = _arr([1.0, 2.0, 3.0, 4.0], dtype)
+    a_hi = _arr([1.5, 2.5, 3.5, 4.5], dtype)
+    segs = jnp.asarray([0, 0, 1, 1], dtype=jnp.int32)
+    r = ia.segment_sum(Interval(a_lo, a_hi), segs, num_segments=2)
+    assert_dtype(r.lower, dtype)
+    assert_dtype(r.upper, dtype)
+
+
+def test_segment_sum_empty_segment_yields_zero():
+    """When num_segments exceeds the max segment id, the trailing
+    segments are empty and must yield the additive identity (0). Both
+    output endpoints must be zero at empty segments."""
+    a_lo = _arr([1.0, 2.0, 3.0])
+    a_hi = _arr([1.5, 2.5, 3.5])
+    segs = jnp.asarray([0, 0, 1], dtype=jnp.int32)
+    # Request 4 segments — id 2 and 3 are unused → empty.
+    r = ia.segment_sum(Interval(a_lo, a_hi), segs, num_segments=4)
+    out_lo = np.asarray(r.lower)
+    out_hi = np.asarray(r.upper)
+    # Segments 2 and 3 must be exactly zero (additive identity).
+    assert out_lo[2] == 0.0 and out_lo[3] == 0.0, (
+        f"empty-segment lower not zero: {out_lo}")
+    assert out_hi[2] == 0.0 and out_hi[3] == 0.0, (
+        f"empty-segment upper not zero: {out_hi}")
+    # Segments 0 and 1 should match the partial sums.
+    assert_close(out_lo[:2], np.float32([3.0, 3.0]), n_ulp=2)
+    assert_close(out_hi[:2], np.float32([4.0, 3.5]), n_ulp=2)
+
+
+def test_segment_sum_single_segment_equals_full_sum():
+    """When all ids = 0, segment_sum collapses to a full reduction —
+    must equal `IA.sum` over the same array. This is a structural
+    cross-check between two reductions that should be algebraically
+    equivalent."""
+    a_lo = _arr([1.0, 2.0, 3.0, 4.0])
+    a_hi = _arr([1.5, 2.5, 3.5, 4.5])
+    segs = jnp.zeros((4,), dtype=jnp.int32)
+    iv = Interval(a_lo, a_hi)
+    r_seg = ia.segment_sum(iv, segs, num_segments=1)
+    r_sum = ia.sum(iv, axis=0)
+    # segment_sum returns shape (1,); ia.sum over axis 0 collapses to
+    # scalar (). Compare flattened values. Both reductions sum 4
+    # elements → n_ulp=4.
+    seg_lo = np.asarray(r_seg.lower).flatten()
+    seg_hi = np.asarray(r_seg.upper).flatten()
+    sum_lo = np.atleast_1d(np.asarray(r_sum.lower))
+    sum_hi = np.atleast_1d(np.asarray(r_sum.upper))
+    assert_close(seg_lo, sum_lo, n_ulp=4)
+    assert_close(seg_hi, sum_hi, n_ulp=4)
 
 
 def test_prod_unrolled():
@@ -673,3 +816,750 @@ def test_arbitrary_bilinear_tensordot_interval_array():
     r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
     assert_close(r.lower, np.float32([0.0]), n_ulp=4)
     assert_close(r.upper, np.float32([3.0]), n_ulp=4)
+
+
+# ════════════════════════════════════════════════════════════════════
+#                          HARDENING — Pri 1
+# ════════════════════════════════════════════════════════════════════
+# Documented-correctness behaviors with previously-zero coverage.
+
+
+# ─── power: negative exponent + zero-crossing → ±inf saturation ──────
+
+
+def test_power_negative_exp_negative_interval_no_zero():
+    """`[-2, -0.5]^-1` — interval doesn't touch zero, no saturation.
+    `(-2)^-1 = -0.5`, `(-0.5)^-1 = -2`. Min/max of endpoints → [-2, -0.5].
+    Production lines 458-470: contains_zero_loose=False, so no NaN/inf
+    branch fires; standard endpoint enumeration. n_ulp=2 (1/x + min/max)."""
+    a = _iv([-2.0], [-0.5])
+    r = ia.power(a, jnp.asarray(-1, dtype=jnp.int32))
+    assert_close(r.lower, np.float32([-2.0]), n_ulp=2)
+    assert_close(r.upper, np.float32([-0.5]), n_ulp=2)
+
+
+def test_power_negative_exp_negative_interval_even_exponent():
+    """`[-2, -0.5]^-2` — even negative exponent; 1/x^2 monotone over a
+    strictly-negative interval. (-2)^-2 = 0.25, (-0.5)^-2 = 4.
+    No zero-crossing → no saturation; locks in finite branch."""
+    a = _iv([-2.0], [-0.5])
+    r = ia.power(a, jnp.asarray(-2, dtype=jnp.int32))
+    assert_close(r.lower, np.float32([0.25]), n_ulp=2)
+    assert_close(r.upper, np.float32([4.0]), n_ulp=2)
+
+
+def test_power_negative_exp_zero_crossing_saturates_to_pm_inf():
+    """`[-1, 1]^-1` — interval STRICTLY contains zero. Production
+    lines 467-469: `is_neg_exp_singular = (exp<0) AND contains_zero_loose`,
+    saturate to [-inf, +inf]. Lock-in the documented saturation behavior."""
+    a = _iv([-1.0], [1.0])
+    r = ia.power(a, jnp.asarray(-1, dtype=jnp.int32))
+    assert np.isneginf(np.asarray(r.lower)[0]), (
+        f"expected -inf lower, got {r.lower}")
+    assert np.isposinf(np.asarray(r.upper)[0]), (
+        f"expected +inf upper, got {r.upper}")
+
+
+def test_power_negative_exp_touching_zero_saturates():
+    """`[0, 1]^-1` — interval touches zero at lower. `contains_zero_loose`
+    is True (lower<=0 and upper>=0). Saturates to [-inf, +inf]."""
+    a = _iv([0.0], [1.0])
+    r = ia.power(a, jnp.asarray(-1, dtype=jnp.int32))
+    assert np.isneginf(np.asarray(r.lower)[0])
+    assert np.isposinf(np.asarray(r.upper)[0])
+
+
+def test_power_negative_exp_degenerate_at_zero_saturates():
+    """`[0, 0]^-2` — degenerate interval at zero. Singular for any
+    negative exponent. Must saturate to [-inf, +inf]."""
+    a = _iv([0.0], [0.0])
+    r = ia.power(a, jnp.asarray(-2, dtype=jnp.int32))
+    assert np.isneginf(np.asarray(r.lower)[0])
+    assert np.isposinf(np.asarray(r.upper)[0])
+
+
+def test_power_negative_exp_zero_crossing_even_exponent_saturates():
+    """`[-1, 1]^-2` — even negative exponent over zero-crossing interval.
+    True range of 1/x^2 over [-1,1]\\{0} is [1, +inf]. Production
+    saturates to [-inf, +inf] uniformly for any negative exponent that
+    hits zero (per docstring: ±inf is the right answer for 1/[-1,1])."""
+    a = _iv([-1.0], [1.0])
+    r = ia.power(a, jnp.asarray(-2, dtype=jnp.int32))
+    assert np.isneginf(np.asarray(r.lower)[0])
+    assert np.isposinf(np.asarray(r.upper)[0])
+
+
+def test_power_negative_exp_vectorized_mixed_saturation():
+    """Vector with mixed elements: one safe (no zero), one saturating.
+    Verifies the saturation mask is per-element, not whole-array."""
+    a = _iv([-2.0, -1.0], [-0.5, 1.0])  # 1st: strictly neg; 2nd: crosses 0
+    r = ia.power(a, jnp.asarray(-1, dtype=jnp.int32))
+    lo = np.asarray(r.lower)
+    hi = np.asarray(r.upper)
+    # First element finite ≈ [-2, -0.5]
+    assert np.isfinite(lo[0]) and np.isfinite(hi[0])
+    assert_close(lo[:1], np.float32([-2.0]), n_ulp=2)
+    assert_close(hi[:1], np.float32([-0.5]), n_ulp=2)
+    # Second element saturated
+    assert np.isneginf(lo[1]) and np.isposinf(hi[1])
+
+
+# ─── intersect: NaN saturation on disjoint, edge cases ───────────────
+
+
+def test_intersect_disjoint_yields_nan():
+    """Production lines 416-421: when `max(a_lo,b_lo) > min(a_hi,b_hi)`,
+    the empty result is saturated to NaN on both endpoints. Locks in
+    the documented sentinel behavior."""
+    a = _iv([0.0], [1.0])
+    b = _iv([2.0], [3.0])
+    r = ia.intersect(a, b)
+    assert np.all(np.isnan(np.asarray(r.lower)))
+    assert np.all(np.isnan(np.asarray(r.upper)))
+
+
+def test_intersect_touching_at_single_point_yields_degenerate():
+    """`[0,1] ∩ [1,2] = [1,1]` — touching at a single point. Production
+    `empty = new_lo > new_hi`; equality case keeps the point bracket
+    (no NaN). Locks in the boundary semantics."""
+    a = _iv([0.0], [1.0])
+    b = _iv([1.0], [2.0])
+    r = ia.intersect(a, b)
+    assert_close(r.lower, np.float32([1.0]), n_ulp=1)
+    assert_close(r.upper, np.float32([1.0]), n_ulp=1)
+
+
+def test_intersect_identical_intervals():
+    """`[a,b] ∩ [a,b] = [a,b]` — idempotence on identical operands."""
+    a = _iv([0.5, -1.0], [2.0, 3.0])
+    b = _iv([0.5, -1.0], [2.0, 3.0])
+    r = ia.intersect(a, b)
+    assert_close(r.lower, np.float32([0.5, -1.0]), n_ulp=1)
+    assert_close(r.upper, np.float32([2.0, 3.0]), n_ulp=1)
+
+
+def test_intersect_one_contains_the_other():
+    """`[0,5] ∩ [1,2] = [1,2]` — outer ∩ inner returns inner."""
+    a = _iv([0.0], [5.0])
+    b = _iv([1.0], [2.0])
+    r = ia.intersect(a, b)
+    assert_close(r.lower, np.float32([1.0]), n_ulp=1)
+    assert_close(r.upper, np.float32([2.0]), n_ulp=1)
+
+
+def test_intersect_vectorized_mixed_overlap_disjoint():
+    """Vectorized: cell 0 overlaps → finite intersection; cell 1
+    disjoint → NaN on that cell only. Verifies the empty-mask is
+    per-element, not whole-array."""
+    a = _iv([0.0, 0.0], [2.0, 1.0])
+    b = _iv([1.0, 5.0], [3.0, 6.0])
+    r = ia.intersect(a, b)
+    lo = np.asarray(r.lower)
+    hi = np.asarray(r.upper)
+    # Cell 0: overlap [1, 2]
+    assert lo[0] == np.float32(1.0) and hi[0] == np.float32(2.0)
+    # Cell 1: disjoint [0,1] vs [5,6] → NaN
+    assert np.isnan(lo[1]) and np.isnan(hi[1])
+
+
+# ─── apply_elementwise_fn: decreasing branch + invalid + array ───────
+
+
+def test_apply_elementwise_fn_decreasing_negation():
+    """`fn = -x` is monotone decreasing. Production line 162: returns
+    `Interval(fn(upper), fn(lower))` — endpoints swap. For `[0,1]`,
+    fn(1)=-1, fn(0)=0 → result [-1, 0]. Single fused op → n_ulp=1."""
+    a = _iv([0.0, 1.0], [1.0, 2.0])
+    r = ia.apply_elementwise_fn(a, lambda x: -x, monotone="decreasing")
+    # fn(upper) = -[1, 2] = [-1, -2]   → lower
+    # fn(lower) = -[0, 1] = [0, -1]    → upper
+    assert_close(r.lower, np.float32([-1.0, -2.0]), n_ulp=1)
+    assert_close(r.upper, np.float32([0.0, -1.0]), n_ulp=1)
+
+
+def test_apply_elementwise_fn_decreasing_exp_neg():
+    """`exp(-x)` is monotone decreasing. fn(upper) < fn(lower). Vendor
+    exp accuracy ~2 ulps; min/swap structural → n_ulp=4."""
+    a = _iv([0.0, 1.0], [1.0, 2.0])
+    fn = lambda x: jnp.exp(-x)
+    r = ia.apply_elementwise_fn(a, fn, monotone="decreasing")
+    # Lower = exp(-upper) = [exp(-1), exp(-2)]
+    # Upper = exp(-lower) = [exp(0), exp(-1)]
+    assert_close(r.lower, np.float32([np.exp(-1.0), np.exp(-2.0)]), n_ulp=4)
+    assert_close(r.upper, np.float32([np.exp(0.0), np.exp(-1.0)]), n_ulp=4)
+
+
+def test_apply_elementwise_fn_invalid_monotone_raises():
+    """Production lines 163-166: invalid `monotone` value raises
+    ValueError with a documentation-pointer message."""
+    a = _iv([0.0], [1.0])
+    with pytest.raises(ValueError, match="monotone must be"):
+        ia.apply_elementwise_fn(a, jnp.exp, monotone="not_a_direction")
+
+
+def test_apply_elementwise_fn_array_pass_through():
+    """Production line 158: non-Interval input → fn applied directly,
+    bare array returned. No interval-bracket wrapping."""
+    a = _arr([0.0, 1.0, 2.0])
+    r = ia.apply_elementwise_fn(a, jnp.exp)
+    # Result is a bare array, not an Interval.
+    assert not isinstance(r, Interval), (
+        f"expected bare array pass-through, got {type(r).__name__}")
+    assert_close(r, np.float32([np.exp(0.0), np.exp(1.0), np.exp(2.0)]),
+                 n_ulp=4)
+
+
+# ════════════════════════════════════════════════════════════════════
+#                          HARDENING — Pri 2
+# ════════════════════════════════════════════════════════════════════
+# Dispatch branches with previously-partial coverage.
+
+
+# ─── at_set: 4 branches + ValueError fallthrough ─────────────────────
+
+
+def test_at_set_array_base_array_value():
+    """Branch 1: array base + scalar/array value. Production lines
+    498-499: `a.at[indices].set(values)` direct, returns bare array."""
+    a = _arr([10.0, 20.0, 30.0])
+    r = ia.at_set(a, 1, 99.0)
+    assert not isinstance(r, Interval)
+    assert_close(r, np.float32([10.0, 99.0, 30.0]), n_ulp=0,
+                 abs_floor=np.finfo(np.float32).tiny)
+
+
+def test_at_set_array_base_interval_value():
+    """Branch 2: array base + Interval value. Production lines 500-503:
+    splits into lower_set / upper_set, returns Interval."""
+    a = _arr([10.0, 20.0, 30.0])
+    iv = Interval(_arr(1.0), _arr(3.0))
+    r = ia.at_set(a, 1, iv)
+    assert isinstance(r, Interval)
+    assert_close(r.lower, np.float32([10.0, 1.0, 30.0]), n_ulp=0,
+                 abs_floor=np.finfo(np.float32).tiny)
+    assert_close(r.upper, np.float32([10.0, 3.0, 30.0]), n_ulp=0,
+                 abs_floor=np.finfo(np.float32).tiny)
+
+
+def test_at_set_interval_base_array_value():
+    """Branch 4 (production lines 508-511): Interval base + scalar value.
+    Both endpoints get the same scalar at the index."""
+    a = _iv([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+    r = ia.at_set(a, 1, _arr(5.0))
+    assert isinstance(r, Interval)
+    assert_close(r.lower, np.float32([0.0, 5.0, 0.0]), n_ulp=0,
+                 abs_floor=np.finfo(np.float32).tiny)
+    assert_close(r.upper, np.float32([1.0, 5.0, 1.0]), n_ulp=0,
+                 abs_floor=np.finfo(np.float32).tiny)
+
+
+def test_at_set_invalid_types_raises():
+    """Production lines 512-513: fall-through raises ValueError with
+    documented message. Pass non-array, non-Interval types."""
+    class NotArrayOrInterval:
+        pass
+    with pytest.raises(ValueError, match="Invalid types for at_set"):
+        ia.at_set(NotArrayOrInterval(), 0, 1.0)
+
+
+# ─── at_add: 4 branches + ValueError fallthrough ─────────────────────
+
+
+def test_at_add_array_base_array_value():
+    """Branch 1 (production lines 528-529): array base + array value,
+    returns bare array."""
+    a = _arr([10.0, 20.0, 30.0])
+    r = ia.at_add(a, 1, 0.5)
+    assert not isinstance(r, Interval)
+    assert_close(r, np.float32([10.0, 20.5, 30.0]), n_ulp=1)
+
+
+def test_at_add_array_base_interval_value():
+    """Branch 2 (production lines 530-533): array base + Interval value,
+    returns Interval — base broadcast onto both endpoints, plus lo/hi."""
+    a = _arr([10.0, 20.0, 30.0])
+    iv = Interval(_arr(1.0), _arr(3.0))
+    r = ia.at_add(a, 1, iv)
+    assert isinstance(r, Interval)
+    assert_close(r.lower, np.float32([10.0, 21.0, 30.0]), n_ulp=1)
+    assert_close(r.upper, np.float32([10.0, 23.0, 30.0]), n_ulp=1)
+
+
+def test_at_add_interval_base_interval_value():
+    """Branch 3 (production lines 534-537): Interval base + Interval
+    value. Lower of base + lower of value at index, etc."""
+    a = _iv([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+    iv = Interval(_arr(1.0), _arr(3.0))
+    r = ia.at_add(a, 1, iv)
+    assert isinstance(r, Interval)
+    assert_close(r.lower, np.float32([0.0, 1.0, 0.0]), n_ulp=1)
+    assert_close(r.upper, np.float32([1.0, 4.0, 1.0]), n_ulp=1)
+
+
+def test_at_add_invalid_types_raises():
+    """Production lines 542-543: fall-through ValueError."""
+    class NotArrayOrInterval:
+        pass
+    with pytest.raises(ValueError, match="Invalid types for at_add"):
+        ia.at_add(NotArrayOrInterval(), 0, 1.0)
+
+
+# ─── prod: non-trivial reductions ────────────────────────────────────
+
+
+def test_prod_three_positive_factors():
+    """Three strictly-positive intervals reduce monotonically.
+    [1,2]*[2,3]*[3,4]: lower = 1*2*3 = 6, upper = 2*3*4 = 24.
+    Two scan-multiplies → 4 corners each → n_ulp=8."""
+    a = _iv([1.0, 2.0, 3.0], [2.0, 3.0, 4.0])
+    r = ia.prod(a, axis=0)
+    # Result is a scalar (0-d) since axis collapses len-3 into shape ().
+    assert_close(np.atleast_1d(np.asarray(r.lower)),
+                 np.float32([6.0]), n_ulp=8)
+    assert_close(np.atleast_1d(np.asarray(r.upper)),
+                 np.float32([24.0]), n_ulp=8)
+
+
+def test_prod_mixed_sign_factors():
+    """Mixed-sign reduction: [-1,1]*[2,3]*[-3,-2].
+    Step 1: [-1,1]*[2,3] = [-3, 3] (corners: -3,-2,2,3).
+    Step 2: [-3,3]*[-3,-2] = [-9, 9] (corners: 9,6,-9,-6).
+    Two 4-corner steps → n_ulp=8."""
+    a = _iv([-1.0, 2.0, -3.0], [1.0, 3.0, -2.0])
+    r = ia.prod(a, axis=0)
+    assert_close(np.atleast_1d(np.asarray(r.lower)),
+                 np.float32([-9.0]), n_ulp=8)
+    assert_close(np.atleast_1d(np.asarray(r.upper)),
+                 np.float32([9.0]), n_ulp=8)
+
+
+def test_prod_straddle_zero_factor():
+    """Reduction including a zero-straddling factor pins lower≤0 and
+    upper≥0. [1,2]*[-1,1] = [-2, 2]."""
+    a = _iv([1.0, -1.0], [2.0, 1.0])
+    r = ia.prod(a, axis=0)
+    assert_close(np.atleast_1d(np.asarray(r.lower)),
+                 np.float32([-2.0]), n_ulp=4)
+    assert_close(np.atleast_1d(np.asarray(r.upper)),
+                 np.float32([2.0]), n_ulp=4)
+
+
+def test_prod_unroll_false_branch():
+    """`unroll=False` exercises the rolled `jax.lax.scan` path.
+    Same input as a known-good unroll=True case → same result."""
+    a = _iv([1.0, 2.0], [2.0, 3.0])
+    r_rolled = ia.prod(a, axis=0, unroll=False)
+    r_unrolled = ia.prod(a, axis=0, unroll=True)
+    assert_close(np.atleast_1d(np.asarray(r_rolled.lower)),
+                 np.atleast_1d(np.asarray(r_unrolled.lower)), n_ulp=1)
+    assert_close(np.atleast_1d(np.asarray(r_rolled.upper)),
+                 np.atleast_1d(np.asarray(r_unrolled.upper)), n_ulp=1)
+    assert_close(np.atleast_1d(np.asarray(r_rolled.lower)),
+                 np.float32([2.0]), n_ulp=4)
+    assert_close(np.atleast_1d(np.asarray(r_rolled.upper)),
+                 np.float32([6.0]), n_ulp=4)
+
+
+def test_prod_along_inner_axis_2d():
+    """2-D input, reduce over axis=1 (inner). Each row has 2 factors:
+    row 0: [1,2]*[3,4] = [3, 8].
+    row 1: [2,3]*[4,5] = [8, 15]."""
+    a = _iv([[1.0, 3.0], [2.0, 4.0]],
+            [[2.0, 4.0], [3.0, 5.0]])
+    r = ia.prod(a, axis=1)
+    assert_close(np.asarray(r.lower), np.float32([3.0, 8.0]), n_ulp=4)
+    assert_close(np.asarray(r.upper), np.float32([8.0, 15.0]), n_ulp=4)
+
+
+# ════════════════════════════════════════════════════════════════════
+#                          HARDENING — Pri 3
+# ════════════════════════════════════════════════════════════════════
+# Boundary / mode / axis coverage on existing ops.
+
+
+# ─── add / subtract: empty-shape branch ──────────────────────────────
+
+
+def test_add_empty_shape_branch():
+    """Production lines 109-110: both inputs of shape (0,) — early
+    return path. Result must have shape (0,) and the same dtype."""
+    a = Interval(jnp.zeros(0), jnp.zeros(0))
+    b = Interval(jnp.zeros(0), jnp.zeros(0))
+    r = ia.add(a, b)
+    assert isinstance(r, Interval)
+    assert r.lower.shape == (0,)
+    assert r.upper.shape == (0,)
+
+
+def test_add_empty_a_nonempty_b_returns_b():
+    """Production lines 105-106: a empty, b non-empty → returns b.
+    Locks in the asymmetric early-return."""
+    a = Interval(jnp.zeros(0), jnp.zeros(0))
+    b = _iv([1.0, 2.0], [3.0, 4.0])
+    r = ia.add(a, b)
+    assert isinstance(r, Interval)
+    assert_close(r.lower, np.float32([1.0, 2.0]), n_ulp=1)
+    assert_close(r.upper, np.float32([3.0, 4.0]), n_ulp=1)
+
+
+def test_add_nonempty_a_empty_b_returns_a():
+    """Production lines 107-108: a non-empty, b empty → returns a."""
+    a = _iv([1.0, 2.0], [3.0, 4.0])
+    b = Interval(jnp.zeros(0), jnp.zeros(0))
+    r = ia.add(a, b)
+    assert isinstance(r, Interval)
+    assert_close(r.lower, np.float32([1.0, 2.0]), n_ulp=1)
+    assert_close(r.upper, np.float32([3.0, 4.0]), n_ulp=1)
+
+
+# ─── sum: keepdims, axis=None, multi-axis ────────────────────────────
+
+
+def test_sum_keepdims_preserves_rank():
+    """`keepdims=True` must keep a length-1 axis where the reduction
+    happened. Sum over axis=0 of a (2,2) → shape (1,2)."""
+    a = _iv([[1.0, 2.0], [3.0, 4.0]],
+            [[2.0, 3.0], [4.0, 5.0]])
+    r = ia.sum(a, axis=0, keepdims=True)
+    assert r.lower.shape == (1, 2)
+    assert r.upper.shape == (1, 2)
+    assert_close(np.asarray(r.lower), np.float32([[4.0, 6.0]]), n_ulp=2)
+    assert_close(np.asarray(r.upper), np.float32([[6.0, 8.0]]), n_ulp=2)
+
+
+def test_sum_axis_none_full_reduction():
+    """`axis=None` collapses to a scalar. Sum 4 elems → n_ulp=4."""
+    a = _iv([[1.0, 2.0], [3.0, 4.0]],
+            [[2.0, 3.0], [4.0, 5.0]])
+    r = ia.sum(a, axis=None)
+    assert np.asarray(r.lower).shape == ()
+    assert_close(np.atleast_1d(np.asarray(r.lower)),
+                 np.float32([10.0]), n_ulp=4)
+    assert_close(np.atleast_1d(np.asarray(r.upper)),
+                 np.float32([14.0]), n_ulp=4)
+
+
+def test_sum_multi_axis_tuple():
+    """Tuple axis collapses both dims. Same total as axis=None."""
+    a = _iv([[1.0, 2.0], [3.0, 4.0]],
+            [[2.0, 3.0], [4.0, 5.0]])
+    r = ia.sum(a, axis=(0, 1))
+    assert_close(np.atleast_1d(np.asarray(r.lower)),
+                 np.float32([10.0]), n_ulp=4)
+    assert_close(np.atleast_1d(np.asarray(r.upper)),
+                 np.float32([14.0]), n_ulp=4)
+
+
+# ─── pad: edge / reflect / non-zero constant ─────────────────────────
+
+
+def test_pad_edge_mode():
+    """`mode='edge'` replicates boundary values. No arithmetic →
+    bit-precise."""
+    a = _iv([1.0, 2.0], [3.0, 4.0])
+    r = ia.pad(a, (1, 1), mode='edge')
+    assert_close(np.asarray(r.lower), np.float32([1.0, 1.0, 2.0, 2.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper), np.float32([3.0, 3.0, 4.0, 4.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+
+
+def test_pad_reflect_mode():
+    """`mode='reflect'` mirrors values around the edge (excluding the
+    edge itself). For input length 3: pad reflects the interior. No
+    arithmetic → bit-precise."""
+    a = _iv([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
+    r = ia.pad(a, (1, 1), mode='reflect')
+    # Reflect: [interior_2, original..., interior_n-1]
+    # For [1,2,3]: pad → [2, 1,2,3, 2]
+    assert_close(np.asarray(r.lower),
+                 np.float32([2.0, 1.0, 2.0, 3.0, 2.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper),
+                 np.float32([5.0, 4.0, 5.0, 6.0, 5.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+
+
+def test_pad_constant_nonzero_value():
+    """Constant pad with a non-zero value via kwargs. Tests forwarding
+    of `constant_values` through `jnp.pad`."""
+    a = _iv([1.0, 2.0], [3.0, 4.0])
+    r = ia.pad(a, (1, 1), mode='constant', constant_values=7.0)
+    assert_close(np.asarray(r.lower), np.float32([7.0, 1.0, 2.0, 7.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper), np.float32([7.0, 3.0, 4.0, 7.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+
+
+def test_pad_mode_wrap_lower_and_upper_independent():
+    """`mode='wrap'` cycles boundary values from the opposite end.
+    Both lower and upper bounds must be wrap-padded independently;
+    no arithmetic → bit-precise. For input [1,2,3] with pad (1,1):
+    wrap → [3, 1,2,3, 1]. Cross-checks against `jnp.pad(..., 'wrap')`
+    cell-wise for both endpoints to confirm the kwarg + mode are
+    forwarded to `jnp.pad` for *each* of `a.lower` and `a.upper`
+    (not just one)."""
+    a = _iv([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
+    r = ia.pad(a, (1, 1), mode='wrap')
+    expected_lower = np.asarray(jnp.pad(a.lower, (1, 1), mode='wrap'))
+    expected_upper = np.asarray(jnp.pad(a.upper, (1, 1), mode='wrap'))
+    # Sanity: wrap is non-trivial here (differs from reflect/edge).
+    assert not np.array_equal(expected_lower, np.float32([1.0, 1.0, 2.0, 3.0, 3.0]))
+    assert_close(np.asarray(r.lower), expected_lower,
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper), expected_upper,
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    # Pin the explicit cyclic pattern for [1,2,3] → [3,1,2,3,1].
+    assert_close(np.asarray(r.lower), np.float32([3.0, 1.0, 2.0, 3.0, 1.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper), np.float32([6.0, 4.0, 5.0, 6.0, 4.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+
+
+def test_pad_mode_symmetric():
+    """`mode='symmetric'` mirrors values around the edge *including*
+    the edge itself — distinct from `reflect`, which excludes the edge.
+    For input [1,2,3] with pad (1,1):
+      symmetric → [1, 1,2,3, 3]   (edge value duplicated on the fold)
+      reflect   → [2, 1,2,3, 2]   (interior value mirrored)
+    No arithmetic → bit-precise. Cross-checks against `jnp.pad(...,
+    'symmetric')` cell-wise for both lower and upper."""
+    a = _iv([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
+    r = ia.pad(a, (1, 1), mode='symmetric')
+    expected_lower = np.asarray(jnp.pad(a.lower, (1, 1), mode='symmetric'))
+    expected_upper = np.asarray(jnp.pad(a.upper, (1, 1), mode='symmetric'))
+    # Sanity: symmetric on length-3 differs from reflect (the spec
+    # asked us to confirm this so we don't accidentally duplicate the
+    # reflect test).
+    reflect_lower = np.asarray(jnp.pad(a.lower, (1, 1), mode='reflect'))
+    assert not np.array_equal(expected_lower, reflect_lower), (
+        "symmetric and reflect must differ on length-3 input")
+    assert_close(np.asarray(r.lower), expected_lower,
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper), expected_upper,
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    # Pin the explicit symmetric pattern.
+    assert_close(np.asarray(r.lower), np.float32([1.0, 1.0, 2.0, 3.0, 3.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper), np.float32([4.0, 4.0, 5.0, 6.0, 6.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+
+
+# ─── append: non-zero axis ───────────────────────────────────────────
+
+
+def test_append_axis_one_2d():
+    """Append along axis=1 stacks columns. No arithmetic → bit-precise."""
+    a = _iv([[1.0, 2.0]], [[2.0, 3.0]])
+    b = _iv([[3.0, 4.0]], [[4.0, 5.0]])
+    r = ia.append(a, b, axis=1)
+    assert r.lower.shape == (1, 4)
+    assert_close(np.asarray(r.lower),
+                 np.float32([[1.0, 2.0, 3.0, 4.0]]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper),
+                 np.float32([[2.0, 3.0, 4.0, 5.0]]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+
+
+# ─── arbitrary_product_bilinear: ValueError shape guard ──────────────
+
+
+def test_arbitrary_product_bilinear_shape_guard_raises():
+    """Production lines 198-206: two interval operands with shapes that
+    cannot broadcast together raise ValueError. This is the soundness
+    guard against accidentally routing a contracting bilinear (dot,
+    matmul) through `assume_product=True` — the 4-corner enumeration
+    would under-approximate. Use shape (3,) vs (4,)."""
+    a = Interval(jnp.zeros((3,)), jnp.ones((3,)))
+    b = Interval(jnp.zeros((4,)), jnp.ones((4,)))
+    with pytest.raises(ValueError,
+                       match="broadcast-compatible interval shapes"):
+        ia.arbitrary_product_bilinear(a, b, lambda x, y: x * y)
+
+
+def test_arbitrary_product_bilinear_compatible_shapes_no_raise():
+    """Negative case — broadcast-compatible shapes (3,1) and (1,3) tile
+    to (3,3) without contraction; the guard must NOT fire. Result is
+    the 4-corner outer-product."""
+    a = Interval(jnp.zeros((3, 1)), jnp.ones((3, 1)))
+    b = Interval(jnp.zeros((1, 3)), jnp.ones((1, 3)))
+    r = ia.arbitrary_product_bilinear(a, b, lambda x, y: x * y)
+    assert isinstance(r, Interval)
+    assert r.lower.shape == (3, 3)
+
+
+# ════════════════════════════════════════════════════════════════════
+#                          HARDENING — Pri 4
+# ════════════════════════════════════════════════════════════════════
+# Systematic dtype axis: fp32 + fp64 across IA ops. fp64 hits the same
+# code paths; locks in dtype preservation and that no path silently
+# casts to fp32.
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_add_dtype_preserved(dtype):
+    """add over both fp dtypes: result dtype matches input dtype."""
+    a = _iv([1.0, 2.0], [2.0, 3.0], dtype=dtype)
+    b = _iv([10.0, 20.0], [11.0, 21.0], dtype=dtype)
+    r = ia.add(a, b)
+    assert_dtype(r.lower, dtype)
+    assert_dtype(r.upper, dtype)
+    np_dt = _np_dtype_for(dtype)
+    assert_close(np.asarray(r.lower), np.asarray([11.0, 22.0], np_dt),
+                 n_ulp=1)
+    assert_close(np.asarray(r.upper), np.asarray([13.0, 24.0], np_dt),
+                 n_ulp=1)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_subtract_dtype_preserved(dtype):
+    a = _iv([10.0], [20.0], dtype=dtype)
+    b = _iv([1.0], [2.0], dtype=dtype)
+    r = ia.subtract(a, b)
+    assert_dtype(r.lower, dtype)
+    assert_dtype(r.upper, dtype)
+    np_dt = _np_dtype_for(dtype)
+    assert_close(np.asarray(r.lower), np.asarray([8.0], np_dt), n_ulp=1)
+    assert_close(np.asarray(r.upper), np.asarray([19.0], np_dt), n_ulp=1)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_multiply_dtype_preserved(dtype):
+    """multiply uses arbitrary_product_bilinear → 4 corners."""
+    a = _iv([-2.0, 1.0], [3.0, 2.0], dtype=dtype)
+    b = _iv([1.0, -1.0], [2.0, 3.0], dtype=dtype)
+    r = ia.multiply(a, b)
+    assert_dtype(r.lower, dtype)
+    assert_dtype(r.upper, dtype)
+    # Just check the values are finite and not NaN; exact corners
+    # already covered for fp32.
+    assert np.all(np.isfinite(np.asarray(r.lower)))
+    assert np.all(np.isfinite(np.asarray(r.upper)))
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_power_dtype_preserved(dtype):
+    a = _iv([1.0, 2.0], [2.0, 3.0], dtype=dtype)
+    r = ia.power(a, jnp.asarray(2, dtype=jnp.int32))
+    assert_dtype(r.lower, dtype)
+    assert_dtype(r.upper, dtype)
+    np_dt = _np_dtype_for(dtype)
+    assert_close(np.asarray(r.lower), np.asarray([1.0, 4.0], np_dt), n_ulp=2)
+    assert_close(np.asarray(r.upper), np.asarray([4.0, 9.0], np_dt), n_ulp=2)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_arbitrary_bilinear_dtype_preserved(dtype):
+    """arbitrary_bilinear with assume_product=False, both intervals
+    (conservative path). Locks in dtype preservation through the
+    sign-split branch."""
+    import warnings as _w
+    a = _iv([1.0], [3.0], dtype=dtype)
+    b = _iv([-2.0], [4.0], dtype=dtype)
+    bilinear = lambda x, y: x * y
+    with _w.catch_warnings():
+        _w.simplefilter("ignore", ia.ConservativeBilinearWarning)
+        r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
+    assert_dtype(r.lower, dtype)
+    assert_dtype(r.upper, dtype)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_apply_elementwise_fn_dtype_preserved(dtype):
+    a = _iv([0.0, 1.0], [1.0, 2.0], dtype=dtype)
+    r = ia.apply_elementwise_fn(a, jnp.exp)
+    assert_dtype(r.lower, dtype)
+    assert_dtype(r.upper, dtype)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_intersect_dtype_preserved(dtype):
+    """intersect uses jnp.minimum/maximum — result dtype matches input.
+    NaN is representable in both fp32 and fp64."""
+    a = _iv([0.0], [2.0], dtype=dtype)
+    b = _iv([1.0], [3.0], dtype=dtype)
+    r = ia.intersect(a, b)
+    assert_dtype(r.lower, dtype)
+    assert_dtype(r.upper, dtype)
+    np_dt = _np_dtype_for(dtype)
+    assert_close(np.asarray(r.lower), np.asarray([1.0], np_dt), n_ulp=1)
+    assert_close(np.asarray(r.upper), np.asarray([2.0], np_dt), n_ulp=1)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_sum_dtype_preserved(dtype):
+    a = _iv([[1.0, 2.0], [3.0, 4.0]],
+            [[2.0, 3.0], [4.0, 5.0]],
+            dtype=dtype)
+    r = ia.sum(a, axis=0)
+    assert_dtype(r.lower, dtype)
+    assert_dtype(r.upper, dtype)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_prod_dtype_preserved(dtype):
+    a = _iv([1.0, 2.0], [2.0, 3.0], dtype=dtype)
+    r = ia.prod(a, axis=0)
+    assert_dtype(r.lower, dtype)
+    assert_dtype(r.upper, dtype)
+
+
+# ─── arbitrary_bilinear: fp64 value-correctness (parametric) ─────────
+# The IA hardening pass added fp64 to `arbitrary_bilinear` for dtype
+# preservation only. These tests parametrize the existing concrete
+# value-correctness cells (dot, matmul-diag, scalar-mul) over both
+# dtypes — same n_ulp budget; fp64 just gets a smaller absolute slack
+# because eps is smaller.
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_arbitrary_bilinear_dot_intervals_value_correct(dtype):
+    """[2,5] · [3,7] dot [11,17] · [13,19] = [61, 218] for strictly-
+    positive bounds (sign-pattern split is exact). n_ulp=6 (4-corner
+    enumeration + K=2 sum)."""
+    np_dt = _np_dtype_for(dtype)
+    a = _iv(np.asarray([2, 3], np_dt), np.asarray([5, 7], np_dt), dtype=dtype)
+    b = _iv(np.asarray([11, 13], np_dt), np.asarray([17, 19], np_dt),
+            dtype=dtype)
+    bilinear = lambda x, y: jnp.dot(x, y)
+    r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
+    assert_dtype(r.lower, dtype)
+    assert_dtype(r.upper, dtype)
+    assert_close(r.lower, np.asarray(61.0, np_dt), n_ulp=6)
+    assert_close(r.upper, np.asarray(218.0, np_dt), n_ulp=6)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_arbitrary_bilinear_matmul_diag_intervals_value_correct(dtype):
+    """diag([2,3])..diag([5,7]) @ [11,13]..[17,19]: lower=[22,39],
+    upper=[85,133]. assume_product=False with one array operand → tight
+    sign-aware bound. n_ulp=4."""
+    np_dt = _np_dtype_for(dtype)
+    a_lo = jnp.diag(_arr(np.asarray([2, 3], np_dt), dtype=dtype))
+    a_hi = jnp.diag(_arr(np.asarray([5, 7], np_dt), dtype=dtype))
+    b_lo = _arr(np.asarray([11, 13], np_dt), dtype=dtype)
+    b_hi = _arr(np.asarray([17, 19], np_dt), dtype=dtype)
+    bilinear = lambda x, y: jnp.matmul(x, y)
+    r = ia.arbitrary_bilinear(
+        Interval(a_lo, a_hi), Interval(b_lo, b_hi),
+        bilinear, assume_product=False)
+    assert_dtype(r.lower, dtype)
+    assert_dtype(r.upper, dtype)
+    assert_close(r.lower, np.asarray([22, 39], np_dt), n_ulp=4)
+    assert_close(r.upper, np.asarray([85, 133], np_dt), n_ulp=4)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_arbitrary_bilinear_scalar_mul_array_interval_value_correct(dtype):
+    """Scalar array × straddling interval: 2 * [-1, 3] = [-2, 6]. Mixed
+    array/interval routes through the `binary_interval_operator` tighter
+    path (not the conservative sign-split). n_ulp=2."""
+    np_dt = _np_dtype_for(dtype)
+    a = _arr(np.asarray([2.0], np_dt), dtype=dtype)
+    b = _iv([-1.0], [3.0], dtype=dtype)
+    r = ia.arbitrary_bilinear(a, b, lambda x, y: x * y, assume_product=False)
+    assert_dtype(r.lower, dtype)
+    assert_dtype(r.upper, dtype)
+    assert_close(r.lower, np.asarray([-2.0], np_dt), n_ulp=2)
+    assert_close(r.upper, np.asarray([6.0], np_dt), n_ulp=2)

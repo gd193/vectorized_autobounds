@@ -421,5 +421,32 @@ def main():
         run_orchestrator(args)
 
 
+import pytest
+
+
+@pytest.mark.slow
+def test_bunny_hybrid_precision_orchestrated():
+    """End-to-end gate for ``precision_mode='mixed'`` on bunny_softplus.
+
+    Spawns fp32 + hybrid + fp64 subprocess workers (each in its own
+    process to control jax_enable_x64 + matmul precision). The
+    orchestrator builds a per-cell bound-validity gap table and exits
+    nonzero only when the median ratio fp32/hybrid is below 1.5x —
+    i.e. the mixed-precision path provides no improvement, contradicting
+    the production wiring's intent.
+
+    Uses ``--quick`` for ~2 min runtime (full grid ~8-10 min) — full
+    grid is still invocable via ``python tests/e2e/test_bunny_hybrid_precision.py``.
+    """
+    if not os.path.exists(EQX_PATH):
+        pytest.skip(f"bunny weights not at {EQX_PATH}")
+    cmd = [sys.executable, __file__, "--quick"]
+    rc = subprocess.run(cmd, env=os.environ.copy()).returncode
+    assert rc == 0, (
+        f"bunny_hybrid_precision orchestrator returned exit {rc}: "
+        "the mixed-precision path failed the validity-tightening gate"
+    )
+
+
 if __name__ == "__main__":
     main()

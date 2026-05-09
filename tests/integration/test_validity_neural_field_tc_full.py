@@ -157,6 +157,45 @@ def run(total_samples: int = 4000, batch: int = 32):
     return agg_b, agg_a
 
 
+import pytest
+
+
+def _current_gpu_arch():
+    try:
+        wp.init()
+        dev = wp.get_device()
+        return int(dev.arch) if dev.is_cuda else None
+    except Exception:
+        return None
+
+
+pytestmark = pytest.mark.skipif(
+    _current_gpu_arch() != 86,
+    reason="neural_field_forward_tc kernel hardcoded to sm_86 (Ampere "
+           f"GA102); current arch=sm_{_current_gpu_arch()}",
+)
+
+
+@pytest.mark.slow
+def test_neural_field_tc_full_validity_envelope():
+    """M4 full-pipeline sampler: TC enclosure ⊇ true MLP at sampled δ
+    (within the 1e-4 convention from `test_fused_neural_field.py`).
+
+    Random 3→64→64→64→1 swish MLP, random trust region, batch=32, 5
+    trials. The TC pipeline uses fp16 mma so a strict floor of 0 is
+    not achievable; the gate is the ULP envelope used elsewhere in the
+    project.
+    """
+    wp.init()
+    max_below, max_above = run(total_samples=4000, batch=32)
+    assert max_below <= 1e-4, (
+        f"TC enclosure lo > truth by {max_below:.3e} (>1e-4 envelope)"
+    )
+    assert max_above <= 1e-4, (
+        f"TC enclosure hi < truth by {max_above:.3e} (>1e-4 envelope)"
+    )
+
+
 if __name__ == "__main__":
     wp.init()
     mb, ma = run(total_samples=4000, batch=32)
