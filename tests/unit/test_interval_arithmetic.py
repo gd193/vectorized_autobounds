@@ -31,6 +31,23 @@ from tests._helpers import assert_close, assert_brackets, assert_dtype
 _DTYPES = [jnp.float32, jnp.float64]
 
 
+# Coverage-matrix gate: every test in this file must collectively cover
+# dtype ∈ {fp32, fp64} via parametrize, OR opt out with
+# @pytest.mark.no_required_axes. The file is large (~1500 lines) and
+# splits into three groups:
+#   - Operation-correctness fp32-hardcoded tests (algorithm-locking;
+#     dtype-irrelevant in spirit) → opt out.
+#   - Cross-product structural tests (sign-pattern enumeration) → opt
+#     out; the algorithm is dtype-agnostic and fp32 is the canonical
+#     path tested.
+#   - Numerical/randomized tests at the bottom + the dedicated
+#     `*_dtype_preserved` sweep → parametrized over `_DTYPES`.
+# Enforced at collection time by tests/conftest.py::pytest_collection_modifyitems.
+pytestmark = pytest.mark.required_axes(
+    dtype={"float32", "float64"},
+)
+
+
 def _np_dtype_for(jnp_dtype):
     """Map jnp dtype to numpy dtype for casts."""
     if jnp_dtype == jnp.float64:
@@ -49,6 +66,7 @@ def _iv(lo, hi, dtype=jnp.float32):
     return Interval(_arr(lo, dtype), _arr(hi, dtype))
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── add / subtract / negative ───────────────────────────────────────
 
 
@@ -61,6 +79,7 @@ def test_add_interval_interval():
     assert_close(r.upper, np.float32([5.0, 0.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_add_interval_array():
     a = _iv([0.0, 1.0], [1.0, 2.0])
     b = _arr([10.0, -1.0])
@@ -69,6 +88,7 @@ def test_add_interval_array():
     assert_close(r.upper, np.float32([11.0, 1.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_add_array_array_passes_through():
     a = _arr([1.0, 2.0])
     b = _arr([3.0, 4.0])
@@ -76,6 +96,7 @@ def test_add_array_array_passes_through():
     assert_close(r, np.float32([4.0, 6.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_subtract_interval_interval():
     """[0,2] - [1,3] = [0-3, 2-1] = [-3, 1]."""
     a = _iv([0.0], [2.0])
@@ -85,6 +106,7 @@ def test_subtract_interval_interval():
     assert_close(r.upper, np.float32([1.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_negative_interval():
     """-[1,3] = [-3,-1];  -[-2,-1] = [1,2] (single fused negation)."""
     a = _iv([1.0, -2.0], [3.0, -1.0])
@@ -106,6 +128,7 @@ def test_negative_interval():
     # mixed: a straddles, b straddles
     ([-2.0], [3.0], [-1.0], [4.0]),
 ])
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_multiply_interval_interval_corners(a_lo, a_hi, b_lo, b_hi):
     """4-corner ground truth: enumerate all 4 endpoint products, take
     min/max. Computation involves 4 mults + 3 min/max chained — n_ulp=4."""
@@ -121,6 +144,7 @@ def test_multiply_interval_interval_corners(a_lo, a_hi, b_lo, b_hi):
     assert_close(r.upper, truth_hi, n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_multiply_scalar():
     """Scalar × interval: 2 mults per element, n_ulp=2."""
     a = _iv([-1.0, 2.0], [1.0, 3.0])
@@ -129,6 +153,7 @@ def test_multiply_scalar():
     assert_close(r.upper, np.float32([2.0, 6.0]), n_ulp=2)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_multiply_negative_scalar_swaps():
     """[1,3] × -2 = [-6, -2] (lower/upper swap from sign flip)."""
     a = _iv([1.0], [3.0])
@@ -156,6 +181,7 @@ def test_matrix_multiplication_dtype_preserved(dtype):
     assert_dtype(r.upper, dtype)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_matrix_multiplication_brackets_4corner_truth():
     """LU-form matmul must enclose the 4-corner truth.
 
@@ -195,6 +221,7 @@ def test_matrix_multiplication_brackets_4corner_truth():
         f"LU upper not valid: max shortfall = {np.max(truth_hi - out_hi)}")
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_matrix_multiplication_array_input_passes_through():
     """If `a` is not Interval, dot_general directly. K=2 dot product →
     n_ulp=2."""
@@ -205,6 +232,7 @@ def test_matrix_multiplication_array_input_passes_through():
     assert_close(r, np.float32(a @ b), n_ulp=2)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_matrix_multiplication_widen_includes_eps_padding():
     """WIDEN_MATMUL pads by max(|lo|,|hi|) * 2*eps. Verify width grows
     monotonically with input magnitude. This is a structural sanity
@@ -227,6 +255,7 @@ def test_matrix_multiplication_widen_includes_eps_padding():
         f"pad_small={pad_small:.3e}, pad_large={pad_large:.3e}")
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── arbitrary_bilinear (general 4-corner path) ──────────────────────
 
 
@@ -241,6 +270,7 @@ def test_arbitrary_bilinear_interval_interval():
     assert_close(r.upper, np.float32([12.0]), n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_arbitrary_bilinear_array_interval():
     """One arg array: simplifies to monotone bilinear via sign of array.
     2 * [-1, 3] = [-2, 6]."""
@@ -251,6 +281,7 @@ def test_arbitrary_bilinear_array_interval():
     assert_close(r.upper, np.float32([6.0]), n_ulp=2)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── elementwise apply ────────────────────────────────────────────────
 
 
@@ -263,6 +294,7 @@ def test_apply_elementwise_fn_monotone_increasing():
     assert_close(r.upper, np.float32([np.exp(1.0), np.exp(2.0)]), n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── prod / sum / power ──────────────────────────────────────────────
 
 
@@ -275,6 +307,7 @@ def test_sum_along_axis():
     assert_close(r.upper, np.float32([6.0, 9.0]), n_ulp=2)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── segment_sum ─────────────────────────────────────────────────────
 
 
@@ -291,6 +324,7 @@ def test_segment_sum_real_array_passes_through():
     assert_close(r, np.asarray(expected), n_ulp=2)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_segment_sum_interval_lower_upper_independent():
     """For an interval input, output.lower must equal segment_sum(lower)
     and output.upper must equal segment_sum(upper). The two endpoints
@@ -308,6 +342,7 @@ def test_segment_sum_interval_lower_upper_independent():
     assert_close(r.upper, np.asarray(expected_hi), n_ulp=3)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_segment_sum_soundness_bracket_via_sampling():
     """Pattern C: sample N truth points cell-wise from each input
     interval, compute the truth segment_sum, verify the output bracket
@@ -359,6 +394,7 @@ def test_segment_sum_dtype_preserved(dtype):
     assert_dtype(r.upper, dtype)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_segment_sum_empty_segment_yields_zero():
     """When num_segments exceeds the max segment id, the trailing
     segments are empty and must yield the additive identity (0). Both
@@ -380,6 +416,7 @@ def test_segment_sum_empty_segment_yields_zero():
     assert_close(out_hi[:2], np.float32([4.0, 3.5]), n_ulp=2)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_segment_sum_single_segment_equals_full_sum():
     """When all ids = 0, segment_sum collapses to a full reduction —
     must equal `IA.sum` over the same array. This is a structural
@@ -402,6 +439,7 @@ def test_segment_sum_single_segment_equals_full_sum():
     assert_close(seg_hi, sum_hi, n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_prod_unrolled():
     """prod of length-1 axis is identity."""
     a = _iv([[1.0, 2.0]], [[2.0, 3.0]])
@@ -410,6 +448,7 @@ def test_prod_unrolled():
     assert_close(r.upper, np.float32([2.0, 3.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_power_positive_interval_integer_exp():
     """[a,b]^2 for a,b > 0: monotone. 1 mult per element."""
     a = _iv([1.0, 2.0], [2.0, 3.0])
@@ -418,6 +457,7 @@ def test_power_positive_interval_integer_exp():
     assert_close(r.upper, np.float32([4.0, 9.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_power_straddle_zero_even_exp():
     """[-2, 1]^2 = [0, 4] — minimum at 0 since 0 ∈ interval."""
     a = _iv([-2.0], [1.0])
@@ -426,6 +466,7 @@ def test_power_straddle_zero_even_exp():
     assert_close(r.upper, np.float32([4.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── intersect ───────────────────────────────────────────────────────
 
 
@@ -438,6 +479,7 @@ def test_intersect_overlapping():
     assert_close(r.upper, np.float32([2.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── zeros / ones_like / pad ─────────────────────────────────────────
 
 
@@ -451,6 +493,7 @@ def test_zeros_dtype_pinned():
                  abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_ones_like():
     a = _iv([0.0, 1.0], [1.0, 2.0])
     o = ia.ones_like(a)
@@ -458,6 +501,7 @@ def test_ones_like():
                  abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_zeros_like_interval():
     a = _iv([0.0, 1.0], [1.0, 2.0])
     z = ia.zeros_like_interval(a)
@@ -467,6 +511,7 @@ def test_zeros_like_interval():
                  abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_pad_constant():
     """Pad with zero on each side. No arithmetic — bit-precise."""
     a = _iv([1.0, 2.0], [3.0, 4.0])
@@ -477,6 +522,7 @@ def test_pad_constant():
                  abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── append ──────────────────────────────────────────────────────────
 
 
@@ -491,6 +537,7 @@ def test_append_concatenates_intervals():
                  abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── at_set / at_add ─────────────────────────────────────────────────
 
 
@@ -505,6 +552,7 @@ def test_at_set_interval_to_interval():
                  abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_at_add_array_to_interval():
     """at_add: 1 add per modified element."""
     a = _iv([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
@@ -581,6 +629,7 @@ def _check_result(r, expected):
         (np.array([11, 22]), np.array([33, 44])),
     ),
 ])
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_add_full_cross_product(a, b, expected):
     """Full {scalar,array} × {value,interval} cross product, mirroring
     upstream test_add."""
@@ -617,6 +666,7 @@ def test_add_full_cross_product(a, b, expected):
         (np.array([7, 16]), np.array([29, 38])),
     ),
 ])
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_subtract_full_cross_product(a, b, expected):
     """Mirrors upstream test_subtract — 9 cases."""
     a_in = _eq_or_iv(a)
@@ -637,6 +687,7 @@ def test_subtract_full_cross_product(a, b, expected):
         (np.array([-10, -20]), np.array([1, -2])),
     ),
 ])
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_negative_full_cross_product(a, expected):
     """Mirrors upstream test_negative."""
     a_in = _eq_or_iv(a)
@@ -678,6 +729,7 @@ def test_negative_full_cross_product(a, expected):
     ((-3, -2), (-5, 7), (-21, 15)),     # − × straddle
     ((-2, 3), (-5, 7), (-15, 21)),      # straddle × straddle (multiply uses tight 4-corner)
 ])
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_multiply_full_cross_product(a, b, expected):
     """Mirrors upstream test_multiply — 14 cases covering
     {scalar, array} × {value, interval} plus all 9 sign combinations
@@ -689,6 +741,7 @@ def test_multiply_full_cross_product(a, b, expected):
     _check_result(r, e)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_multiply_vectorized_9_sign_combinations():
     """Single test exercising all 9 sign combinations as elements of a
     length-9 array. Upstream `test_multiply` final case."""
@@ -726,6 +779,7 @@ def test_multiply_vectorized_9_sign_combinations():
     # negative × odd = monotone (negative throughout)
     ((-3.0, -2.0), 3, (-27.0, -8.0)),
 ])
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_power_integer_exponents(a, exponent, expected):
     """Mirrors upstream test_power positive/negative × even/odd cases."""
     a_in = _eq_or_iv(a)
@@ -735,6 +789,7 @@ def test_power_integer_exponents(a, exponent, expected):
     assert_close(r.upper, e_hi, n_ulp=2)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_power_vectorized_array_form():
     """Single test exercising 3 sign patterns simultaneously:
        [-2, 3]^2 = [0, 9]   (straddle)
@@ -748,6 +803,7 @@ def test_power_vectorized_array_form():
     assert_close(r.upper, np.float32([9.0, 9.0, 9.0]), n_ulp=2)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── arbitrary_bilinear: dot and matmul bilinears ────────────────────
 
 
@@ -770,6 +826,7 @@ def test_arbitrary_bilinear_dot_intervals():
     assert_close(r.upper, np.float32(218.0), n_ulp=6)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_arbitrary_bilinear_matmul_diag_intervals():
     """Bilinear=matmul, both args interval-valued diagonal matrices.
     diag([2,3]) @ [11,13] = [22, 39].
@@ -787,6 +844,7 @@ def test_arbitrary_bilinear_matmul_diag_intervals():
     assert_close(r.upper, np.float32([85, 133]), n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_arbitrary_bilinear_array_array():
     """Both args plain arrays — no interval, bilinear evaluates directly.
     Upstream `assert_interval_equal` handles point intervals."""
@@ -797,6 +855,7 @@ def test_arbitrary_bilinear_array_array():
     assert_close(r, np.float32([3.0]), n_ulp=2)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_arbitrary_bilinear_tensordot_array_interval():
     """Tensordot bilinear, array × interval. Upstream case:
     np.ones((1,3)) tensordot ([0,1,1] interval) = [0, 3]."""
@@ -808,6 +867,7 @@ def test_arbitrary_bilinear_tensordot_array_interval():
     assert_close(r.upper, np.float32([3.0]), n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_arbitrary_bilinear_tensordot_interval_array():
     """Tensordot bilinear, interval × array. Symmetric to the above."""
     a = Interval(_arr(np.zeros((1, 3))), _arr(np.ones((1, 3))))
@@ -818,6 +878,7 @@ def test_arbitrary_bilinear_tensordot_interval_array():
     assert_close(r.upper, np.float32([3.0]), n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ════════════════════════════════════════════════════════════════════
 #                          HARDENING — Pri 1
 # ════════════════════════════════════════════════════════════════════
@@ -838,6 +899,7 @@ def test_power_negative_exp_negative_interval_no_zero():
     assert_close(r.upper, np.float32([-0.5]), n_ulp=2)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_power_negative_exp_negative_interval_even_exponent():
     """`[-2, -0.5]^-2` — even negative exponent; 1/x^2 monotone over a
     strictly-negative interval. (-2)^-2 = 0.25, (-0.5)^-2 = 4.
@@ -848,6 +910,7 @@ def test_power_negative_exp_negative_interval_even_exponent():
     assert_close(r.upper, np.float32([4.0]), n_ulp=2)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_power_negative_exp_zero_crossing_saturates_to_pm_inf():
     """`[-1, 1]^-1` — interval STRICTLY contains zero. Production
     lines 467-469: `is_neg_exp_singular = (exp<0) AND contains_zero_loose`,
@@ -860,6 +923,7 @@ def test_power_negative_exp_zero_crossing_saturates_to_pm_inf():
         f"expected +inf upper, got {r.upper}")
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_power_negative_exp_touching_zero_saturates():
     """`[0, 1]^-1` — interval touches zero at lower. `contains_zero_loose`
     is True (lower<=0 and upper>=0). Saturates to [-inf, +inf]."""
@@ -869,6 +933,7 @@ def test_power_negative_exp_touching_zero_saturates():
     assert np.isposinf(np.asarray(r.upper)[0])
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_power_negative_exp_degenerate_at_zero_saturates():
     """`[0, 0]^-2` — degenerate interval at zero. Singular for any
     negative exponent. Must saturate to [-inf, +inf]."""
@@ -878,6 +943,7 @@ def test_power_negative_exp_degenerate_at_zero_saturates():
     assert np.isposinf(np.asarray(r.upper)[0])
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_power_negative_exp_zero_crossing_even_exponent_saturates():
     """`[-1, 1]^-2` — even negative exponent over zero-crossing interval.
     True range of 1/x^2 over [-1,1]\\{0} is [1, +inf]. Production
@@ -889,6 +955,7 @@ def test_power_negative_exp_zero_crossing_even_exponent_saturates():
     assert np.isposinf(np.asarray(r.upper)[0])
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_power_negative_exp_vectorized_mixed_saturation():
     """Vector with mixed elements: one safe (no zero), one saturating.
     Verifies the saturation mask is per-element, not whole-array."""
@@ -904,6 +971,7 @@ def test_power_negative_exp_vectorized_mixed_saturation():
     assert np.isneginf(lo[1]) and np.isposinf(hi[1])
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── intersect: NaN saturation on disjoint, edge cases ───────────────
 
 
@@ -918,6 +986,7 @@ def test_intersect_disjoint_yields_nan():
     assert np.all(np.isnan(np.asarray(r.upper)))
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_intersect_touching_at_single_point_yields_degenerate():
     """`[0,1] ∩ [1,2] = [1,1]` — touching at a single point. Production
     `empty = new_lo > new_hi`; equality case keeps the point bracket
@@ -929,6 +998,7 @@ def test_intersect_touching_at_single_point_yields_degenerate():
     assert_close(r.upper, np.float32([1.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_intersect_identical_intervals():
     """`[a,b] ∩ [a,b] = [a,b]` — idempotence on identical operands."""
     a = _iv([0.5, -1.0], [2.0, 3.0])
@@ -938,6 +1008,7 @@ def test_intersect_identical_intervals():
     assert_close(r.upper, np.float32([2.0, 3.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_intersect_one_contains_the_other():
     """`[0,5] ∩ [1,2] = [1,2]` — outer ∩ inner returns inner."""
     a = _iv([0.0], [5.0])
@@ -947,6 +1018,7 @@ def test_intersect_one_contains_the_other():
     assert_close(r.upper, np.float32([2.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_intersect_vectorized_mixed_overlap_disjoint():
     """Vectorized: cell 0 overlaps → finite intersection; cell 1
     disjoint → NaN on that cell only. Verifies the empty-mask is
@@ -962,6 +1034,7 @@ def test_intersect_vectorized_mixed_overlap_disjoint():
     assert np.isnan(lo[1]) and np.isnan(hi[1])
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── apply_elementwise_fn: decreasing branch + invalid + array ───────
 
 
@@ -977,6 +1050,7 @@ def test_apply_elementwise_fn_decreasing_negation():
     assert_close(r.upper, np.float32([0.0, -1.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_apply_elementwise_fn_decreasing_exp_neg():
     """`exp(-x)` is monotone decreasing. fn(upper) < fn(lower). Vendor
     exp accuracy ~2 ulps; min/swap structural → n_ulp=4."""
@@ -989,6 +1063,7 @@ def test_apply_elementwise_fn_decreasing_exp_neg():
     assert_close(r.upper, np.float32([np.exp(0.0), np.exp(-1.0)]), n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_apply_elementwise_fn_invalid_monotone_raises():
     """Production lines 163-166: invalid `monotone` value raises
     ValueError with a documentation-pointer message."""
@@ -997,6 +1072,7 @@ def test_apply_elementwise_fn_invalid_monotone_raises():
         ia.apply_elementwise_fn(a, jnp.exp, monotone="not_a_direction")
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_apply_elementwise_fn_array_pass_through():
     """Production line 158: non-Interval input → fn applied directly,
     bare array returned. No interval-bracket wrapping."""
@@ -1009,6 +1085,7 @@ def test_apply_elementwise_fn_array_pass_through():
                  n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ════════════════════════════════════════════════════════════════════
 #                          HARDENING — Pri 2
 # ════════════════════════════════════════════════════════════════════
@@ -1028,6 +1105,7 @@ def test_at_set_array_base_array_value():
                  abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_at_set_array_base_interval_value():
     """Branch 2: array base + Interval value. Production lines 500-503:
     splits into lower_set / upper_set, returns Interval."""
@@ -1041,6 +1119,7 @@ def test_at_set_array_base_interval_value():
                  abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_at_set_interval_base_array_value():
     """Branch 4 (production lines 508-511): Interval base + scalar value.
     Both endpoints get the same scalar at the index."""
@@ -1053,6 +1132,7 @@ def test_at_set_interval_base_array_value():
                  abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_at_set_invalid_types_raises():
     """Production lines 512-513: fall-through raises ValueError with
     documented message. Pass non-array, non-Interval types."""
@@ -1062,6 +1142,7 @@ def test_at_set_invalid_types_raises():
         ia.at_set(NotArrayOrInterval(), 0, 1.0)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── at_add: 4 branches + ValueError fallthrough ─────────────────────
 
 
@@ -1074,6 +1155,7 @@ def test_at_add_array_base_array_value():
     assert_close(r, np.float32([10.0, 20.5, 30.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_at_add_array_base_interval_value():
     """Branch 2 (production lines 530-533): array base + Interval value,
     returns Interval — base broadcast onto both endpoints, plus lo/hi."""
@@ -1085,6 +1167,7 @@ def test_at_add_array_base_interval_value():
     assert_close(r.upper, np.float32([10.0, 23.0, 30.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_at_add_interval_base_interval_value():
     """Branch 3 (production lines 534-537): Interval base + Interval
     value. Lower of base + lower of value at index, etc."""
@@ -1096,6 +1179,7 @@ def test_at_add_interval_base_interval_value():
     assert_close(r.upper, np.float32([1.0, 4.0, 1.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_at_add_invalid_types_raises():
     """Production lines 542-543: fall-through ValueError."""
     class NotArrayOrInterval:
@@ -1104,6 +1188,7 @@ def test_at_add_invalid_types_raises():
         ia.at_add(NotArrayOrInterval(), 0, 1.0)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── prod: non-trivial reductions ────────────────────────────────────
 
 
@@ -1120,6 +1205,7 @@ def test_prod_three_positive_factors():
                  np.float32([24.0]), n_ulp=8)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_prod_mixed_sign_factors():
     """Mixed-sign reduction: [-1,1]*[2,3]*[-3,-2].
     Step 1: [-1,1]*[2,3] = [-3, 3] (corners: -3,-2,2,3).
@@ -1133,6 +1219,7 @@ def test_prod_mixed_sign_factors():
                  np.float32([9.0]), n_ulp=8)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_prod_straddle_zero_factor():
     """Reduction including a zero-straddling factor pins lower≤0 and
     upper≥0. [1,2]*[-1,1] = [-2, 2]."""
@@ -1144,6 +1231,7 @@ def test_prod_straddle_zero_factor():
                  np.float32([2.0]), n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_prod_unroll_false_branch():
     """`unroll=False` exercises the rolled `jax.lax.scan` path.
     Same input as a known-good unroll=True case → same result."""
@@ -1160,6 +1248,7 @@ def test_prod_unroll_false_branch():
                  np.float32([6.0]), n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_prod_along_inner_axis_2d():
     """2-D input, reduce over axis=1 (inner). Each row has 2 factors:
     row 0: [1,2]*[3,4] = [3, 8].
@@ -1171,6 +1260,7 @@ def test_prod_along_inner_axis_2d():
     assert_close(np.asarray(r.upper), np.float32([8.0, 15.0]), n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ════════════════════════════════════════════════════════════════════
 #                          HARDENING — Pri 3
 # ════════════════════════════════════════════════════════════════════
@@ -1191,6 +1281,7 @@ def test_add_empty_shape_branch():
     assert r.upper.shape == (0,)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_add_empty_a_nonempty_b_returns_b():
     """Production lines 105-106: a empty, b non-empty → returns b.
     Locks in the asymmetric early-return."""
@@ -1202,6 +1293,7 @@ def test_add_empty_a_nonempty_b_returns_b():
     assert_close(r.upper, np.float32([3.0, 4.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_add_nonempty_a_empty_b_returns_a():
     """Production lines 107-108: a non-empty, b empty → returns a."""
     a = _iv([1.0, 2.0], [3.0, 4.0])
@@ -1212,6 +1304,7 @@ def test_add_nonempty_a_empty_b_returns_a():
     assert_close(r.upper, np.float32([3.0, 4.0]), n_ulp=1)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── sum: keepdims, axis=None, multi-axis ────────────────────────────
 
 
@@ -1227,6 +1320,7 @@ def test_sum_keepdims_preserves_rank():
     assert_close(np.asarray(r.upper), np.float32([[6.0, 8.0]]), n_ulp=2)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_sum_axis_none_full_reduction():
     """`axis=None` collapses to a scalar. Sum 4 elems → n_ulp=4."""
     a = _iv([[1.0, 2.0], [3.0, 4.0]],
@@ -1239,6 +1333,7 @@ def test_sum_axis_none_full_reduction():
                  np.float32([14.0]), n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_sum_multi_axis_tuple():
     """Tuple axis collapses both dims. Same total as axis=None."""
     a = _iv([[1.0, 2.0], [3.0, 4.0]],
@@ -1250,6 +1345,7 @@ def test_sum_multi_axis_tuple():
                  np.float32([14.0]), n_ulp=4)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── pad: edge / reflect / non-zero constant ─────────────────────────
 
 
@@ -1264,6 +1360,7 @@ def test_pad_edge_mode():
                  n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_pad_reflect_mode():
     """`mode='reflect'` mirrors values around the edge (excluding the
     edge itself). For input length 3: pad reflects the interior. No
@@ -1280,6 +1377,7 @@ def test_pad_reflect_mode():
                  n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_pad_constant_nonzero_value():
     """Constant pad with a non-zero value via kwargs. Tests forwarding
     of `constant_values` through `jnp.pad`."""
@@ -1291,6 +1389,7 @@ def test_pad_constant_nonzero_value():
                  n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_pad_mode_wrap_lower_and_upper_independent():
     """`mode='wrap'` cycles boundary values from the opposite end.
     Both lower and upper bounds must be wrap-padded independently;
@@ -1316,6 +1415,7 @@ def test_pad_mode_wrap_lower_and_upper_independent():
                  n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_pad_mode_symmetric():
     """`mode='symmetric'` mirrors values around the edge *including*
     the edge itself — distinct from `reflect`, which excludes the edge.
@@ -1345,6 +1445,7 @@ def test_pad_mode_symmetric():
                  n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── append: non-zero axis ───────────────────────────────────────────
 
 
@@ -1362,6 +1463,7 @@ def test_append_axis_one_2d():
                  n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 # ─── arbitrary_product_bilinear: ValueError shape guard ──────────────
 
 
@@ -1378,6 +1480,7 @@ def test_arbitrary_product_bilinear_shape_guard_raises():
         ia.arbitrary_product_bilinear(a, b, lambda x, y: x * y)
 
 
+@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_arbitrary_product_bilinear_compatible_shapes_no_raise():
     """Negative case — broadcast-compatible shapes (3,1) and (1,3) tile
     to (3,3) without contraction; the guard must NOT fire. Result is
@@ -1563,3 +1666,611 @@ def test_arbitrary_bilinear_scalar_mul_array_interval_value_correct(dtype):
     assert_dtype(r.upper, dtype)
     assert_close(r.lower, np.asarray([-2.0], np_dt), n_ulp=2)
     assert_close(r.upper, np.asarray([6.0], np_dt), n_ulp=2)
+
+
+# ─── arbitrary_bilinear ──────────────────────────────────────────────
+# Folded in from tests/unit/test_arbitrary_bilinear.py: branch coverage
+# beyond the value-correctness cases above — sign-pattern enclosure
+# against 4-corner truth, interval×array swap, validity-via-sampling,
+# `assume_product=True` fast path, and the output-width invariant.
+
+
+def _sample_in(a_lo, a_hi, n_samples, rng):
+    """Uniformly sample n points in box [a_lo, a_hi]. Returns array of
+    shape (n_samples,) + a_lo.shape with dtype matching `a_lo`."""
+    a_lo = np.asarray(a_lo)
+    a_hi = np.asarray(a_hi)
+    u = rng.uniform(0, 1, (n_samples,) + a_lo.shape).astype(a_lo.dtype)
+    return a_lo[None] + u * (a_hi - a_lo)[None]
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("a_lo,a_hi,b_lo,b_hi", [
+    ([1.0], [3.0], [2.0], [4.0]),       # both positive
+    ([-3.0], [-1.0], [-4.0], [-1.0]),   # both negative
+    ([-2.0], [3.0], [1.0], [2.0]),      # a straddles
+    ([-2.0], [3.0], [-1.0], [4.0]),     # both straddle (conservative case)
+])
+def test_arbitrary_bilinear_encloses_4corner_truth_scalar_mul(
+        a_lo, a_hi, b_lo, b_hi, dtype):
+    """`arbitrary_bilinear` (assume_product=False) is a CONSERVATIVE
+    enclosure — it splits each operand into positive/negative parts
+    and bounds the product via 4 sign-pattern terms. The result is
+    guaranteed to enclose the 4-corner truth, but is tighter than truth
+    only when one operand has a definite sign. When both straddle zero,
+    the bound is strictly looser than the corner enumeration.
+
+    Test enclosure (not equality)."""
+    np_dtype = _np_dtype_for(dtype)
+    a = _iv(a_lo, a_hi, dtype=dtype)
+    b = _iv(b_lo, b_hi, dtype=dtype)
+    r = ia.arbitrary_bilinear(
+        a, b, lambda x, y: x * y, assume_product=False)
+
+    a_lo_n = np.asarray(a_lo, np_dtype)
+    a_hi_n = np.asarray(a_hi, np_dtype)
+    b_lo_n = np.asarray(b_lo, np_dtype)
+    b_hi_n = np.asarray(b_hi, np_dtype)
+    corners = [a_lo_n * b_lo_n, a_lo_n * b_hi_n,
+               a_hi_n * b_lo_n, a_hi_n * b_hi_n]
+    truth_lo = np.minimum.reduce(corners)
+    truth_hi = np.maximum.reduce(corners)
+
+    out_lo = np.asarray(r.lower)
+    out_hi = np.asarray(r.upper)
+    eps = np.finfo(np_dtype).eps
+    # Enclosure: out must contain [truth_lo, truth_hi].
+    assert np.all(out_lo <= truth_lo + eps * 4 * np.maximum(np.abs(truth_lo), eps)), (
+        f"lower bound not below truth_lo: out_lo={out_lo}, truth_lo={truth_lo}")
+    assert np.all(truth_hi - eps * 4 * np.maximum(np.abs(truth_hi), eps) <= out_hi), (
+        f"upper bound not above truth_hi: out_hi={out_hi}, truth_hi={truth_hi}")
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_arbitrary_bilinear_interval_array_scalar_mul(dtype):
+    """Interval × array (symmetric to `array_interval`): same monotone
+    scaling, args swapped. [-1, 3] * 2 = [-2, 6]."""
+    np_dtype = _np_dtype_for(dtype)
+    a = _iv([-1.0], [3.0], dtype=dtype)
+    b = _arr([2.0], dtype=dtype)
+    r = ia.arbitrary_bilinear(
+        a, b, lambda x, y: x * y, assume_product=False)
+    assert_close(r.lower, np.asarray([-2.0], np_dtype), n_ulp=2, dtype=dtype)
+    assert_close(r.upper, np.asarray([6.0], np_dtype), n_ulp=2, dtype=dtype)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_arbitrary_bilinear_array_interval_negative_scalar_swaps(dtype):
+    """Array (-2) × [1, 3] = [-6, -2]. Negative scalar flips the order
+    of the bound endpoints."""
+    np_dtype = _np_dtype_for(dtype)
+    a = _arr([-2.0], dtype=dtype)
+    b = _iv([1.0], [3.0], dtype=dtype)
+    r = ia.arbitrary_bilinear(
+        a, b, lambda x, y: x * y, assume_product=False)
+    assert_close(r.lower, np.asarray([-6.0], np_dtype), n_ulp=2, dtype=dtype)
+    assert_close(r.upper, np.asarray([-2.0], np_dtype), n_ulp=2, dtype=dtype)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_arbitrary_bilinear_validity_scalar_mul_random(dtype):
+    """For random x ∈ a, y ∈ b: x*y must lie in result. Validates the
+    bracket invariant `lower ≤ truth ≤ upper` over 500 (x, y) pairs."""
+    np_dtype = _np_dtype_for(dtype)
+    rng = np.random.default_rng(0)
+    a_lo = rng.uniform(-2, 2, (5,)).astype(np_dtype)
+    a_hi = a_lo + rng.uniform(0.1, 1.0, (5,)).astype(np_dtype)
+    b_lo = rng.uniform(-2, 2, (5,)).astype(np_dtype)
+    b_hi = b_lo + rng.uniform(0.1, 1.0, (5,)).astype(np_dtype)
+
+    r = ia.arbitrary_bilinear(
+        Interval(_arr(a_lo, dtype), _arr(a_hi, dtype)),
+        Interval(_arr(b_lo, dtype), _arr(b_hi, dtype)),
+        lambda x, y: x * y, assume_product=False)
+    out_lo = np.asarray(r.lower)
+    out_hi = np.asarray(r.upper)
+
+    eps = np.finfo(np_dtype).eps
+    for x in _sample_in(a_lo, a_hi, 100, rng):
+        for y in _sample_in(b_lo, b_hi, 5, rng):
+            truth = x * y
+            slop = 4 * eps * np.maximum(np.abs(truth), eps)
+            assert np.all(out_lo <= truth + slop)
+            assert np.all(truth - slop <= out_hi)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_arbitrary_bilinear_dot_general_vector_vector_validity(dtype):
+    """Vector-vector dot product via arbitrary_bilinear with
+    assume_product=False. Both args interval, contracting axis 0.
+    Validity sampling: dot(x, y) ∈ [out_lo, out_hi] for x ∈ a, y ∈ b.
+    n_ulp budget is K + 4 (K-deep sum + 4-corner enumeration)."""
+    np_dtype = _np_dtype_for(dtype)
+    K = 6
+    rng = np.random.default_rng(1)
+    a_lo = rng.normal(size=(K,)).astype(np_dtype) * 0.5
+    a_hi = a_lo + rng.uniform(0.01, 0.1, (K,)).astype(np_dtype)
+    b_lo = rng.normal(size=(K,)).astype(np_dtype) * 0.5
+    b_hi = b_lo + rng.uniform(0.01, 0.1, (K,)).astype(np_dtype)
+
+    bilinear = lambda x, y: jax.lax.dot_general(
+        x, y, dimension_numbers=(((0,), (0,)), ((), ())))
+
+    r = ia.arbitrary_bilinear(
+        Interval(_arr(a_lo, dtype), _arr(a_hi, dtype)),
+        Interval(_arr(b_lo, dtype), _arr(b_hi, dtype)),
+        bilinear, assume_product=False)
+    out_lo = float(np.asarray(r.lower))
+    out_hi = float(np.asarray(r.upper))
+
+    eps = np.finfo(np_dtype).eps
+    for x in _sample_in(a_lo, a_hi, 50, rng):
+        for y in _sample_in(b_lo, b_hi, 5, rng):
+            truth = float(x @ y)
+            slop = (K + 4) * eps * max(abs(truth), eps)
+            assert out_lo <= truth + slop, (
+                f"lower violated: {out_lo} > {truth} + {slop}")
+            assert truth - slop <= out_hi, (
+                f"upper violated: {truth} - {slop} > {out_hi}")
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_arbitrary_bilinear_assume_product_true_scalar_mul_brackets_truth(dtype):
+    """`assume_product=True` enumerates 4 corner products and takes
+    min/max. This is exact for **scalar × scalar** with bilinear=mul,
+    which is the case the dispatcher actually selects this path for
+    (when rhs's data_shape is a scalar fiber: (1, N) or (N, 1)).
+
+    For K-vector dot product with both operands as full intervals, the
+    contract is NOT met (there are 2^K independent corner choices, not 4)
+    and the output may under-approximate the true range. So we test the
+    contract on its actual use case: scalar × scalar."""
+    np_dtype = _np_dtype_for(dtype)
+    rng = np.random.default_rng(2)
+    for trial in range(8):
+        a_lo = float(rng.uniform(-2, 2))
+        a_hi = a_lo + float(rng.uniform(0.1, 1.0))
+        b_lo = float(rng.uniform(-2, 2))
+        b_hi = b_lo + float(rng.uniform(0.1, 1.0))
+        a = Interval(_arr(a_lo, dtype), _arr(a_hi, dtype))
+        b = Interval(_arr(b_lo, dtype), _arr(b_hi, dtype))
+        r = ia.arbitrary_bilinear(a, b, lambda x, y: x * y, assume_product=True)
+        # Truth via 4 corners — exact for scalar mul.
+        corners = [a_lo*b_lo, a_lo*b_hi, a_hi*b_lo, a_hi*b_hi]
+        truth_lo, truth_hi = min(corners), max(corners)
+        assert_close(r.lower, np.asarray(truth_lo, np_dtype), n_ulp=4, dtype=dtype)
+        assert_close(r.upper, np.asarray(truth_hi, np_dtype), n_ulp=4, dtype=dtype)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_arbitrary_bilinear_assume_product_true_tighter_than_false_for_scalar_mul(dtype):
+    """For scalar mul where both operands straddle zero, assume_product=True
+    is exact while assume_product=False is conservative. So the tight
+    result is contained in (and possibly strictly inside) the loose one."""
+    np_dtype = _np_dtype_for(dtype)
+    a = _iv([-2.0], [3.0], dtype=dtype)  # straddles
+    b = _iv([-1.0], [4.0], dtype=dtype)  # straddles
+    r_tight = ia.arbitrary_bilinear(a, b, lambda x, y: x * y, assume_product=True)
+    r_loose = ia.arbitrary_bilinear(a, b, lambda x, y: x * y, assume_product=False)
+    eps = np.finfo(np_dtype).eps
+    tight_lo = np.asarray(r_tight.lower)
+    tight_hi = np.asarray(r_tight.upper)
+    loose_lo = np.asarray(r_loose.lower)
+    loose_hi = np.asarray(r_loose.upper)
+    # tight ⊂ loose: per-element tight.lower >= loose.lower, etc.
+    assert np.all(tight_lo >= loose_lo - 4 * eps), (
+        f"tight={tight_lo}, loose={loose_lo}")
+    assert np.all(tight_hi <= loose_hi + 4 * eps), (
+        f"tight={tight_hi}, loose={loose_hi}")
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_arbitrary_bilinear_output_width_nonnegative(dtype):
+    """For any inputs, r.upper >= r.lower per element. Width invariant
+    that any valid interval enclosure must satisfy."""
+    np_dtype = _np_dtype_for(dtype)
+    rng = np.random.default_rng(5)
+    a_lo = rng.normal(size=(4,)).astype(np_dtype)
+    a_hi = a_lo + rng.uniform(0, 0.1, (4,)).astype(np_dtype)
+    b_lo = rng.normal(size=(4,)).astype(np_dtype)
+    b_hi = b_lo + rng.uniform(0, 0.1, (4,)).astype(np_dtype)
+    r = ia.arbitrary_bilinear(
+        Interval(_arr(a_lo, dtype), _arr(a_hi, dtype)),
+        Interval(_arr(b_lo, dtype), _arr(b_hi, dtype)),
+        lambda x, y: x * y, assume_product=False)
+    width = np.asarray(r.upper) - np.asarray(r.lower)
+    assert np.all(width >= -np.finfo(np_dtype).tiny), (
+        f"negative width: min = {np.min(width)}")
+
+
+# ════════════════════════════════════════════════════════════════════
+#                  HARDENING — Audit gap-fillers
+# ════════════════════════════════════════════════════════════════════
+# Coverage gaps surfaced by the post-hardening audit. Each test pins a
+# previously-untested branch or invariant in `interval_arithmetic.py`.
+
+
+# ─── ConservativeBilinearWarning emission ────────────────────────────
+
+
+@pytest.mark.no_required_axes  # warning-emission branch is dtype-agnostic; warning is structural
+def test_arbitrary_bilinear_emits_conservative_warning_on_interval_interval():
+    """Production lines 280-294: when both operands are intervals AND
+    `assume_product=False`, emit `ConservativeBilinearWarning` at trace
+    time. Locks in the documented routing-visibility signal."""
+    import warnings as _w
+    # Reset suppress flag for this test — module-level `_SUPPRESS_...`
+    # is captured at import, so we must directly patch the flag if env
+    # var disabled it. Use catch_warnings + simplefilter to make sure
+    # the warning is recorded even if filters elsewhere suppress it.
+    a = _iv([-1.0], [2.0])
+    b = _iv([-3.0], [1.0])
+    saved = ia._SUPPRESS_CONSERVATIVE_BILINEAR_WARNING
+    ia._SUPPRESS_CONSERVATIVE_BILINEAR_WARNING = False
+    try:
+        with _w.catch_warnings(record=True) as caught:
+            _w.simplefilter("always", ia.ConservativeBilinearWarning)
+            r = ia.arbitrary_bilinear(a, b, lambda x, y: x * y,
+                                      assume_product=False)
+        # Force trace by accessing result.
+        _ = np.asarray(r.lower)
+        matched = [w for w in caught
+                   if issubclass(w.category, ia.ConservativeBilinearWarning)]
+        assert len(matched) >= 1, (
+            f"expected ConservativeBilinearWarning, got categories: "
+            f"{[w.category.__name__ for w in caught]}")
+    finally:
+        ia._SUPPRESS_CONSERVATIVE_BILINEAR_WARNING = saved
+
+
+@pytest.mark.no_required_axes  # silencing-path test, dtype-agnostic
+def test_arbitrary_bilinear_suppresses_warning_when_flag_set():
+    """Production line 280: `_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=True`
+    short-circuits the warning emission. Locks in the env-var silencing
+    contract."""
+    import warnings as _w
+    a = _iv([-1.0], [2.0])
+    b = _iv([-3.0], [1.0])
+    saved = ia._SUPPRESS_CONSERVATIVE_BILINEAR_WARNING
+    ia._SUPPRESS_CONSERVATIVE_BILINEAR_WARNING = True
+    try:
+        with _w.catch_warnings(record=True) as caught:
+            _w.simplefilter("always", ia.ConservativeBilinearWarning)
+            r = ia.arbitrary_bilinear(a, b, lambda x, y: x * y,
+                                      assume_product=False)
+            _ = np.asarray(r.lower)
+        matched = [w for w in caught
+                   if issubclass(w.category, ia.ConservativeBilinearWarning)]
+        assert len(matched) == 0, (
+            f"warning was emitted despite suppression flag: {matched}")
+    finally:
+        ia._SUPPRESS_CONSERVATIVE_BILINEAR_WARNING = saved
+
+
+# ─── power: exponent=0 branch (case0) ────────────────────────────────
+
+
+@pytest.mark.no_required_axes  # exponent=0 branch, dtype-agnostic
+def test_power_exponent_zero_returns_ones_interval():
+    """Production lines 454-455 + 472: `exponent == 0` switches to
+    `case0`, returns `[1, 1]` cell-wise regardless of input interval.
+    The `jax.lax.switch` index becomes 0 → `ones_like(lower), ones_like(upper)`."""
+    a = _iv([-2.0, 0.0, 3.0], [-1.0, 1.0, 5.0])
+    r = ia.power(a, jnp.asarray(0, dtype=jnp.int32))
+    assert_close(np.asarray(r.lower), np.float32([1.0, 1.0, 1.0]), n_ulp=0,
+                 abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper), np.float32([1.0, 1.0, 1.0]), n_ulp=0,
+                 abs_floor=np.finfo(np.float32).tiny)
+
+
+@pytest.mark.no_required_axes  # exponent=0 branch on degenerate (zero) interval
+def test_power_exponent_zero_on_degenerate_zero_interval():
+    """`[0,0]^0 = [1,1]` per the case0 convention (0**0 → 1 in the
+    pinned branch, not NaN). This pins the convention against an
+    accidental switch to the case_non_zero path."""
+    a = _iv([0.0], [0.0])
+    r = ia.power(a, jnp.asarray(0, dtype=jnp.int32))
+    assert float(np.asarray(r.lower)[0]) == 1.0
+    assert float(np.asarray(r.upper)[0]) == 1.0
+
+
+# ─── zeros: default-dtype branch ─────────────────────────────────────
+
+
+@pytest.mark.no_required_axes  # default-dtype branch is jax-policy dependent
+def test_zeros_no_dtype_uses_jax_default():
+    """Production line 360: `dtype=None` branch uses `jnp.zeros(shape)`
+    which adopts the jax default float dtype. Lock in (a) Interval is
+    returned (b) lower == upper == 0 (c) dtype is one of the float
+    family. fp64 may be selected since x64 is enabled in this file."""
+    z = ia.zeros((4,))
+    assert isinstance(z, Interval)
+    assert z.lower.shape == (4,)
+    assert z.upper.shape == (4,)
+    assert np.issubdtype(np.asarray(z.lower).dtype, np.floating)
+    assert np.issubdtype(np.asarray(z.upper).dtype, np.floating)
+    assert np.all(np.asarray(z.lower) == 0.0)
+    assert np.all(np.asarray(z.upper) == 0.0)
+
+
+# ─── zeros_like: standalone (returns plain array, not Interval) ──────
+
+
+@pytest.mark.no_required_axes  # standalone zeros_like is dtype-agnostic
+def test_zeros_like_returns_bare_array_for_interval_input():
+    """Production lines 364-367: `zeros_like` on an Interval returns
+    `jnp.zeros_like(a.lower)` — a *plain array*, NOT an Interval.
+    Distinct from `zeros_like_interval` (lines 370-372). Locks in the
+    return-type contract."""
+    a = _iv([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
+    r = ia.zeros_like(a)
+    assert not isinstance(r, Interval), (
+        f"zeros_like must return bare array on Interval input, got "
+        f"{type(r).__name__}")
+    assert_close(np.asarray(r), np.float32([0.0, 0.0, 0.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+
+
+@pytest.mark.no_required_axes  # standalone zeros_like on bare array, dtype-agnostic
+def test_zeros_like_pass_through_on_array_input():
+    """`zeros_like` decorated with `unary_interval_operator(jnp.zeros_like)`
+    — for non-Interval input it routes through to `jnp.zeros_like(a)`
+    and returns a bare array (production decorator lines 49-52)."""
+    a = _arr([1.5, 2.5, 3.5])
+    r = ia.zeros_like(a)
+    assert not isinstance(r, Interval)
+    assert_close(np.asarray(r), np.float32([0.0, 0.0, 0.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+
+
+# ─── at_set / at_add: previously-uncovered branches ──────────────────
+
+
+@pytest.mark.no_required_axes  # at_set Interval base + Interval value, fp32 fixture
+def test_at_set_interval_base_interval_value():
+    """Production lines 504-507 (at_set branch 3): Interval base + Interval
+    value — replace at index in both lower and upper independently."""
+    a = _iv([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+    new = Interval(_arr(2.0), _arr(3.0))
+    r = ia.at_set(a, 1, new)
+    assert isinstance(r, Interval)
+    assert_close(np.asarray(r.lower), np.float32([0.0, 2.0, 0.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper), np.float32([1.0, 3.0, 1.0]),
+                 n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+
+
+@pytest.mark.no_required_axes  # at_add Interval base + scalar value, fp32 fixture
+def test_at_add_interval_base_scalar_value():
+    """Production lines 538-541 (at_add branch 4): Interval base + scalar
+    value — both endpoints get the scalar added at the index."""
+    a = _iv([0.0, 1.0, 0.0], [2.0, 3.0, 4.0])
+    r = ia.at_add(a, 1, 0.5)
+    assert isinstance(r, Interval)
+    assert_close(np.asarray(r.lower), np.float32([0.0, 1.5, 0.0]), n_ulp=1)
+    assert_close(np.asarray(r.upper), np.float32([2.0, 3.5, 4.0]), n_ulp=1)
+
+
+# ─── matrix_multiplication: b strictly positive (b_neg empty) ────────
+
+
+@pytest.mark.no_required_axes  # branch-coverage on b sign-mask, fp32 fixture
+def test_matrix_multiplication_b_strictly_positive_branch():
+    """Production lines 248-254: when all of `b > 0`, `b_neg = 0` so
+    the second `dot_general` contributes nothing. The LU form then
+    collapses to `(a.lower @ b, a.upper @ b)`. Exact branch: every
+    sign-mask of b being uniformly positive."""
+    a_lo = _arr(np.array([[1.0, 2.0], [3.0, 4.0]]))
+    a_hi = _arr(np.array([[1.5, 2.5], [3.5, 4.5]]))
+    b = _arr(np.array([[1.0, 2.0], [3.0, 4.0]]))  # strictly positive
+    r = ia.matrix_multiplication(
+        Interval(a_lo, a_hi), b,
+        dimension_numbers=(((1,), (0,)), ((), ())))
+    # Truth: positive b → out = (a_lo @ b, a_hi @ b)
+    truth_lo = np.asarray(a_lo) @ np.asarray(b)
+    truth_hi = np.asarray(a_hi) @ np.asarray(b)
+    # WIDEN_MATMUL adds 2*eps slack on each side; K=2 contraction.
+    assert_brackets(r, truth_lo, n_ulp=8)
+    assert_brackets(r, truth_hi, n_ulp=8)
+
+
+@pytest.mark.no_required_axes  # branch-coverage on b sign-mask, fp32 fixture
+def test_matrix_multiplication_b_strictly_negative_branch():
+    """Production lines 248-254: when all of `b < 0`, `b_pos = 0` so
+    the first `dot_general` contributes nothing. LU collapses to
+    `(a.upper @ b, a.lower @ b)` — bounds swap from sign flip."""
+    a_lo = _arr(np.array([[1.0, 2.0], [3.0, 4.0]]))
+    a_hi = _arr(np.array([[1.5, 2.5], [3.5, 4.5]]))
+    b = _arr(np.array([[-1.0, -2.0], [-3.0, -4.0]]))  # strictly negative
+    r = ia.matrix_multiplication(
+        Interval(a_lo, a_hi), b,
+        dimension_numbers=(((1,), (0,)), ((), ())))
+    # Truth: negative b → out = (a_hi @ b, a_lo @ b)
+    truth_lo = np.asarray(a_hi) @ np.asarray(b)
+    truth_hi = np.asarray(a_lo) @ np.asarray(b)
+    assert_brackets(r, truth_lo, n_ulp=8)
+    assert_brackets(r, truth_hi, n_ulp=8)
+
+
+# ─── multiply: bracket-soundness via random sampling (Pattern C) ─────
+
+
+@pytest.mark.no_required_axes  # validity sampling on multiply, fp32 fixture
+def test_multiply_bracket_soundness_random():
+    """Pattern C: for random x ∈ a, y ∈ b, x*y must lie in the
+    interval `multiply(a, b)`. 256 samples cell-wise, deterministic
+    seed."""
+    rng = np.random.default_rng(seed=20260513)
+    K = 8
+    a_lo = rng.uniform(-2.0, 2.0, (K,)).astype(np.float32)
+    a_hi = a_lo + rng.uniform(0.1, 1.0, (K,)).astype(np.float32)
+    b_lo = rng.uniform(-2.0, 2.0, (K,)).astype(np.float32)
+    b_hi = b_lo + rng.uniform(0.1, 1.0, (K,)).astype(np.float32)
+    r = ia.multiply(Interval(_arr(a_lo), _arr(a_hi)),
+                    Interval(_arr(b_lo), _arr(b_hi)))
+    out_lo = np.asarray(r.lower)
+    out_hi = np.asarray(r.upper)
+    eps32 = np.finfo(np.float32).eps
+    for _ in range(256):
+        u = rng.uniform(0.0, 1.0, (K,)).astype(np.float32)
+        v = rng.uniform(0.0, 1.0, (K,)).astype(np.float32)
+        x = a_lo + u * (a_hi - a_lo)
+        y = b_lo + v * (b_hi - b_lo)
+        truth = x * y
+        slop = 4 * eps32 * np.maximum(np.abs(truth), eps32)
+        assert np.all(out_lo <= truth + slop), (
+            f"lower violated: out_lo={out_lo}, truth={truth}")
+        assert np.all(truth <= out_hi + slop), (
+            f"upper violated: out_hi={out_hi}, truth={truth}")
+
+
+# ─── power: bracket-soundness via random sampling (Pattern C) ────────
+
+
+@pytest.mark.no_required_axes  # validity sampling on power, fp32 fixture
+def test_power_bracket_soundness_random_positive_base():
+    """Pattern C on `power`: x^n for random x ∈ [a_lo, a_hi] with
+    a_lo > 0 must lie in `power([a_lo, a_hi], n)`. Strictly positive
+    base → monotone → exact bracket; 256 samples."""
+    rng = np.random.default_rng(seed=20260514)
+    K = 8
+    a_lo = rng.uniform(0.1, 2.0, (K,)).astype(np.float32)
+    a_hi = a_lo + rng.uniform(0.1, 0.5, (K,)).astype(np.float32)
+    for exp in (1, 2, 3):
+        r = ia.power(Interval(_arr(a_lo), _arr(a_hi)),
+                     jnp.asarray(exp, dtype=jnp.int32))
+        out_lo = np.asarray(r.lower)
+        out_hi = np.asarray(r.upper)
+        eps32 = np.finfo(np.float32).eps
+        # Per-element ulp slack scales with exp (chained mults).
+        n_ulp = 2 * exp
+        for _ in range(256):
+            u = rng.uniform(0.0, 1.0, (K,)).astype(np.float32)
+            x = a_lo + u * (a_hi - a_lo)
+            truth = x ** exp
+            slop = n_ulp * eps32 * np.maximum(np.abs(truth), eps32)
+            assert np.all(out_lo <= truth + slop), (
+                f"exp={exp}: lower violated; out_lo={out_lo}, truth={truth}")
+            assert np.all(truth <= out_hi + slop), (
+                f"exp={exp}: upper violated; out_hi={out_hi}, truth={truth}")
+
+
+# ─── Inclusion-monotonicity law on add / multiply / negative ─────────
+
+
+@pytest.mark.no_required_axes  # algebraic-law check on fp32 fixture
+def test_add_inclusion_monotonicity():
+    """Algebraic law: if `a ⊆ a'` (cell-wise) and `b ⊆ b'`, then
+    `add(a, b) ⊆ add(a', b')`. A fundamental IA contract that any sound
+    extension must satisfy."""
+    rng = np.random.default_rng(seed=20260515)
+    K = 6
+    # Outer interval
+    aprime_lo = rng.uniform(-2.0, 2.0, (K,)).astype(np.float32)
+    aprime_hi = aprime_lo + rng.uniform(0.5, 1.5, (K,)).astype(np.float32)
+    bprime_lo = rng.uniform(-2.0, 2.0, (K,)).astype(np.float32)
+    bprime_hi = bprime_lo + rng.uniform(0.5, 1.5, (K,)).astype(np.float32)
+    # Inner: tighten both ends by random amounts within [0, half-width]
+    a_lo = aprime_lo + 0.1 * (aprime_hi - aprime_lo)
+    a_hi = aprime_hi - 0.1 * (aprime_hi - aprime_lo)
+    b_lo = bprime_lo + 0.1 * (bprime_hi - bprime_lo)
+    b_hi = bprime_hi - 0.1 * (bprime_hi - bprime_lo)
+    inner = ia.add(Interval(_arr(a_lo), _arr(a_hi)),
+                   Interval(_arr(b_lo), _arr(b_hi)))
+    outer = ia.add(Interval(_arr(aprime_lo), _arr(aprime_hi)),
+                   Interval(_arr(bprime_lo), _arr(bprime_hi)))
+    eps32 = np.finfo(np.float32).eps
+    slop = 4 * eps32 * np.maximum(np.abs(np.asarray(outer.lower)), 1.0)
+    assert np.all(np.asarray(outer.lower) <= np.asarray(inner.lower) + slop)
+    assert np.all(np.asarray(inner.upper) <= np.asarray(outer.upper) + slop)
+
+
+@pytest.mark.no_required_axes  # algebraic-law check on fp32 fixture
+def test_multiply_inclusion_monotonicity():
+    """If `a ⊆ a'` and `b ⊆ b'`, then `multiply(a, b) ⊆ multiply(a', b')`."""
+    rng = np.random.default_rng(seed=20260516)
+    K = 6
+    aprime_lo = rng.uniform(-2.0, 2.0, (K,)).astype(np.float32)
+    aprime_hi = aprime_lo + rng.uniform(0.5, 1.5, (K,)).astype(np.float32)
+    bprime_lo = rng.uniform(-2.0, 2.0, (K,)).astype(np.float32)
+    bprime_hi = bprime_lo + rng.uniform(0.5, 1.5, (K,)).astype(np.float32)
+    a_lo = aprime_lo + 0.1 * (aprime_hi - aprime_lo)
+    a_hi = aprime_hi - 0.1 * (aprime_hi - aprime_lo)
+    b_lo = bprime_lo + 0.1 * (bprime_hi - bprime_lo)
+    b_hi = bprime_hi - 0.1 * (bprime_hi - bprime_lo)
+    inner = ia.multiply(Interval(_arr(a_lo), _arr(a_hi)),
+                        Interval(_arr(b_lo), _arr(b_hi)))
+    outer = ia.multiply(Interval(_arr(aprime_lo), _arr(aprime_hi)),
+                        Interval(_arr(bprime_lo), _arr(bprime_hi)))
+    eps32 = np.finfo(np.float32).eps
+    slop = 8 * eps32 * np.maximum(np.abs(np.asarray(outer.lower)), 1.0)
+    assert np.all(np.asarray(outer.lower) <= np.asarray(inner.lower) + slop)
+    slop = 8 * eps32 * np.maximum(np.abs(np.asarray(outer.upper)), 1.0)
+    assert np.all(np.asarray(inner.upper) <= np.asarray(outer.upper) + slop)
+
+
+# ─── negative: involution law ────────────────────────────────────────
+
+
+@pytest.mark.no_required_axes  # algebraic-law check on fp32 fixture
+def test_negative_involution_returns_input_bitwise():
+    """`negative(negative(a)) == a` bit-exactly. Two endpoint swaps
+    composed are the identity; only the sign-bit toggles cancel."""
+    rng = np.random.default_rng(seed=20260517)
+    K = 8
+    a_lo = rng.uniform(-3.0, 3.0, (K,)).astype(np.float32)
+    a_hi = a_lo + rng.uniform(0.1, 1.0, (K,)).astype(np.float32)
+    a = Interval(_arr(a_lo), _arr(a_hi))
+    r = ia.negative(ia.negative(a))
+    assert_close(np.asarray(r.lower), a_lo, n_ulp=0,
+                 abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper), a_hi, n_ulp=0,
+                 abs_floor=np.finfo(np.float32).tiny)
+
+
+# ─── intersect: idempotence (a ∩ a = a) on random intervals ──────────
+
+
+@pytest.mark.no_required_axes  # algebraic-law check on fp32 fixture
+def test_intersect_idempotence_random():
+    """`a ∩ a = a` bit-exactly: `max(a_lo, a_lo) = a_lo`, `min(a_hi,
+    a_hi) = a_hi`, and `a_lo > a_hi` is false → no NaN saturation."""
+    rng = np.random.default_rng(seed=20260518)
+    K = 10
+    a_lo = rng.uniform(-2.0, 2.0, (K,)).astype(np.float32)
+    a_hi = a_lo + rng.uniform(0.01, 1.0, (K,)).astype(np.float32)
+    a = Interval(_arr(a_lo), _arr(a_hi))
+    r = ia.intersect(a, a)
+    assert_close(np.asarray(r.lower), a_lo, n_ulp=0,
+                 abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper), a_hi, n_ulp=0,
+                 abs_floor=np.finfo(np.float32).tiny)
+
+
+# ─── subtract: cross-product Interval × array ─────────────────────────
+
+
+@pytest.mark.no_required_axes  # fp32 fixture; subtract mixed-input branch
+def test_subtract_interval_minus_array():
+    """`[a_lo, a_hi] - x = [a_lo - x, a_hi - x]` (array on the rhs is
+    not interval — `lower - rhs.upper` collapses to `lower - rhs`,
+    same for upper). Mixed-input route through binary_interval_operator's
+    to_interval path."""
+    a = _iv([0.0, 1.0], [2.0, 3.0])
+    b = _arr([0.5, 1.5])
+    r = ia.subtract(a, b)
+    assert isinstance(r, Interval)
+    assert_close(np.asarray(r.lower), np.float32([-0.5, -0.5]), n_ulp=1)
+    assert_close(np.asarray(r.upper), np.float32([1.5, 1.5]), n_ulp=1)
+
+
+@pytest.mark.no_required_axes  # fp32 fixture; subtract mixed-input branch (swapped)
+def test_subtract_array_minus_interval():
+    """`x - [b_lo, b_hi] = [x - b_hi, x - b_lo]` — sign flip swaps
+    endpoints when lhs is constant."""
+    a = _arr([5.0, 10.0])
+    b = _iv([1.0, 2.0], [2.0, 4.0])
+    r = ia.subtract(a, b)
+    assert isinstance(r, Interval)
+    assert_close(np.asarray(r.lower), np.float32([3.0, 6.0]), n_ulp=1)
+    assert_close(np.asarray(r.upper), np.float32([4.0, 8.0]), n_ulp=1)

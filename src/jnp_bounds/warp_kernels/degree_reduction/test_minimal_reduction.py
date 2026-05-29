@@ -1,3 +1,18 @@
+"""DIAGNOSTIC SCRIPT — not pytest-collected.
+
+The correctness assertions in this file have been migrated to the
+hardened pytest battery at:
+
+  ``tests/integration/test_degree_reduction.py``
+
+That file has the 1D ``p(z) = z^2`` reduction case (parametrized over
+trust regions ``[-1, 1]`` and ``[0, 2]``), a multi-dim cross-check
+against ``ipoly.enclose_in_trust_region``, and Pattern C soundness
+brackets on sampled trust-region points.
+
+This script remains in-tree as a print-only diagnostic for ad-hoc
+inspection of warp kernel behaviour during kernel development.
+"""
 import jax
 import jax.numpy as jnp
 import numpy as np

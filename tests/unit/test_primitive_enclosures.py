@@ -49,6 +49,15 @@ from jnp_bounds.types import Interval, MixedIntervalPolynomial  # noqa: E402
 _DTYPES = [jnp.float32, jnp.float64]
 
 
+# Coverage-matrix gate: every test in this file must collectively cover
+# dtype ∈ {fp32, fp64} via parametrize, OR opt out with
+# @pytest.mark.no_required_axes (e.g. `pytest.raises` paths). Enforced at
+# collection time by tests/conftest.py::pytest_collection_modifyitems.
+pytestmark = pytest.mark.required_axes(
+    dtype={"float32", "float64"},
+)
+
+
 def _np_dtype_for(jnp_dtype):
     return np.float64 if jnp_dtype == jnp.float64 else np.float32
 
@@ -131,6 +140,7 @@ def test_taylor_remainder_ratio_matches_algebraic_definition(dtype):
                 f"rel={rel:.3e}")
 
 
+@pytest.mark.no_required_axes  # ValueError raise path; dtype-irrelevant
 def test_taylor_remainder_ratio_rejects_wrong_coeff_count():
     """Pattern E — must raise on degree/coeffs mismatch."""
     fid = ef.FunctionId("exp")
@@ -209,6 +219,7 @@ def test_sharp_enclosure_monotonic_derivative_brackets_truth(
             f"  region [{rl},{rh}], worst diff {np.max(truth - upper):.3e}")
 
 
+@pytest.mark.no_required_axes  # ValueError raise path; dtype-irrelevant
 def test_sharp_enclosure_monotonic_derivative_negative_degree_raises():
     """Pattern E."""
     fid = ef.EXP
@@ -227,6 +238,10 @@ def test_sharp_enclosure_monotonic_derivative_negative_degree_raises():
     (ef.SOFTPLUS, -2.0, 2.0),
     # softplus'' = sigmoid * (1-sigmoid), even-symmetric, decreasing for
     # x >= 0 — the precise hypothesis of this routine.
+    (ef.SIGMOID, -2.0, 2.0),
+    # sigmoid'' = sigmoid(1-2sigmoid)(1-sigmoid); registered with
+    # even_symmetric=True at derivative_id(2) in _FUNCTION_DATA. Covering
+    # both registered even-Hessian primitives.
 ])
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_sharp_quadratic_even_hessian_brackets_truth(fid, lo, hi, dtype):
@@ -283,6 +298,7 @@ def test_bounded_derivative_enclosure_returns_bound_over_factorial(dtype):
                       expected_hi, rtol=8 * np.finfo(np_dt).eps)
 
 
+@pytest.mark.no_required_axes  # ValueError raise path; dtype-irrelevant
 def test_bounded_derivative_enclosure_wrong_coeff_count_raises():
     """Pattern E."""
     coeffs = jnp.asarray([[1.0], [2.0]])  # 2 coeffs
@@ -295,6 +311,7 @@ def test_bounded_derivative_enclosure_wrong_coeff_count_raises():
 # ─── 5. combine_coefficients_and_interval ─────────────────────────────
 
 
+@pytest.mark.no_required_axes  # structural assembly; dtype-irrelevant (default fp32 path)
 def test_combine_coefficients_returns_mip_with_correct_pieces():
     """Structural: MixedIntervalPolynomial assembled from pieces matches
     the expected attributes."""
@@ -312,6 +329,7 @@ def test_combine_coefficients_returns_mip_with_correct_pieces():
     assert float(enc.interval_coeffs.upper[0, 0]) == 1.5
 
 
+@pytest.mark.no_required_axes  # ValueError raise path; dtype-irrelevant
 def test_combine_coefficients_rejects_multivariate_real():
     """Pattern E — real coeffs must collapse to single output column."""
     coeffs = jnp.asarray([[1.0, 2.0], [3.0, 4.0]])  # ndim=2, shape[1]=2
@@ -379,7 +397,7 @@ _DISPATCH_MATRIX = [
 
 
 @pytest.mark.parametrize("fid,lo,hi,max_degree", _DISPATCH_MATRIX)
-@pytest.mark.parametrize("degree", [1, 2])
+@pytest.mark.parametrize("degree", [1, 2, 3])
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_get_elementwise_taylor_enclosure_brackets_truth(
         fid, lo, hi, max_degree, degree, dtype):
@@ -437,3 +455,235 @@ def test_get_elementwise_taylor_enclosure_brackets_truth(
             f"{fid.name} deg={degree} {dtype}: upper violated\n"
             f"  region [{rl:.4f},{rh:.4f}] x0={float(x0_scalar):.4f}\n"
             f"  worst diff {np.max(truth - upper):.3e}")
+
+
+# ─── 8. _select_3way_per_index — direct unit test ─────────────────────
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_select_3way_per_index_picks_per_mask(dtype):
+    """Structural: for each index, pick decreasing_val if decreasing_mask,
+    else increasing_val if increasing_mask, else fallback_val. Cover all
+    four mask combinations in a single call."""
+    dec_val = jnp.asarray([10.0, 20.0, 30.0, 40.0], dtype=dtype)
+    inc_val = jnp.asarray([-10.0, -20.0, -30.0, -40.0], dtype=dtype)
+    fb_val  = jnp.asarray([1.0, 2.0, 3.0, 4.0], dtype=dtype)
+    # idx 0: only decreasing → dec_val
+    # idx 1: only increasing → inc_val
+    # idx 2: both (decreasing wins by impl order) → dec_val
+    # idx 3: neither → fb_val
+    dec_mask = jnp.asarray([True,  False, True,  False])
+    inc_mask = jnp.asarray([False, True,  True,  False])
+    out = pe._select_3way_per_index(dec_val, inc_val, fb_val,
+                                    dec_mask, inc_mask)
+    expected = np.asarray([10.0, -20.0, 30.0, 4.0])
+    np.testing.assert_array_equal(np.asarray(out), expected.astype(
+        _np_dtype_for(dtype)))
+
+
+# ─── 9. endpoint — direct unit test on Interval-coeff selection ───────
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_endpoint_picks_top_interval_per_monotonicity_mask(dtype):
+    """Structural: endpoint pulls (lower, upper) of each candidate's last
+    (interval) coeff slot per-index using the 3-way mask.
+
+    Build three candidate degree-2 enclosures whose top interval coeffs
+    differ across 4 indices; verify the selected (lower, upper) match the
+    per-index mask choice."""
+    n = 4
+    real_coeffs = jnp.zeros((2, n), dtype=dtype)  # 2 real coeffs per output
+    # NOTE: combine_coefficients_and_interval rejects ndim>1 with shape[1]
+    # != 1. To stay schema-legal we build the MIPs by hand: degenerate
+    # interval coeffs distinct per-index, scalar broadcast over outputs is
+    # immaterial here — endpoint only indexes [-1].lower / [-1].upper.
+    dec_lo = jnp.asarray([1., 2., 3., 4.], dtype=dtype)
+    dec_hi = jnp.asarray([10., 20., 30., 40.], dtype=dtype)
+    inc_lo = jnp.asarray([-1., -2., -3., -4.], dtype=dtype)
+    inc_hi = jnp.asarray([-10., -20., -30., -40.], dtype=dtype)
+    fb_lo  = jnp.asarray([0.1, 0.2, 0.3, 0.4], dtype=dtype)
+    fb_hi  = jnp.asarray([0.5, 0.6, 0.7, 0.8], dtype=dtype)
+
+    # MixedIntervalPolynomial stores (real_coeffs, interval_coeffs).
+    # endpoint() only touches enc[-1].lower / .upper, i.e. the
+    # interval_coeffs Interval — construct minimally.
+    def _make_enc(lo, hi):
+        return MixedIntervalPolynomial.create(
+            real_coeffs=jnp.zeros((1, 1), dtype=dtype),
+            interval_coeffs=Interval(lo[None, :], hi[None, :]),
+            dim=1,
+        )
+
+    enc_dec = _make_enc(dec_lo, dec_hi)
+    enc_inc = _make_enc(inc_lo, inc_hi)
+    enc_fb  = _make_enc(fb_lo,  fb_hi)
+    dec_mask = jnp.asarray([True, False, False, False])
+    inc_mask = jnp.asarray([False, True, False, False])
+    # idx 0: dec, idx 1: inc, idx 2: neither (fallback), idx 3: neither
+    iv = pe.endpoint(enc_dec, enc_inc, enc_fb, dec_mask, inc_mask)
+    np.testing.assert_array_equal(
+        np.asarray(iv.lower).reshape(-1),
+        np.asarray([1., -2., 0.3, 0.4], dtype=_np_dtype_for(dtype)),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(iv.upper).reshape(-1),
+        np.asarray([10., -20., 0.7, 0.8], dtype=_np_dtype_for(dtype)),
+    )
+
+
+# ─── 10. interval_endpoint / _interval_endpoint coverage ──────────────
+
+
+@pytest.mark.no_required_axes  # raise-path only
+def test_interval_endpoint_rejects_invalid_i():
+    """Pattern E — i must be 0 or 1."""
+    z = jnp.zeros((1, 1))
+    enc = MixedIntervalPolynomial.create(
+        real_coeffs=z, interval_coeffs=Interval(z, z), dim=1)
+    tr = Interval(jnp.array([0.5]), jnp.array([1.5]))
+    with pytest.raises(ValueError):
+        pe.interval_endpoint(enc, enc, tr, 2.0, i=2)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_interval_endpoint_non_integer_exp_returns_inf_when_region_crosses_zero(
+        dtype):
+    """Structural: for non-integer exponent, when the trust region contains
+    zero (or is fully negative), z**exponent is undefined for z < 0 — the
+    impl returns -inf on the lower endpoint and +inf on the upper endpoint
+    (the `endpoint_if_possibly_zero = endpoint_if_always_negative` branch
+    paired with the inf_bound argument).
+
+    Two regions: one straddling zero, one strictly negative."""
+    np_dt = _np_dtype_for(dtype)
+    # enc_pos / enc_neg: minimal valid MIPs; only the top interval coeff is
+    # read by _interval_endpoint, but the values are masked out anyway.
+    z = jnp.zeros((1, 1), dtype=dtype)
+    enc = MixedIntervalPolynomial.create(
+        real_coeffs=z, interval_coeffs=Interval(z, z), dim=1)
+    # region straddles zero
+    tr_cross = Interval(jnp.asarray([-0.5], dtype=dtype),
+                        jnp.asarray([0.5],  dtype=dtype))
+    # strictly negative region
+    tr_neg = Interval(jnp.asarray([-1.5], dtype=dtype),
+                      jnp.asarray([-0.5], dtype=dtype))
+    for tr in (tr_cross, tr_neg):
+        lo = pe.interval_endpoint(enc, enc, tr, 0.5, i=0)
+        hi = pe.interval_endpoint(enc, enc, tr, 0.5, i=1)
+        assert np.isneginf(float(np.asarray(lo).reshape(-1)[0])), (
+            f"non-int exp, region with z<=0: lower must be -inf, got {lo}")
+        assert np.isposinf(float(np.asarray(hi).reshape(-1)[0])), (
+            f"non-int exp, region with z<=0: upper must be +inf, got {hi}")
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_interval_endpoint_negative_exp_zero_crossing_uses_inf_endpoint(dtype):
+    """Structural: for negative integer exponent on a region containing
+    zero, x**exponent → ±inf as x→0 → impl pins endpoint_if_possibly_zero
+    to ±inf (covers the `elif exponent < 0` branch at lines 159–161)."""
+    z = jnp.zeros((1, 1), dtype=dtype)
+    enc = MixedIntervalPolynomial.create(
+        real_coeffs=z, interval_coeffs=Interval(z, z), dim=1)
+    tr_cross = Interval(jnp.asarray([-0.5], dtype=dtype),
+                        jnp.asarray([0.5],  dtype=dtype))
+    lo = pe.interval_endpoint(enc, enc, tr_cross, -1.0, i=0)
+    hi = pe.interval_endpoint(enc, enc, tr_cross, -1.0, i=1)
+    assert np.isneginf(float(np.asarray(lo).reshape(-1)[0]))
+    assert np.isposinf(float(np.asarray(hi).reshape(-1)[0]))
+
+
+# ─── 11. pow_enclosure: negative & zero-crossing regions ──────────────
+
+
+@pytest.mark.parametrize("exponent", [2.0, 3.0])  # integer exps
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_pow_enclosure_brackets_truth_on_negative_region_integer_exp(
+        exponent, dtype):
+    """Pattern C — for integer exponent, pow_enclosure on a strictly
+    negative trust region must still bracket x**exponent. Exercises the
+    enc_neg branch (interval_endpoint's `endpoint_if_always_negative`)."""
+    np_dt = _np_dtype_for(dtype)
+    rng = np.random.default_rng(seed=20240507)
+    n_regions = 4
+    centers = rng.uniform(-2.5, -0.5, n_regions)
+    half_widths = rng.uniform(0.05, 0.3, n_regions)
+    degree = 2
+
+    eps = np.finfo(np_dt).eps
+    for i in range(n_regions):
+        rl = float(centers[i] - half_widths[i])
+        rh = float(centers[i] + half_widths[i])
+        # Keep strictly negative; clamp upper away from 0.
+        if rh > -0.05:
+            rh = -0.05
+        x0_scalar = jnp.asarray(centers[i], dtype=dtype)
+        tr = Interval(jnp.asarray(rl, dtype=dtype),
+                      jnp.asarray(rh, dtype=dtype))
+        enc = pe.pow_enclosure(exponent, x0_scalar[None], tr, degree)
+
+        xs = _sample_region(rl, rh, 256).astype(np_dt)
+        lower, upper = _eval_enclosure_at(
+            enc, np.asarray(x0_scalar), xs.astype(np.float64))
+        truth = (xs.astype(np.float64))**exponent
+        slack = 128 * eps * np.maximum(np.abs(truth), 1.0)
+        assert np.all(truth >= lower - slack), (
+            f"int exp={exponent} {dtype} neg-region: lower violated, "
+            f"worst {np.min(truth - lower):.3e}")
+        assert np.all(truth <= upper + slack), (
+            f"int exp={exponent} {dtype} neg-region: upper violated, "
+            f"worst {np.max(truth - upper):.3e}")
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_pow_enclosure_non_integer_exp_on_negative_region_returns_inf(dtype):
+    """Structural: non-integer exponent on a strictly negative trust
+    region → x**exponent undefined; impl sets enc_neg to (-inf, +inf) and
+    interval_endpoint returns ±inf at the top coeff."""
+    x0 = jnp.asarray([-1.0], dtype=dtype)
+    tr = Interval(jnp.asarray([-1.5], dtype=dtype),
+                  jnp.asarray([-0.5], dtype=dtype))
+    enc = pe.pow_enclosure(0.5, x0, tr, degree=2)
+    lo = float(np.asarray(enc.interval_coeffs.lower).reshape(-1)[0])
+    hi = float(np.asarray(enc.interval_coeffs.upper).reshape(-1)[0])
+    assert math.isinf(lo) and lo < 0
+    assert math.isinf(hi) and hi > 0
+
+
+# ─── 12. pow_enclosure: structural Taylor coeffs (Pattern A) ──────────
+
+
+@pytest.mark.parametrize("exponent", [2.0, 3.0, 0.5, -1.0])
+@pytest.mark.parametrize("degree", [1, 2, 3])
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_pow_enclosure_taylor_coeffs_match_sympy_derivatives(
+        exponent, degree, dtype):
+    """Pattern A — pow_enclosure's real-coeff portion is the truncated
+    Taylor series of x**exponent at x0. Ground truth from sympy's
+    derivative tower / k!.
+
+    Skip exponent=-1 with x0>0 only is fine; but x0=1.5 keeps the formula
+    well-defined for all four exponents."""
+    np_dt = _np_dtype_for(dtype)
+    x0_v = 1.5  # strictly positive so x**exponent is real for all exps
+    x0 = jnp.asarray(x0_v, dtype=dtype)[None]
+    tr = Interval(jnp.asarray(x0_v - 0.1, dtype=dtype)[None],
+                  jnp.asarray(x0_v + 0.1, dtype=dtype)[None])
+    enc = pe.pow_enclosure(exponent, x0, tr, degree)
+    real = np.asarray(enc.real_coeffs).reshape(-1)
+    assert real.shape == (degree,), f"got real_coeffs shape {real.shape}"
+
+    z = sp.symbols("z")
+    expr = z**sp.Rational(exponent).limit_denominator(1000000)
+    eps = np.finfo(np_dt).eps
+    for k in range(degree):
+        # c_k = f^(k)(x0) / k!
+        deriv = sp.diff(expr, z, k)
+        c_k = float(deriv.subs(z, sp.Rational(x0_v).limit_denominator(10000)))
+        c_k = c_k / float(math.factorial(k))
+        rel = abs(float(real[k]) - c_k) / (abs(c_k) + 1.0)
+        # 16 ulp slack per accumulation level (k); pow_kth_deriv_sign
+        # carries a cumprod over k floats.
+        assert rel < 32 * (k + 1) * eps, (
+            f"exp={exponent} deg={degree} k={k} {dtype}: "
+            f"got {real[k]:.6e}, expected {c_k:.6e}, rel={rel:.3e}")

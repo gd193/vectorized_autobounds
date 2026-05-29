@@ -1,4 +1,17 @@
 """
+DIAGNOSTIC SCRIPT — not pytest-collected.
+
+The dtype-matrix gates (storage × compute_dtype matrix on every
+compose kernel + cache-key distinctness on the lru_cached helpers in
+``enclosure_arithmetic``) have been migrated to the hardened pytest
+battery at:
+
+  ``tests/integration/test_compose_kernels_dtype_matrix.py``
+
+Original purpose of this file (correctness vs Python reference,
+multi-shape smoke, JAX-vs-Warp pipeline comparison, and benchmarks)
+remains for ad-hoc inspection during kernel development.
+
 Unified tests for polynomial composition kernels.
 
 Groups:

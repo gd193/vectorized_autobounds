@@ -1,3 +1,17 @@
+"""DIAGNOSTIC + BENCHMARK SCRIPT — not pytest-collected.
+
+The correctness portion (warp ↔ ``ipoly.enclose_in_trust_region``
+agreement on randomly generated polynomials) has been migrated to:
+
+  ``tests/integration/test_degree_reduction.py``
+
+The throughput / timing portion (``run_degree_reduction_test`` printing
+``JAX Time / Warp Time / Speedup``) is intentionally NOT migrated;
+benchmarks live outside the pytest-managed regression battery so they
+do not gate CI.
+
+This script remains in-tree for occasional manual perf inspection.
+"""
 import jax
 import jax.numpy as jnp
 import numpy as np
