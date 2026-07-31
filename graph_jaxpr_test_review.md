@@ -1,5 +1,0 @@
-Low — `tests/unit/test_jaxpr_editor.py:13`, `tests/unit/test_jaxpr_editor.py:26`: test helper imports and calls `jax._src.core.eval_jaxpr`, a private JAX API. This makes the test suite brittle to JAX internal reshuffles independent of `jaxpr_editor` behavior.
-
-Low — `tests/unit/test_jaxpr_editor.py:94`, `tests/unit/test_jaxpr_editor.py:101`: `test_replace_literal_pattern_reports_current_unhashable_literal_limitation` locks in the current scalar-literal `TypeError` and exact `"unhashable"` wording. If literal handling is fixed, this test fails despite an improvement; consider marking it as an expected current limitation or rewriting it as a documented regression test with less message coupling.
-
-Validation: `CUDA_VISIBLE_DEVICES=6 PYTHONPATH=src pytest tests/unit/test_graph_editor.py tests/unit/test_jaxpr_editor.py -q` → 20 passed, 7 warnings in 1.28s.
