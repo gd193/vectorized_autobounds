@@ -19,23 +19,24 @@ The match strings below are anchored on the substring the production
 code emits, not the full sentence — so a future copy-edit of the error
 message that preserves intent will not break the test.
 """
+
 from __future__ import annotations
 
-import jax
-jax.config.update("jax_enable_x64", True)  # needed for fp64-storage tests below
+from typing import Any
 
+import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 
 from jnp_bounds.enclosure_arithmetic import (
-    _resolve_compute_dtype,
     TaylorEnclosureArithmetic,
-    get_compose_kernel,
     _get_fused_compose_kernel_cached,
+    _resolve_compute_dtype,  # pyright: ignore[reportPrivateUsage]
+    get_compose_kernel,
 )
 from jnp_bounds.types import DtypePolicy, Interval
-from jnp_bounds import autobounds
+
+jax.config.update("jax_enable_x64", True)  # needed for fp64-storage tests below
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -127,7 +128,7 @@ def test_precision_mode_mixed_with_fp32_storage_returns_fp64():
 # ──────────────────────────────────────────────────────────────────────
 
 
-def _trivial_trust_region(dtype=jnp.float32) -> Interval:
+def _trivial_trust_region(dtype: Any = jnp.float32) -> Interval:
     lo = jnp.zeros((2,), dtype=dtype)
     hi = jnp.ones((2,), dtype=dtype)
     return Interval(lo, hi)
@@ -157,7 +158,9 @@ def test_taylor_enclosure_arithmetic_accepts_none_precision_mode():
 
 
 @pytest.mark.parametrize("mode", ["fp32", "mixed"])
-def test_taylor_enclosure_arithmetic_accepts_valid_mode_fp32_storage(mode):
+def test_taylor_enclosure_arithmetic_accepts_valid_mode_fp32_storage(
+    mode: str,
+) -> None:
     """Both valid fp32-storage modes ('fp32', 'mixed') must construct
     successfully and round-trip on the instance attribute."""
     arith = TaylorEnclosureArithmetic(
@@ -247,67 +250,6 @@ def test_dtype_policy_from_x0_none_is_noop_on_fp64():
 
 
 # ──────────────────────────────────────────────────────────────────────
-# taylor_bounds_mlp — TinyNN + precision_mode mutex (Pattern E)
-#
-# The TinyNN fast path has its own ``matmul_kind`` precision selector
-# and does not honour ``precision_mode``. autobounds.py:472-477 raises
-# ValueError if a non-None precision_mode is paired with use_tinynn=True
-# — the check fires *before* contract validation, so we can hit it
-# with stub params.
-# ──────────────────────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize("mode", ["fp32", "mixed", "fp64"])
-def test_taylor_bounds_mlp_tinynn_rejects_precision_mode(mode):
-    """All three valid precision_mode values must be rejected when
-    use_tinynn=True — the TinyNN path uses matmul_kind, not
-    precision_mode, and silently ignoring the flag would mislead
-    callers about which precision their bounds were computed in."""
-    # Stub params — the precision_mode gate fires before
-    # _validate_tinynn_contract / _autodetect_d_hidden, so contents
-    # don't matter as long as the call reaches line 473.
-    class _StubParams:
-        weights = [jnp.zeros((3, 32)), jnp.zeros((32, 32)), jnp.zeros((32, 1))]
-        biases = [jnp.zeros((32,)), jnp.zeros((32,)), jnp.zeros((1,))]
-
-    with pytest.raises(ValueError, match="not supported by the TinyNN fast path"):
-        autobounds.taylor_bounds_mlp(
-            params=_StubParams(),
-            depth=3,
-            batch_size=4,
-            use_tinynn=True,
-            precision_mode=mode,
-        )
-
-
-def test_taylor_bounds_mlp_tinynn_with_none_precision_mode_passes_gate():
-    """None must NOT trip the TinyNN mutex — verify by confirming the
-    failure (if any) comes from a later contract check, not from the
-    precision_mode gate at line 473. Stub params have valid shape for
-    the contract here so the call returns a builder without raising."""
-    class _StubParams:
-        # depth=3, d_hidden=32, dim=3, output dim=1 → TinyNN contract.
-        weights = [jnp.zeros((3, 32)), jnp.zeros((32, 32)), jnp.zeros((32, 1))]
-        biases = [jnp.zeros((32,)), jnp.zeros((32,)), jnp.zeros((1,))]
-
-    # If the precision_mode gate fired we'd see "not supported by the
-    # TinyNN fast path". Any other outcome (success or a downstream
-    # contract error) means the gate let None through, which is what
-    # we want to prove.
-    try:
-        autobounds.taylor_bounds_mlp(
-            params=_StubParams(),
-            depth=3,
-            batch_size=4,
-            use_tinynn=True,
-            precision_mode=None,
-        )
-    except ValueError as e:
-        assert "not supported by the TinyNN fast path" not in str(e), (
-            "precision_mode=None must not trip the TinyNN mutex gate"
-        )
-
-
 # ──────────────────────────────────────────────────────────────────────
 # lru_cache key propagation — compute_dtype is part of the cache key
 #
@@ -356,9 +298,9 @@ def test_get_compose_kernel_cache_distinguishes_compute_dtype():
     # actual build (which spawns warp); instead patch the inner builder
     # to a sentinel-returning stub and confirm 2 distinct entries land
     # in the cache.
-    sentinels = []
+    sentinels: list[Any] = []
 
-    def _stub_builder(**kw):
+    def _stub_builder(**kw: Any) -> tuple[str, Any]:
         sentinels.append(kw["compute_dtype"])
         return ("stub", kw["compute_dtype"])
 
@@ -390,10 +332,17 @@ def test_fused_compose_kernel_cache_distinguishes_compute_dtype():
     _cache_info_or_skip(_get_fused_compose_kernel_cached)
     from jnp_bounds import enclosure_arithmetic as ea
 
-    args = ((4,), jnp.float32, 2, 1, 2, 0)  # data_shape, dtype, dim, inner, outer, function_index
-    sentinels = []
+    args = (
+        (4,),
+        jnp.float32,
+        2,
+        1,
+        2,
+        0,
+    )  # data_shape, dtype, dim, inner, outer, function_index
+    sentinels: list[Any] = []
 
-    def _stub_builder(**kw):
+    def _stub_builder(**kw: Any) -> tuple[str, Any]:
         sentinels.append(kw["compute_dtype"])
         return ("fused_stub", kw["compute_dtype"])
 

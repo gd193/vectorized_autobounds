@@ -27,6 +27,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+
 # Enable x64 BEFORE any jax/jnp_bounds compute paths run, so fp64
 # polynomial coefficients survive end-to-end without silent truncation
 # to fp32 (the warp kernel itself accepts fp64; truncation upstream
@@ -124,6 +125,8 @@ def _eval_interval_poly_at(poly, x, dim, orig_degree):
 # ---------------------------------------------------------------------------
 # Equivalence: warp output matches ipoly.enclose_in_trust_region
 # ---------------------------------------------------------------------------
+
+pytestmark = pytest.mark.warp
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
 @pytest.mark.parametrize("dtype,n_ulp", [

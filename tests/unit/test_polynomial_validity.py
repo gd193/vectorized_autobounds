@@ -23,6 +23,7 @@ No Hypothesis — fixed-seed `np.random.default_rng` + pytest
 parameterize over (dim, degree) is cleaner than strategy plumbing for
 polynomial coefficients.
 """
+
 import os
 import sys
 import numpy as np
@@ -34,6 +35,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import jax
 import jax.numpy as jnp
+
 # Enable x64 so fp64 dtype-axis tests can run alongside fp32. Must be set
 # before any jax computation; conftest GPU pin still applies.
 jax.config.update("jax_enable_x64", True)
@@ -44,7 +46,7 @@ from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_to_coeff_len_cache,
 )
 
-from tests._helpers import assert_brackets, assert_close, assert_dtype
+from tests._helpers import assert_close
 
 
 # Dtype matrix for parametrize widening. Both fp32 and fp64 must hit the
@@ -96,16 +98,17 @@ def _degenerate_mixed_poly(dim, degree, rng, dtype=jnp.float32, scale=1.0):
     polynomial but routed through the interval-branch code path."""
     n_real = _num_real_coeffs(dim, degree)
     n_intv = _num_coeffs(dim, degree) - n_real
-    real = jnp.asarray(
-        rng.normal(size=(n_real, 1)).astype(np.float32) * scale, dtype)
+    real = jnp.asarray(rng.normal(size=(n_real, 1)).astype(np.float32) * scale, dtype)
     if n_intv == 0:
         empty = jnp.asarray(np.empty((0, 1)), dtype)
         return MixedIntervalPolynomial.create(
-            real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=dim)
+            real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=dim
+        )
     pts = rng.normal(size=(n_intv, 1)).astype(np.float32) * scale
     pts_j = jnp.asarray(pts, dtype)
     return MixedIntervalPolynomial.create(
-        real_coeffs=real, interval_coeffs=Interval(pts_j, pts_j), dim=dim)
+        real_coeffs=real, interval_coeffs=Interval(pts_j, pts_j), dim=dim
+    )
 
 
 def _full_mip_to_sympy(mip, dim):
@@ -114,10 +117,13 @@ def _full_mip_to_sympy(mip, dim):
     value. Caller responsible for ensuring intervals are degenerate
     (lo == hi) when exact equality is required."""
     syms = _sympy_syms(dim)
-    degree = dim_degree_to_coeff_len_cache.inverse_get(mip.num_coeffs, dim) \
-        if hasattr(dim_degree_to_coeff_len_cache, 'inverse_get') else None
-    from jnp_bounds.utils.dim_degree_coefficients import \
-        dim_coeff_len_to_degree_cache
+    degree = (
+        dim_degree_to_coeff_len_cache.inverse_get(mip.num_coeffs, dim)
+        if hasattr(dim_degree_to_coeff_len_cache, "inverse_get")
+        else None
+    )
+    from jnp_bounds.utils.dim_degree_coefficients import dim_coeff_len_to_degree_cache
+
     degree = dim_coeff_len_to_degree_cache[(dim, mip.num_coeffs)]
     exps = np.asarray(dim_degree_to_exponents_cache.np[(dim, degree)][0])
     real = np.asarray(mip.real_coeffs).flatten()
@@ -127,7 +133,7 @@ def _full_mip_to_sympy(mip, dim):
         m = sp.Integer(1)
         for d, e in enumerate(exps[i]):
             if int(e) > 0:
-                m *= syms[d]**int(e)
+                m *= syms[d] ** int(e)
         expr += sp.nsimplify(float(real[i]), rational=False) * m
     if mip.num_interval_coeffs > 0:
         lo = np.asarray(mip.interval_coeffs.lower).flatten()
@@ -137,40 +143,45 @@ def _full_mip_to_sympy(mip, dim):
             m = sp.Integer(1)
             for d, e in enumerate(exps[n_real + i]):
                 if int(e) > 0:
-                    m *= syms[d]**int(e)
+                    m *= syms[d] ** int(e)
             expr += sp.nsimplify(mid, rational=False) * m
     return sp.expand(expr), syms
 
 
-def _random_mixed_poly(dim, degree, rng, dtype=jnp.float32,
-                       scale=1.0, intv_radius=0.05):
+def _random_mixed_poly(
+    dim, degree, rng, dtype=jnp.float32, scale=1.0, intv_radius=0.05
+):
     """Build a MIP at (dim, degree) with real coeffs for degrees < N
     and interval coeffs at degree N."""
     n_real = _num_real_coeffs(dim, degree)
     n_intv = _num_coeffs(dim, degree) - n_real
-    real = jnp.asarray(
-        rng.normal(size=(n_real, 1)).astype(np.float32) * scale, dtype)
+    real = jnp.asarray(rng.normal(size=(n_real, 1)).astype(np.float32) * scale, dtype)
     if n_intv == 0:
         empty = jnp.asarray(np.empty((0, 1)), dtype)
         return MixedIntervalPolynomial.create(
-            real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=dim)
+            real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=dim
+        )
     centers = rng.normal(size=(n_intv, 1)).astype(np.float32) * scale
     radii = rng.uniform(0.001, intv_radius, size=(n_intv, 1)).astype(np.float32)
     lo = jnp.asarray(centers - radii, dtype)
     hi = jnp.asarray(centers + radii, dtype)
     return MixedIntervalPolynomial.create(
-        real_coeffs=real, interval_coeffs=Interval(lo, hi), dim=dim)
+        real_coeffs=real, interval_coeffs=Interval(lo, hi), dim=dim
+    )
 
 
 def _eval_truth_real(p, x):
     """Direct sum over monomials at fixed `x` (1-D vector). Real-only
     poly. Returns scalar truth."""
     dim = x.shape[0]
-    degree = dim_degree_to_coeff_len_cache.inverse_get(p.num_coeffs, dim) \
-        if hasattr(dim_degree_to_coeff_len_cache, 'inverse_get') else None
+    degree = (
+        dim_degree_to_coeff_len_cache.inverse_get(p.num_coeffs, dim)
+        if hasattr(dim_degree_to_coeff_len_cache, "inverse_get")
+        else None
+    )
     # Compute degree directly via cache:
-    from jnp_bounds.utils.dim_degree_coefficients import \
-        dim_coeff_len_to_degree_cache
+    from jnp_bounds.utils.dim_degree_coefficients import dim_coeff_len_to_degree_cache
+
     degree = dim_coeff_len_to_degree_cache[(dim, p.num_coeffs)]
     exps = _exponents(dim, degree)
     real = np.asarray(p.real_coeffs)  # (n_real, 1)
@@ -186,8 +197,8 @@ def _eval_truth_at_corner(p, x, coeff_choice):
     """Evaluate poly at fixed `x`, using `coeff_choice` ∈ {'lower',
     'upper', 'midpoint'} for the interval coefficients. Returns
     scalar truth."""
-    from jnp_bounds.utils.dim_degree_coefficients import \
-        dim_coeff_len_to_degree_cache
+    from jnp_bounds.utils.dim_degree_coefficients import dim_coeff_len_to_degree_cache
+
     dim = x.shape[0]
     degree = dim_coeff_len_to_degree_cache[(dim, p.num_coeffs)]
     exps = _exponents(dim, degree)
@@ -218,14 +229,15 @@ def _sample_box(low, high, n, rng, dim):
     return rng.uniform(low, high, (n, dim)).astype(np.float32)
 
 
-def _eval_bound_at(p, x_jnp):
-    """Eval ipoly result at x. Handles both Interval and array returns."""
-    r = ipoly.eval(p, x_jnp)
-    if isinstance(r, Interval):
-        return float(np.asarray(r.lower).flatten()[0]), \
-               float(np.asarray(r.upper).flatten()[0])
-    arr = float(np.asarray(r).flatten()[0])
-    return arr, arr
+def _eval_bounds_at(p, samples, dtype=jnp.float32):
+    """Evaluate independent sample points in one batched JAX dispatch."""
+    result = jax.vmap(lambda x: ipoly.eval(p, x))(jnp.asarray(samples, dtype=dtype))
+    if isinstance(result, Interval):
+        lower = np.asarray(result.lower).reshape(len(samples), -1)[:, 0]
+        upper = np.asarray(result.upper).reshape(len(samples), -1)[:, 0]
+        return lower, upper
+    values = np.asarray(result).reshape(len(samples), -1)[:, 0]
+    return values, values
 
 
 # ─── sympy ground-truth helpers ──────────────────────────────────────
@@ -240,8 +252,9 @@ def _real_mip_to_sympy(mip, dim):
     """Convert a real-only MIP into a sympy expression. Returns
     (expr, syms). Caller must ensure mip.num_interval_coeffs == 0."""
     if mip.num_interval_coeffs != 0:
-        raise ValueError("Use _mixed_mip_to_sympy_for_corner for MIPs "
-                         "with interval coefficients.")
+        raise ValueError(
+            "Use _mixed_mip_to_sympy_for_corner for MIPs with interval coefficients."
+        )
     syms = _sympy_syms(dim)
     degree = dim_degree_to_coeff_len_cache[(dim, mip.num_coeffs)]
     exps = np.asarray(dim_degree_to_exponents_cache.np[(dim, degree)][0])
@@ -251,7 +264,7 @@ def _real_mip_to_sympy(mip, dim):
         m = sp.Integer(1)
         for d, e in enumerate(row):
             if int(e) > 0:
-                m *= syms[d]**int(e)
+                m *= syms[d] ** int(e)
         expr += sp.nsimplify(float(c), rational=False) * m
     return sp.expand(expr), syms
 
@@ -266,8 +279,9 @@ def _sympy_coeff_at(expr, syms, exponents):
     return float(c)
 
 
-def _assert_mip_equals_sympy(mip, expected_expr, dim, expected_degree,
-                             n_ulp=8, msg="", dtype=jnp.float32):
+def _assert_mip_equals_sympy(
+    mip, expected_expr, dim, expected_degree, n_ulp=8, msg="", dtype=jnp.float32
+):
     """Coefficient-by-coefficient equality between a MIP result and a
     sympy ground-truth expression.
 
@@ -282,8 +296,9 @@ def _assert_mip_equals_sympy(mip, expected_expr, dim, expected_degree,
     syms = _sympy_syms(dim)
     expected_expr = sp.expand(expected_expr)
     exps = np.asarray(dim_degree_to_exponents_cache.np[(dim, expected_degree)][0])
-    expected = np.array([_sympy_coeff_at(expected_expr, syms, row)
-                         for row in exps], dtype=np.float64)
+    expected = np.array(
+        [_sympy_coeff_at(expected_expr, syms, row) for row in exps], dtype=np.float64
+    )
 
     n_real = mip.num_real_coeffs
     n_intv = mip.num_interval_coeffs
@@ -291,7 +306,8 @@ def _assert_mip_equals_sympy(mip, expected_expr, dim, expected_degree,
         raise AssertionError(
             f"{msg}MIP has {n_real}+{n_intv} = {n_real + n_intv} coeffs "
             f"but expected polynomial has {len(expected)} monomials "
-            f"(dim={dim}, degree={expected_degree})")
+            f"(dim={dim}, degree={expected_degree})"
+        )
 
     actual_real = np.asarray(mip.real_coeffs).flatten().astype(np.float64)
     eps = np.finfo(_np_dtype_for(dtype)).eps
@@ -306,7 +322,8 @@ def _assert_mip_equals_sympy(mip, expected_expr, dim, expected_degree,
             f"  actual   = {actual_real[idx]!r}\n"
             f"  expected = {expected[idx]!r}\n"
             f"  diff = {float(diff_real[idx]):.3e}, "
-            f"tol = {float(real_tol[idx]):.3e}")
+            f"tol = {float(real_tol[idx]):.3e}"
+        )
 
     if n_intv > 0:
         actual_lo = np.asarray(mip.interval_coeffs.lower).flatten().astype(np.float64)
@@ -319,15 +336,19 @@ def _assert_mip_equals_sympy(mip, expected_expr, dim, expected_degree,
         above = (actual_lo - intv_expected) > intv_tol
         bad_intv = below | above
         if np.any(bad_intv):
-            idx = int(np.argmax(np.maximum(intv_expected - actual_hi,
-                                           actual_lo - intv_expected)))
+            idx = int(
+                np.argmax(
+                    np.maximum(intv_expected - actual_hi, actual_lo - intv_expected)
+                )
+            )
             raise AssertionError(
                 f"{msg}interval slot {idx} doesn't contain expected "
                 f"(monomial exponents "
                 f"{tuple(exps[n_real + idx].tolist())}):\n"
                 f"  actual   = [{actual_lo[idx]!r}, {actual_hi[idx]!r}]\n"
                 f"  expected = {intv_expected[idx]!r}\n"
-                f"  tol = {float(intv_tol[idx]):.3e}")
+                f"  tol = {float(intv_tol[idx]):.3e}"
+            )
 
 
 # ─── 1. eval validity (multivariate, with interval coeffs) ───────────
@@ -340,14 +361,22 @@ def _assert_bracket(bound_lo, bound_hi, truth, n_ulp, msg=""):
     if not (bound_lo - tol <= truth <= bound_hi + tol):
         raise AssertionError(
             f"{msg}truth {truth:.6e} not in [{bound_lo:.6e}, {bound_hi:.6e}] "
-            f"(tol={tol:.3e}, n_ulp={n_ulp})")
+            f"(tol={tol:.3e}, n_ulp={n_ulp})"
+        )
 
 
-@pytest.mark.parametrize("dim,degree,n_samples", [
-    (1, 1, 50), (1, 2, 50), (1, 3, 50),
-    (2, 1, 50), (2, 2, 50),
-    (3, 1, 50), (3, 2, 50),
-])
+@pytest.mark.parametrize(
+    "dim,degree,n_samples",
+    [
+        (1, 1, 50),
+        (1, 2, 50),
+        (1, 3, 50),
+        (2, 1, 50),
+        (2, 2, 50),
+        (3, 1, 50),
+        (3, 2, 50),
+    ],
+)
 def test_eval_real_only_validity(dim, degree, n_samples):
     """For a real-only MIP, eval(p, x) at each sampled x must enclose
     the sympy-computed exact polynomial value at x. eval uses
@@ -357,21 +386,26 @@ def test_eval_real_only_validity(dim, degree, n_samples):
     p = _random_real_poly(dim, degree, rng)
     expr, syms = _real_mip_to_sympy(p, dim)
     samples = _sample_box(-0.5, 0.5, n_samples, rng, dim)
+    bound_los, bound_his = _eval_bounds_at(p, samples)
     n_ulp = _num_real_coeffs(dim, degree) * 4 + 4
-    for x in samples:
-        bound_lo, bound_hi = _eval_bound_at(p, jnp.asarray(x))
+    for x, bound_lo, bound_hi in zip(samples, bound_los, bound_his, strict=True):
         # Sympy exact ground truth at this sample
-        truth = float(expr.subs({s: float(xi)
-                                 for s, xi in zip(syms, x)}))
-        _assert_bracket(bound_lo, bound_hi, truth, n_ulp,
-                        msg=f"dim={dim}, degree={degree}: ")
+        truth = float(expr.subs({s: float(xi) for s, xi in zip(syms, x)}))
+        _assert_bracket(
+            bound_lo, bound_hi, truth, n_ulp, msg=f"dim={dim}, degree={degree}: "
+        )
 
 
-@pytest.mark.parametrize("dim,degree", [
-    (1, 1), (1, 2), (1, 3),
-    (2, 2),
-    (3, 2),
-])
+@pytest.mark.parametrize(
+    "dim,degree",
+    [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (2, 2),
+        (3, 2),
+    ],
+)
 def test_eval_interval_coeffs_brackets_corners(dim, degree):
     """For a MIP with interval coeffs at degree N, eval(p, x) at fixed x
     must enclose the value at every corner choice of interval coefs.
@@ -379,26 +413,33 @@ def test_eval_interval_coeffs_brackets_corners(dim, degree):
     rng = np.random.default_rng(dim * 1000 + degree)
     p = _random_mixed_poly(dim, degree, rng, intv_radius=0.1)
     samples = _sample_box(-0.3, 0.3, 30, rng, dim)
-    for x in samples:
-        bound_lo, bound_hi = _eval_bound_at(p, jnp.asarray(x))
+    bound_los, bound_his = _eval_bounds_at(p, samples)
+    for x, bound_lo, bound_hi in zip(samples, bound_los, bound_his, strict=True):
         for choice in ("lower", "upper", "midpoint"):
             truth = _eval_truth_at_corner(p, x, choice)
             n_ulp = _num_coeffs(dim, degree) * 2 + 4
             tol = n_ulp * np.finfo(np.float32).eps * max(abs(truth), 1.0)
             assert bound_lo - tol <= truth <= bound_hi + tol, (
                 f"dim={dim}, degree={degree}, choice={choice}: "
-                f"truth={truth} not in [{bound_lo}, {bound_hi}]")
+                f"truth={truth} not in [{bound_lo}, {bound_hi}]"
+            )
 
 
 # ─── 2. add — structural (sympy) ─────────────────────────────────────
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree", [
-    (1, 1), (1, 2), (1, 3),
-    (2, 2), (2, 3),
-    (3, 2),
-])
+@pytest.mark.parametrize(
+    "dim,degree",
+    [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (2, 2),
+        (2, 3),
+        (3, 2),
+    ],
+)
 def test_add_real_only_structural(dim, degree, dtype):
     """For real-only inputs: add(pa, pb) must produce a polynomial
     whose coefficients exactly match sympy's `expand(pa + pb)` per
@@ -410,25 +451,33 @@ def test_add_real_only_structural(dim, degree, dtype):
     expr_a, _ = _real_mip_to_sympy(pa, dim)
     expr_b, _ = _real_mip_to_sympy(pb, dim)
     expected = sp.expand(expr_a + expr_b)
-    _assert_mip_equals_sympy(pr, expected, dim, expected_degree=degree,
-                             n_ulp=4, dtype=dtype,
-                             msg=f"add[dim={dim}, degree={degree}, "
-                                 f"dtype={dtype}]: ")
+    _assert_mip_equals_sympy(
+        pr,
+        expected,
+        dim,
+        expected_degree=degree,
+        n_ulp=4,
+        dtype=dtype,
+        msg=f"add[dim={dim}, degree={degree}, dtype={dtype}]: ",
+    )
 
 
 # ─── 3. scalar_multiply — structural (sympy) ─────────────────────────
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,scalar", [
-    (1, 1,  2.5),
-    (1, 2,  2.5),
-    (1, 2, -2.5),
-    (1, 3,  1.5),
-    (2, 2,  3.0),
-    (2, 3, -2.0),
-    (3, 2, -1.5),
-])
+@pytest.mark.parametrize(
+    "dim,degree,scalar",
+    [
+        (1, 1, 2.5),
+        (1, 2, 2.5),
+        (1, 2, -2.5),
+        (1, 3, 1.5),
+        (2, 2, 3.0),
+        (2, 3, -2.0),
+        (3, 2, -1.5),
+    ],
+)
 def test_scalar_multiply_real_only_structural(dim, degree, scalar, dtype):
     """scalar_multiply(p, s) must produce coefficients exactly matching
     `s * p_i` per monomial slot (sign-flip semantics for negative s
@@ -439,25 +488,35 @@ def test_scalar_multiply_real_only_structural(dim, degree, scalar, dtype):
     pr = ipoly.scalar_multiply(p, jnp.asarray(scalar, dtype=dtype))
     expr, _ = _real_mip_to_sympy(p, dim)
     expected = sp.expand(sp.nsimplify(scalar, rational=False) * expr)
-    _assert_mip_equals_sympy(pr, expected, dim, expected_degree=degree,
-                             n_ulp=4, dtype=dtype,
-                             msg=f"scalar_multiply[dim={dim}, "
-                                 f"degree={degree}, s={scalar}, "
-                                 f"dtype={dtype}]: ")
+    _assert_mip_equals_sympy(
+        pr,
+        expected,
+        dim,
+        expected_degree=degree,
+        n_ulp=4,
+        dtype=dtype,
+        msg=f"scalar_multiply[dim={dim}, degree={degree}, s={scalar}, dtype={dtype}]: ",
+    )
 
 
 # ─── 4. integer_power — structural (sympy) ───────────────────────────
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,power", [
-    (1, 1, 2), (1, 1, 3),
-    (1, 2, 2), (1, 2, 3),
-    (1, 3, 2),
-    (2, 1, 2), (2, 1, 3),
-    (2, 2, 2),
-    (3, 1, 2),
-])
+@pytest.mark.parametrize(
+    "dim,degree,power",
+    [
+        (1, 1, 2),
+        (1, 1, 3),
+        (1, 2, 2),
+        (1, 2, 3),
+        (1, 3, 2),
+        (2, 1, 2),
+        (2, 1, 3),
+        (2, 2, 2),
+        (3, 1, 2),
+    ],
+)
 def test_integer_power_real_only_structural(dim, degree, power, dtype):
     """integer_power(p, k) must produce coefficients matching sympy's
     `expand(p**k)` per monomial slot of the result polynomial."""
@@ -470,24 +529,31 @@ def test_integer_power_real_only_structural(dim, degree, power, dtype):
     # integer_power's multinomial expansion accumulates one mult per
     # multi-index term — bound n_ulp generously.
     n_ulp = _num_coeffs(dim, min(result_degree, 3)) * 4 + 8
-    _assert_mip_equals_sympy(pr, expected, dim, expected_degree=result_degree,
-                             n_ulp=n_ulp, dtype=dtype,
-                             msg=f"integer_power[dim={dim}, "
-                                 f"degree={degree}, k={power}, "
-                                 f"dtype={dtype}]: ")
+    _assert_mip_equals_sympy(
+        pr,
+        expected,
+        dim,
+        expected_degree=result_degree,
+        n_ulp=n_ulp,
+        dtype=dtype,
+        msg=f"integer_power[dim={dim}, degree={degree}, k={power}, dtype={dtype}]: ",
+    )
 
 
 # ─── 5. compose_polynomials — structural (sympy) ─────────────────────
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim_inner,outer_deg,inner_deg", [
-    (1, 2, 1),
-    (1, 3, 2),
-    (2, 2, 1),
-    (3, 2, 1),
-    (3, 2, 2),
-])
+@pytest.mark.parametrize(
+    "dim_inner,outer_deg,inner_deg",
+    [
+        (1, 2, 1),
+        (1, 3, 2),
+        (2, 2, 1),
+        (3, 2, 1),
+        (3, 2, 2),
+    ],
+)
 def test_compose_real_real_structural(dim_inner, outer_deg, inner_deg, dtype):
     """compose(outer, inner) for real-only inputs. compose_polynomials
     zeroes the inner polynomial's constant term per the Taylor
@@ -502,19 +568,23 @@ def test_compose_real_real_structural(dim_inner, outer_deg, inner_deg, dtype):
     # the constant coefficient replaced by 0.
     outer_expr, outer_syms = _real_mip_to_sympy(outer, 1)
     inner_expr, inner_syms = _real_mip_to_sympy(inner, dim_inner)
-    inner_zerod_expr = inner_expr - inner_expr.subs(
-        {s: 0 for s in inner_syms})
+    inner_zerod_expr = inner_expr - inner_expr.subs({s: 0 for s in inner_syms})
     expected = sp.expand(outer_expr.subs(outer_syms[0], inner_zerod_expr))
 
     result_degree = outer_deg * inner_deg
     n_ulp = (outer_deg * inner_deg + 5) * 4
-    _assert_mip_equals_sympy(pr, expected, dim_inner,
-                             expected_degree=result_degree, n_ulp=n_ulp,
-                             dtype=dtype,
-                             msg=f"compose[dim_inner={dim_inner}, "
-                                 f"outer_deg={outer_deg}, "
-                                 f"inner_deg={inner_deg}, "
-                                 f"dtype={dtype}]: ")
+    _assert_mip_equals_sympy(
+        pr,
+        expected,
+        dim_inner,
+        expected_degree=result_degree,
+        n_ulp=n_ulp,
+        dtype=dtype,
+        msg=f"compose[dim_inner={dim_inner}, "
+        f"outer_deg={outer_deg}, "
+        f"inner_deg={inner_deg}, "
+        f"dtype={dtype}]: ",
+    )
 
 
 def test_compose_non_univariate_outer_silent_misinterpretation_pin():
@@ -590,57 +660,74 @@ def test_compose_non_univariate_outer_silent_misinterpretation_pin():
         f"(the buggy reinterpretation of dim=2 deg=1 as univariate "
         f"deg=2), got {pr.num_coeffs}. If the guard was fixed, this "
         f"test should now read `with pytest.raises(ValueError, "
-        f"match='univariate'): ...` — flip it.")
+        f"match='univariate'): ...` — flip it."
+    )
     assert pr.num_real_coeffs == 3, (
         f"compose silent-misinterp regression: expected 3 real coeffs, "
-        f"got {pr.num_real_coeffs}.")
+        f"got {pr.num_real_coeffs}."
+    )
     expected_buggy = np.float32([10.0, 40.0, 120.0])
-    assert_close(real_out, expected_buggy, n_ulp=4,
-                 msg="compose silent-misinterpretation pin: buggy "
-                     "univariate-reinterpretation output drifted from "
-                     "the documented values [10, 40, 120]. Production "
-                     "guard at mixed_polynomials_arithmetic.py:471-474 "
-                     "is dead code (LazyCache never KeyErrors); if the "
-                     "real guard `if outer_poly.dim != 1: raise "
-                     "ValueError(...)` was added, replace this test "
-                     "with a pytest.raises(ValueError, match='univariate').")
+    assert_close(
+        real_out,
+        expected_buggy,
+        n_ulp=4,
+        msg="compose silent-misinterpretation pin: buggy "
+        "univariate-reinterpretation output drifted from "
+        "the documented values [10, 40, 120]. Production "
+        "guard at mixed_polynomials_arithmetic.py:471-474 "
+        "is dead code (LazyCache never KeyErrors); if the "
+        "real guard `if outer_poly.dim != 1: raise "
+        "ValueError(...)` was added, replace this test "
+        "with a pytest.raises(ValueError, match='univariate').",
+    )
 
 
 # ─── 6. enclose_in_trust_region validity ─────────────────────────────
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,full_degree,max_degree", [
-    (1, 3, 2),
-    (1, 4, 2),
-    (2, 3, 2),
-    (3, 3, 2),
-])
+@pytest.mark.parametrize(
+    "dim,full_degree,max_degree",
+    [
+        (1, 3, 2),
+        (1, 4, 2),
+        (2, 3, 2),
+        (3, 3, 2),
+    ],
+)
 def test_enclose_in_trust_region_validity(dim, full_degree, max_degree, dtype):
     """enclose_in_trust_region(p, tr, max_degree) must enclose p over
     the entire trust region, even after truncation."""
     rng = np.random.default_rng(dim * 31 + full_degree * 5 + max_degree)
     p = _random_real_poly(dim, full_degree, rng, scale=0.5, dtype=dtype)
     radius = 0.1
-    tr = Interval(jnp.full((dim,), -radius, dtype=dtype),
-                  jnp.full((dim,),  radius, dtype=dtype))
+    tr = Interval(
+        jnp.full((dim,), -radius, dtype=dtype), jnp.full((dim,), radius, dtype=dtype)
+    )
     pr = ipoly.enclose_in_trust_region(p, tr, max_degree=max_degree)
     samples = _sample_box(-radius, radius, 50, rng, dim)
-    for x in samples:
-        bound_lo, bound_hi = _eval_bound_at(pr, jnp.asarray(x, dtype=dtype))
+    bound_los, bound_his = _eval_bounds_at(pr, samples, dtype=dtype)
+    for x, bound_lo, bound_hi in zip(samples, bound_los, bound_his, strict=True):
         truth = _eval_truth_real(p, x)
         n_ulp = _num_coeffs(dim, full_degree) * 4 + 8
         tol = n_ulp * np.finfo(_np_dtype_for(dtype)).eps * max(abs(truth), 1.0)
         assert bound_lo - tol <= truth <= bound_hi + tol, (
             f"dim={dim}, full_deg={full_degree}, max_deg={max_degree}, "
             f"dtype={dtype}: "
-            f"truncated bound doesn't enclose truth at x={x}")
+            f"truncated bound doesn't enclose truth at x={x}"
+        )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,full_degree", [
-    (1, 2), (1, 3), (2, 2), (3, 2),
-])
+@pytest.mark.parametrize(
+    "dim,full_degree",
+    [
+        (1, 2),
+        (1, 3),
+        (2, 2),
+        (3, 2),
+    ],
+)
 def test_enclose_in_trust_region_max_degree_zero(dim, full_degree, dtype):
     """`enclose_in_trust_region(p, tr, max_degree=0)` boundary branch
     (production lines 386-394): result is a degree-0 MIP whose single
@@ -653,18 +740,26 @@ def test_enclose_in_trust_region_max_degree_zero(dim, full_degree, dtype):
     rng = np.random.default_rng(dim * 17 + full_degree * 3 + 1)
     p = _random_real_poly(dim, full_degree, rng, scale=0.5, dtype=dtype)
     radius = 0.1
-    tr = Interval(jnp.full((dim,), -radius, dtype=dtype),
-                  jnp.full((dim,),  radius, dtype=dtype))
+    tr = Interval(
+        jnp.full((dim,), -radius, dtype=dtype), jnp.full((dim,), radius, dtype=dtype)
+    )
     pr = ipoly.enclose_in_trust_region(p, tr, max_degree=0)
 
     # Layout: zero real coeffs, exactly one interval coeff.
     assert pr.num_real_coeffs == 0, (
-        f"max_degree=0 should have no real coeffs; got {pr.num_real_coeffs}")
+        f"max_degree=0 should have no real coeffs; got {pr.num_real_coeffs}"
+    )
     assert pr.num_interval_coeffs == 1, (
         f"max_degree=0 should have exactly one interval coeff; "
-        f"got {pr.num_interval_coeffs}")
-    assert pr.dtype == dtype, (
-        f"dtype not preserved: got {pr.dtype}, expected {dtype}")
+        f"got {pr.num_interval_coeffs}"
+    )
+    assert pr.dtype == dtype, f"dtype not preserved: got {pr.dtype}, expected {dtype}"
+
+    # A narrowing cast must preserve containment of the pre-cast interval.
+    raw = ipoly.eval(p, tr)
+    assert isinstance(raw, Interval)
+    assert np.all(np.asarray(pr.interval_coeffs.lower[0]) <= np.asarray(raw.lower))
+    assert np.all(np.asarray(pr.interval_coeffs.upper[0]) >= np.asarray(raw.upper))
 
     # Soundness bracket: the single interval coeff must enclose p(x)
     # for all x in trust region. n_ulp scaled by accumulation depth
@@ -680,24 +775,31 @@ def test_enclose_in_trust_region_max_degree_zero(dim, full_degree, dtype):
         assert lo - tol <= truth <= hi + tol, (
             f"dim={dim}, full_deg={full_degree}, dtype={dtype}: "
             f"interval [{lo:.6e}, {hi:.6e}] doesn't enclose truth "
-            f"{truth:.6e} at x={x}")
+            f"{truth:.6e} at x={x}"
+        )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,max_degree", [
-    # input degree strictly below max_degree → early-return is-poly branch.
-    (1, 1, 2),
-    (1, 2, 3),
-    (2, 1, 2),
-    (3, 2, 3),
-    # equal degree (boundary of `<=` predicate) — also early returns.
-    (1, 2, 2),
-    (2, 2, 2),
-    # degree=3 axis coverage (still satisfies orig_degree <= max_degree).
-    (2, 3, 3),
-])
+@pytest.mark.parametrize(
+    "dim,degree,max_degree",
+    [
+        # input degree strictly below max_degree → early-return is-poly branch.
+        (1, 1, 2),
+        (1, 2, 3),
+        (2, 1, 2),
+        (3, 2, 3),
+        # equal degree (boundary of `<=` predicate) — also early returns.
+        (1, 2, 2),
+        (2, 2, 2),
+        # degree=3 axis coverage (still satisfies orig_degree <= max_degree).
+        (2, 3, 3),
+    ],
+)
 def test_enclose_in_trust_region_no_op_when_below_max_degree(
-    dim, degree, max_degree, dtype,
+    dim,
+    degree,
+    max_degree,
+    dtype,
 ):
     """Production lines 395-396: `if orig_degree <= max_degree: return poly`.
     No truncation needed, so the function returns its input unchanged.
@@ -708,25 +810,34 @@ def test_enclose_in_trust_region_no_op_when_below_max_degree(
     rng = np.random.default_rng(dim * 19 + degree * 5 + max_degree)
     p = _random_real_poly(dim, degree, rng, scale=0.5, dtype=dtype)
     radius = 0.1
-    tr = Interval(jnp.full((dim,), -radius, dtype=dtype),
-                  jnp.full((dim,),  radius, dtype=dtype))
+    tr = Interval(
+        jnp.full((dim,), -radius, dtype=dtype), jnp.full((dim,), radius, dtype=dtype)
+    )
     pr = ipoly.enclose_in_trust_region(p, tr, max_degree=max_degree)
 
     # Exact pass-through: real coeffs and interval coeffs must equal input.
     assert pr.num_real_coeffs == p.num_real_coeffs
     assert pr.num_interval_coeffs == p.num_interval_coeffs
     assert pr.dtype == dtype
-    assert_close(pr.real_coeffs, np.asarray(p.real_coeffs), n_ulp=0,
-                 abs_floor=np.finfo(_np_dtype_for(dtype)).tiny)
+    assert_close(
+        pr.real_coeffs,
+        np.asarray(p.real_coeffs),
+        n_ulp=0,
+        abs_floor=np.finfo(_np_dtype_for(dtype)).tiny,
+    )
     if p.num_interval_coeffs > 0:
         assert_close(
             pr.interval_coeffs.lower,
-            np.asarray(p.interval_coeffs.lower), n_ulp=0,
-            abs_floor=np.finfo(_np_dtype_for(dtype)).tiny)
+            np.asarray(p.interval_coeffs.lower),
+            n_ulp=0,
+            abs_floor=np.finfo(_np_dtype_for(dtype)).tiny,
+        )
         assert_close(
             pr.interval_coeffs.upper,
-            np.asarray(p.interval_coeffs.upper), n_ulp=0,
-            abs_floor=np.finfo(_np_dtype_for(dtype)).tiny)
+            np.asarray(p.interval_coeffs.upper),
+            n_ulp=0,
+            abs_floor=np.finfo(_np_dtype_for(dtype)).tiny,
+        )
 
 
 # ─── 7. multiply_interval_polynomials validity (KNOWN BUG — failing) ───
@@ -763,11 +874,20 @@ def test_enclose_in_trust_region_no_op_when_below_max_degree(
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree", [
-    (1, 1), (1, 2), (1, 3), (2, 1), (3, 1),
-])
+@pytest.mark.parametrize(
+    "dim,degree",
+    [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (2, 1),
+        (3, 1),
+    ],
+)
 def test_multiply_interval_polynomials_real_only_structural(
-    dim, degree, dtype,
+    dim,
+    degree,
+    dtype,
 ):
     """Once the slot-assignment bug is fixed, this should hold: the
     result polynomial's coefficients exactly match sympy's
@@ -781,41 +901,134 @@ def test_multiply_interval_polynomials_real_only_structural(
     expr_b, _ = _real_mip_to_sympy(pb, dim)
     expected = sp.expand(expr_a * expr_b)
     n_ulp = _num_coeffs(dim, degree * 2) * 4 + 8
-    _assert_mip_equals_sympy(pr, expected, dim,
-                             expected_degree=degree * 2, n_ulp=n_ulp,
-                             dtype=dtype,
-                             msg=f"multiply[dim={dim}, degree={degree}, "
-                                 f"dtype={dtype}]: ")
+    _assert_mip_equals_sympy(
+        pr,
+        expected,
+        dim,
+        expected_degree=degree * 2,
+        n_ulp=n_ulp,
+        dtype=dtype,
+        msg=f"multiply[dim={dim}, degree={degree}, dtype={dtype}]: ",
+    )
 
 
-def test_multiply_interval_polynomials_known_bad_case_documents_bug():
-    """Document the specific (1+2x) * (3-x) at x=0.5 case that exposes
-    the slot-assignment bug. This test PASSES against the buggy
-    behavior — it locks in the documented bug so a future fix that
-    silently changes the result will be noticed.
-
-    When the bug is fixed:
-      - The hardcoded `abs(buggy_value - 3.5) < 1e-5` assertion below
-        will fail (correctly).
-      - Delete this test; the structural validity test above flips to
-        passing.
-    """
+def test_multiply_interval_polynomials_routes_coefficients_to_product_slots():
+    """Regression for pair-to-output-slot routing in polynomial products."""
     real_a = jnp.asarray([[1.0], [2.0]], jnp.float32)
     real_b = jnp.asarray([[3.0], [-1.0]], jnp.float32)
     empty = jnp.asarray(np.empty((0, 1)), jnp.float32)
     pa = MixedIntervalPolynomial.create(
-        real_coeffs=real_a, interval_coeffs=Interval(empty, empty), dim=1)
+        real_coeffs=real_a, interval_coeffs=Interval(empty, empty), dim=1
+    )
     pb = MixedIntervalPolynomial.create(
-        real_coeffs=real_b, interval_coeffs=Interval(empty, empty), dim=1)
-    pr = ipoly.multiply_interval_polynomials(pa, pb, dim=1)
-    val = ipoly.eval(pr, jnp.asarray([0.5]))
-    val_arr = val.lower if isinstance(val, Interval) else val
-    # Buggy current value: 3.5. True product would be 5.0.
-    buggy_value = float(np.asarray(val_arr).flatten()[0])
-    assert abs(buggy_value - 3.5) < 1e-5, (
-        f"multiply_interval_polynomials bug regression: expected 3.5 "
-        f"(buggy), got {buggy_value}. If you see 5.0, the bug was "
-        f"fixed — delete this test.")
+        real_coeffs=real_b, interval_coeffs=Interval(empty, empty), dim=1
+    )
+
+    product = ipoly.multiply_interval_polynomials(pa, pb, dim=1)
+    assert_close(
+        np.asarray(product.real_coeffs).reshape(-1),
+        np.asarray([3.0, 5.0], dtype=np.float32),
+        n_ulp=1,
+        dtype=np.float32,
+    )
+    assert_close(
+        np.asarray(product.interval_coeffs.lower).reshape(-1),
+        np.asarray([-2.0], dtype=np.float32),
+        n_ulp=1,
+        dtype=np.float32,
+    )
+    assert_close(
+        np.asarray(product.interval_coeffs.upper).reshape(-1),
+        np.asarray([-2.0], dtype=np.float32),
+        n_ulp=1,
+        dtype=np.float32,
+    )
+    value = ipoly.eval(product, jnp.asarray([0.5], dtype=jnp.float32))
+    assert isinstance(value, Interval)
+    exact = np.asarray([5.0], dtype=np.float32)
+    np.testing.assert_array_equal(np.asarray(value.lower).reshape(-1), exact)
+    np.testing.assert_array_equal(np.asarray(value.upper).reshape(-1), exact)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize(
+    "dim,degree_a,degree_b",
+    [(1, 1, 2), (1, 2, 1), (2, 1, 2), (2, 2, 1)],
+)
+def test_arbitrary_bilinear_unequal_degree_all_real_interval_splits(
+    dim, degree_a, degree_b, dtype
+):
+    """Exhaust every real/interval split for unequal-degree operands."""
+    from jnp_bounds import interval_arithmetic
+
+    np_dtype = _np_dtype_for(dtype)
+    num_a = _num_coeffs(dim, degree_a)
+    num_b = _num_coeffs(dim, degree_b)
+    num_result = _num_coeffs(dim, degree_a + degree_b)
+    coeffs_a = np.arange(1, num_a + 1, dtype=np_dtype)
+    coeffs_a[1::2] *= -1
+    coeffs_b = np.arange(2, num_b + 2, dtype=np_dtype)
+    coeffs_b[::2] *= -1
+
+    exponents_a = np.asarray(dim_degree_to_exponents_cache.np[(dim, degree_a)][0])
+    exponents_b = np.asarray(dim_degree_to_exponents_cache.np[(dim, degree_b)][0])
+    result_exponents = np.asarray(
+        dim_degree_to_exponents_cache.np[(dim, degree_a + degree_b)][0]
+    )
+    result_slot = {
+        tuple(exponent.tolist()): index
+        for index, exponent in enumerate(result_exponents)
+    }
+    expected = np.zeros(num_result, dtype=np_dtype)
+    for index_a, coeff_a in enumerate(coeffs_a):
+        for index_b, coeff_b in enumerate(coeffs_b):
+            exponent = tuple((exponents_a[index_a] + exponents_b[index_b]).tolist())
+            expected[result_slot[exponent]] += coeff_a * coeff_b
+
+    def make_poly(coeffs, num_real):
+        values = jnp.asarray(coeffs[:, None], dtype=dtype)
+        return MixedIntervalPolynomial.create(
+            real_coeffs=values[:num_real],
+            interval_coeffs=Interval(values[num_real:], values[num_real:]),
+            dim=dim,
+        )
+
+    for num_real_a in range(num_a + 1):
+        for num_real_b in range(num_b + 1):
+            product = ipoly.arbitrary_bilinear(
+                make_poly(coeffs_a, num_real_a),
+                make_poly(coeffs_b, num_real_b),
+                bilinear_form=interval_arithmetic.multiply,
+                output_data_shape=(1,),
+                dim=dim,
+            )
+            if num_real_a == num_a and num_real_b == num_b:
+                expected_num_real = max(num_real_a, num_real_b)
+            elif num_real_a == num_a:
+                expected_num_real = num_real_b
+            elif num_real_b == num_b:
+                expected_num_real = num_real_a
+            else:
+                expected_num_real = min(num_real_a, num_real_b)
+            case = (
+                f"dim={dim}, degrees=({degree_a},{degree_b}), "
+                f"real_splits=({num_real_a}/{num_a},{num_real_b}/{num_b})"
+            )
+            assert product.num_real_coeffs == expected_num_real, case
+            actual = np.concatenate(
+                [
+                    np.asarray(product.real_coeffs).reshape(-1),
+                    np.asarray(product.interval_coeffs.lower).reshape(-1),
+                ]
+            )
+            assert_close(actual, expected, n_ulp=1, dtype=np_dtype, msg=f"{case}: ")
+            assert_close(
+                np.asarray(product.interval_coeffs.upper).reshape(-1),
+                expected[expected_num_real:],
+                n_ulp=1,
+                dtype=np_dtype,
+                msg=f"{case}: interval upper: ",
+            )
 
 
 # ─── 8. pytree round-trip (interval coeffs + basis tag) ──────────────
@@ -824,14 +1037,17 @@ def test_multiply_interval_polynomials_known_bad_case_documents_bug():
 # ─── 9. add_real_coeffs_only (real fast-path) ────────────────────────
 
 
-@pytest.mark.parametrize("dim,degree_a,degree_b", [
-    (1, 2, 2),
-    (1, 3, 2),
-    (1, 2, 3),
-    (2, 2, 2),
-    (2, 1, 2),
-    (3, 2, 1),
-])
+@pytest.mark.parametrize(
+    "dim,degree_a,degree_b",
+    [
+        (1, 2, 2),
+        (1, 3, 2),
+        (1, 2, 3),
+        (2, 2, 2),
+        (2, 1, 2),
+        (3, 2, 1),
+    ],
+)
 def test_add_real_coeffs_only_structural(dim, degree_a, degree_b):
     """add_real_coeffs_only(pa, pb): real-only fast path.
 
@@ -847,10 +1063,13 @@ def test_add_real_coeffs_only_structural(dim, degree_a, degree_b):
     expected = sp.expand(expr_a + expr_b)
     expected_degree = max(degree_a, degree_b)
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=expected_degree,
+        pr,
+        expected,
+        dim,
+        expected_degree=expected_degree,
         n_ulp=4,
-        msg=f"add_real_coeffs_only[dim={dim}, "
-            f"deg_a={degree_a}, deg_b={degree_b}]: ")
+        msg=f"add_real_coeffs_only[dim={dim}, deg_a={degree_a}, deg_b={degree_b}]: ",
+    )
 
 
 def test_add_real_coeffs_only_returns_empty_interval_block():
@@ -866,8 +1085,9 @@ def test_add_real_coeffs_only_returns_empty_interval_block():
 # ─── 10. scalar_multiply_nonzero_coeffs ──────────────────────────────
 
 
-def _zero_low_degree_real_poly(dim, degree, non_zero_degree, rng,
-                               dtype=jnp.float32, scale=0.5):
+def _zero_low_degree_real_poly(
+    dim, degree, non_zero_degree, rng, dtype=jnp.float32, scale=0.5
+):
     """Real-only MIP whose coeffs at total_degree <= non_zero_degree are
     zero and remaining coeffs are random. Matches the precondition of
     `scalar_multiply_nonzero_coeffs`."""
@@ -885,34 +1105,47 @@ def _zero_low_degree_real_poly(dim, degree, non_zero_degree, rng,
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,non_zero_degree,scalar", [
-    (1, 1, 0,  2.0),
-    (1, 3, 0,  2.5),
-    (1, 3, 1, -2.5),
-    (1, 2, 0,  3.0),
-    (2, 2, 0, -1.5),
-    (2, 2, 1,  2.0),
-    (3, 2, 0, -1.0),
-])
+@pytest.mark.parametrize(
+    "dim,degree,non_zero_degree,scalar",
+    [
+        (1, 1, 0, 2.0),
+        (1, 3, 0, 2.5),
+        (1, 3, 1, -2.5),
+        (1, 2, 0, 3.0),
+        (2, 2, 0, -1.5),
+        (2, 2, 1, 2.0),
+        (3, 2, 0, -1.0),
+    ],
+)
 def test_scalar_multiply_nonzero_coeffs_real_scalar_structural(
-    dim, degree, non_zero_degree, scalar, dtype,
+    dim,
+    degree,
+    non_zero_degree,
+    scalar,
+    dtype,
 ):
     """With low-degree coeffs zero (precondition), the optimised path
     must yield the same poly as `s * p` symbolically."""
     rng = np.random.default_rng(
-        dim * 19 + degree * 7 + non_zero_degree * 3 + int(abs(scalar) * 100))
-    p = _zero_low_degree_real_poly(dim, degree, non_zero_degree, rng,
-                                   dtype=dtype)
+        dim * 19 + degree * 7 + non_zero_degree * 3 + int(abs(scalar) * 100)
+    )
+    p = _zero_low_degree_real_poly(dim, degree, non_zero_degree, rng, dtype=dtype)
     pr = ipoly.scalar_multiply_nonzero_coeffs(
-        p, jnp.asarray(scalar, dtype=dtype),
-        non_zero_degree=non_zero_degree, dim=dim)
+        p, jnp.asarray(scalar, dtype=dtype), non_zero_degree=non_zero_degree, dim=dim
+    )
     expr, _ = _real_mip_to_sympy(p, dim)
     expected = sp.expand(sp.nsimplify(scalar, rational=False) * expr)
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=degree, n_ulp=4, dtype=dtype,
+        pr,
+        expected,
+        dim,
+        expected_degree=degree,
+        n_ulp=4,
+        dtype=dtype,
         msg=f"scalar_multiply_nonzero_coeffs[dim={dim}, "
-            f"degree={degree}, nz={non_zero_degree}, s={scalar}, "
-            f"dtype={dtype}]: ")
+        f"degree={degree}, nz={non_zero_degree}, s={scalar}, "
+        f"dtype={dtype}]: ",
+    )
 
 
 def test_scalar_multiply_nonzero_coeffs_negative_falls_through():
@@ -921,10 +1154,10 @@ def test_scalar_multiply_nonzero_coeffs_negative_falls_through():
     rng = np.random.default_rng(101)
     p = _random_real_poly(1, 2, rng)  # all coeffs nonzero
     pr_optim = ipoly.scalar_multiply_nonzero_coeffs(
-        p, jnp.asarray(2.0, jnp.float32), non_zero_degree=-1, dim=1)
+        p, jnp.asarray(2.0, jnp.float32), non_zero_degree=-1, dim=1
+    )
     pr_plain = ipoly.scalar_multiply(p, jnp.asarray(2.0, jnp.float32))
-    assert_close(pr_optim.real_coeffs,
-                 np.asarray(pr_plain.real_coeffs), n_ulp=1)
+    assert_close(pr_optim.real_coeffs, np.asarray(pr_plain.real_coeffs), n_ulp=1)
 
 
 def test_scalar_multiply_nonzero_coeffs_above_degree_raises():
@@ -933,8 +1166,8 @@ def test_scalar_multiply_nonzero_coeffs_above_degree_raises():
     p = _random_real_poly(1, 2, rng)
     with pytest.raises(ValueError, match="non_zero_degree"):
         ipoly.scalar_multiply_nonzero_coeffs(
-            p, jnp.asarray(2.0, jnp.float32),
-            non_zero_degree=5, dim=1)
+            p, jnp.asarray(2.0, jnp.float32), non_zero_degree=5, dim=1
+        )
 
 
 def test_scalar_multiply_nonzero_coeffs_skips_low_degree():
@@ -952,7 +1185,8 @@ def test_scalar_multiply_nonzero_coeffs_skips_low_degree():
     # non_zero_degree=0 means coeff at total_deg=0 (constant) is "assumed
     # zero" → skipped. Constant must remain 7.0; x and x² must scale by 3.
     pr = ipoly.scalar_multiply_nonzero_coeffs(
-        p, jnp.asarray(3.0, jnp.float32), non_zero_degree=0, dim=1)
+        p, jnp.asarray(3.0, jnp.float32), non_zero_degree=0, dim=1
+    )
     actual = np.asarray(pr.real_coeffs).flatten()
     assert_close(actual, np.array([7.0, 27.0, 33.0], np.float32), n_ulp=1)
 
@@ -960,11 +1194,14 @@ def test_scalar_multiply_nonzero_coeffs_skips_low_degree():
 # ─── 11. arbitrary_bilinear (mixed-poly variant) ─────────────────────
 
 
-@pytest.mark.parametrize("dim,deg_a,deg_b", [
-    (1, 1, 1),
-    (2, 2, 2),
-    (3, 1, 1),
-])
+@pytest.mark.parametrize(
+    "dim,deg_a,deg_b",
+    [
+        (1, 1, 1),
+        (2, 2, 2),
+        (3, 1, 1),
+    ],
+)
 def test_arbitrary_bilinear_result_degree_is_sum(dim, deg_a, deg_b):
     """Routing-independent shape contract: result degree = deg_a + deg_b,
     so num_coeffs equals the monomial-count for that combined degree.
@@ -975,8 +1212,11 @@ def test_arbitrary_bilinear_result_degree_is_sum(dim, deg_a, deg_b):
     pa = _random_real_poly(dim, deg_a, rng)
     pb = _random_real_poly(dim, deg_b, rng)
     pr = ipoly.arbitrary_bilinear(
-        pa, pb, lambda x, y: x * y,
-        output_data_shape=pa.data_shape, dim=dim,
+        pa,
+        pb,
+        lambda x, y: x * y,
+        output_data_shape=pa.data_shape,
+        dim=dim,
     )
     assert pr.num_coeffs == _num_coeffs(dim, deg_a + deg_b)
 
@@ -987,17 +1227,27 @@ def test_arbitrary_bilinear_dtype_preserved():
     pa = _random_real_poly(1, 2, rng, dtype=jnp.float32)
     pb = _random_real_poly(1, 2, rng, dtype=jnp.float32)
     pr = ipoly.arbitrary_bilinear(
-        pa, pb, lambda x, y: x * y,
-        output_data_shape=pa.data_shape, dim=1,
+        pa,
+        pb,
+        lambda x, y: x * y,
+        output_data_shape=pa.data_shape,
+        dim=1,
     )
     assert pr.real_coeffs.dtype == jnp.float32
     assert pr.interval_coeffs.lower.dtype == jnp.float32
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree", [
-    (1, 1), (1, 2), (1, 3), (2, 1), (3, 1),
-])
+@pytest.mark.parametrize(
+    "dim,degree",
+    [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (2, 1),
+        (3, 1),
+    ],
+)
 def test_arbitrary_bilinear_real_only_structural(dim, degree, dtype):
     """Once slot-assignment is fixed: real-only inputs to
     `arbitrary_bilinear(*, multiply)` must yield a real-only result whose
@@ -1006,7 +1256,8 @@ def test_arbitrary_bilinear_real_only_structural(dim, degree, dtype):
     pa = _random_real_poly(dim, degree, rng, scale=0.4, dtype=dtype)
     pb = _random_real_poly(dim, degree, rng, scale=0.4, dtype=dtype)
     pr = ipoly.arbitrary_bilinear(
-        pa, pb,
+        pa,
+        pb,
         bilinear_form=lambda x, y: x * y,
         output_data_shape=pa.data_shape,
         dim=dim,
@@ -1016,10 +1267,14 @@ def test_arbitrary_bilinear_real_only_structural(dim, degree, dtype):
     expected = sp.expand(expr_a * expr_b)
     n_ulp = _num_coeffs(dim, degree * 2) * 4 + 8
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=degree * 2,
-        n_ulp=n_ulp, dtype=dtype,
-        msg=f"arbitrary_bilinear[dim={dim}, degree={degree}, "
-            f"dtype={dtype}]: ")
+        pr,
+        expected,
+        dim,
+        expected_degree=degree * 2,
+        n_ulp=n_ulp,
+        dtype=dtype,
+        msg=f"arbitrary_bilinear[dim={dim}, degree={degree}, dtype={dtype}]: ",
+    )
 
 
 # ─── 12. interval-branch structural (degenerate intervals) ──────────
@@ -1032,9 +1287,16 @@ def test_arbitrary_bilinear_real_only_structural(dim, degree, dtype):
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree", [
-    (1, 1), (1, 2), (1, 3), (2, 2), (3, 2),
-])
+@pytest.mark.parametrize(
+    "dim,degree",
+    [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (2, 2),
+        (3, 2),
+    ],
+)
 def test_add_with_degenerate_interval_coeffs_structural(dim, degree, dtype):
     """add(pa, pb) where both inputs carry degenerate interval coeffs.
     Routes through the interval-branch (line 80+); result must equal
@@ -1047,28 +1309,37 @@ def test_add_with_degenerate_interval_coeffs_structural(dim, degree, dtype):
     expr_b, _ = _full_mip_to_sympy(pb, dim)
     expected = sp.expand(expr_a + expr_b)
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=degree, n_ulp=4, dtype=dtype,
-        msg=f"add[degen-intv, dim={dim}, degree={degree}, "
-            f"dtype={dtype}]: ")
+        pr,
+        expected,
+        dim,
+        expected_degree=degree,
+        n_ulp=4,
+        dtype=dtype,
+        msg=f"add[degen-intv, dim={dim}, degree={degree}, dtype={dtype}]: ",
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,deg_a,deg_b", [
-    (1, 3, 2),
-    (1, 2, 3),
-    (2, 3, 2),
-    (3, 3, 2),
-])
+@pytest.mark.parametrize(
+    "dim,deg_a,deg_b",
+    [
+        (1, 3, 2),
+        (1, 2, 3),
+        (2, 3, 2),
+        (3, 3, 2),
+    ],
+)
 def test_add_with_degenerate_interval_coeffs_unequal_degree_structural(
-    dim, deg_a, deg_b, dtype,
+    dim,
+    deg_a,
+    deg_b,
+    dtype,
 ):
-    """Different-degree branch (line 96+) of add. Lower-degree poly's
-    coeffs must sum into higher-degree's first slots; remaining slots
-    pass through. Both inputs carry degenerate interval coeffs.
+    """Different-degree add routes interval coefficients to the interval block.
 
-    Currently fails with `TypeError: Value 'Interval(...)' with dtype
-    object is not a valid JAX array type` because the lower poly's
-    interval slot is fed into the real-coeff add path."""
+    Lower-degree coefficients sum into the higher-degree polynomial's first
+    slots and the remaining higher-degree slots pass through unchanged.
+    """
     rng = np.random.default_rng(dim * 79 + deg_a * 17 + deg_b)
     pa = _degenerate_mixed_poly(dim, deg_a, rng, scale=0.5, dtype=dtype)
     pb = _degenerate_mixed_poly(dim, deg_b, rng, scale=0.5, dtype=dtype)
@@ -1078,51 +1349,161 @@ def test_add_with_degenerate_interval_coeffs_unequal_degree_structural(
     expected = sp.expand(expr_a + expr_b)
     expected_degree = max(deg_a, deg_b)
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=expected_degree, n_ulp=4,
+        pr,
+        expected,
+        dim,
+        expected_degree=expected_degree,
+        n_ulp=4,
         dtype=dtype,
         msg=f"add[degen-intv, dim={dim}, "
-            f"deg_a={deg_a}, deg_b={deg_b}, dtype={dtype}]: ")
+        f"deg_a={deg_a}, deg_b={deg_b}, dtype={dtype}]: ",
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,scalar", [
-    (1, 1,  2.5),
-    (1, 2,  2.5),
-    (1, 2, -2.5),
-    (1, 3,  1.5),
-    (2, 2,  3.0),
-    (3, 2, -1.5),
-])
+@pytest.mark.parametrize(
+    "dim,degree_a,degree_b",
+    [(1, 1, 2), (1, 2, 1), (2, 1, 2), (2, 2, 1)],
+)
+def test_add_unequal_degree_exhaustive_real_interval_splits(
+    dim, degree_a, degree_b, dtype
+):
+    """Exhaust unequal-degree splits using an independent endpoint oracle."""
+    np_dtype = _np_dtype_for(dtype)
+    num_a = _num_coeffs(dim, degree_a)
+    num_b = _num_coeffs(dim, degree_b)
+    num_out = max(num_a, num_b)
+    center_a = np.linspace(-1.25, 0.75, num_a, dtype=np_dtype)
+    center_b = np.linspace(0.875, -0.625, num_b, dtype=np_dtype)
+    width_a = np.linspace(0.125, 0.375, num_a, dtype=np_dtype)
+    width_b = np.linspace(0.25, 0.5, num_b, dtype=np_dtype)
+
+    def make_poly(center, width, num_real):
+        real = jnp.asarray(center[:num_real, None], dtype=dtype)
+        lower = jnp.asarray((center - width)[num_real:, None], dtype=dtype)
+        upper = jnp.asarray((center + width)[num_real:, None], dtype=dtype)
+        return MixedIntervalPolynomial.create(
+            real_coeffs=real,
+            interval_coeffs=Interval(lower, upper),
+            dim=dim,
+        )
+
+    def padded_bounds(center, width, num_real):
+        lower = center.copy()
+        upper = center.copy()
+        lower[num_real:] -= width[num_real:]
+        upper[num_real:] += width[num_real:]
+        return (
+            np.pad(lower, (0, num_out - center.size)),
+            np.pad(upper, (0, num_out - center.size)),
+        )
+
+    for num_real_a in range(num_a + 1):
+        for num_real_b in range(num_b + 1):
+            poly_a = make_poly(center_a, width_a, num_real_a)
+            poly_b = make_poly(center_b, width_b, num_real_b)
+            result = ipoly.add(poly_a, poly_b, dim=dim)
+
+            if degree_a > degree_b:
+                higher_num_real, lower_num_real = num_real_a, num_real_b
+                lower_is_all_real = num_real_b == num_b
+            else:
+                higher_num_real, lower_num_real = num_real_b, num_real_a
+                lower_is_all_real = num_real_a == num_a
+            expected_num_real = (
+                higher_num_real
+                if lower_is_all_real
+                else min(higher_num_real, lower_num_real)
+            )
+
+            a_lower, a_upper = padded_bounds(center_a, width_a, num_real_a)
+            b_lower, b_upper = padded_bounds(center_b, width_b, num_real_b)
+            expected_lower = a_lower + b_lower
+            expected_upper = a_upper + b_upper
+            case = (
+                f"dim={dim}, degrees=({degree_a},{degree_b}), "
+                f"real_splits=({num_real_a}/{num_a},{num_real_b}/{num_b})"
+            )
+            assert result.num_real_coeffs == expected_num_real, case
+            assert_close(
+                np.asarray(result.real_coeffs).reshape(-1),
+                expected_lower[:expected_num_real],
+                n_ulp=1,
+                dtype=np_dtype,
+                msg=f"{case}: real: ",
+            )
+            assert_close(
+                np.asarray(result.interval_coeffs.lower).reshape(-1),
+                expected_lower[expected_num_real:],
+                n_ulp=1,
+                dtype=np_dtype,
+                msg=f"{case}: lower: ",
+            )
+            assert_close(
+                np.asarray(result.interval_coeffs.upper).reshape(-1),
+                expected_upper[expected_num_real:],
+                n_ulp=1,
+                dtype=np_dtype,
+                msg=f"{case}: upper: ",
+            )
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize(
+    "dim,degree,scalar",
+    [
+        (1, 1, 2.5),
+        (1, 2, 2.5),
+        (1, 2, -2.5),
+        (1, 3, 1.5),
+        (2, 2, 3.0),
+        (3, 2, -1.5),
+    ],
+)
 def test_scalar_multiply_with_degenerate_interval_coeffs_structural(
-    dim, degree, scalar, dtype,
+    dim,
+    degree,
+    scalar,
+    dtype,
 ):
     """scalar_multiply on a poly carrying degenerate interval coeffs.
     Routes the interval block through `interval_arithmetic.multiply`
     (line 150). Negative scalars exercise endpoint-swap; degenerate
     intervals make the swap structurally trivial (lo==hi)."""
-    rng = np.random.default_rng(
-        dim * 83 + degree * 23 + int(abs(scalar) * 100))
+    rng = np.random.default_rng(dim * 83 + degree * 23 + int(abs(scalar) * 100))
     p = _degenerate_mixed_poly(dim, degree, rng, scale=0.5, dtype=dtype)
     pr = ipoly.scalar_multiply(p, jnp.asarray(scalar, dtype))
     expr, _ = _full_mip_to_sympy(p, dim)
     expected = sp.expand(sp.nsimplify(scalar, rational=False) * expr)
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=degree, n_ulp=4, dtype=dtype,
+        pr,
+        expected,
+        dim,
+        expected_degree=degree,
+        n_ulp=4,
+        dtype=dtype,
         msg=f"scalar_multiply[degen-intv, dim={dim}, "
-            f"degree={degree}, s={scalar}, dtype={dtype}]: ")
+        f"degree={degree}, s={scalar}, dtype={dtype}]: ",
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,scalar", [
-    (1, 1,  2.5),
-    (1, 2,  2.5),
-    (1, 2, -2.5),
-    (1, 3,  1.5),
-    (2, 2,  3.0),
-    (3, 2, -1.5),
-])
+@pytest.mark.parametrize(
+    "dim,degree,scalar",
+    [
+        (1, 1, 2.5),
+        (1, 2, 2.5),
+        (1, 2, -2.5),
+        (1, 3, 1.5),
+        (2, 2, 3.0),
+        (3, 2, -1.5),
+    ],
+)
 def test_scalar_multiply_with_degenerate_interval_scalar_structural(
-    dim, degree, scalar, dtype,
+    dim,
+    degree,
+    scalar,
+    dtype,
 ):
     """Real-only poly × degenerate Interval scalar. Routes through the
     `else` branch (line 152): real coeffs reflow into the interval
@@ -1136,21 +1517,33 @@ def test_scalar_multiply_with_degenerate_interval_scalar_structural(
     expr, _ = _real_mip_to_sympy(p, dim)
     expected = sp.expand(sp.nsimplify(scalar, rational=False) * expr)
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=degree, n_ulp=4, dtype=dtype,
+        pr,
+        expected,
+        dim,
+        expected_degree=degree,
+        n_ulp=4,
+        dtype=dtype,
         msg=f"scalar_multiply[degen-intv-scalar, dim={dim}, "
-            f"degree={degree}, s={scalar}, dtype={dtype}]: ")
+        f"degree={degree}, s={scalar}, dtype={dtype}]: ",
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,power", [
-    (1, 1, 2),
-    (1, 2, 2),
-    (1, 3, 2),
-    (2, 1, 2),
-    (3, 1, 2),
-])
+@pytest.mark.parametrize(
+    "dim,degree,power",
+    [
+        (1, 1, 2),
+        (1, 2, 2),
+        (1, 3, 2),
+        (2, 1, 2),
+        (3, 1, 2),
+    ],
+)
 def test_integer_power_with_degenerate_interval_coeffs_structural(
-    dim, degree, power, dtype,
+    dim,
+    degree,
+    power,
+    dtype,
 ):
     """integer_power(p, k) with p having degenerate interval coeffs.
     Routes through the interval-poly branches inside `integer_power`
@@ -1163,20 +1556,31 @@ def test_integer_power_with_degenerate_interval_coeffs_structural(
     result_degree = degree * power
     n_ulp = _num_coeffs(dim, min(result_degree, 3)) * 8 + 16
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=result_degree, n_ulp=n_ulp,
+        pr,
+        expected,
+        dim,
+        expected_degree=result_degree,
+        n_ulp=n_ulp,
         dtype=dtype,
         msg=f"integer_power[degen-intv, dim={dim}, "
-            f"degree={degree}, k={power}, dtype={dtype}]: ")
+        f"degree={degree}, k={power}, dtype={dtype}]: ",
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim_inner,outer_deg,inner_deg", [
-    (1, 2, 1),
-    (1, 3, 2),
-    (2, 2, 1),
-])
+@pytest.mark.parametrize(
+    "dim_inner,outer_deg,inner_deg",
+    [
+        (1, 2, 1),
+        (1, 3, 2),
+        (2, 2, 1),
+    ],
+)
 def test_compose_with_degenerate_interval_outer_structural(
-    dim_inner, outer_deg, inner_deg, dtype,
+    dim_inner,
+    outer_deg,
+    inner_deg,
+    dtype,
 ):
     """compose(outer, inner) where outer carries degenerate interval
     coeffs and inner is real-only. Tests outer's interval-branch
@@ -1187,27 +1591,37 @@ def test_compose_with_degenerate_interval_outer_structural(
     pr = ipoly.compose_polynomials(outer, inner, dim_inner=dim_inner)
     outer_expr, outer_syms = _full_mip_to_sympy(outer, 1)
     inner_expr, inner_syms = _real_mip_to_sympy(inner, dim_inner)
-    inner_zerod_expr = inner_expr - inner_expr.subs(
-        {s: 0 for s in inner_syms})
+    inner_zerod_expr = inner_expr - inner_expr.subs({s: 0 for s in inner_syms})
     expected = sp.expand(outer_expr.subs(outer_syms[0], inner_zerod_expr))
     result_degree = outer_deg * inner_deg
     n_ulp = (outer_deg * inner_deg + 5) * 8
     _assert_mip_equals_sympy(
-        pr, expected, dim_inner, expected_degree=result_degree, n_ulp=n_ulp,
+        pr,
+        expected,
+        dim_inner,
+        expected_degree=result_degree,
+        n_ulp=n_ulp,
         dtype=dtype,
         msg=f"compose[degen-outer-intv, dim_inner={dim_inner}, "
-            f"outer_deg={outer_deg}, inner_deg={inner_deg}, "
-            f"dtype={dtype}]: ")
+        f"outer_deg={outer_deg}, inner_deg={inner_deg}, "
+        f"dtype={dtype}]: ",
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim_inner,outer_deg,inner_deg", [
-    (1, 2, 1),
-    (1, 3, 2),
-    (2, 2, 1),
-])
+@pytest.mark.parametrize(
+    "dim_inner,outer_deg,inner_deg",
+    [
+        (1, 2, 1),
+        (1, 3, 2),
+        (2, 2, 1),
+    ],
+)
 def test_compose_with_degenerate_interval_inner_structural(
-    dim_inner, outer_deg, inner_deg, dtype,
+    dim_inner,
+    outer_deg,
+    inner_deg,
+    dtype,
 ):
     """compose(outer, inner) where inner carries degenerate interval
     coeffs and outer is real-only. Tests inner's interval-branch
@@ -1218,33 +1632,43 @@ def test_compose_with_degenerate_interval_inner_structural(
     pr = ipoly.compose_polynomials(outer, inner, dim_inner=dim_inner)
     outer_expr, outer_syms = _real_mip_to_sympy(outer, 1)
     inner_expr, inner_syms = _full_mip_to_sympy(inner, dim_inner)
-    inner_zerod_expr = inner_expr - inner_expr.subs(
-        {s: 0 for s in inner_syms})
+    inner_zerod_expr = inner_expr - inner_expr.subs({s: 0 for s in inner_syms})
     expected = sp.expand(outer_expr.subs(outer_syms[0], inner_zerod_expr))
     result_degree = outer_deg * inner_deg
     n_ulp = (outer_deg * inner_deg + 5) * 8
     _assert_mip_equals_sympy(
-        pr, expected, dim_inner, expected_degree=result_degree, n_ulp=n_ulp,
+        pr,
+        expected,
+        dim_inner,
+        expected_degree=result_degree,
+        n_ulp=n_ulp,
         dtype=dtype,
         msg=f"compose[degen-inner-intv, dim_inner={dim_inner}, "
-            f"outer_deg={outer_deg}, inner_deg={inner_deg}, "
-            f"dtype={dtype}]: ")
+        f"outer_deg={outer_deg}, inner_deg={inner_deg}, "
+        f"dtype={dtype}]: ",
+    )
 
 
 # ─── 13. fully-mixed paths (intv × intv) ─────────────────────────────
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,scalar", [
-    (1, 1,  2.0),
-    (1, 2,  2.0),
-    (1, 2, -2.0),
-    (1, 3,  1.5),
-    (2, 2,  1.5),
-    (3, 2,  1.5),
-])
+@pytest.mark.parametrize(
+    "dim,degree,scalar",
+    [
+        (1, 1, 2.0),
+        (1, 2, 2.0),
+        (1, 2, -2.0),
+        (1, 3, 1.5),
+        (2, 2, 1.5),
+        (3, 2, 1.5),
+    ],
+)
 def test_scalar_multiply_intv_scalar_intv_poly_structural(
-    dim, degree, scalar, dtype,
+    dim,
+    degree,
+    scalar,
+    dtype,
 ):
     """Both inputs interval-bearing: degenerate-Interval scalar applied
     to a poly with degenerate-interval coeffs. Routes through the
@@ -1259,28 +1683,42 @@ def test_scalar_multiply_intv_scalar_intv_poly_structural(
     expr, _ = _full_mip_to_sympy(p, dim)
     expected = sp.expand(sp.nsimplify(scalar, rational=False) * expr)
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=degree, n_ulp=4, dtype=dtype,
+        pr,
+        expected,
+        dim,
+        expected_degree=degree,
+        n_ulp=4,
+        dtype=dtype,
         msg=f"scalar_multiply[intv×intv, dim={dim}, "
-            f"degree={degree}, s={scalar}, dtype={dtype}]: ")
+        f"degree={degree}, s={scalar}, dtype={dtype}]: ",
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,non_zero_degree,scalar", [
-    (1, 1, 0,  2.5),
-    (1, 2, 0,  2.5),
-    (1, 2, 1, -1.5),
-    (1, 3, 0,  2.0),
-    (2, 2, 0,  3.0),
-    (3, 2, 0,  3.0),
-])
+@pytest.mark.parametrize(
+    "dim,degree,non_zero_degree,scalar",
+    [
+        (1, 1, 0, 2.5),
+        (1, 2, 0, 2.5),
+        (1, 2, 1, -1.5),
+        (1, 3, 0, 2.0),
+        (2, 2, 0, 3.0),
+        (3, 2, 0, 3.0),
+    ],
+)
 def test_scalar_multiply_nonzero_coeffs_intv_poly_structural(
-    dim, degree, non_zero_degree, scalar, dtype,
+    dim,
+    degree,
+    non_zero_degree,
+    scalar,
+    dtype,
 ):
     """scalar_multiply_nonzero_coeffs with degenerate-intv poly + real
     scalar. Exercises the `else` branch at line 190 (n_zero_intv == 0,
     intv-coeffs all multiplied via interval_arithmetic.multiply)."""
     rng = np.random.default_rng(
-        dim * 113 + degree * 17 + non_zero_degree * 5 + int(abs(scalar) * 100))
+        dim * 113 + degree * 17 + non_zero_degree * 5 + int(abs(scalar) * 100)
+    )
     p = _degenerate_mixed_poly(dim, degree, rng, scale=0.5, dtype=dtype)
     # Zero out the real low-degree slots per precondition.
     exps = _exponents(dim, degree)
@@ -1294,60 +1732,87 @@ def test_scalar_multiply_nonzero_coeffs_intv_poly_structural(
         dim=dim,
     )
     pr = ipoly.scalar_multiply_nonzero_coeffs(
-        p, jnp.asarray(scalar, dtype),
-        non_zero_degree=non_zero_degree, dim=dim)
+        p, jnp.asarray(scalar, dtype), non_zero_degree=non_zero_degree, dim=dim
+    )
     expr, _ = _full_mip_to_sympy(p, dim)
     expected = sp.expand(sp.nsimplify(scalar, rational=False) * expr)
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=degree, n_ulp=4, dtype=dtype,
+        pr,
+        expected,
+        dim,
+        expected_degree=degree,
+        n_ulp=4,
+        dtype=dtype,
         msg=f"scalar_multiply_nonzero_coeffs[intv-poly, dim={dim}, "
-            f"degree={degree}, nz={non_zero_degree}, s={scalar}, "
-            f"dtype={dtype}]: ")
+        f"degree={degree}, nz={non_zero_degree}, s={scalar}, "
+        f"dtype={dtype}]: ",
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,non_zero_degree,scalar", [
-    (1, 1, 0,  2.5),
-    (1, 2, 0,  2.5),
-    (1, 2, 1, -1.5),
-    (1, 3, 0,  2.0),
-    (2, 2, 0,  3.0),
-    (3, 2, 0,  3.0),
-])
+@pytest.mark.parametrize(
+    "dim,degree,non_zero_degree,scalar",
+    [
+        (1, 1, 0, 2.5),
+        (1, 2, 0, 2.5),
+        (1, 2, 1, -1.5),
+        (1, 3, 0, 2.0),
+        (2, 2, 0, 3.0),
+        (3, 2, 0, 3.0),
+    ],
+)
 def test_scalar_multiply_nonzero_coeffs_intv_scalar_structural(
-    dim, degree, non_zero_degree, scalar, dtype,
+    dim,
+    degree,
+    non_zero_degree,
+    scalar,
+    dtype,
 ):
     """scalar_multiply_nonzero_coeffs with real poly + degenerate-Interval
     scalar. Exercises the Interval-scalar branch (line 191+): real
     coeffs reflow into intv-block, then multiplied."""
     rng = np.random.default_rng(
-        dim * 127 + degree * 19 + non_zero_degree * 7 + int(abs(scalar) * 100))
-    p = _zero_low_degree_real_poly(dim, degree, non_zero_degree, rng,
-                                   dtype=dtype)
+        dim * 127 + degree * 19 + non_zero_degree * 7 + int(abs(scalar) * 100)
+    )
+    p = _zero_low_degree_real_poly(dim, degree, non_zero_degree, rng, dtype=dtype)
     s_arr = jnp.asarray(scalar, dtype)
     s_intv = Interval(s_arr, s_arr)
     pr = ipoly.scalar_multiply_nonzero_coeffs(
-        p, s_intv, non_zero_degree=non_zero_degree, dim=dim)
+        p, s_intv, non_zero_degree=non_zero_degree, dim=dim
+    )
     expr, _ = _real_mip_to_sympy(p, dim)
     expected = sp.expand(sp.nsimplify(scalar, rational=False) * expr)
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=degree, n_ulp=4, dtype=dtype,
+        pr,
+        expected,
+        dim,
+        expected_degree=degree,
+        n_ulp=4,
+        dtype=dtype,
         msg=f"scalar_multiply_nonzero_coeffs[intv-scalar, dim={dim}, "
-            f"degree={degree}, nz={non_zero_degree}, s={scalar}, "
-            f"dtype={dtype}]: ")
+        f"degree={degree}, nz={non_zero_degree}, s={scalar}, "
+        f"dtype={dtype}]: ",
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,non_zero_degree,scalar", [
-    (1, 1, 0,  2.5),
-    (1, 2, 0,  2.5),
-    (1, 2, 1, -1.5),
-    (1, 3, 0,  2.0),
-    (2, 2, 0,  3.0),
-    (3, 2, 0,  3.0),
-])
+@pytest.mark.parametrize(
+    "dim,degree,non_zero_degree,scalar",
+    [
+        (1, 1, 0, 2.5),
+        (1, 2, 0, 2.5),
+        (1, 2, 1, -1.5),
+        (1, 3, 0, 2.0),
+        (2, 2, 0, 3.0),
+        (3, 2, 0, 3.0),
+    ],
+)
 def test_scalar_multiply_nonzero_coeffs_intv_scalar_intv_poly_structural(
-    dim, degree, non_zero_degree, scalar, dtype,
+    dim,
+    degree,
+    non_zero_degree,
+    scalar,
+    dtype,
 ):
     """Fully-mixed: degenerate-Interval scalar × poly with degenerate
     interval coeffs. Routes through `scalar_multiply_nonzero_coeffs`'s
@@ -1355,7 +1820,8 @@ def test_scalar_multiply_nonzero_coeffs_intv_scalar_intv_poly_structural(
     are NOT skipped are reflowed into the interval block alongside the
     existing interval slots, then multiplied by the scalar."""
     rng = np.random.default_rng(
-        dim * 137 + degree * 23 + non_zero_degree * 7 + int(abs(scalar) * 100))
+        dim * 137 + degree * 23 + non_zero_degree * 7 + int(abs(scalar) * 100)
+    )
     p = _degenerate_mixed_poly(dim, degree, rng, scale=0.5, dtype=dtype)
     # Zero out the real low-degree slots per precondition.
     exps = _exponents(dim, degree)
@@ -1371,80 +1837,117 @@ def test_scalar_multiply_nonzero_coeffs_intv_scalar_intv_poly_structural(
     s_arr = jnp.asarray(scalar, dtype)
     s_intv = Interval(s_arr, s_arr)
     pr = ipoly.scalar_multiply_nonzero_coeffs(
-        p, s_intv, non_zero_degree=non_zero_degree, dim=dim)
+        p, s_intv, non_zero_degree=non_zero_degree, dim=dim
+    )
     expr, _ = _full_mip_to_sympy(p, dim)
     expected = sp.expand(sp.nsimplify(scalar, rational=False) * expr)
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=degree, n_ulp=4, dtype=dtype,
+        pr,
+        expected,
+        dim,
+        expected_degree=degree,
+        n_ulp=4,
+        dtype=dtype,
         msg=f"scalar_multiply_nonzero_coeffs[intv-scalar×intv-poly, "
-            f"dim={dim}, degree={degree}, "
-            f"nz={non_zero_degree}, s={scalar}, dtype={dtype}]: ")
+        f"dim={dim}, degree={degree}, "
+        f"nz={non_zero_degree}, s={scalar}, dtype={dtype}]: ",
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim_inner,outer_deg,inner_deg", [
-    (1, 2, 1),
-    (1, 3, 2),
-    (2, 2, 1),
-])
+@pytest.mark.parametrize(
+    "dim_inner,outer_deg,inner_deg",
+    [
+        (1, 2, 1),
+        (1, 3, 2),
+        (2, 2, 1),
+    ],
+)
 def test_compose_intv_outer_intv_inner_structural(
-    dim_inner, outer_deg, inner_deg, dtype,
+    dim_inner,
+    outer_deg,
+    inner_deg,
+    dtype,
 ):
     """compose(outer, inner): both polys carry degenerate interval
     coeffs. Exercises the fully-mixed compose path."""
-    rng = np.random.default_rng(
-        dim_inner * 131 + outer_deg * 23 + inner_deg)
+    rng = np.random.default_rng(dim_inner * 131 + outer_deg * 23 + inner_deg)
     outer = _degenerate_mixed_poly(1, outer_deg, rng, scale=0.5, dtype=dtype)
     inner = _degenerate_mixed_poly(dim_inner, inner_deg, rng, scale=0.3, dtype=dtype)
     pr = ipoly.compose_polynomials(outer, inner, dim_inner=dim_inner)
     outer_expr, outer_syms = _full_mip_to_sympy(outer, 1)
     inner_expr, inner_syms = _full_mip_to_sympy(inner, dim_inner)
-    inner_zerod_expr = inner_expr - inner_expr.subs(
-        {s: 0 for s in inner_syms})
+    inner_zerod_expr = inner_expr - inner_expr.subs({s: 0 for s in inner_syms})
     expected = sp.expand(outer_expr.subs(outer_syms[0], inner_zerod_expr))
     result_degree = outer_deg * inner_deg
     n_ulp = (outer_deg * inner_deg + 5) * 8
     _assert_mip_equals_sympy(
-        pr, expected, dim_inner, expected_degree=result_degree, n_ulp=n_ulp,
+        pr,
+        expected,
+        dim_inner,
+        expected_degree=result_degree,
+        n_ulp=n_ulp,
         dtype=dtype,
         msg=f"compose[intv-outer×intv-inner, dim_inner={dim_inner}, "
-            f"outer_deg={outer_deg}, inner_deg={inner_deg}, "
-            f"dtype={dtype}]: ")
+        f"outer_deg={outer_deg}, inner_deg={inner_deg}, "
+        f"dtype={dtype}]: ",
+    )
 
 
 # ─── 14. pytree round-trip (interval coeffs + basis tag) ─────────────
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree", [
-    (1, 1), (1, 2), (1, 3),
-    (2, 2), (3, 2),
-])
+@pytest.mark.parametrize(
+    "dim,degree",
+    [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (2, 2),
+        (3, 2),
+    ],
+)
 def test_pytree_roundtrip_interval_coeffs(dim, degree, dtype):
     """Pytree flatten/unflatten preserves real coeffs, interval coeffs,
     AND the basis tag for a MIP with degree-N interval coeffs."""
     import jax
+
     rng = np.random.default_rng(dim * 53 + degree)
     p = _random_mixed_poly(dim, degree, rng, intv_radius=0.05, dtype=dtype)
     flat, treedef = jax.tree_util.tree_flatten(p)
     p2 = jax.tree_util.tree_unflatten(treedef, flat)
     assert p2.basis == p.basis
     np_dtype = _np_dtype_for(dtype)
-    assert_close(p2.real_coeffs, np.asarray(p.real_coeffs), n_ulp=0,
-                 dtype=dtype, abs_floor=np.finfo(np_dtype).tiny)
-    assert_close(p2.interval_coeffs.lower,
-                 np.asarray(p.interval_coeffs.lower), n_ulp=0,
-                 dtype=dtype, abs_floor=np.finfo(np_dtype).tiny)
-    assert_close(p2.interval_coeffs.upper,
-                 np.asarray(p.interval_coeffs.upper), n_ulp=0,
-                 dtype=dtype, abs_floor=np.finfo(np_dtype).tiny)
+    assert_close(
+        p2.real_coeffs,
+        np.asarray(p.real_coeffs),
+        n_ulp=0,
+        dtype=dtype,
+        abs_floor=np.finfo(np_dtype).tiny,
+    )
+    assert_close(
+        p2.interval_coeffs.lower,
+        np.asarray(p.interval_coeffs.lower),
+        n_ulp=0,
+        dtype=dtype,
+        abs_floor=np.finfo(np_dtype).tiny,
+    )
+    assert_close(
+        p2.interval_coeffs.upper,
+        np.asarray(p.interval_coeffs.upper),
+        n_ulp=0,
+        dtype=dtype,
+        abs_floor=np.finfo(np_dtype).tiny,
+    )
 
 
 # ─── 15. coverage gap plugs (audit-driven) ──────────────────────────
 
 
-def _arbitrary_split_mip(dim, degree, n_real_override, rng,
-                         dtype=jnp.float32, scale=0.5):
+def _arbitrary_split_mip(
+    dim, degree, n_real_override, rng, dtype=jnp.float32, scale=0.5
+):
     """MIP at (dim, degree) with caller-chosen real/intv split.
 
     Useful for hitting the equal-degree, unequal-(num_real, num_intv)
@@ -1463,51 +1966,67 @@ def _arbitrary_split_mip(dim, degree, n_real_override, rng,
         intv_vals = jnp.asarray(vals[n_real_override:], dtype)
         intv = Interval(intv_vals, intv_vals)
     return MixedIntervalPolynomial.create(
-        real_coeffs=real, interval_coeffs=intv, dim=dim)
+        real_coeffs=real, interval_coeffs=intv, dim=dim
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,n_real_a,n_real_b", [
-    # Equal-degree, but asymmetric real/intv split → routes through
-    # prod lines 85-94. Both _a > _b and _b > _a branches.
-    (1, 1, 1, 0),   # dim=1 deg=1 has 2 coeffs; degree=1 axis coverage
-    (1, 1, 0, 1),
-    (1, 2, 2, 0),   # dim=1 deg=2 has 3 coeffs; pa has 2 real, pb has 0 real
-    (1, 2, 0, 2),   # mirror
-    (1, 3, 3, 1),   # degree=3 axis coverage
-    (1, 3, 1, 3),
-    (2, 2, 3, 1),   # dim=2 deg=2 has 6 coeffs (3 deg<2 + 3 deg=2)
-    (2, 2, 1, 3),
-    (3, 2, 4, 1),   # dim=3 deg=2 has 10 coeffs
-])
+@pytest.mark.parametrize(
+    "dim,degree,n_real_a,n_real_b",
+    [
+        # Equal-degree, but asymmetric real/intv split → routes through
+        # prod lines 85-94. Both _a > _b and _b > _a branches.
+        (1, 1, 1, 0),  # dim=1 deg=1 has 2 coeffs; degree=1 axis coverage
+        (1, 1, 0, 1),
+        (1, 2, 2, 0),  # dim=1 deg=2 has 3 coeffs; pa has 2 real, pb has 0 real
+        (1, 2, 0, 2),  # mirror
+        (1, 3, 3, 1),  # degree=3 axis coverage
+        (1, 3, 1, 3),
+        (2, 2, 3, 1),  # dim=2 deg=2 has 6 coeffs (3 deg<2 + 3 deg=2)
+        (2, 2, 1, 3),
+        (3, 2, 4, 1),  # dim=3 deg=2 has 10 coeffs
+    ],
+)
 def test_add_equal_degree_asymmetric_split_structural(
-    dim, degree, n_real_a, n_real_b, dtype,
+    dim,
+    degree,
+    n_real_a,
+    n_real_b,
+    dtype,
 ):
     """add(pa, pb) with degree_a == degree_b but num_real_coeffs differ.
     Production lines 85-94: the side with extra real coeffs has them
     re-flowed into the interval block before the interval-arithmetic
     add. Result must equal sympy's `expand(pa + pb)` per monomial."""
-    rng = np.random.default_rng(
-        dim * 211 + degree * 41 + n_real_a * 7 + n_real_b)
-    pa = _arbitrary_split_mip(dim, degree, n_real_a, rng,
-                              dtype=dtype, scale=0.5)
-    pb = _arbitrary_split_mip(dim, degree, n_real_b, rng,
-                              dtype=dtype, scale=0.5)
+    rng = np.random.default_rng(dim * 211 + degree * 41 + n_real_a * 7 + n_real_b)
+    pa = _arbitrary_split_mip(dim, degree, n_real_a, rng, dtype=dtype, scale=0.5)
+    pb = _arbitrary_split_mip(dim, degree, n_real_b, rng, dtype=dtype, scale=0.5)
     pr = ipoly.add(pa, pb, dim=dim)
     expr_a, _ = _full_mip_to_sympy(pa, dim)
     expr_b, _ = _full_mip_to_sympy(pb, dim)
     expected = sp.expand(expr_a + expr_b)
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=degree, n_ulp=8, dtype=dtype,
+        pr,
+        expected,
+        dim,
+        expected_degree=degree,
+        n_ulp=8,
+        dtype=dtype,
         msg=f"add[asymmetric-split, dim={dim}, deg={degree}, "
-            f"n_real_a={n_real_a}, n_real_b={n_real_b}, dtype={dtype}]: ")
+        f"n_real_a={n_real_a}, n_real_b={n_real_b}, dtype={dtype}]: ",
+    )
 
 
-@pytest.mark.parametrize("dim,degree", [
-    (1, 1), (1, 2), (1, 3),
-    (2, 2),
-    (3, 2),
-])
+@pytest.mark.parametrize(
+    "dim,degree",
+    [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (2, 2),
+        (3, 2),
+    ],
+)
 def test_eval_with_interval_input_brackets_corners(dim, degree):
     """`eval(p, x)` with x an Interval (not a real array). Production
     line 25-36: every monomial term routes through interval power +
@@ -1522,7 +2041,7 @@ def test_eval_with_interval_input_brackets_corners(dim, degree):
     expr, syms = _real_mip_to_sympy(p, dim)
     # Input interval box in [-0.3, 0.2]^dim.
     lo = jnp.asarray(np.full(dim, -0.3), jnp.float32)
-    hi = jnp.asarray(np.full(dim,  0.2), jnp.float32)
+    hi = jnp.asarray(np.full(dim, 0.2), jnp.float32)
     x_intv = Interval(lo, hi)
     out = ipoly.eval(p, x_intv)
     out_lo = float(np.asarray(out.lower).flatten()[0])
@@ -1531,67 +2050,81 @@ def test_eval_with_interval_input_brackets_corners(dim, degree):
     n_ulp = _num_coeffs(dim, degree) * 8 + 16
     eps = np.finfo(np.float32).eps
     for x in samples:
-        truth = float(expr.subs({s: float(xi)
-                                 for s, xi in zip(syms, x)}))
+        truth = float(expr.subs({s: float(xi) for s, xi in zip(syms, x)}))
         tol = n_ulp * eps * max(abs(truth), 1.0)
         assert out_lo - tol <= truth <= out_hi + tol, (
             f"dim={dim}, degree={degree}: eval-with-interval-x "
             f"[{out_lo:.6e}, {out_hi:.6e}] doesn't enclose truth "
-            f"{truth:.6e} at x={x}")
+            f"{truth:.6e} at x={x}"
+        )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,full_degree,max_degree", [
-    # full_degree > max_degree → truncation runs.
-    # When poly carries interval coeffs at top degree, prod lines
-    # 414-433 split into three sub-branches depending on whether
-    # low_deg_indices.shape[0] sits below, at, or above num_real_coeffs.
-    (1, 3, 1),   # low_deg cnt=1 < num_real=3 (deg<3 has 3 coeffs) → branch B
-    (1, 3, 2),   # low_deg cnt=3 == num_real=3 → branch A
-    (2, 2, 1),   # low_deg cnt=1 < num_real=3 → branch B (deg-2 dim-2: 3 real + 3 intv)
-    (2, 3, 1),   # low_deg cnt=1 < num_real=6 → branch B
-    (3, 2, 1),   # dim=3 axis coverage
-    (3, 3, 1),   # dim=3 + degree=3 axis coverage
-])
+@pytest.mark.parametrize(
+    "dim,full_degree,max_degree",
+    [
+        # full_degree > max_degree → truncation runs.
+        # When poly carries interval coeffs at top degree, prod lines
+        # 414-433 split into three sub-branches depending on whether
+        # low_deg_indices.shape[0] sits below, at, or above num_real_coeffs.
+        (1, 3, 1),  # low_deg cnt=1 < num_real=3 (deg<3 has 3 coeffs) → branch B
+        (1, 3, 2),  # low_deg cnt=3 == num_real=3 → branch A
+        (
+            2,
+            2,
+            1,
+        ),  # low_deg cnt=1 < num_real=3 → branch B (deg-2 dim-2: 3 real + 3 intv)
+        (2, 3, 1),  # low_deg cnt=1 < num_real=6 → branch B
+        (3, 2, 1),  # dim=3 axis coverage
+        (3, 3, 1),  # dim=3 + degree=3 axis coverage
+    ],
+)
 def test_enclose_in_trust_region_with_interval_coeffs_validity(
-    dim, full_degree, max_degree, dtype,
+    dim,
+    full_degree,
+    max_degree,
+    dtype,
 ):
     """Trust-region truncation on a MIP that already carries interval
     coefficients (production lines 414-433). The output enclosure must
     contain the true polynomial value at every sampled point in the
     trust region — for the worst-case corner choice of the degenerate
     interval coeffs (lo==hi makes truth scalar)."""
-    rng = np.random.default_rng(
-        dim * 401 + full_degree * 17 + max_degree)
-    p = _degenerate_mixed_poly(dim, full_degree, rng,
-                               scale=0.5, dtype=dtype)
+    rng = np.random.default_rng(dim * 401 + full_degree * 17 + max_degree)
+    p = _degenerate_mixed_poly(dim, full_degree, rng, scale=0.5, dtype=dtype)
     radius = 0.1
-    tr = Interval(jnp.full((dim,), -radius, dtype=dtype),
-                  jnp.full((dim,),  radius, dtype=dtype))
+    tr = Interval(
+        jnp.full((dim,), -radius, dtype=dtype), jnp.full((dim,), radius, dtype=dtype)
+    )
     pr = ipoly.enclose_in_trust_region(p, tr, max_degree=max_degree)
     samples = _sample_box(-radius, radius, 64, rng, dim)
+    bound_los, bound_his = _eval_bounds_at(pr, samples, dtype=dtype)
     n_ulp = _num_coeffs(dim, full_degree) * 8 + 16
     eps = np.finfo(_np_dtype_for(dtype)).eps
-    for x in samples:
+    for x, bound_lo, bound_hi in zip(samples, bound_los, bound_his, strict=True):
         # Degenerate interval coeffs collapse to scalar truth via
         # midpoint (lo == hi == coeff).
         truth = _eval_truth_at_corner(p, x, "midpoint")
-        bound_lo, bound_hi = _eval_bound_at(
-            pr, jnp.asarray(x, dtype=dtype))
         tol = n_ulp * eps * max(abs(truth), 1.0)
         assert bound_lo - tol <= truth <= bound_hi + tol, (
             f"dim={dim}, full_deg={full_degree}, "
             f"max_deg={max_degree}, dtype={dtype}: enclosure "
             f"[{bound_lo:.6e}, {bound_hi:.6e}] doesn't contain "
-            f"truth {truth:.6e} at x={x}")
+            f"truth {truth:.6e} at x={x}"
+        )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree", [
-    (1, 1), (1, 2), (1, 3),
-    (2, 1),
-    (3, 1),
-])
+@pytest.mark.parametrize(
+    "dim,degree",
+    [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (2, 1),
+        (3, 1),
+    ],
+)
 def test_arbitrary_bilinear_asymmetric_intv_structural(dim, degree, dtype):
     """`arbitrary_bilinear(pa, pb, interval_arithmetic.multiply)` with
     pa real-only and pb carrying degenerate interval coeffs.
@@ -1603,11 +2136,13 @@ def test_arbitrary_bilinear_asymmetric_intv_structural(dim, degree, dtype):
     Uses interval_arithmetic.multiply as the bilinear form so it
     dispatches uniformly across real/Interval operand types."""
     from jnp_bounds import interval_arithmetic
+
     rng = np.random.default_rng(dim * 233 + degree * 13)
     pa = _random_real_poly(dim, degree, rng, scale=0.4, dtype=dtype)
     pb = _degenerate_mixed_poly(dim, degree, rng, scale=0.4, dtype=dtype)
     pr = ipoly.arbitrary_bilinear(
-        pa, pb,
+        pa,
+        pb,
         bilinear_form=interval_arithmetic.multiply,
         output_data_shape=pa.data_shape,
         dim=dim,
@@ -1617,24 +2152,35 @@ def test_arbitrary_bilinear_asymmetric_intv_structural(dim, degree, dtype):
     expected = sp.expand(expr_a * expr_b)
     n_ulp = _num_coeffs(dim, degree * 2) * 8 + 16
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=degree * 2, n_ulp=n_ulp,
+        pr,
+        expected,
+        dim,
+        expected_degree=degree * 2,
+        n_ulp=n_ulp,
         dtype=dtype,
         msg=f"arbitrary_bilinear[asym-intv, dim={dim}, "
-            f"degree={degree}, dtype={dtype}]: ")
+        f"degree={degree}, dtype={dtype}]: ",
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,shape_extra", [
-    # Non-singleton output_data_shape: each coeff carries a vector.
-    # This exercises the `output_data_shape` parameter (prod line 264)
-    # and the stack/zero-allocation lines 318/328/332/348.
-    (1, 2, (3,)),
-    (1, 3, (2,)),   # degree=3 axis coverage
-    (2, 1, (4,)),
-    (3, 1, (2,)),   # dim=3 axis coverage
-])
+@pytest.mark.parametrize(
+    "dim,degree,shape_extra",
+    [
+        # Non-singleton output_data_shape: each coeff carries a vector.
+        # This exercises the `output_data_shape` parameter (prod line 264)
+        # and the stack/zero-allocation lines 318/328/332/348.
+        (1, 2, (3,)),
+        (1, 3, (2,)),  # degree=3 axis coverage
+        (2, 1, (4,)),
+        (3, 1, (2,)),  # dim=3 axis coverage
+    ],
+)
 def test_arbitrary_bilinear_nontrivial_output_shape_structural(
-    dim, degree, shape_extra, dtype,
+    dim,
+    degree,
+    shape_extra,
+    dtype,
 ):
     """Per-output-cell sympy comparison: each cell of the (multi-
     component) coefficient tensor must equal the corresponding scalar
@@ -1646,62 +2192,87 @@ def test_arbitrary_bilinear_nontrivial_output_shape_structural(
     empty = jnp.asarray(np.empty((0,) + shape_extra), dtype)
     pa = MixedIntervalPolynomial.create(
         real_coeffs=jnp.asarray(a_vals, dtype),
-        interval_coeffs=Interval(empty, empty), dim=dim)
+        interval_coeffs=Interval(empty, empty),
+        dim=dim,
+    )
     pb = MixedIntervalPolynomial.create(
         real_coeffs=jnp.asarray(b_vals, dtype),
-        interval_coeffs=Interval(empty, empty), dim=dim)
+        interval_coeffs=Interval(empty, empty),
+        dim=dim,
+    )
     pr = ipoly.arbitrary_bilinear(
-        pa, pb, lambda x, y: x * y,
-        output_data_shape=shape_extra, dim=dim,
+        pa,
+        pb,
+        lambda x, y: x * y,
+        output_data_shape=shape_extra,
+        dim=dim,
     )
     # Per-cell sympy comparison: pick first cell, fold its scalar
     # coefficients into single-shape (n, 1) MIPs, compare structurally.
     for cell in range(shape_extra[0]):
-        a_cell = a_vals[:, cell:cell + 1]
-        b_cell = b_vals[:, cell:cell + 1]
+        a_cell = a_vals[:, cell : cell + 1]
+        b_cell = b_vals[:, cell : cell + 1]
         pa_cell = MixedIntervalPolynomial.create(
             real_coeffs=jnp.asarray(a_cell, dtype),
             interval_coeffs=Interval(
                 jnp.asarray(np.empty((0, 1)), dtype),
-                jnp.asarray(np.empty((0, 1)), dtype)),
-            dim=dim)
+                jnp.asarray(np.empty((0, 1)), dtype),
+            ),
+            dim=dim,
+        )
         pb_cell = MixedIntervalPolynomial.create(
             real_coeffs=jnp.asarray(b_cell, dtype),
             interval_coeffs=Interval(
                 jnp.asarray(np.empty((0, 1)), dtype),
-                jnp.asarray(np.empty((0, 1)), dtype)),
-            dim=dim)
+                jnp.asarray(np.empty((0, 1)), dtype),
+            ),
+            dim=dim,
+        )
         expr_a, _ = _real_mip_to_sympy(pa_cell, dim)
         expr_b, _ = _real_mip_to_sympy(pb_cell, dim)
         expected = sp.expand(expr_a * expr_b)
         # Slice this cell out of pr to compare. The MIP layout is
         # leading-coeff-axis then data_shape; cell sits at axis-1
         # position `cell`.
-        real_cell = np.asarray(pr.real_coeffs)[:, cell:cell + 1]
-        intv_lo_cell = np.asarray(pr.interval_coeffs.lower)[:, cell:cell + 1]
-        intv_hi_cell = np.asarray(pr.interval_coeffs.upper)[:, cell:cell + 1]
+        real_cell = np.asarray(pr.real_coeffs)[:, cell : cell + 1]
+        intv_lo_cell = np.asarray(pr.interval_coeffs.lower)[:, cell : cell + 1]
+        intv_hi_cell = np.asarray(pr.interval_coeffs.upper)[:, cell : cell + 1]
         pr_cell = MixedIntervalPolynomial.create(
             real_coeffs=jnp.asarray(real_cell, dtype),
             interval_coeffs=Interval(
-                jnp.asarray(intv_lo_cell, dtype),
-                jnp.asarray(intv_hi_cell, dtype)),
-            dim=dim)
+                jnp.asarray(intv_lo_cell, dtype), jnp.asarray(intv_hi_cell, dtype)
+            ),
+            dim=dim,
+        )
         n_ulp = _num_coeffs(dim, degree * 2) * 8 + 16
         _assert_mip_equals_sympy(
-            pr_cell, expected, dim, expected_degree=degree * 2,
-            n_ulp=n_ulp, dtype=dtype,
+            pr_cell,
+            expected,
+            dim,
+            expected_degree=degree * 2,
+            n_ulp=n_ulp,
+            dtype=dtype,
             msg=f"arbitrary_bilinear[shape={shape_extra}, "
-                f"cell={cell}, dim={dim}, degree={degree}, "
-                f"dtype={dtype}]: ")
+            f"cell={cell}, dim={dim}, degree={degree}, "
+            f"dtype={dtype}]: ",
+        )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("dim,degree,power", [
-    # power=0 → result is constant 1. power=1 → identity.
-    (1, 1, 0), (1, 2, 0), (2, 2, 0),
-    (1, 1, 1), (1, 3, 1), (2, 2, 1),
-    (3, 2, 0), (3, 2, 1),   # dim=3 axis coverage
-])
+@pytest.mark.parametrize(
+    "dim,degree,power",
+    [
+        # power=0 → result is constant 1. power=1 → identity.
+        (1, 1, 0),
+        (1, 2, 0),
+        (2, 2, 0),
+        (1, 1, 1),
+        (1, 3, 1),
+        (2, 2, 1),
+        (3, 2, 0),
+        (3, 2, 1),  # dim=3 axis coverage
+    ],
+)
 def test_integer_power_edge_powers_structural(dim, degree, power, dtype):
     """Edge powers: power=0 (result is constant 1) and power=1 (result
     equals input). Structural sympy comparison."""
@@ -1709,11 +2280,15 @@ def test_integer_power_edge_powers_structural(dim, degree, power, dtype):
     p = _random_real_poly(dim, degree, rng, scale=0.4, dtype=dtype)
     pr = ipoly.integer_power(p, power=power, dim=dim)
     expr, _ = _real_mip_to_sympy(p, dim)
-    expected = sp.expand(expr ** power)
+    expected = sp.expand(expr**power)
     result_degree = degree * power
     n_ulp = _num_coeffs(dim, max(result_degree, 1)) * 4 + 4
     _assert_mip_equals_sympy(
-        pr, expected, dim, expected_degree=result_degree,
-        n_ulp=n_ulp, dtype=dtype,
-        msg=f"integer_power[edge, dim={dim}, deg={degree}, "
-            f"k={power}, dtype={dtype}]: ")
+        pr,
+        expected,
+        dim,
+        expected_degree=result_degree,
+        n_ulp=n_ulp,
+        dtype=dtype,
+        msg=f"integer_power[edge, dim={dim}, deg={degree}, k={power}, dtype={dtype}]: ",
+    )

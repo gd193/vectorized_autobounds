@@ -1,10 +1,8 @@
-import dataclasses
 import functools
-from typing import Callable, Optional, Union, Dict, List, Set, Tuple, Mapping
+from typing import Callable, Union, List, Set, Tuple, Mapping
 
 import jax
 import jax.numpy as jnp
-from jax import tree_util
 import jax.extend as jex
 
 from jnp_bounds import interval_arithmetic
@@ -88,12 +86,16 @@ def _register_elementwise_function(
   # falls into NotImplementedError. Generating both fp32 and fp64
   # variants makes pattern-matching dtype-aware.
   for _dt in (jnp.float32, jnp.float64):
-    proto = jnp.array([0.0], dtype=_dt)
+    # Registration happens at import time, often before callers enable x64.
+    # Build the fp64 prototype under an explicit x64 context so it is not
+    # silently truncated to fp32 and the nested ``jit[softplus]`` rewrite is
+    # available regardless of import/config ordering.
+    with jax.enable_x64(_dt == jnp.float64):
+      proto = jnp.array([0.0], dtype=_dt)
+      pattern = jax.make_jaxpr(f)(proto).jaxpr
+      replacement = jax.make_jaxpr(p.bind)(proto).jaxpr
     _JAXPR_REWRITE_RULES.append(
-        lambda f=f, p=p, x=proto: (
-            jax.make_jaxpr(f)(x).jaxpr,
-            jax.make_jaxpr(p.bind)(x).jaxpr,
-        )
+        lambda pattern=pattern, replacement=replacement: (pattern, replacement)
     )
   register_elementwise_primitive(p, get_enclosure)
 

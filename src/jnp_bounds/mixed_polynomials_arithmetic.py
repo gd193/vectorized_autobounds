@@ -6,7 +6,6 @@ from jnp_bounds.utils.dim_degree_coefficients import dim_coeff_len_to_degree_cac
 from jnp_bounds.utils.integer_power import integer_power_helper_cache, get_n_real_coeffs
 from jnp_bounds.utils.bilinear import bilinear_exponents_cache
 from jnp_bounds.utils.degree_reduction import degree_reduction_cache
-from jnp_bounds.utils.numeric import split_inverse_indices
 import jax
 import jax.numpy as jnp
 from typing import cast
@@ -28,11 +27,17 @@ def eval(poly: MixedIntervalPolynomial, x: IntervalInput) -> IntervalInput:
     for i in range(poly.num_real_coeffs):
         x_to_the_exp = jax.vmap(interval_arithmetic.power)(x, exponents[i])
         x_to_the_exp = interval_arithmetic.prod(x_to_the_exp, axis=0)
-        result = interval_arithmetic.add(result, interval_arithmetic.multiply(poly.real_coeffs[i], x_to_the_exp))
+        result = interval_arithmetic.add(
+            result,
+            interval_arithmetic.multiply(poly.real_coeffs[i], x_to_the_exp),
+        )
     for i in range(poly.num_interval_coeffs):
         x_to_the_exp = jax.vmap(interval_arithmetic.power)(x, exponents[poly.num_real_coeffs + i])
         x_to_the_exp = interval_arithmetic.prod(x_to_the_exp, axis=0)
-        result = interval_arithmetic.add(result, interval_arithmetic.multiply(poly.interval_coeffs[i], x_to_the_exp))
+        result = interval_arithmetic.add(
+            result,
+            interval_arithmetic.multiply(poly.interval_coeffs[i], x_to_the_exp),
+        )
     return result
 
 
@@ -101,9 +106,10 @@ def add(poly_a: MixedIntervalPolynomial,
         
         min_num_real_coeffs = higher_degree_poly.num_real_coeffs
         if lower_degree_poly.num_interval_coeffs != 0:
-            min_intv_index_to_add = min(num_indices_to_add, min_num_real_coeffs)
-            if min_intv_index_to_add < min_num_real_coeffs:
-                min_num_real_coeffs = min_intv_index_to_add
+            min_num_real_coeffs = min(
+                higher_degree_poly.num_real_coeffs,
+                lower_degree_poly.num_real_coeffs,
+            )
         _add_dtype = higher_degree_poly.dtype
         new_real_coeffs = jnp.zeros(((min_num_real_coeffs,) + higher_degree_poly.data_shape), dtype=_add_dtype)
         new_intv_coeff_shape = (higher_degree_poly.num_coeffs - min_num_real_coeffs,) + higher_degree_poly.data_shape
@@ -288,8 +294,6 @@ def arbitrary_bilinear(poly_a: MixedIntervalPolynomial,
 
     _, _, inverse_indices_tuple = bilinear_exponents_cache.static[(dim, degree_a, degree_b)]
     result_exponents = dim_degree_to_exponents_cache.static[(dim, degree_a + degree_b)][0]
-    inverse_indices_real, inverse_indices_intv = split_inverse_indices(min_num_real_coeffs, inverse_indices_tuple)
-
 
     # Build per-slot contribution lists so we can assemble the result
     # with a single stack per output tensor instead of a scatter-add
@@ -300,15 +304,17 @@ def arbitrary_bilinear(poly_a: MixedIntervalPolynomial,
     real_slot_contribs: list[list] = [[] for _ in range(min_num_real_coeffs)]
     intv_slot_contribs: list[list] = [[] for _ in range(num_intv_slots)]
 
-    n_inv_real = len(inverse_indices_real)
     for i in range(poly_a.num_coeffs):
         for j in range(poly_b.num_coeffs):
             val = bilinear_form(poly_a[i], poly_b[j])
-            flat = (i * poly_b.num_coeffs) + j
-            if flat < min_num_real_coeffs:
-                real_slot_contribs[int(inverse_indices_real[flat])].append(val)
+            # The cache forms exponents as ``a[None, :] + b[:, None]``;
+            # flattening therefore makes the poly-a index vary fastest.
+            cache_index = (j * poly_a.num_coeffs) + i
+            output_slot = inverse_indices_tuple[cache_index]
+            if output_slot < min_num_real_coeffs:
+                real_slot_contribs[output_slot].append(val)
             else:
-                intv_slot_contribs[int(inverse_indices_intv[flat - n_inv_real])].append(val)
+                intv_slot_contribs[output_slot - min_num_real_coeffs].append(val)
 
     # Pin dtype to poly_a's storage dtype throughout; both inputs share dtype.
     out_dtype = poly_a.dtype
@@ -384,9 +390,18 @@ def enclose_in_trust_region(poly: MixedIntervalPolynomial,
     orig_degree = dim_coeff_len_to_degree_cache[(dim, poly.num_coeffs)]
 
     if max_degree == 0:
-        intv = eval(poly, trust_region)
-        intv = cast(Interval, intv)
-        intv = intv.reshape(*( (1,) + intv.shape ))
+        intv = cast(Interval, eval(poly, trust_region))
+        lower = jnp.asarray(intv.lower, dtype=poly.dtype)
+        upper = jnp.asarray(intv.upper, dtype=poly.dtype)
+        # ``eval`` can promote through interval ``prod`` when x64 is enabled.
+        # A narrowing cast can move an endpoint inward, so widen one target-
+        # dtype ULP in each direction to preserve containment.
+        if intv.lower.dtype != poly.dtype:
+            lower = jnp.nextafter(
+                lower, jnp.asarray(-jnp.inf, dtype=poly.dtype))
+            upper = jnp.nextafter(
+                upper, jnp.asarray(jnp.inf, dtype=poly.dtype))
+        intv = Interval(lower, upper).reshape(*((1,) + intv.shape))
         return MixedIntervalPolynomial.create(
             real_coeffs=jnp.empty((0,) + intv.shape[1:], dtype=poly.dtype),
             interval_coeffs=intv,

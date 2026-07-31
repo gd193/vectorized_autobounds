@@ -671,6 +671,26 @@ def test_log_higher_order_derivatives_match_factorial_formula(order, dtype):
                  msg=f"log d{order} {dtype}: ")
 
 
+@pytest.mark.parametrize("order", [4, 5, 6])
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_gelu_higher_order_derivatives_match_sympy_and_jit(order, dtype):
+    """Hermite-recurrence GELU derivatives match an independent oracle."""
+    np_dt = _np_dtype_for(dtype)
+    xs = np.linspace(-3.0, 3.0, 17).astype(np_dt)
+    f = ef.get_function(ef.GELU.derivative_id(order))
+    x_jax = jnp.asarray(xs, dtype=dtype)
+    eager = np.asarray(f(x_jax))
+    jitted = np.asarray(jax.jit(f)(x_jax))
+    expected = _sympy_deriv_eval("gelu", order, xs.astype(np.float64))
+    n_ulp = 16 + 8 * order
+    assert_close(eager, expected.astype(np_dt), n_ulp=n_ulp,
+                 dtype=np_dt, abs_floor=np_dt(1.0),
+                 msg=f"gelu d{order} {dtype}: ")
+    assert_close(jitted, eager, n_ulp=1, dtype=np_dt,
+                 abs_floor=np_dt(1.0),
+                 msg=f"gelu d{order} {dtype} jit/eager: ")
+
+
 # ─── 14. taylor coefficients scalar shape branch ──────────────────────
 
 

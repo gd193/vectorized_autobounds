@@ -47,6 +47,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+
 # Enable x64 BEFORE any jax compute paths run, so fp64 storage and
 # compute_dtype=fp64 mixed-mode tests survive end-to-end.
 jax.config.update("jax_enable_x64", True)
@@ -299,6 +300,8 @@ def _build_and_run(kernel_id, dim, batch, jnp_dt, compute_dtype, np_dt, seed):
 # ---------------------------------------------------------------------------
 # 1. Bit-identical-at-default — Pattern D, every kernel × {fp32, fp64}.
 # ---------------------------------------------------------------------------
+pytestmark = pytest.mark.warp
+
 @pytest.mark.parametrize("kernel_id", list(_KERNEL_SPECS.keys()))
 @pytest.mark.parametrize("storage_jnp,storage_np", [
     (jnp.float32, np.float32),

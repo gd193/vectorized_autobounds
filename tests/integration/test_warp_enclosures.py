@@ -49,6 +49,7 @@ import sys
 
 import numpy as np
 import pytest
+
 from scipy.special import erf as scipy_erf
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
@@ -375,6 +376,8 @@ def _validity_slack(name, np_dt, degree, x0, arg_l, arg_u):
 # ---------------------------------------------------------------------------
 # Tests — random validity (Pattern C)
 # ---------------------------------------------------------------------------
+pytestmark = pytest.mark.warp
+
 @pytest.mark.parametrize("name", _FUNC_NAMES)
 @pytest.mark.parametrize("degree", [1, 2, 3])
 @pytest.mark.parametrize("dt_str,jnp_dt,wp_dt,np_dt", _DTYPE_SETS)

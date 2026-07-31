@@ -59,8 +59,12 @@ def test_taylor_bounds_call_preserves_interval_output(dtype: Any) -> None:
 
     assert isinstance(result, Interval)
     expected_dtype = np.float64 if dtype == jnp.float64 else np.float32
-    assert_close(result.lower, np.asarray([5.0], dtype=expected_dtype), n_ulp=1)
-    assert_close(result.upper, np.asarray([7.0], dtype=expected_dtype), n_ulp=1)
+    np.testing.assert_array_equal(
+        np.asarray(result.lower), np.asarray([5.0], dtype=expected_dtype)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(result.upper), np.asarray([7.0], dtype=expected_dtype)
+    )
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])

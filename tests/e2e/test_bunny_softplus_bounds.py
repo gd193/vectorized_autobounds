@@ -608,6 +608,9 @@ def main():
 import pytest
 
 
+
+pytestmark = pytest.mark.warp
+
 @pytest.mark.slow
 def test_bunny_softplus_bounds_orchestrated():
     """End-to-end soundness gate on bunny_softplus.eqx.

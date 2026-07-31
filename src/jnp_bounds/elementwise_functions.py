@@ -425,8 +425,16 @@ def _gelu_derivative(order: int, x: jnp.ndarray) -> jnp.ndarray:
   elif order == 3:
     return x * jax.scipy.stats.norm.pdf(x) * (x**2 - 4.0)
   else:
-    # Approximate for higher orders if needed or use autodiff
-    return jax.vmap(lambda x_val: jax.derivative(lambda z: _gelu_derivative(order-1, z), x_val))(x)
+    # For n >= 2, with probabilists' Hermite polynomials He_n,
+    #   d^n[x Phi(x)] = (-1)^(n-2) (He_{n-2}(x) - He_n(x)) phi(x).
+    # Build the static-order recurrence directly: this is vectorized over any
+    # x shape, preserves its dtype, and remains valid while lax.switch traces
+    # every function branch under jit.
+    hermite = [jnp.ones_like(x), x]
+    for n in range(1, order):
+      hermite.append(x * hermite[-1] - n * hermite[-2])
+    sign = -1.0 if order % 2 else 1.0
+    return sign * (hermite[order - 2] - hermite[order]) * jax.scipy.stats.norm.pdf(x)
 
 
 def _hard_silu_derivative(order: int, x: jnp.ndarray) -> jnp.ndarray:

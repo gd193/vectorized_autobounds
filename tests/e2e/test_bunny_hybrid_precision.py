@@ -424,6 +424,9 @@ def main():
 import pytest
 
 
+
+pytestmark = pytest.mark.warp
+
 @pytest.mark.slow
 def test_bunny_hybrid_precision_orchestrated():
     """End-to-end gate for ``precision_mode='mixed'`` on bunny_softplus.

@@ -13,14 +13,19 @@ Run:
 or:
     python testing_notebooks/test_precision_matrix.py
 """
-import os
-import sys
+
 import json
 import subprocess
+import sys
 import tempfile
 from itertools import product
+from pathlib import Path
+from subprocess import TimeoutExpired as WorkerTimeoutExpired
+from typing import Any
 
 WORKER_FLAG = "--worker"
+_THIS_FILE = Path(__file__).resolve()
+_REPO_ROOT = _THIS_FILE.parents[2]
 
 # ─── Worker mode ─────────────────────────────────────────────────────
 
@@ -35,6 +40,7 @@ if WORKER_FLAG in sys.argv:
         precision_mode = None
 
     import jax
+
     if x64:
         jax.config.update("jax_enable_x64", True)
     if precision_mode == "mixed":
@@ -42,7 +48,8 @@ if WORKER_FLAG in sys.argv:
 
     import jax.numpy as jnp
     import numpy as np
-    sys.path.insert(0, "/system/user/volkmann/vectorized_autobounds/src")
+
+    sys.path.insert(0, str(_REPO_ROOT / "src"))
     from jnp_bounds import autobounds as ab
 
     storage_dt = jnp.float64 if precision_mode == "fp64" else jnp.float32
@@ -51,13 +58,18 @@ if WORKER_FLAG in sys.argv:
     rng = np.random.default_rng(0)
     W = jnp.asarray(rng.normal(size=(32, 3)).astype(NP_DT) * 0.5)
 
-    def f(x):
+    def f(x: jax.Array) -> jax.Array:
         return jax.nn.softplus(W @ x)
 
-    result = {"precision_mode": precision_mode, "x64": x64, "use_warp": use_warp}
+    result: dict[str, Any] = {
+        "precision_mode": precision_mode,
+        "x64": x64,
+        "use_warp": use_warp,
+    }
     try:
         bound_fn = ab.taylor_bounds(
-            f, 2, use_warp=use_warp, precision_mode=precision_mode)
+            f, 2, use_warp=use_warp, precision_mode=precision_mode
+        )
         x0 = jnp.array([0.1, -0.05, 0.2], dtype=storage_dt)
         ts = jnp.array(0.05, dtype=storage_dt)
         b = bound_fn(x0, trust_region_size=ts)
@@ -71,35 +83,95 @@ if WORKER_FLAG in sys.argv:
         result["err_type"] = type(e).__name__
         result["err"] = str(e)[:300]
 
-    with open(out_path, "w") as fp:
-        json.dump(result, fp)
+    try:
+        with open(out_path, "w") as fp:
+            json.dump(result, fp)
+    except OSError as exc:
+        print(f"failed to write worker output: {exc}", file=sys.stderr)
+        sys.exit(2)
     sys.exit(0)
 
 
 # ─── Orchestrator ────────────────────────────────────────────────────
 
-def _run_cell(precision_mode, x64, use_warp):
-    """Spawn one worker subprocess; return parsed result dict."""
-    out = tempfile.NamedTemporaryFile(suffix=".json", delete=False).name
-    rc = subprocess.run([
-        sys.executable, sys.argv[0],
+
+def _process_tail(value: object) -> str:
+    """Return a short, readable subprocess output tail."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        value = value.decode(errors="replace")
+    return str(value)[-300:]
+
+
+def _worker_error(
+    err_type: str,
+    precision_mode: str | None,
+    x64: bool,
+    use_warp: bool,
+    detail: str = "",
+) -> dict[str, Any]:
+    cell = f"precision_mode={precision_mode!r}, x64={x64}, use_warp={use_warp}"
+    return {"ok": False, "err_type": err_type, "err": f"{cell}: {detail}"}
+
+
+def _run_cell(precision_mode: str | None, x64: bool, use_warp: bool) -> dict[str, Any]:
+    """Spawn one worker subprocess; return its parsed result dictionary."""
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as fp:
+        out = Path(fp.name)
+
+    argv = [
+        sys.executable,
+        str(_THIS_FILE),
         WORKER_FLAG,
         "None" if precision_mode is None else precision_mode,
         "1" if x64 else "0",
         "1" if use_warp else "0",
-        out,
-    ], capture_output=True, timeout=120)
-    if rc.returncode != 0 and not os.path.exists(out):
-        return {"ok": False, "err_type": "WorkerCrash",
-                "err": rc.stderr.decode()[-300:]}
-    if os.path.getsize(out) == 0:
-        return {"ok": False, "err_type": "WorkerEmptyOutput",
-                "err": rc.stderr.decode()[-300:]}
-    with open(out) as fp:
-        return json.load(fp)
+        str(out),
+    ]
+    try:
+        try:
+            completed = subprocess.run(
+                argv,
+                capture_output=True,
+                timeout=120,
+            )
+        except WorkerTimeoutExpired:
+            return _worker_error(
+                "WorkerTimeout",
+                precision_mode,
+                x64,
+                use_warp,
+                "worker exceeded 120 seconds",
+            )
+
+        stderr = _process_tail(completed.stderr)
+        stdout = _process_tail(completed.stdout)
+        output = stderr or stdout
+        if completed.returncode != 0:
+            detail = f"exit code {completed.returncode}"
+            if output:
+                detail += f"; output tail: {output}"
+            return _worker_error("WorkerCrash", precision_mode, x64, use_warp, detail)
+        if not out.exists() or out.stat().st_size == 0:
+            detail = "worker produced no JSON output"
+            if output:
+                detail += f"; output tail: {output}"
+            return _worker_error(
+                "WorkerEmptyOutput", precision_mode, x64, use_warp, detail
+            )
+        try:
+            with out.open() as fp:
+                return json.load(fp)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            return _worker_error(
+                "WorkerInvalidOutput", precision_mode, x64, use_warp, str(exc)
+            )
+    finally:
+        out.unlink(missing_ok=True)
 
 
-def _expected_skip(precision_mode, x64):
+def _expected_skip(precision_mode: str | None, x64: bool) -> str | None:
     """Return reason if combo is invalid, else None."""
     # mixed mode REQUIRES x64 — bound walk allocates fp64 intermediates
     if precision_mode == "mixed" and not x64:
@@ -117,7 +189,9 @@ try:
 
     @pytest.mark.parametrize("precision_mode", [None, "fp32", "mixed", "fp64"])
     @pytest.mark.parametrize("x64", [False, True])
-    @pytest.mark.parametrize("use_warp", [False, True])
+    @pytest.mark.parametrize(
+        "use_warp", [False, pytest.param(True, marks=pytest.mark.warp)]
+    )
     def test_taylor_bounds_dispatch(precision_mode, x64, use_warp):
         skip = _expected_skip(precision_mode, x64)
         if skip:
@@ -134,6 +208,51 @@ try:
             f"expected {expected_dt}, got {r['real_dtype']} for "
             f"precision_mode={precision_mode!r}"
         )
+
+    def test_run_cell_invokes_this_module_and_cleans_output(
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        seen: dict[str, list[str]] = {}
+
+        def fake_run(
+            argv: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[bytes]:
+            seen["argv"] = argv
+            Path(argv[-1]).write_text(
+                json.dumps({"ok": True, "real_finite": True, "real_dtype": "float32"})
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+        monkeypatch.setattr(sys, "argv", ["/path/to/pytest", "-q"])
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        result = _run_cell("fp32", False, False)
+
+        assert result["ok"]
+        assert seen["argv"][1] == str(_THIS_FILE)
+        assert not Path(seen["argv"][-1]).exists()
+
+    def test_run_cell_nonzero_is_crash_even_with_precreated_output(
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        def fake_run(
+            argv: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[bytes]:
+            assert Path(argv[-1]).exists()
+            return subprocess.CompletedProcess(
+                argv, 2, stdout=b"worker stdout", stderr=b"worker stderr"
+            )
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        result = _run_cell(None, True, False)
+
+        assert not result["ok"]
+        assert result["err_type"] == "WorkerCrash"
+        err = str(result["err"])
+        assert "exit code 2" in err
+        assert "worker stderr" in err
+
 except ImportError:
     pass
 
@@ -144,7 +263,9 @@ if __name__ == "__main__" and WORKER_FLAG not in sys.argv:
     print(f"{'precision_mode':>16s} {'x64':>5s} {'use_warp':>10s}  result")
     print("-" * 60)
     fails = 0
-    for pm, x64, uw in product([None, "fp32", "mixed", "fp64"], [False, True], [False, True]):
+    for pm, x64, uw in product(
+        [None, "fp32", "mixed", "fp64"], [False, True], [False, True]
+    ):
         skip = _expected_skip(pm, x64)
         if skip:
             print(f"{str(pm):>16s} {str(x64):>5s} {str(uw):>10s}  SKIP ({skip})")
@@ -158,7 +279,7 @@ if __name__ == "__main__" and WORKER_FLAG not in sys.argv:
             else:
                 msg = f"dtype mismatch: expected {expected_dt}, got {r['real_dtype']}"
         else:
-            msg = f"{r.get('err_type', '?')}: {r.get('err', '?')[:80]}"
+            msg = f"{r.get('err_type', '?')}: {str(r.get('err', '?'))[:80]}"
         print(f"{str(pm):>16s} {str(x64):>5s} {str(uw):>10s}  FAIL — {msg}")
         fails += 1
     print()

@@ -9,3 +9,5 @@ jnp_bounds/old_stuff/
 *.egg-info
 *.claude
 *.csv
+.pi-lens/
+.pi-subagents/

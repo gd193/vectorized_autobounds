@@ -16,12 +16,15 @@ PYTEST_ARGS ?= -n auto
 PYTHONPATH := $(CURDIR)/src
 export PYTHONPATH
 
-.PHONY: test-fast test test-all benchmarks diagnostics typecheck clean help
+.PHONY: test-fast test test-jax test-warp test-mlp test-all benchmarks diagnostics typecheck clean help
 
 help:
 	@echo "Targets:"
 	@echo "  test-fast    — unit + property tests"
 	@echo "  test         — fast tier + integration"
+	@echo "  test-jax     — unit + property + integration, excluding Warp and MLP tests"
+	@echo "  test-warp    — Warp-marked unit + integration tests, excluding MLP tests"
+	@echo "  test-mlp     — dedicated JAX and Warp MLP integration tests"
 	@echo "  test-all     — full suite (fast + integration + e2e)"
 	@echo "  typecheck    — mypy on src/jnp_bounds/"
 	@echo "  benchmarks/  — directory with bench scripts (not a make target)"
@@ -32,6 +35,17 @@ test-fast:
 
 test:
 	$(PYTEST) tests/unit tests/property tests/integration $(PYTEST_ARGS)
+
+test-jax:
+	$(PYTEST) tests/unit tests/property tests/integration -m "not warp and not mlp" $(PYTEST_ARGS)
+
+test-warp:
+	$(PYTEST) tests/unit tests/integration \
+		src/jnp_bounds/warp_kernels/compose_polynomials/test_compose_unified.py \
+		-m "warp and not mlp" $(PYTEST_ARGS)
+
+test-mlp:
+	$(PYTEST) tests/integration/test_taylor_bounds_mlp.py -m mlp $(PYTEST_ARGS)
 
 test-all:
 	$(PYTEST) tests $(PYTEST_ARGS)

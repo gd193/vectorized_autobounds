@@ -9,22 +9,33 @@ Set at module import time so it lands before any `import jax` in test
 modules (pytest imports conftest before collecting tests). Honors a
 caller-set CUDA_VISIBLE_DEVICES; otherwise pins to GPU 1.
 """
+
 import os
+import re
 from collections import defaultdict
+from pathlib import Path
 
 import pytest
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "3")
 
 
-def pytest_configure(config):
+def pytest_configure(config: pytest.Config) -> None:
     # The `slow` marker tags tests whose runtime exceeds ~30s on the
     # project GPU — bunny e2e validity sweeps, multi-batch TinyNN
     # validity loops, etc. Default `make test`/`make test-all` runs
     # them; users iterating fast can deselect with `-m "not slow"`.
     config.addinivalue_line(
         "markers",
-        "slow: long-running tests (>30s); deselect with `-m \"not slow\"`",
+        'slow: long-running tests (>30s); deselect with `-m "not slow"`',
+    )
+    config.addinivalue_line(
+        "markers",
+        "warp: requires or executes Warp/CUDA kernels; included in the Warp gate",
+    )
+    config.addinivalue_line(
+        "markers",
+        "mlp: end-to-end MLP enclosure test; included only in the dedicated MLP gate",
     )
     # `required_axes(<axis>={values...}, ...)` declared at module
     # scope (`pytestmark = pytest.mark.required_axes(...)`) enforces
@@ -45,26 +56,66 @@ def pytest_configure(config):
     )
 
 
-def _normalize(val):
+def _normalize(val: object) -> str:
     """Normalize a parametrize value to a comparable string (handles
     jnp.float32, ints, str). Strips module prefix and class-repr
     boilerplate so `jnp.float32` and the string `"float32"` compare
     equal."""
     name = getattr(val, "__name__", None)
-    if name is not None:
+    if isinstance(name, str):
         return name
     s = str(val)
     return s.split(".")[-1] if "." in s else s
 
 
-def _ids_for_axis(item, axis):
+def _ids_for_axis(item: pytest.Item, axis: str) -> set[str]:
     cs = getattr(item, "callspec", None)
     if cs is None or axis not in cs.params:
         return set()
     return {_normalize(cs.params[axis])}
 
 
-def pytest_collection_modifyitems(config, items):
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Avoid importing modules excluded from backend-specific test gates.
+
+    Marker deselection normally happens after module import, which is too late:
+    importing a Warp test can initialize CUDA. Module-level ``pytestmark`` is
+    deliberately easy to detect before collection.
+    """
+    markexpr = config.option.markexpr.strip()
+    if markexpr == "not warp":
+        excluded_markers = ("warp",)
+    elif markexpr == "not warp and not mlp":
+        excluded_markers = ("warp", "mlp")
+    elif markexpr == "warp and not mlp":
+        excluded_markers = ("mlp",)
+    elif markexpr == "mlp":
+        excluded_markers = ("warp",)
+    else:
+        return None
+    path = str(collection_path)
+    if not path.endswith(".py"):
+        return None
+    try:
+        source = collection_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for marker in excluded_markers:
+        if f"pytestmark = pytest.mark.{marker}" in source:
+            return True
+        marker_list = re.search(
+            rf"pytestmark\s*=\s*\[[^\]]*pytest\.mark\.{marker}",
+            source,
+            re.DOTALL,
+        )
+        if marker_list is not None:
+            return True
+    return False
+
+
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
     """Per-test enforcement: a test marked (directly or via module-
     level `pytestmark`) with `required_axes(axis=values, ...)` must
     have its parametrize cells collectively cover every declared
@@ -101,7 +152,7 @@ def pytest_collection_modifyitems(config, items):
         if not required:
             continue
 
-        seen = {axis: set() for axis in required}
+        seen: dict[str, set[str]] = {axis: set() for axis in required}
         for item in group:
             for axis in required:
                 seen[axis] |= _ids_for_axis(item, axis)

@@ -100,9 +100,10 @@ _DTYPE_SETS = [
 # dtype ∈ {fp32, fp64} via parametrize, OR opt out with
 # @pytest.mark.no_required_axes. Enforced at collection time by
 # tests/conftest.py::pytest_collection_modifyitems.
-pytestmark = pytest.mark.required_axes(
-    dtype={"float32", "float64"},
-)
+pytestmark = [
+    pytest.mark.warp,
+    pytest.mark.required_axes(dtype={"float32", "float64"}),
+]
 
 
 # ---------------------------------------------------------------------------
