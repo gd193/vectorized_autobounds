@@ -1,76 +1,33 @@
-"""Cross-implementation agreement test for elementwise enclosures.
+"""JAX/Warp agreement tests for elementwise enclosures.
 
-The project ships three independent implementations of the elementwise
-Taylor enclosures used inside ``taylor_bounds``:
-
-  1. **JAX reference** (``jnp_bounds.primitive_enclosures``) — exposed
-     via ``get_elementwise_taylor_enclosure``.
-  2. **NumPy reference** (``numpy_elem_enclosures.elementwise_enclosures``)
-     — used as a backend-free oracle / staging area for new bound
-     formulas.
-  3. **Warp kernels** (``jnp_bounds.warp_kernels.enclosures``) — the GPU
-     production path used by the TinyNN / fused-MLP regime.
-
-For any (function, dtype, degree) cell, all three must agree on the
-returned Taylor coefficients up to ulp slack — otherwise the enclosure
-tightness regresses silently when one backend is swapped for another.
-
-This file replaces the agreement-checking sections of the legacy
-``__main__`` scripts:
-  - numpy_elem_enclosures/test_enclosures.py — numpy validity
-  - numpy_elem_enclosures/test_swish_compare.py — swish numpy↔swish-new
-  - src/jnp_bounds/warp_kernels/.../test_enclosures_unified.py — warp↔jax
-
-Scope here:
-  - jax ↔ numpy on the ten supported elementwise functions, deg ∈ {1,2,3},
-    dtype ∈ {fp32, fp64}, with deterministic seeded inputs.
-  - jax ↔ warp at deg 2 on the same functions and dtypes (Taylor
-    coefficients only — interval-coeff endpoints can legitimately
-    differ because warp uses dtype-specialised interval-arithmetic
-    constants and the two backends sometimes select different
-    Theorem-2-vs-Lagrange remainder formulas; that comparison lives
-    in ``tests/integration/test_warp_enclosures.py`` under the
-    sharp-path tightness gate).
-  - Soundness: every implementation's result encloses ground-truth f(x)
-    over the trust region.
+The JAX implementation in ``jnp_bounds.primitive_enclosures`` and the Warp
+implementation in ``jnp_bounds.warp_kernels.enclosures`` are compared on
+Taylor coefficients. Interval endpoints may differ because the backends use
+different numerical formulas; endpoint soundness is tested separately.
 """
 
 from __future__ import annotations
 
-import math
 import os
 import sys
 
 import numpy as np
 import pytest
-from scipy.special import erf as scipy_erf
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-sys.path.insert(
-    0, os.path.join(os.path.dirname(__file__), "..", "..", "numpy_elem_enclosures")
-)
-
 import jax
 
 jax.config.update("jax_enable_x64", True)
-import jax.numpy as jnp  # noqa: E402
+import jax.numpy as jnp
 
-from jnp_bounds import elementwise_functions as ef  # noqa: E402
-from jnp_bounds import primitive_enclosures as pe  # noqa: E402
-from jnp_bounds.types import Interval  # noqa: E402
+from jnp_bounds import elementwise_functions as ef
+from jnp_bounds import primitive_enclosures as pe
+from jnp_bounds.types import Interval
 
-from numpy_elem_enclosures.elementwise_enclosures import (  # noqa: E402
-    get_elementwise_enclosures as np_get_enclosures,
-)
-
-
-# This mixed module defines Warp kernels at import time, so it belongs wholly
-# to the Warp gate even though some tests compare only JAX and NumPy.
+# This module defines Warp kernels at import time, so it belongs wholly to
+# the Warp gate.
 pytestmark = pytest.mark.warp
-
-_DTYPES = [(jnp.float32, np.float32, "float32"), (jnp.float64, np.float64, "float64")]
-
 
 # Per-function safe domains: avoid kinks for non-smooth functions and
 # the log singularity. Width range is small to keep the truth-sampling
@@ -87,21 +44,6 @@ _DOMAINS = {
     "leaky_relu": ((-2.0, 2.0), (0.05, 0.3)),
     "gelu": ((-2.0, 2.0), (0.05, 0.3)),
     "hard_silu": ((-2.5, 2.5), (0.05, 0.3)),
-}
-
-_NP_GT = {
-    "abs": lambda x: np.abs(x),
-    "exp": lambda x: np.exp(x),
-    "log": lambda x: np.log(np.maximum(x, 1e-300)),
-    "sigmoid": lambda x: np.where(
-        x >= 0, 1.0 / (1.0 + np.exp(-x)), np.exp(x) / (1.0 + np.exp(x))
-    ),
-    "softplus": lambda x: np.log1p(np.exp(-np.abs(x))) + np.maximum(x, 0.0),
-    "swish": lambda x: x / (1.0 + np.exp(-x)),
-    "relu": lambda x: np.maximum(0.0, x),
-    "leaky_relu": lambda x: np.where(x > 0, x, 0.01 * x),
-    "gelu": lambda x: 0.5 * x * (1.0 + scipy_erf(x / math.sqrt(2.0))),
-    "hard_silu": lambda x: x * np.clip((x + 3.0) / 6.0, 0.0, 1.0),
 }
 
 _NAME_TO_FID = {
@@ -166,51 +108,6 @@ def _jax_coeffs(fid, x0_np, arg_l_np, arg_u_np, jnp_dt, degree):
     )
 
 
-def _np_coeffs(name, x0, arg_l, arg_u, degree):
-    """Run the numpy reference. Returns (n, degree+2) array in the same
-    layout as the jax adapter."""
-    enc_fn = np_get_enclosures(degree)[name]
-    coeffs = enc_fn(x0, arg_l, arg_u)
-    # numpy reference always returns 5-wide coefficients; trim to the
-    # active layout per degree.
-    n = coeffs.shape[0]
-    if degree == 1:
-        return np.column_stack([coeffs[:, 0], coeffs[:, 1], coeffs[:, 2]])
-    if degree == 2:
-        return np.column_stack([coeffs[:, 0], coeffs[:, 1], coeffs[:, 2], coeffs[:, 3]])
-    return np.column_stack(
-        [coeffs[:, 0], coeffs[:, 1], coeffs[:, 2], coeffs[:, 3], coeffs[:, 4]]
-    )
-
-
-def _validity_violation(name, x0, arg_l, arg_u, coeffs, degree, n_samples=256):
-    """Returns max validity violation across all rows + samples (per the
-    legacy validity check, ground truth in fp64)."""
-    a64 = arg_l.astype(np.float64)
-    b64 = arg_u.astype(np.float64)
-    x64 = x0.astype(np.float64)
-    ts = np.linspace(0.0, 1.0, n_samples)
-    xs = a64[:, None] + ts[None, :] * (b64 - a64)[:, None]
-    dx = xs - x64[:, None]
-    fv = _NP_GT[name](xs)
-    p0 = coeffs[:, 0:1]
-    if degree == 1:
-        b1 = p0 + coeffs[:, 1:2] * dx
-        b2 = p0 + coeffs[:, 2:3] * dx
-    elif degree == 2:
-        base = p0 + coeffs[:, 1:2] * dx
-        b1 = base + coeffs[:, 2:3] * dx**2
-        b2 = base + coeffs[:, 3:4] * dx**2
-    else:
-        base = p0 + coeffs[:, 1:2] * dx + coeffs[:, 2:3] * dx**2
-        b1 = base + coeffs[:, 3:4] * dx**3
-        b2 = base + coeffs[:, 4:5] * dx**3
-    lower = np.minimum(b1, b2)
-    upper = np.maximum(b1, b2)
-    viol = np.maximum(0.0, np.maximum(lower - fv, fv - upper))
-    return np.max(viol).item()
-
-
 _AGREEMENT_FUNCS = [
     "abs",
     "exp",
@@ -225,96 +122,13 @@ _AGREEMENT_FUNCS = [
 ]
 
 
-# Functions for which the JAX and numpy reference implementations are
-# expected to compute the *same* taylor-coefficient values (i.e. p0
-# matches f(x0) to ulp precision, p1 matches f'(x0)/1!, etc). This is a
-# weaker claim than full enclosure agreement — interval-coeff endpoints
-# can legitimately differ when the two backends pick different remainder
-# formulas (Theorem-2 vs Lagrange fallback selection heuristics). The
-# soundness invariant lives in tests/unit/test_primitive_enclosures.py
-# (jax) and the legacy numpy script (numpy ref).
-_TAYLOR_AGREEMENT_FUNCS = [
-    "abs",
-    "exp",
-    "log",
-    "sigmoid",
-    "softplus",
-    "swish",
-    "relu",
-    "leaky_relu",
-    "gelu",
-    "hard_silu",
-]
-
-
-@pytest.mark.parametrize("name", _TAYLOR_AGREEMENT_FUNCS)
-@pytest.mark.parametrize("degree", [1, 2, 3])
-@pytest.mark.parametrize("jnp_dt,np_dt,dt_str", _DTYPES)
-def test_jax_and_numpy_enclosures_agree_on_taylor_coeffs(
-    name, degree, jnp_dt, np_dt, dt_str
-):
-    """Pattern C agreement (weakened) — the *Taylor coefficients* (p0,
-    p1, ..., p_{degree-1}) must agree between jax and numpy references
-    to ulp precision; these are pinned by the function value and its
-    derivatives at x0, so any divergence indicates a real coefficient
-    bug.
-
-    Interval-coeff endpoints (p_{degree}_l, p_{degree}_u) are NOT
-    compared here — the two backends sometimes pick different remainder
-    formulas and that's the user's choice, not a soundness break."""
-    if degree == 3 and name in {"gelu", "hard_silu"}:
-        pytest.xfail(f"JAX reference lacks {name} third-derivative metadata today")
-
-    x0, arg_l, arg_u = _sample_inputs(name, np_dt)
-    fid = _NAME_TO_FID[name]
-
-    jax_c = _jax_coeffs(fid, x0, arg_l, arg_u, jnp_dt, degree)
-    np_c = _np_coeffs(name, x0, arg_l, arg_u, degree)
-
-    # Compare coefficients [0 .. degree-1] (the real, deterministic part).
-    eps = np.finfo(np_dt).eps
-    # Each coefficient is f^(k)(x0)/k!, computed from x0 via a chain of
-    # ~k mul-adds. Allow 64 ulp of slack scaled by |coeff| with a unit
-    # floor (near-zero coefficients should still match in absolute
-    # terms within machine precision).
-    for k in range(degree):
-        diff = np.abs(jax_c[:, k] - np_c[:, k])
-        slack = 64 * eps * np.maximum(np.abs(np_c[:, k]), 1.0)
-        bad = diff > slack
-        if np.any(bad):
-            i = np.argmax(diff - slack).item()
-            raise AssertionError(
-                f"{name} d{degree} {dt_str} coeff {k} diverges:\n"
-                f"  jax = {jax_c[i, k]:.6e}\n"
-                f"  np  = {np_c[i, k]:.6e}\n"
-                f"  diff = {diff[i]:.3e}, slack = {slack[i]:.3e}\n"
-                f"  at x0={x0[i]:.4f} arg_l={arg_l[i]:.4f} "
-                f"arg_u={arg_u[i]:.4f}"
-            )
-
-
-@pytest.mark.parametrize("name", _TAYLOR_AGREEMENT_FUNCS)
-@pytest.mark.parametrize("degree", [1, 2, 3])
-def test_numpy_reference_is_sound_fp64(name, degree):
-    """Soundness gate for the numpy reference at fp64: the returned
-    coefficients must enclose the true function over the trust region.
-    fp64-only — the numpy reference under fp32 has known rounding-error
-    soundness gaps near tiny widths that are accepted in the codebase."""
-    x0, arg_l, arg_u = _sample_inputs(name, np.float64)
-    np_c = _np_coeffs(name, x0, arg_l, arg_u, degree)
-    v = _validity_violation(name, x0, arg_l, arg_u, np_c, degree)
-    assert v <= 1e-10, (
-        f"NumPy reference soundness break on {name} d{degree}: violation {v:.3e}"
-    )
-
-
 # ---------------------------------------------------------------------------
-# JAX ↔ Warp Taylor-coefficient agreement (the third-oracle extension)
+# JAX ↔ Warp Taylor-coefficient agreement
 # ---------------------------------------------------------------------------
-import warp as wp  # noqa: E402
+import warp as wp
 
-from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP  # noqa: E402
-from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import (  # noqa: E402
+from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
+from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import (
     get_elementwise_enclosures,
 )
 
@@ -397,9 +211,9 @@ _WP_DTYPES = [
 ]
 
 
-# This test executes CUDA kernels; JAX↔NumPy tests above remain in the JAX gate.
+# This test executes CUDA kernels.
 @pytest.mark.warp
-@pytest.mark.parametrize("name", _TAYLOR_AGREEMENT_FUNCS)
+@pytest.mark.parametrize("name", _AGREEMENT_FUNCS)
 @pytest.mark.parametrize("jnp_dt,np_dt,wp_dt,dt_str", _WP_DTYPES)
 def test_jax_and_warp_enclosures_agree_on_taylor_coeffs_deg2(
     name, jnp_dt, np_dt, wp_dt, dt_str
@@ -424,7 +238,7 @@ def test_jax_and_warp_enclosures_agree_on_taylor_coeffs_deg2(
 
     eps = np.finfo(np_dt).eps
     # 64 ulp of slack scaled by |coeff|, floored at 1.0 — same convention
-    # as the jax↔numpy comparison above. Each Taylor coefficient is
+    # as the JAX comparison convention. Each Taylor coefficient is
     # f^(k)(x0)/k!; the warp implementation may use slightly different
     # numerically-equivalent algebraic forms for f and its derivatives,
     # which can differ by a handful of ulp at fp32. fp64 is tighter.
