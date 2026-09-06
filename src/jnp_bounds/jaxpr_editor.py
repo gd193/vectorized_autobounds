@@ -118,11 +118,6 @@ _var_id_counter = itertools.count()
 def _jaxpr_to_graph(jaxpr: jex.core.Jaxpr) -> graph_editor.ComputationGraph:
   """Returns a ComputationGraph that represents a Jaxpr.
 
-  Vars are keyed by identity and assigned ids from a process-global counter,
-  so ids stay unique across the pattern/replacement/subject graphs of a single
-  `replace` call. `jex.core.Var` carries no stable index of its own as of
-  jax 0.11.
-
   Args:
     jaxpr: a `Jaxpr`
 
