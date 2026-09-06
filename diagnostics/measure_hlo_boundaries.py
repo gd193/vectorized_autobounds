@@ -19,7 +19,7 @@ import math
 import os
 import os.path
 import re
-from typing import Iterable, NamedTuple
+from typing import NamedTuple
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.3")
 
@@ -29,8 +29,8 @@ import jax.numpy as jnp
 from jnp_bounds import autobounds as ab
 from jnp_bounds.interval_arithmetic import Interval
 
-
 # ── tiny MLP factory (parameterised by depth + width) ──────────────
+
 
 class Params(NamedTuple):
     weights: list
@@ -43,9 +43,10 @@ def init_params(layer_sizes: list[int], key: jax.Array) -> Params:
     for i in range(len(layer_sizes) - 1):
         d_in, d_out = layer_sizes[i], layer_sizes[i + 1]
         b = 1.0 / math.sqrt(d_in)
-        W = jax.random.uniform(keys[2 * i],     (d_in, d_out), jnp.float32, -b, b)
-        c = jax.random.uniform(keys[2 * i + 1], (d_out,),      jnp.float32, -b, b)
-        weights.append(W); biases.append(c)
+        W = jax.random.uniform(keys[2 * i], (d_in, d_out), jnp.float32, -b, b)
+        c = jax.random.uniform(keys[2 * i + 1], (d_out,), jnp.float32, -b, b)
+        weights.append(W)
+        biases.append(c)
     return Params(weights=weights, biases=biases)
 
 
@@ -86,7 +87,7 @@ class Counts(NamedTuple):
 
 
 def count_ops(hlo_text: str) -> Counts:
-    by_category: dict[str, int] = {k: 0 for k in OP_PATTERNS}
+    by_category: dict[str, int] = dict.fromkeys(OP_PATTERNS, 0)
     custom_call_targets: dict[str, int] = {}
     total = 0
     target_re = re.compile(r'custom_call_target\s*=\s*"([^"]+)"')
@@ -127,6 +128,7 @@ def count_ops(hlo_text: str) -> Counts:
 # plus a handful of data-movement ops (reduce, select, etc.) that can
 # also launch their own kernels.
 
+
 def count_entry_launches(post_hlo: str) -> tuple[dict[str, int], list[str]]:
     """Extract the ENTRY computation's op list and count launch-causing ops."""
     # Find the ENTRY computation block.
@@ -145,7 +147,7 @@ def count_entry_launches(post_hlo: str) -> tuple[dict[str, int], list[str]]:
         elif c == "}":
             depth -= 1
         i += 1
-    entry_block = post_hlo[start:i - 1]
+    entry_block = post_hlo[start : i - 1]
 
     # Each instruction line (after leading whitespace) looks like one of:
     #   %name = f32[shape]{layout} op(operand, ...), attr=...     (scalar/array return)
@@ -182,9 +184,17 @@ def pretty_entry_counts(counts: dict[str, int]) -> str:
     }
     # Data movement / pass-through ops don't launch kernels on GPU.
     passthrough = {
-        "parameter", "constant", "get-tuple-element", "tuple",
-        "reshape", "transpose", "bitcast", "slice", "pad",
-        "broadcast", "iota",
+        "parameter",
+        "constant",
+        "get-tuple-element",
+        "tuple",
+        "reshape",
+        "transpose",
+        "bitcast",
+        "slice",
+        "pad",
+        "broadcast",
+        "iota",
     }
     for op, n in counts.items():
         if op == "custom-call":
@@ -205,15 +215,19 @@ def pretty_entry_counts(counts: dict[str, int]) -> str:
         if not items:
             continue
         total_g = sum(n for _, n in items)
-        out.append(f"    {g:<32s} {total_g:>4d}   "
-                   f"({', '.join(f'{op}×{n}' for op, n in sorted(items))})")
+        out.append(
+            f"    {g:<32s} {total_g:>4d}   "
+            f"({', '.join(f'{op}×{n}' for op, n in sorted(items))})"
+        )
     return "\n".join(out)
 
 
 # ── main ──────────────────────────────────────────────────────────
 
-def build_jitted_bound_fn(depth: int, d_hidden: int, max_degree: int,
-                           use_warp: bool, batch: int):
+
+def build_jitted_bound_fn(
+    depth: int, d_hidden: int, max_degree: int, use_warp: bool, batch: int
+):
     """Return (jitted_fn, example_args)."""
     assert depth >= 2, "need at least one hidden transition"
     layer_sizes = [3] + [d_hidden] * (depth - 1) + [1]
@@ -224,17 +238,27 @@ def build_jitted_bound_fn(depth: int, d_hidden: int, max_degree: int,
         lower=jnp.array([-0.3, -0.3, -0.3], jnp.float32),
         upper=jnp.array([0.3, 0.3, 0.3], jnp.float32),
     )
-    x0 = jax.random.uniform(jax.random.PRNGKey(1), (batch, 3),
-                            jnp.float32, -1.0, 1.0)
+    x0 = jax.random.uniform(jax.random.PRNGKey(1), (batch, 3), jnp.float32, -1.0, 1.0)
 
-    bound_fn = ab.taylor_bounds(lambda x: net(params, x),
-                                max_degree, False, use_warp=use_warp)
+    implementation = "warp_fused" if use_warp else "jax"
+    bound_fn = ab.taylor_bounds(
+        lambda x: net(params, x),
+        max_degree,
+        False,
+        composition_implementation=implementation,
+    )
     jitted = jax.jit(jax.vmap(bound_fn, in_axes=(0, None, None)))
     return jitted, (x0, tr, None)
 
 
-def report(depth: int, d_hidden: int, max_degree: int, batch: int,
-           use_warp: bool, dump_path: str | None):
+def report(
+    depth: int,
+    d_hidden: int,
+    max_degree: int,
+    batch: int,
+    use_warp: bool,
+    dump_path: str | None,
+):
     label = f"depth={depth:<2d} d_hidden={d_hidden:<3d} max_deg={max_degree}  batch={batch:<5d}  use_warp={use_warp}"
     print("─" * 78)
     print(label)
@@ -263,7 +287,8 @@ def report(depth: int, d_hidden: int, max_degree: int, batch: int,
     entry_counts, entry_ops = count_entry_launches(post_hlo)
     launchers = {"custom-call", "dot", "reduce", "reduce-window"}
     n_launches = sum(
-        n for op, n in entry_counts.items()
+        n
+        for op, n in entry_counts.items()
         if op in launchers or op.endswith("_fusion") or op == "fusion"
     )
     n_transitions = 0
@@ -283,10 +308,12 @@ def report(depth: int, d_hidden: int, max_degree: int, batch: int,
     hidden_transitions = depth - 2  # # of activations
     expected_dot_per_layer = 3  # real + 2× interval at deg≥2
     dot_guess = expected_dot_per_layer * (depth - 1)
-    print(f"  naive expect: ≈{dot_guess} cuBLAS calls "
-          f"({expected_dot_per_layer} per {depth-1} Dense); "
-          f"≈{hidden_transitions + 1} Warp FFI custom-calls "
-          f"(1 per activation, incl. first-layer Group A)")
+    print(
+        f"  naive expect: ≈{dot_guess} cuBLAS calls "
+        f"({expected_dot_per_layer} per {depth - 1} Dense); "
+        f"≈{hidden_transitions + 1} Warp FFI custom-calls "
+        f"(1 per activation, incl. first-layer Group A)"
+    )
 
     if dump_path:
         base, ext = os.path.splitext(dump_path)
@@ -294,21 +321,34 @@ def report(depth: int, d_hidden: int, max_degree: int, batch: int,
             fh.write(stable_hlo)
         with open(f"{base}_post{ext}", "w") as fh:
             fh.write(post_hlo)
-        print(f"  HLO dumped → {base}_stable{ext} ({len(stable_hlo)//1024} KB)"
-              f" and {base}_post{ext} ({len(post_hlo)//1024} KB)")
+        print(
+            f"  HLO dumped → {base}_stable{ext} ({len(stable_hlo) // 1024} KB)"
+            f" and {base}_post{ext} ({len(post_hlo) // 1024} KB)"
+        )
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--depth", type=int, default=None,
-                   help="If unset, sweeps depth in {2, 3, 5, 9}.")
+    p.add_argument(
+        "--depth",
+        type=int,
+        default=None,
+        help="If unset, sweeps depth in {2, 3, 5, 9}.",
+    )
     p.add_argument("--d-hidden", type=int, default=32)
     p.add_argument("--max-degree", type=int, default=2)
     p.add_argument("--batch", type=int, default=1024)
-    p.add_argument("--dump", type=str, default=None,
-                   help="Path to save HLO text (only used when --depth is set).")
-    p.add_argument("--no-warp", action="store_true",
-                   help="Run with use_warp=False (pure JAX path) for comparison.")
+    p.add_argument(
+        "--dump",
+        type=str,
+        default=None,
+        help="Path to save HLO text (only used when --depth is set).",
+    )
+    p.add_argument(
+        "--no-warp",
+        action="store_true",
+        help="Run with use_warp=False (pure JAX path) for comparison.",
+    )
     args = p.parse_args()
 
     depths = [args.depth] if args.depth else [2, 3, 5, 9]
@@ -317,8 +357,14 @@ def main():
         use_warps.append(False)
     for use_warp in use_warps:
         for d in depths:
-            report(d, args.d_hidden, args.max_degree, args.batch,
-                   use_warp, args.dump if d == args.depth else None)
+            report(
+                d,
+                args.d_hidden,
+                args.max_degree,
+                args.batch,
+                use_warp,
+                args.dump if d == args.depth else None,
+            )
 
 
 if __name__ == "__main__":
