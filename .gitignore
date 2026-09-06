@@ -11,3 +11,4 @@ jnp_bounds/old_stuff/
 *.csv
 .pi-lens/
 .pi-subagents/
+scratch_space/*
