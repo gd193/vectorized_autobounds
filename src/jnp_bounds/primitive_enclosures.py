@@ -18,6 +18,7 @@ For now this only supports elementwise functions.
 """
 
 import functools
+import math
 from typing import Callable
 import jax
 import jax.numpy as jnp
@@ -220,7 +221,8 @@ def pow_enclosure(exponent: float, x0: jax_NDArray, trust_region: Interval, degr
   i_s = jnp.arange(0, degree + 1)
   cs = jnp.cumprod(exponent - i_s)
   cs = jnp.insert(cs[:-1], 0, 1.)
-  factorials = elementwise_functions.FACTORIALS[:degree + 1]
+  factorials = jnp.asarray(
+      [math.factorial(i) for i in range(degree + 1)], dtype=x0.dtype)
   taylor_coefficients_at_x0 = cs * jnp.pow(x0, exponent - i_s) / factorials
 
   # Compute sharp enclosures of x**exponent for the case x > 0 (enc_pos below),
@@ -277,10 +279,8 @@ def bounded_derivative_enclosure(
 ) -> ElementwiseTaylorEnclosure:
   if len(taylor_coefficients_at_x0) != degree:
     raise ValueError()
-  # Cast FACTORIALS (module-global fp64 under x64=True) to the input dtype
-  # so the division doesn't widen interval_coeffs back to fp64.
   out_dtype = taylor_coefficients_at_x0.dtype
-  degree_factorial = elementwise_functions.FACTORIALS[degree].astype(out_dtype)
+  degree_factorial = jnp.asarray(math.factorial(degree), dtype=out_dtype)
 
   return combine_coefficients_and_interval(
       taylor_coefficents=taylor_coefficients_at_x0,

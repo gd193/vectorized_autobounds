@@ -16,6 +16,7 @@
 
 import dataclasses
 import functools
+import math
 import jax
 import jax.numpy as jnp
 from jax.tree_util import register_pytree_node_class
@@ -160,9 +161,6 @@ FUNCTION_NAME_MAP = {
   HARD_SILU.name: 9
 }
 
-MAX_DERIVATIVE_ORDER = 34 # Adjust as needed, 34 is max float32 factorial.
-FACTORIALS = jax.vmap(jax.scipy.special.factorial)(jax.numpy.arange(MAX_DERIVATIVE_ORDER + 1))
-
 def get_function(function_id: FunctionId) -> Callable[[jnp.ndarray], jnp.ndarray]:
   """Returns a callable version of a function with a given `FunctionId`."""
   function_index = FUNCTION_NAME_MAP.get(function_id.name)
@@ -185,7 +183,7 @@ def get_function(function_id: FunctionId) -> Callable[[jnp.ndarray], jnp.ndarray
     if k == 0:
       return jnp.log(x)
     else:
-      return sign * FACTORIALS[k-1] * jnp.power(x, -k)
+      return sign * jnp.asarray(math.factorial(k-1), dtype=x.dtype) * jnp.power(x, -k)
 
   def get_sigmoid_fn(x: jax_NDArray) -> jax_NDArray:
     return _sigmoid_derivative(function_id.derivative_order, x)
@@ -210,12 +208,7 @@ def get_function(function_id: FunctionId) -> Callable[[jnp.ndarray], jnp.ndarray
   ]
 
   def return_fn(x: jax_NDArray) -> jax_NDArray:
-    # Some branches (e.g. get_log_fn for derivative_order >= 1) multiply by
-    # FACTORIALS, which is created at module-import time and may be fp64
-    # under x64=True. With fp32 x, those branches return fp64 while others
-    # return fp32, breaking jax.lax.switch's "all branches must have equal
-    # output types" contract. Upcast to fp64 inside the switch, then
-    # downcast back. Cost: two cvt instructions per call.
+    # Evaluate branches in fp64, then restore the input dtype.
     x_dtype = x.dtype
     x64 = x.astype(jnp.float64)
     result = jax.lax.switch(function_index, switch_branches, x64)
@@ -254,12 +247,7 @@ def get_taylor_polynomial_coefficients(function_id: FunctionId, degree: int, x0:
   """
   def compute_coeff(i: int) -> jnp.ndarray:
     f_deriv = get_function(function_id.derivative_id(i))
-    # FACTORIALS is module-global and may be fp64 under x64=True. Cast to
-    # x0's dtype so the division doesn't silently widen the result back to
-    # fp64 — would otherwise break the dtype contract for downstream
-    # MixedIntervalPolynomial construction (interval_coeffs would land
-    # in fp64 even when the rest of the enclosure is fp32).
-    return f_deriv(x0) / FACTORIALS[i].astype(x0.dtype)
+    return f_deriv(x0) / jnp.asarray(math.factorial(i), dtype=x0.dtype)
   
   if x0.shape == ():
     coefficients = jnp.zeros((degree + 1,), dtype=x0.dtype)
