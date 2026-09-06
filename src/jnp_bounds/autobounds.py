@@ -359,7 +359,7 @@ def taylor_bounds(
                 ]
 
             for var, intermediate in zip(eqn.outvars, outvar_intermediates):
-                if var.count == -1:
+                if isinstance(var, jex.core.DropVar):
                     continue  # skip unused output variables
                 assert var not in var_to_intermediate
                 arithmetic._validate_taylor_enclosure(intermediate.enclosure)  # type: ignore

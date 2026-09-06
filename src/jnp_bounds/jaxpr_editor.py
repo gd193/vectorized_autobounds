@@ -64,13 +64,7 @@ def replace(pattern: jex.core.Jaxpr,
   if pattern.constvars or replacement.constvars:
     raise NotImplementedError()
   pattern_graph = _jaxpr_to_graph(pattern)
-  # When creating the replacement graph, offset the variable counts to keep
-  # them unique.
-  max_count = max(
-      v[1] if v[0] else -1  # pytype: disable=unsupported-operands
-      for v in pattern_graph.intermediate_variables()
-  )
-  replacement_graph = _jaxpr_to_graph(replacement, offset=max_count + 1)
+  replacement_graph = _jaxpr_to_graph(replacement)
   # In the replacement graph, replace inputs/outputs with those in the pattern
   # graph.
   intermediate_variable_map = {}
@@ -118,25 +112,34 @@ _IntermediateVariable = Union[
 ]
 
 
-def _jaxpr_to_graph(jaxpr: jex.core.Jaxpr,
-                    offset: int = 0) -> graph_editor.ComputationGraph:
+_var_id_counter = itertools.count()
+
+
+def _jaxpr_to_graph(jaxpr: jex.core.Jaxpr) -> graph_editor.ComputationGraph:
   """Returns a ComputationGraph that represents a Jaxpr.
+
+  Vars are keyed by identity and assigned ids from a process-global counter,
+  so ids stay unique across the pattern/replacement/subject graphs of a single
+  `replace` call. `jex.core.Var` carries no stable index of its own as of
+  jax 0.11.
 
   Args:
     jaxpr: a `Jaxpr`
-    offset: an offset for the indices that appear in intermediate variables.
-      This can be used to ensure uniqueness.
 
   Returns:
     a ComputationGraph that represents `jaxpr`.
   """
+  var_to_id: dict[int, int] = {}
 
   def get_intermediate_variable(
       var_or_literal: Union[jex.core.Var, jex.core.Literal]
   ) -> _IntermediateVariable:
     if isinstance(var_or_literal, jex.core.Var):
       var = var_or_literal
-      return (True, var.count + offset, var.aval)
+      key = id(var)
+      if key not in var_to_id:
+        var_to_id[key] = next(_var_id_counter)
+      return (True, var_to_id[key], var.aval)
     elif isinstance(var_or_literal, jex.core.Literal):
       literal = var_or_literal
       return (False, literal.val, literal.aval)
@@ -171,9 +174,7 @@ def _graph_to_jaxpr(h: graph_editor.ComputationGraph) -> jex.core.Jaxpr:
     if vertex[0]:
       _, count, aval = vertex
       if count not in count_to_var:
-        v = jex.core.Var(aval=aval)
-        v.count = count
-        count_to_var[count] = v
+        count_to_var[count] = jex.core.Var(aval=aval)
       return count_to_var[count]
     else:
       _, val, aval = vertex
@@ -181,7 +182,7 @@ def _graph_to_jaxpr(h: graph_editor.ComputationGraph) -> jex.core.Jaxpr:
 
   eqns = []
   for edge in h.operations:
-    eqn = jax.core.new_jaxpr_eqn(
+    eqn = jex.core.new_jaxpr_eqn(
         invars=[vertex_to_var_or_literal(u) for u in edge.inputs],
         outvars=[vertex_to_var_or_literal(v) for v in edge.outputs],
         primitive=edge.data.primitive,
