@@ -12,3 +12,4 @@ jnp_bounds/old_stuff/
 .pi-lens/
 .pi-subagents/
 scratch_space/*
+diagnostics/*
