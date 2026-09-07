@@ -45,10 +45,10 @@ if _WORKER_MODE == "hybrid":
     # mixed-precision compose-kernel improvement.
     jax.config.update("jax_default_matmul_precision", "highest")
 
+import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import equinox as eqx
 
 # Make src/ importable
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -67,12 +67,11 @@ MESH_PATH = os.path.expanduser(
 # ═════════════════════════════════════════════════════════════════════════
 
 if _WORKER_MODE is not None:
-    from jnp_bounds.interval_arithmetic import Interval
     from jnp_bounds import autobounds as ab
     from jnp_bounds import intermediate_enclosures as _ie
     from jnp_bounds.utils.dim_degree_coefficients import (
-        dim_degree_to_exponents_cache,
         dim_degree_to_coeff_len_cache,
+        dim_degree_to_exponents_cache,
     )
 
     # Storage dtype per worker: hybrid uses fp32 storage (with fp64
@@ -97,16 +96,16 @@ if _WORKER_MODE is not None:
                 jax.make_jaxpr(p.bind)(x).jaxpr,
             )
             _ie._JAXPR_REWRITE_RULES.append(rule)
+
     _NAME_TO_FWD = {
         "__autobound_softplus__": jax.nn.softplus,
-        "__autobound_sigmoid__":  jax.nn.sigmoid,
-        "__autobound_swish__":    jax.nn.swish,
-        "__autobound_relu__":     jax.nn.relu,
+        "__autobound_sigmoid__": jax.nn.sigmoid,
+        "__autobound_swish__": jax.nn.swish,
+        "__autobound_relu__": jax.nn.relu,
     }
     for _p in list(_ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES.keys()):
         if _p.name in _NAME_TO_FWD:
             _add_dtype_explicit_rewrite(_p, _NAME_TO_FWD[_p.name])
-
 
     def _make_bound_fn(f, max_degree: int):
         """Build a bound function via the production code path.
@@ -116,9 +115,11 @@ if _WORKER_MODE is not None:
         compose kernels themselves when ``precision_mode="mixed"``.
         """
         return ab.taylor_bounds(
-            f, max_degree,
-            use_warp=True,
-            precision_mode=_PRECISION_MODE)
+            f,
+            max_degree,
+            composition_implementation="warp_fused",
+            precision_mode=_PRECISION_MODE,
+        )
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -130,15 +131,23 @@ if _WORKER_MODE is not None:
     def load_bunny_mlp(dtype):
         """Load bunny_softplus.eqx and return a JAX-traceable forward()."""
         skeleton = eqx.nn.MLP(
-            in_size=3, out_size=1, width_size=32, depth=3,
-            activation=jax.nn.softplus, key=jr.PRNGKey(0),
+            in_size=3,
+            out_size=1,
+            width_size=32,
+            depth=3,
+            activation=jax.nn.softplus,
+            key=jr.PRNGKey(0),
         )
         mlp = eqx.tree_deserialise_leaves(EQX_PATH, skeleton)
-        cast = lambda x: x.astype(dtype) if (
-            eqx.is_array(x) and jnp.issubdtype(x.dtype, jnp.floating)) else x
+        cast = lambda x: (
+            x.astype(dtype)
+            if (eqx.is_array(x) and jnp.issubdtype(x.dtype, jnp.floating))
+            else x
+        )
         mlp = jax.tree_util.tree_map(cast, mlp)
         weights = [l.weight for l in mlp.layers]
-        biases  = [l.bias   for l in mlp.layers]
+        biases = [l.bias for l in mlp.layers]
+
         def forward(x):
             h = x
             for i, (W, b) in enumerate(zip(weights, biases)):
@@ -146,26 +155,27 @@ if _WORKER_MODE is not None:
                 if i < len(weights) - 1:
                     h = jax.nn.softplus(h)
             return h  # shape (1,)
+
         return forward
 
     def load_x0_batch(n_pts, dtype):
         try:
             import trimesh
+
             mesh = trimesh.load(MESH_PATH, process=False)
             verts = np.asarray(mesh.vertices)
         except Exception:
             rng = np.random.default_rng(0)
-            verts = rng.uniform(low=[-0.095, 0.033, -0.062],
-                                high=[0.061, 0.187, 0.059], size=(10000, 3))
+            verts = rng.uniform(
+                low=[-0.095, 0.033, -0.062], high=[0.061, 0.187, 0.059], size=(10000, 3)
+            )
         rng = np.random.default_rng(0)
         idx = rng.choice(len(verts), n_pts, replace=False)
         return jnp.asarray(verts[idx], dtype)
 
-
     # ── Enclosure-evaluator (vmap-friendly, jax-native) ───────────────────
     def make_eval_at_delta(dim, max_degree, dtype):
-        exps = np.asarray(
-            dim_degree_to_exponents_cache.np[(dim, max_degree)][0])
+        exps = np.asarray(dim_degree_to_exponents_cache.np[(dim, max_degree)][0])
         n_real = dim_degree_to_coeff_len_cache[(dim, max_degree - 1)]
         exps_real = jnp.asarray(exps[:n_real], dtype=dtype)
         exps_intv = jnp.asarray(exps[n_real:], dtype=dtype)
@@ -175,21 +185,27 @@ if _WORKER_MODE is not None:
             m_intv = jnp.prod(delta[None, :] ** exps_intv, axis=1)
             real_part = jnp.einsum("k,kd->d", m_real, real_coeffs)
             pos = jnp.where(m_intv >= 0, m_intv, 0.0)
-            neg = jnp.where(m_intv <  0, m_intv, 0.0)
-            lo = real_part + jnp.einsum("k,kd->d", pos, lo_coeffs) \
-                           + jnp.einsum("k,kd->d", neg, hi_coeffs)
-            hi = real_part + jnp.einsum("k,kd->d", pos, hi_coeffs) \
-                           + jnp.einsum("k,kd->d", neg, lo_coeffs)
+            neg = jnp.where(m_intv < 0, m_intv, 0.0)
+            lo = (
+                real_part
+                + jnp.einsum("k,kd->d", pos, lo_coeffs)
+                + jnp.einsum("k,kd->d", neg, hi_coeffs)
+            )
+            hi = (
+                real_part
+                + jnp.einsum("k,kd->d", pos, hi_coeffs)
+                + jnp.einsum("k,kd->d", neg, lo_coeffs)
+            )
             return lo, hi
-        return eval_at_delta
 
+        return eval_at_delta
 
     def gen_uniform_deltas(n_x0, n_samples, radius, dtype, seed=0):
         rng = np.random.default_rng(seed)
         arr = rng.uniform(-radius, radius, (n_x0, n_samples, 3)).astype(
-            np.float32 if dtype == jnp.float32 else np.float64)
+            np.float32 if dtype == jnp.float32 else np.float64
+        )
         return jnp.asarray(arr)
-
 
     def gen_boundary_deltas(n_x0, radius, dtype):
         pts = []
@@ -204,12 +220,12 @@ if _WORKER_MODE is not None:
                 pts.append((0.0, sx * radius, sy * radius))
         for ax in range(3):
             for s in (-1, 1):
-                p = [0.0, 0.0, 0.0]; p[ax] = s * radius
+                p = [0.0, 0.0, 0.0]
+                p[ax] = s * radius
                 pts.append(tuple(p))
         pts = np.asarray(pts, dtype=np.float32 if dtype == jnp.float32 else np.float64)
         pts = np.broadcast_to(pts[None, :, :], (n_x0,) + pts.shape).copy()
         return jnp.asarray(pts)
-
 
     def violation_stats(f_v, eval_v, real_b, lo_b, hi_b, x0_b, delta_b):
         """Return (raw_below, raw_above) — unmasked worst slack."""
@@ -219,13 +235,25 @@ if _WORKER_MODE is not None:
         raw_above = float(jnp.max(y_mlp - y_hi))
         return raw_below, raw_above
 
-
-    def adversarial_pgd(eval_at_delta, f_v, real_b, lo_b, hi_b, x0_b,
-                        radius, dtype, side, n_restarts=64, n_steps=32, seed=0):
+    def adversarial_pgd(
+        eval_at_delta,
+        f_v,
+        real_b,
+        lo_b,
+        hi_b,
+        x0_b,
+        radius,
+        dtype,
+        side,
+        n_restarts=64,
+        n_steps=32,
+        seed=0,
+    ):
         n_x0 = x0_b.shape[0]
         rng = np.random.default_rng(seed)
         init = rng.uniform(-radius, radius, (n_x0, n_restarts, 3)).astype(
-            np.float32 if dtype == jnp.float32 else np.float64)
+            np.float32 if dtype == jnp.float32 else np.float64
+        )
         delta = jnp.asarray(init)
 
         def loss_for_one(real, lo, hi, x0, d):
@@ -234,9 +262,12 @@ if _WORKER_MODE is not None:
             return jnp.sum(y_mlp - y_hi) if side == "upper" else jnp.sum(y_lo - y_mlp)
 
         grad_fn = jax.grad(loss_for_one, argnums=4)
-        grad_v = jax.jit(jax.vmap(jax.vmap(grad_fn,
-                                  in_axes=(None, None, None, None, 0)),
-                                  in_axes=(0, 0, 0, 0, 0)))
+        grad_v = jax.jit(
+            jax.vmap(
+                jax.vmap(grad_fn, in_axes=(None, None, None, None, 0)),
+                in_axes=(0, 0, 0, 0, 0),
+            )
+        )
         lr = jnp.asarray(radius / 8.0, dtype=dtype)
         for _ in range(n_steps):
             g = grad_v(real_b, lo_b, hi_b, x0_b, delta)
@@ -248,17 +279,24 @@ if _WORKER_MODE is not None:
 # Worker entry: run the grid for one mode, dump results
 # ═════════════════════════════════════════════════════════════════════════
 
+
 def run_worker(args):
     dt = _WORKER_DTYPE
 
     if args.quick:
-        radii = [0.005, 0.05]; degs = [2]; n_x0 = 4; n_uniform = 1024
+        radii = [0.005, 0.05]
+        degs = [2]
+        n_x0 = 4
+        n_uniform = 1024
     else:
         # deg=1 is excluded from the headline grid: the existing bunny test
         # already shows fp32 is clean at deg=1 (no validity violations); the
         # win for "mixed" mode lives at deg=2 where round-to-nearest fp32
         # compose accumulates visible drift across 3 softplus layers.
-        radii = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1]; degs = [2]; n_x0 = 16; n_uniform = 4096
+        radii = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1]
+        degs = [2]
+        n_x0 = 16
+        n_uniform = 4096
 
     fwd = load_bunny_mlp(dt)
     x0_b = load_x0_batch(n_x0, dt)
@@ -267,8 +305,9 @@ def run_worker(args):
     results = {}
     for deg in degs:
         eval_at_delta = make_eval_at_delta(3, deg, dt)
-        eval_v = jax.vmap(jax.vmap(eval_at_delta, in_axes=(None, None, None, 0)),
-                          in_axes=(0, 0, 0, 0))
+        eval_v = jax.vmap(
+            jax.vmap(eval_at_delta, in_axes=(None, None, None, 0)), in_axes=(0, 0, 0, 0)
+        )
         for r in radii:
             ts = jnp.asarray(2 * r, dtype=dt)
             # Build the bound function via the production code path
@@ -284,8 +323,8 @@ def run_worker(args):
                 lo_b.append(np.asarray(enc.interval_coeffs.lower))
                 hi_b.append(np.asarray(enc.interval_coeffs.upper))
             real_b = jnp.asarray(np.stack(real_b))
-            lo_b   = jnp.asarray(np.stack(lo_b))
-            hi_b   = jnp.asarray(np.stack(hi_b))
+            lo_b = jnp.asarray(np.stack(lo_b))
+            hi_b = jnp.asarray(np.stack(hi_b))
 
             # Validity sampling
             du = gen_uniform_deltas(n_x0, n_uniform, r, dt, seed=0)
@@ -294,26 +333,41 @@ def run_worker(args):
             rb_b, ra_b = violation_stats(fwd, eval_v, real_b, lo_b, hi_b, x0_b, db)
             rb_a = ra_a = 0.0
             for side in ("upper", "lower"):
-                d_adv = adversarial_pgd(eval_at_delta, fwd, real_b, lo_b, hi_b,
-                                         x0_b, r, dt, side,
-                                         seed=1 if side == "upper" else 2)
+                d_adv = adversarial_pgd(
+                    eval_at_delta,
+                    fwd,
+                    real_b,
+                    lo_b,
+                    hi_b,
+                    x0_b,
+                    r,
+                    dt,
+                    side,
+                    seed=1 if side == "upper" else 2,
+                )
                 rb, ra = violation_stats(fwd, eval_v, real_b, lo_b, hi_b, x0_b, d_adv)
-                rb_a = max(rb_a, rb); ra_a = max(ra_a, ra)
+                rb_a = max(rb_a, rb)
+                ra_a = max(ra_a, ra)
             raw_below = max(rb_u, rb_b, rb_a)
             raw_above = max(ra_u, ra_b, ra_a)
 
             # Bound width (mean across batch, evaluated at corner)
             corner = jnp.full((3,), r, dtype=dt)
             lo_c, hi_c = jax.vmap(eval_at_delta, in_axes=(0, 0, 0, None))(
-                real_b, lo_b, hi_b, corner)
+                real_b, lo_b, hi_b, corner
+            )
             bound_w = float(jnp.mean(hi_c - lo_c))
 
             results[(deg, r)] = dict(
-                raw_below=raw_below, raw_above=raw_above, bound_w=bound_w,
+                raw_below=raw_below,
+                raw_above=raw_above,
+                bound_w=bound_w,
             )
-            print(f"  [{_WORKER_MODE}] deg={deg} r={r}  "
-                  f"raw_below={raw_below:.3e}  raw_above={raw_above:.3e}  "
-                  f"bound_w={bound_w:.3e}")
+            print(
+                f"  [{_WORKER_MODE}] deg={deg} r={r}  "
+                f"raw_below={raw_below:.3e}  raw_above={raw_above:.3e}  "
+                f"bound_w={bound_w:.3e}"
+            )
 
     if args.dump_dir:
         os.makedirs(args.dump_dir, exist_ok=True)
@@ -328,14 +382,15 @@ def run_worker(args):
 # Orchestrator
 # ═════════════════════════════════════════════════════════════════════════
 
+
 def run_orchestrator(args):
     import tempfile
+
     dump_dir = tempfile.mkdtemp(prefix="bunny_hybrid_")
     print(f"Orchestrator: dumping to {dump_dir}")
 
     for mode in ("fp32", "hybrid", "fp64"):
-        cmd = [sys.executable, sys.argv[0], "--worker", mode,
-               "--dump-dir", dump_dir]
+        cmd = [sys.executable, sys.argv[0], "--worker", mode, "--dump-dir", dump_dir]
         if args.quick:
             cmd.append("--quick")
         print(f"\n>>> Spawning worker: mode={mode}")
@@ -352,29 +407,35 @@ def run_orchestrator(args):
 
     # Per-cell comparison
     print("\n" + "=" * 110)
-    print("Per-cell validity-gap comparison (raw_below = how far the lo bound 'eats' truth)")
+    print(
+        "Per-cell validity-gap comparison (raw_below = how far the lo bound 'eats' truth)"
+    )
     print("=" * 110)
-    print(f"{'deg':>3s} {'r':>6s}  "
-          f"{'fp32_below':>11s} {'hyb_below':>11s} {'fp64_below':>11s}  "
-          f"{'fp32_w':>10s} {'hyb_w':>10s} {'fp64_w':>10s}  {'ratio_n→h':>11s}")
+    print(
+        f"{'deg':>3s} {'r':>6s}  "
+        f"{'fp32_below':>11s} {'hyb_below':>11s} {'fp64_below':>11s}  "
+        f"{'fp32_w':>10s} {'hyb_w':>10s} {'fp64_w':>10s}  {'ratio_n→h':>11s}"
+    )
     print("-" * 110)
 
     keys = sorted(res["fp32"].keys())
     aggregates = []
-    for (deg, r) in keys:
+    for deg, r in keys:
         a = res["fp32"][(deg, r)]
         b = res["hybrid"][(deg, r)]
         c = res["fp64"][(deg, r)]
-        a_max = max(a['raw_below'], a['raw_above'])
-        b_max = max(b['raw_below'], b['raw_above'])
+        a_max = max(a["raw_below"], a["raw_above"])
+        b_max = max(b["raw_below"], b["raw_above"])
         # Use fp64 ulp scale as floor for the ratio so we don't divide by 0
-        floor = max(c['bound_w'] * 1e-15, 1e-15)
+        floor = max(c["bound_w"] * 1e-15, 1e-15)
         ratio = a_max / max(b_max, floor)
-        ratio_str = f">1e6x" if ratio > 1e6 else f"{ratio:>10.2f}x"
-        print(f"{deg:>3d} {r:>6.3f}  "
-              f"{a['raw_below']:>11.3e} {b['raw_below']:>11.3e} {c['raw_below']:>11.3e}  "
-              f"{a['bound_w']:>10.3e} {b['bound_w']:>10.3e} {c['bound_w']:>10.3e}  "
-              f"{ratio_str:>11s}")
+        ratio_str = ">1e6x" if ratio > 1e6 else f"{ratio:>10.2f}x"
+        print(
+            f"{deg:>3d} {r:>6.3f}  "
+            f"{a['raw_below']:>11.3e} {b['raw_below']:>11.3e} {c['raw_below']:>11.3e}  "
+            f"{a['bound_w']:>10.3e} {b['bound_w']:>10.3e} {c['bound_w']:>10.3e}  "
+            f"{ratio_str:>11s}"
+        )
         aggregates.append((deg, r, ratio))
 
     # Verdict
@@ -408,6 +469,7 @@ def run_orchestrator(args):
 # Entry
 # ═════════════════════════════════════════════════════════════════════════
 
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--quick", action="store_true")
@@ -423,9 +485,8 @@ def main():
 
 import pytest
 
-
-
 pytestmark = pytest.mark.warp
+
 
 @pytest.mark.slow
 def test_bunny_hybrid_precision_orchestrated():

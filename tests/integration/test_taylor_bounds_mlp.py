@@ -62,7 +62,7 @@ def test_taylor_bounds_mlp_strictly_contains_sampled_truth(
     mlp = _make_mlp(depth, seed, dtype)
     x0 = jnp.asarray([0.2, -0.3], dtype=dtype)
     radius = dtype(0.03)
-    bounds = ab.taylor_bounds(mlp, 2, False, use_warp=False)(
+    bounds = ab.taylor_bounds(mlp, 2, False, composition_implementation="jax")(
         x0, trust_region_size=jnp.asarray(2, dtype=dtype) * radius
     )
 

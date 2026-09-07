@@ -47,7 +47,6 @@ from jnp_bounds import elementwise_functions as ef  # noqa: E402
 from jnp_bounds import primitive_enclosures as pe  # noqa: E402
 from jnp_bounds.types import Interval, MixedIntervalPolynomial  # noqa: E402
 
-
 _DTYPES = [jnp.float32, jnp.float64]
 
 
@@ -635,8 +634,7 @@ def test_pow_enclosure_brackets_truth_on_negative_region_integer_exp(exponent, d
         rl = float(centers[i] - half_widths[i])
         rh = float(centers[i] + half_widths[i])
         # Keep strictly negative; clamp upper away from 0.
-        if rh > -0.05:
-            rh = -0.05
+        rh = min(rh, -0.05)
         x0_scalar = jnp.asarray(centers[i], dtype=dtype)
         tr = Interval(jnp.asarray(rl, dtype=dtype), jnp.asarray(rh, dtype=dtype))
         enc = pe.pow_enclosure(exponent, x0_scalar[None], tr, degree)

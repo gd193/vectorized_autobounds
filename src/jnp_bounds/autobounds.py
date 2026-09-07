@@ -16,22 +16,33 @@
 
 import dataclasses
 import inspect
-from typing import Callable, Tuple, Optional
-
-from jnp_bounds import interval_arithmetic
-from jnp_bounds import enclosure_arithmetic
-
-# from vectorized_autobounds import polynomials_jnp as polynomials
-from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds import intermediate_enclosures
-from jnp_bounds.types import *
-from jnp_bounds import jaxpr_editor
-from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
+from collections.abc import Callable
+from typing import Any
 
 import jax
 import jax.extend as jex
 import jax.numpy as jnp
 from jax import tree_util
+
+from jnp_bounds import (
+    enclosure_arithmetic,
+    intermediate_enclosures,
+    interval_arithmetic,
+    jaxpr_editor,
+)
+
+# from vectorized_autobounds import polynomials_jnp as polynomials
+from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+from jnp_bounds.types import (
+    DtypePolicy,
+    IntermediateEnclosure,
+    Interval,
+    IntervalInput,
+    MixedIntervalPolynomial,
+    TaylorEnclosure,
+    jax_NDArray,
+)
+from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
 
 
 @dataclasses.dataclass
@@ -57,7 +68,7 @@ class TaylorBounds:
 
     @classmethod
     def tree_unflatten(
-        cls, aux_data: None, children: Tuple[jax_NDArray, TaylorEnclosure]
+        cls, aux_data: None, children: tuple[jax_NDArray, TaylorEnclosure]
     ):
         """Reconstructs the object from auxiliary data and children."""
         x0, polynomial_enclosure = children
@@ -71,12 +82,15 @@ tree_util.register_pytree_node_class(TaylorBounds)
 
 
 def taylor_bounds(
-    f: Callable,
+    f: Callable[..., Any],
     max_degree: int,
     propagate_trust_regions: bool = False,
-    use_warp: bool = False,
-    precision_mode: Optional[str] = None,
-) -> Callable:
+    precision_mode: str | None = None,
+    trace_hook: Callable[..., None] | None = None,
+    composition_algorithm: enclosure_arithmetic.CompositionAlgorithm | None = None,
+    composition_implementation: enclosure_arithmetic.CompositionImplementation
+    | None = None,
+) -> Callable[..., TaylorBounds]:
     """Returns version of f that returns a TaylorBounds object.
 
     Args:
@@ -97,8 +111,7 @@ def taylor_bounds(
       propagate_trust_regions: if True, trust regions are propagated through the
         Jaxpr, rather than being computed from higher-degree enclosures.  This
         results in tighter bounds at the cost of additional memory.
-      use_warp: if True, route compose ops through Warp GPU kernels.
-      precision_mode: only meaningful when ``use_warp=True``. One of:
+      precision_mode: only meaningful for Warp implementations. One of:
 
         * ``None`` (default): compute_dtype matches storage dtype — current
           behaviour. Works for fp32 or fp64 input.
@@ -110,6 +123,14 @@ def taylor_bounds(
 
         ``ValueError`` is raised on mode/dtype mismatches — no silent
         demotion.
+      trace_hook: optional diagnostic callback invoked once per jaxpr eqn as
+        ``hook(eqn, invar_intermediates, outvar_intermediates, trust_region)``.
+        Fires at trace time, so values are concrete only under an eager call.
+        ``None`` (default) adds no work to the walk.
+      composition_algorithm: mathematical composition strategy. Defaults to
+        the existing polynomial-composition algorithm.
+      composition_implementation: implementation of the standard algorithm:
+        ``"jax"``, ``"warp"``, or ``"warp_fused"``.
 
     Returns:
       A function ``bound_fn`` whose positional args mirror those of ``f``
@@ -149,9 +170,9 @@ def taylor_bounds(
         n_f_param_args = 0  # safe fallback for builtins / C funcs
 
     def bound_fun(
-        *pos_args,
-        x_trust_region: Optional[Interval] = None,
-        trust_region_size: Optional[jnp.ndarray] = None,
+        *pos_args: Any,
+        x_trust_region: Interval | None = None,
+        trust_region_size: jnp.ndarray | None = None,
     ) -> TaylorBounds:
         """Computes Taylor bounds on f around x0 over the given trust region.
 
@@ -202,15 +223,16 @@ def taylor_bounds(
         arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(
             max_degree,
             trust_region,
-            use_warp_enclosure=use_warp,
             precision_mode=precision_mode,
             policy=policy,
+            composition_algorithm=composition_algorithm,
+            composition_implementation=composition_implementation,
         )
         primitive_to_enclosure_fun = intermediate_enclosures.pushforward_funs(
             arithmetic
         )
 
-        # degree_0_arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(0, trust_region, use_warp_enclosure=use_warp)
+        # degree_0_arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(0, trust_region)
         # primitive_to_enclosure_fun0 = intermediate_enclosures.pushforward_funs(degree_0_arithmetic)
 
         closed_jaxpr = jax.make_jaxpr(f)(*f_param_args, x0)
@@ -357,6 +379,9 @@ def taylor_bounds(
                     intermediate_enclosures.constant_intermediate_enclosure(v)
                     for v in vals
                 ]
+
+            if trace_hook is not None:
+                trace_hook(eqn, invar_intermediates, outvar_intermediates, trust_region)
 
             for var, intermediate in zip(eqn.outvars, outvar_intermediates):
                 if isinstance(var, jex.core.DropVar):
