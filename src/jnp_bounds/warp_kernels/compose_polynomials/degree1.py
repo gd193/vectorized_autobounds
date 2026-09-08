@@ -49,9 +49,8 @@ def kernel_compose_degree1_polynomials(
     ndim_jaxarrays = batch_ndim + 1
     wp_ndarray_t = ndim_array_from_shape_dtype(ndim_jaxarrays, storage_wp_dtype)
     interval_t = dtype_to_vec2_map[compute_wp_dtype]
-
-    num_real = 1  # constant term only
-    num_intv = dim  # one interval per dimension
+    # num_real = 1 constant term only
+    # num_intv = dim one interval per dimension
 
     # --- IO + Register types ---
     outer_io = create_mixed_coeff_io(

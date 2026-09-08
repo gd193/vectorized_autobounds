@@ -216,14 +216,14 @@ def arbitrary_product_bilinear(
         # NumPy broadcast rules — checked by attempting the broadcast.
         try:
             jnp.broadcast_shapes(a_shape, b_shape)
-        except Exception:
+        except ValueError as exc:
             raise ValueError(
                 f"arbitrary_product_bilinear requires broadcast-"
                 f"compatible interval shapes (no contracting axis); "
                 f"got {a_shape} and {b_shape}. For vector dot or "
                 f"matmul of two intervals, use "
                 f"arbitrary_bilinear(..., assume_product=False)."
-            )
+            ) from exc
 
     if not isinstance(a, Interval) and not isinstance(b, Interval):
         return bilinear(a, b)

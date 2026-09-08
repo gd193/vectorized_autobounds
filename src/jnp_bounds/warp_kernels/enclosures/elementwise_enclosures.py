@@ -14,8 +14,6 @@ def get_elementwise_enclosures(wp_dtype, degree):
     """
 
     ia = IntervalArithmetic(wp_dtype)
-    interval_mul_ii = ia.mul_ii
-    interval_square_i = ia.square_i
 
     # --- Mathematical Constants (Precomputed at Python Level) ---
     INV_SQRT_2PI = wp_dtype(1.0 / math.sqrt(2.0 * math.pi))
@@ -34,7 +32,6 @@ def get_elementwise_enclosures(wp_dtype, degree):
     HARD_SILU_KINK = wp_dtype(3.0)
     HARD_SILU_WIDTH = wp_dtype(6.0)
     EPS_RATIO = wp_dtype(1e-7)
-    EPS_OS = wp_dtype(1e-12)
     LEAKY_ALPHA = wp_dtype(0.01)
     MAX_EXP_ARG = wp_dtype(700.0)
     OVERFLOW_THRESHOLD = wp_dtype(709.0)

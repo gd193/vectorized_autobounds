@@ -304,7 +304,6 @@ def check_validity(func_name, x0, arg_l, arg_u, coeffs, degree, n_samples=200):
     Returns (max_violation, worst_case_dict_or_None).
     """
     f = _NP_FUNCS[func_name]
-    n = x0.shape[0]
     ts = np.linspace(0.0, 1.0, n_samples)  # (n_samples,)
     xs = arg_l[:, None] + ts[None, :] * (arg_u - arg_l)[:, None]  # (n, n_samples)
     dx = xs - x0[:, None]
@@ -355,7 +354,6 @@ def check_validity_per_case(func_name, x0, arg_l, arg_u, coeffs, degree, n_sampl
     Returns per-case max violation array of shape (n,).
     """
     f = _NP_FUNCS[func_name]
-    n = x0.shape[0]
     ts = np.linspace(0.0, 1.0, n_samples)
     xs = arg_l[:, None] + ts[None, :] * (arg_u - arg_l)[:, None]
     dx = xs - x0[:, None]
@@ -457,7 +455,6 @@ def run_one(func_id, func_name, jnp_dtype, wp_dtype, np_dtype, dtype_str, degree
         warp_w = warp_rand[:, 3] - warp_rand[:, 2]
         jax_w = jax_rand[:, 3] - jax_rand[:, 2]
         diff_w = warp_w - jax_w
-        mean_w = float(np.mean(diff_w))
 
         # Determine which cases use the sharp (Theorem 2) path vs Lagrange fallback.
         # Tightness is only checked on the sharp path — Lagrange cases are wider by

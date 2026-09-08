@@ -34,9 +34,8 @@ def kernel_fused_elementwise_compose_degree1(
     ndim_jaxarrays = batch_ndim + 1
     wp_ndarray_t = ndim_array_from_shape_dtype(ndim_jaxarrays, storage_wp_dtype)
     interval_t = dtype_to_vec2_map[compute_wp_dtype]
-
-    num_real = 1  # constant only
-    num_intv = dim  # one interval per dimension
+    # num_real = 1 constant only
+    # num_intv = dim one interval per dimension
 
     # --- IO + Register types ---
     inner_io = create_mixed_coeff_io(
