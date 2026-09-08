@@ -110,7 +110,7 @@ def _axes_from_parametrize(dec):
                 if v is not None:
                     per_axis[i].add(v)
 
-    for name, vals in zip(axis_names, per_axis):
+    for name, vals in zip(axis_names, per_axis, strict=True):
         if vals:
             yield name, vals
 

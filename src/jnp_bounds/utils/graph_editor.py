@@ -92,12 +92,14 @@ def match(
         return None
 
     vertex_map = {}  # from pattern vertex to subject vertex
-    for p, s in zip(pattern, subject):
+    for p, s in zip(pattern, subject, strict=True):
         if len(p.inputs) != len(s.inputs) or len(p.outputs) != len(s.outputs):
             return None
         if p.data != s.data:
             return None
-        for u, v in itertools.chain(zip(p.inputs, s.inputs), zip(p.outputs, s.outputs)):
+        for u, v in itertools.chain(
+            zip(p.inputs, s.inputs, strict=True), zip(p.outputs, s.outputs, strict=True)
+        ):
             if u in vertex_map:
                 if vertex_map[u] != v:
                     return None

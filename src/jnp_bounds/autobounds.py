@@ -224,7 +224,7 @@ def taylor_bounds(
         # lifted to runtime args, but supported for completeness).
         var_to_intermediate = {
             var: intermediate_enclosures.constant_intermediate_enclosure(jnp.asarray(val))
-            for var, val in zip(jaxpr.constvars, closed_jaxpr.consts)
+            for var, val in zip(jaxpr.constvars, closed_jaxpr.consts, strict=True)
         }
         # All invars except the last correspond to runtime ``f_param_args``
         # (flattened across pytrees). They are treated as constant intermediate
@@ -240,7 +240,7 @@ def taylor_bounds(
                 f"{len(flat_param_leaves)} param leaves + 1 for x0); "
                 f"f signature mismatch"
             )
-        for var, val in zip(jaxpr.invars[:-1], flat_param_leaves):
+        for var, val in zip(jaxpr.invars[:-1], flat_param_leaves, strict=True):
             var_to_intermediate[var] = intermediate_enclosures.constant_intermediate_enclosure(
                 jnp.asarray(val)
             )
@@ -308,7 +308,7 @@ def taylor_bounds(
             if trace_hook is not None:
                 trace_hook(eqn, invar_intermediates, outvar_intermediates, trust_region)
 
-            for var, intermediate in zip(eqn.outvars, outvar_intermediates):
+            for var, intermediate in zip(eqn.outvars, outvar_intermediates, strict=True):
                 if isinstance(var, jex.core.DropVar):
                     continue  # skip unused output variables
                 assert var not in var_to_intermediate
