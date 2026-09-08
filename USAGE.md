@@ -98,10 +98,8 @@ in your process.
   exact Taylor coefficients of degree `< N`; the remaining slots hold an
   Interval over the degree-`N` monomials, valid on `trust_region`. Compose
   preserves this shape.
-- **Trust-region propagation.** By default each elementwise compose computes the
-  arg range from the inner polynomial's interval evaluation over the input trust
-  region. `propagate_trust_regions=True` carries a separately-tracked trust
-  region through the jaxpr — tighter bounds, more memory, rarely needed.
+- **Trust-region propagation.** Each elementwise compose computes the arg range
+  from the inner polynomial's interval evaluation over the input trust region.
 - **Activation registration.** Activations (`softplus`, `swish`, `sigmoid`,
   `relu`, …) are hooked via a custom-primitive rewrite at module load time, so
   `f` can use plain `jax.nn.softplus(...)` rather than a special-cased call.

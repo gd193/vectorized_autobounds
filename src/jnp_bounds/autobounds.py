@@ -82,7 +82,6 @@ tree_util.register_pytree_node_class(TaylorBounds)
 def taylor_bounds(
     f: Callable[..., Any],
     max_degree: int,
-    propagate_trust_regions: bool = False,
     precision_mode: str | None = None,
     trace_hook: Callable[..., None] | None = None,
     composition_algorithm: enclosure_arithmetic.CompositionAlgorithm | None = None,
@@ -105,9 +104,6 @@ def taylor_bounds(
         ``params`` may be any pytree; it is flattened to leaves before being
         handed to the bound walk.
       max_degree: the maximum degree TaylorEnclosure for the returned function
-      propagate_trust_regions: if True, trust regions are propagated through the
-        Jaxpr, rather than being computed from higher-degree enclosures.  This
-        results in tighter bounds at the cost of additional memory.
       precision_mode: only meaningful for Warp implementations. One of:
 
         * ``None`` (default): compute_dtype matches storage dtype — current
@@ -146,8 +142,6 @@ def taylor_bounds(
     """
     if max_degree < 0:
         raise ValueError(max_degree)
-    if max_degree == 0 and propagate_trust_regions:
-        raise ValueError((max_degree, propagate_trust_regions))
 
     # Count how many positional params ``f`` declares; all but the last are
     # runtime constants (``params``) of the bound walk. ``n_f_param_args=0``
@@ -223,9 +217,6 @@ def taylor_bounds(
         )
         primitive_to_enclosure_fun = intermediate_enclosures.pushforward_funs(arithmetic)
 
-        # degree_0_arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(0, trust_region)
-        # primitive_to_enclosure_fun0 = intermediate_enclosures.pushforward_funs(degree_0_arithmetic)
-
         closed_jaxpr = jax.make_jaxpr(f)(*f_param_args, x0)
         jaxpr = _rewrite_jaxpr(closed_jaxpr.jaxpr)
 
@@ -300,49 +291,8 @@ def taylor_bounds(
                 outvar_enclosures = fun(*invar_intermediates, outvars=eqn.outvars, **eqn.params)
                 if len(eqn.outvars) == 1:
                     outvar_enclosures = (outvar_enclosures,)
-                if propagate_trust_regions:
-                    raise NotImplementedError("propagate_trust_regions=True not implemented yet")
-                    fun0 = primitive_to_enclosure_fun0.get(eqn.primitive)
-                    assert fun0 is not None
-                    assert all(i.trust_region is not None for i in invar_intermediates)
-                    invar_degree_0_intermediates = [
-                        _IntermediateEnclosure(
-                            enclosure=types.TaylorEnclosure((intermediate.trust_region,))
-                        )
-                        for intermediate in invar_intermediates
-                    ]
-                    outvar_degree_0_enclosures_a = fun0(
-                        *invar_degree_0_intermediates, outvars=eqn.outvars, **eqn.params
-                    )
-                    if len(eqn.outvars) == 1:
-                        outvar_degree_0_enclosures_a = [outvar_degree_0_enclosures_a]
-                    assert len(outvar_degree_0_enclosures_a) == len(outvar_enclosures)
-                    outvar_degree_0_enclosures_b = [
-                        enclosure_arithmetic.enclose_enclosure(enclosure, trust_region, 0, jnp)
-                        for enclosure in outvar_enclosures
-                    ]
-                    outvar_trust_regions = [
-                        _intersect_intervals(a[0], b[0])
-                        for a, b in zip(outvar_degree_0_enclosures_a, outvar_degree_0_enclosures_b)
-                    ]
-                    for i, (a, b) in enumerate(outvar_trust_regions):
-                        # It should always be the case that the actual value of the ith
-                        # output of a function (y0 below) is inside the associated trust
-                        # region.  But this invariant may not hold due to floating
-                        # point roundoff error, so we enforce it here.
-                        #
-                        # TODO(mstreeter): add a test case that fails if we remove this.
-                        y0 = outvar_enclosures[i][0]
-                        outvar_trust_regions[i] = (
-                            jnp.minimum(y0, a),
-                            jnp.maximum(y0, b),
-                        )  # pytype: disable=wrong-arg-types
-                else:
-                    outvar_trust_regions = (None,) * len(outvar_enclosures)  # type: ignore
-
                 outvar_intermediates = tuple(
-                    IntermediateEnclosure(enclosure=e, trust_region=r)
-                    for r, e in zip(outvar_trust_regions, outvar_enclosures)  # type: ignore
+                    IntermediateEnclosure(enclosure=e) for e in outvar_enclosures
                 )
             else:
                 invar_values = tuple(

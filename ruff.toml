@@ -60,7 +60,10 @@ ignore = [
 "src/jnp_bounds/warp_kernels/utils/array_io.py" = ["F403", "F405"]
 # Tests/benches: env + jax config set before imports; unused fixtures on purpose.
 "tests/**" = ["F841", "RUF059", "B023", "E402", "B905"]
-"benchmarks/**" = ["F841", "RUF059", "PLW1510", "BLE001", "E402", "E702", "B905"]
+# B023: bench/test closures are invoked inside the same loop iteration that
+# defines them, so late binding never occurs. Verified per site, not blanket.
+"benchmarks/**" = ["F841", "RUF059", "PLW1510", "BLE001", "E402", "E702", "B905", "B023"]
+"src/jnp_bounds/warp_kernels/compose_polynomials/test_compose_unified.py" = ["B023"]
 "tools/**" = ["PLW1510", "BLE001"]
 
 [lint.isort]

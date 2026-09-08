@@ -21,7 +21,7 @@ jax.config.update("jax_enable_x64", True)
 def test_fp64_softplus_nested_jit_is_handled_by_public_bound_api() -> None:
     """The registered fp64 rewrite must eliminate softplus's jit wrapper."""
     x0 = jnp.asarray([0.2], dtype=jnp.float64)
-    bound_fn = ab.taylor_bounds(jax.nn.softplus, 2, False, composition_implementation="jax")
+    bound_fn = ab.taylor_bounds(jax.nn.softplus, 2, composition_implementation="jax")
     bounds = bound_fn(x0, trust_region_size=jnp.asarray(0.06, dtype=jnp.float64))
     evaluated = ipoly.eval(bounds.polynomial_enclosure, jnp.asarray([0.01], dtype=jnp.float64))
     assert isinstance(evaluated, Interval)
