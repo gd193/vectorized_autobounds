@@ -337,16 +337,16 @@ def check_validity(func_name, x0, arg_l, arg_u, coeffs, degree, n_samples=200):
 
     worst = None
     if max_viol > 0.0:
-        worst = dict(
-            x0=float(x0[i]),
-            arg_l=float(arg_l[i]),
-            arg_u=float(arg_u[i]),
-            x=float(xs[i, j]),
-            f_x=float(fv[i, j]),
-            lower=float(lower[i, j]),
-            upper=float(upper[i, j]),
-            violation=max_viol,
-        )
+        worst = {
+            "x0": float(x0[i]),
+            "arg_l": float(arg_l[i]),
+            "arg_u": float(arg_u[i]),
+            "x": float(xs[i, j]),
+            "f_x": float(fv[i, j]),
+            "lower": float(lower[i, j]),
+            "upper": float(upper[i, j]),
+            "violation": max_viol,
+        }
     return max_viol, worst
 
 

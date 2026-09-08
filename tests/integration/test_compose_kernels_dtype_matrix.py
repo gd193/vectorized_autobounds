@@ -201,60 +201,60 @@ def _make_inputs_fused_degreeN(dim, batch, np_dt, seed, N):
 # returned by the FFI wrapper.
 _KERNEL_SPECS = {
     "compose_inner_deg1_outer2": (
-        lambda dim: dict(inner_degree=1, outer_degree=2),
+        lambda dim: {"inner_degree": 1, "outer_degree": 2},
         lambda dim, batch, np_dt, seed: _make_inputs_compose_inner_deg1(
             dim, batch, np_dt, seed, outer_degree=2
         ),
         3,
     ),
     "compose_inner_deg1_outer3": (
-        lambda dim: dict(inner_degree=1, outer_degree=3),
+        lambda dim: {"inner_degree": 1, "outer_degree": 3},
         lambda dim, batch, np_dt, seed: _make_inputs_compose_inner_deg1(
             dim, batch, np_dt, seed, outer_degree=3
         ),
         3,
     ),
     "degree1": (
-        lambda dim: dict(inner_degree=1, outer_degree=1),
+        lambda dim: {"inner_degree": 1, "outer_degree": 1},
         lambda dim, batch, np_dt, seed: _make_inputs_degreeN(dim, batch, np_dt, seed, N=1),
         3,
     ),
     "degree2": (
-        lambda dim: dict(inner_degree=2, outer_degree=2),
+        lambda dim: {"inner_degree": 2, "outer_degree": 2},
         lambda dim, batch, np_dt, seed: _make_inputs_degreeN(dim, batch, np_dt, seed, N=2),
         3,
     ),
     "degree3": (
-        lambda dim: dict(inner_degree=3, outer_degree=3),
+        lambda dim: {"inner_degree": 3, "outer_degree": 3},
         lambda dim, batch, np_dt, seed: _make_inputs_degreeN(dim, batch, np_dt, seed, N=3),
         3,
     ),
     "fused_compose_inner_deg1_outer2": (
-        lambda dim: dict(inner_degree=1, outer_degree=2, function_index=_SIGMOID_FIDX),
+        lambda dim: {"inner_degree": 1, "outer_degree": 2, "function_index": _SIGMOID_FIDX},
         lambda dim, batch, np_dt, seed: _make_inputs_fused_compose_inner_deg1(
             dim, batch, np_dt, seed, outer_degree=2
         ),
         3,
     ),
     "fused_compose_inner_deg1_outer3": (
-        lambda dim: dict(inner_degree=1, outer_degree=3, function_index=_SIGMOID_FIDX),
+        lambda dim: {"inner_degree": 1, "outer_degree": 3, "function_index": _SIGMOID_FIDX},
         lambda dim, batch, np_dt, seed: _make_inputs_fused_compose_inner_deg1(
             dim, batch, np_dt, seed, outer_degree=3
         ),
         3,
     ),
     "fused_elementwise_compose_degree1": (
-        lambda dim: dict(inner_degree=1, outer_degree=1, function_index=_SIGMOID_FIDX),
+        lambda dim: {"inner_degree": 1, "outer_degree": 1, "function_index": _SIGMOID_FIDX},
         lambda dim, batch, np_dt, seed: _make_inputs_fused_degreeN(dim, batch, np_dt, seed, N=1),
         3,
     ),
     "fused_elementwise_compose_degree2": (
-        lambda dim: dict(inner_degree=2, outer_degree=2, function_index=_SIGMOID_FIDX),
+        lambda dim: {"inner_degree": 2, "outer_degree": 2, "function_index": _SIGMOID_FIDX},
         lambda dim, batch, np_dt, seed: _make_inputs_fused_degreeN(dim, batch, np_dt, seed, N=2),
         3,
     ),
     "fused_elementwise_compose_degree3": (
-        lambda dim: dict(inner_degree=3, outer_degree=3, function_index=_SIGMOID_FIDX),
+        lambda dim: {"inner_degree": 3, "outer_degree": 3, "function_index": _SIGMOID_FIDX},
         lambda dim, batch, np_dt, seed: _make_inputs_fused_degreeN(dim, batch, np_dt, seed, N=3),
         3,
     ),

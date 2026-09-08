@@ -2142,9 +2142,9 @@ def test_arbitrary_bilinear_nontrivial_output_shape_structural(
     polynomial product per monomial slot."""
     rng = np.random.default_rng(dim * 257 + degree * 19 + shape_extra[0])
     n = _num_coeffs(dim, degree)
-    a_vals = rng.normal(size=(n,) + shape_extra).astype(np.float32) * 0.4
-    b_vals = rng.normal(size=(n,) + shape_extra).astype(np.float32) * 0.4
-    empty = jnp.asarray(np.empty((0,) + shape_extra), dtype)
+    a_vals = rng.normal(size=(n, *shape_extra)).astype(np.float32) * 0.4
+    b_vals = rng.normal(size=(n, *shape_extra)).astype(np.float32) * 0.4
+    empty = jnp.asarray(np.empty((0, *shape_extra)), dtype)
     pa = MixedIntervalPolynomial.create(
         real_coeffs=jnp.asarray(a_vals, dtype),
         interval_coeffs=Interval(empty, empty),

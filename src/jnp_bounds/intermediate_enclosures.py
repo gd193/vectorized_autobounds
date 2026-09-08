@@ -149,7 +149,7 @@ def _conv_general_dilated_pushforward_fun(
                     return x
                 perm = tuple(range(x.ndim - n, x.ndim)) + tuple(range(x.ndim - n))
                 transposed = jnp.transpose(x, axes=perm)
-                return jnp.reshape(transposed, (-1,) + x.shape[: x.ndim - n])
+                return jnp.reshape(transposed, (-1, *x.shape[: x.ndim - n]))
 
             raise NotImplementedError("conv_general_dilated not yet supported with new enclosures")
             a_reshaped = move_last_n_dims_to_front(a, p)
@@ -160,7 +160,7 @@ def _conv_general_dilated_pushforward_fun(
                 return c
             elif p == 0 or q == 0:
                 raise NotImplementedError((p, q))
-            c_perm = tuple(range(2, c.ndim)) + (0, 1)
+            c_perm = (*range(2, c.ndim), 0, 1)
             c_transposed = jnp.transpose(c, axes=c_perm)
             return jnp.reshape(
                 c_transposed, c.shape[2:] + a.shape[a.ndim - p :] + b.shape[b.ndim - q :]

@@ -73,15 +73,15 @@ def _make_inputs(batch: int, d_hidden: int, key: jax.Array, dtype=jnp.float32):
     num_intv_outer = dim_degree_to_coeff_len_cache[(1, 2)] - num_real_outer  # 1
 
     k1, k2, k3, k4, k5, k6 = jax.random.split(key, 6)
-    inner_real = jax.random.normal(k1, (num_real_inner,) + data_shape, dtype) * 0.1
+    inner_real = jax.random.normal(k1, (num_real_inner, *data_shape), dtype) * 0.1
     # zero constant term (compose_polynomials re-centers anyway)
     inner_real = inner_real.at[0].set(0.0)
-    inner_mid = jax.random.normal(k2, (num_intv_inner,) + data_shape, dtype) * 0.1
-    inner_hw = jax.random.uniform(k3, (num_intv_inner,) + data_shape, dtype) * 0.01
+    inner_mid = jax.random.normal(k2, (num_intv_inner, *data_shape), dtype) * 0.1
+    inner_hw = jax.random.uniform(k3, (num_intv_inner, *data_shape), dtype) * 0.01
 
-    outer_real = jax.random.normal(k4, (num_real_outer,) + data_shape, dtype) * 0.1
-    outer_mid = jax.random.normal(k5, (num_intv_outer,) + data_shape, dtype) * 0.1
-    outer_hw = jax.random.uniform(k6, (num_intv_outer,) + data_shape, dtype) * 0.01
+    outer_real = jax.random.normal(k4, (num_real_outer, *data_shape), dtype) * 0.1
+    outer_mid = jax.random.normal(k5, (num_intv_outer, *data_shape), dtype) * 0.1
+    outer_hw = jax.random.uniform(k6, (num_intv_outer, *data_shape), dtype) * 0.01
 
     inner = MixedIntervalPolynomial(
         real_coeffs=inner_real, interval_coeffs=Interval(inner_mid - inner_hw, inner_mid + inner_hw)

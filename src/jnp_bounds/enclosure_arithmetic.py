@@ -388,9 +388,9 @@ class TaylorEnclosureArithmetic:
             num_intv_out = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree)] - num_real_out
             data_shape = arg_enclosure.data_shape
             dtype = arg_enclosure.dtype
-            result_r = jnp.zeros((num_real_out,) + data_shape, dtype=dtype)
-            result_il = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
-            result_iu = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
+            result_r = jnp.zeros((num_real_out, *data_shape), dtype=dtype)
+            result_il = jnp.zeros((num_intv_out, *data_shape), dtype=dtype)
+            result_iu = jnp.zeros((num_intv_out, *data_shape), dtype=dtype)
             result_r, result_il, result_iu = kernel(
                 elementwise_enclosure.real_coeffs,
                 elementwise_enclosure.interval_coeffs.lower,
@@ -499,9 +499,9 @@ class TaylorEnclosureArithmetic:
                     )
                     data_shape = arg_enclosure.data_shape
                     dtype = arg_enclosure.dtype
-                    out_r_buf = jnp.zeros((num_real_out,) + data_shape, dtype=dtype)
-                    out_il_buf = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
-                    out_iu_buf = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
+                    out_r_buf = jnp.zeros((num_real_out, *data_shape), dtype=dtype)
+                    out_il_buf = jnp.zeros((num_intv_out, *data_shape), dtype=dtype)
+                    out_iu_buf = jnp.zeros((num_intv_out, *data_shape), dtype=dtype)
                     r, il, iu = kernel(
                         self.trust_region.lower,
                         self.trust_region.upper,

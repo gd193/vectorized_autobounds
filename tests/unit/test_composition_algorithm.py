@@ -133,12 +133,12 @@ def test_standard_composition_backend_dispatch(
         assert result is expected
     else:
         jax_compose.assert_not_called()
-        common = dict(
-            data_shape=inner.data_shape,
-            dtype=inner.dtype,
-            dim=1,
-            compute_dtype=inner.dtype,
-        )
+        common = {
+            "data_shape": inner.data_shape,
+            "dtype": inner.dtype,
+            "dim": 1,
+            "compute_dtype": inner.dtype,
+        }
         if inner_degree == 1:
             group_a_factory.assert_called_once_with(outer_degree=2, **common)
             group_a_kernel.assert_called_once()

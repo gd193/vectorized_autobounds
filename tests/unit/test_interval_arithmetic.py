@@ -1787,7 +1787,7 @@ def _sample_in(a_lo, a_hi, n_samples, rng):
     shape (n_samples,) + a_lo.shape with dtype matching `a_lo`."""
     a_lo = np.asarray(a_lo)
     a_hi = np.asarray(a_hi)
-    u = rng.uniform(0, 1, (n_samples,) + a_lo.shape).astype(a_lo.dtype)
+    u = rng.uniform(0, 1, (n_samples, *a_lo.shape)).astype(a_lo.dtype)
     return a_lo[None] + u * (a_hi - a_lo)[None]
 
 

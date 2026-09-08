@@ -220,7 +220,7 @@ if _WORKER_MODE is not None:
                 p[ax] = s * radius
                 pts.append(tuple(p))
         pts = np.asarray(pts, dtype=np.float32 if dtype == jnp.float32 else np.float64)
-        pts = np.broadcast_to(pts[None, :, :], (n_x0,) + pts.shape).copy()
+        pts = np.broadcast_to(pts[None, :, :], (n_x0, *pts.shape)).copy()
         return jnp.asarray(pts)
 
     def violation_stats(f_v, eval_v, real_b, lo_b, hi_b, x0_b, delta_b):
@@ -354,11 +354,11 @@ def run_worker(args):
             )
             bound_w = float(jnp.mean(hi_c - lo_c))
 
-            results[(deg, r)] = dict(
-                raw_below=raw_below,
-                raw_above=raw_above,
-                bound_w=bound_w,
-            )
+            results[(deg, r)] = {
+                "raw_below": raw_below,
+                "raw_above": raw_above,
+                "bound_w": bound_w,
+            }
             print(
                 f"  [{_WORKER_MODE}] deg={deg} r={r}  "
                 f"raw_below={raw_below:.3e}  raw_above={raw_above:.3e}  "

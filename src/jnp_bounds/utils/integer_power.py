@@ -107,13 +107,13 @@ def _fill_partitions(
     """
     if k == 1:
         if n == 0:
-            result_list.append(current_partition + (m,))  # type: ignore
+            result_list.append((*current_partition, m))  # type: ignore
         return
 
     # Loop and recurse
     limit = min(m + 1, n // (k - 1) + 1)
     for z in range(limit):
-        _fill_partitions(result_list, n - (k - 1) * z, m - z, k - 1, current_partition + (z,))  # type: ignore
+        _fill_partitions(result_list, n - (k - 1) * z, m - z, k - 1, (*current_partition, z))  # type: ignore
 
 
 @njit
@@ -128,7 +128,7 @@ def iter_partitions_numba(n: int, m: int, k: int) -> np_NDArray[np.int64]:
         return np.empty((0, 0), dtype=np.int64)
 
     # Initial empty partition to start recursion
-    initial_partition: tuple[int, ...] = tuple()
+    initial_partition: tuple[int, ...] = ()
 
     # In the original code, the yielded tuple seems to be built backwards.
     # We will build it forwards and reverse it at the end to match.

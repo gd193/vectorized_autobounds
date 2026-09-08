@@ -78,7 +78,7 @@ def _sympy_exponents(dim: int, degree: int) -> list[tuple[int, ...]]:
     """
     if dim == 0:
         # No variables: only the constant monomial, exponent tuple of length 0.
-        return [tuple()]
+        return [()]
     syms = sp.symbols(f"v0:{dim}")
     # Production's secondary sort is ``exps[:, 0]`` ascending (with ``exps[:, dim-1]``
     # as the tightest/fastest-varying key). To match this with sympy's grlex, the

@@ -698,7 +698,7 @@ def _check_group_b_n3_correctness(dim, batch=1024, bench=False):
     o_i_v = sorted(np.random.uniform(0.1, 2.0, 2).astype(np.float64).tolist())
     tr_l = [-1.0] * dim
     tr_u = [1.0] * dim
-    i_r_v = [0.0] + list(np.random.uniform(-1.0, 1.0, N_r_inner - 1).astype(np.float64))
+    i_r_v = [0.0, *list(np.random.uniform(-1.0, 1.0, N_r_inner - 1).astype(np.float64))]
     i_i_mid = np.random.uniform(-1.0, 1.0, num_intv_inner).astype(np.float64)
     i_i_hw = np.random.uniform(0.01, 0.3, num_intv_inner).astype(np.float64)
     i_i_l = (i_i_mid - i_i_hw).tolist()
@@ -811,7 +811,7 @@ def _check_multi_shape_n2(dim=2):
 
         def mk(rows):
             return wp.array(
-                np.zeros((rows,) + data_shape, dtype=np.float32),
+                np.zeros((rows, *data_shape), dtype=np.float32),
                 dtype=wp.float32,
                 device=device,
             )

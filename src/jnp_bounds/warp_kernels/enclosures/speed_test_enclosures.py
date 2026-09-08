@@ -114,14 +114,14 @@ def make_warp_bench(wp_dtype, degree, enc_fn):
             out[tid] = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
 
         def setup(n, x0_np, l_np, u_np):
-            return dict(
-                kern=kern,
-                n=n,
-                x0=wp.from_numpy(x0_np, dtype=wp_dtype),
-                l=wp.from_numpy(l_np, dtype=wp_dtype),
-                u=wp.from_numpy(u_np, dtype=wp_dtype),
-                out=wp.zeros(n, dtype=vec3_t),
-            )
+            return {
+                "kern": kern,
+                "n": n,
+                "x0": wp.from_numpy(x0_np, dtype=wp_dtype),
+                "l": wp.from_numpy(l_np, dtype=wp_dtype),
+                "u": wp.from_numpy(u_np, dtype=wp_dtype),
+                "out": wp.zeros(n, dtype=vec3_t),
+            }
 
         def run(s):
             wp.launch(s["kern"], dim=s["n"], inputs=[s["x0"], s["l"], s["u"], s["out"]])
@@ -140,14 +140,14 @@ def make_warp_bench(wp_dtype, degree, enc_fn):
             out[tid] = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
 
         def setup(n, x0_np, l_np, u_np):
-            return dict(
-                kern=kern,
-                n=n,
-                x0=wp.from_numpy(x0_np, dtype=wp_dtype),
-                l=wp.from_numpy(l_np, dtype=wp_dtype),
-                u=wp.from_numpy(u_np, dtype=wp_dtype),
-                out=wp.zeros(n, dtype=vec4_t),
-            )
+            return {
+                "kern": kern,
+                "n": n,
+                "x0": wp.from_numpy(x0_np, dtype=wp_dtype),
+                "l": wp.from_numpy(l_np, dtype=wp_dtype),
+                "u": wp.from_numpy(u_np, dtype=wp_dtype),
+                "out": wp.zeros(n, dtype=vec4_t),
+            }
 
         def run(s):
             wp.launch(s["kern"], dim=s["n"], inputs=[s["x0"], s["l"], s["u"], s["out"]])
@@ -175,18 +175,18 @@ def make_warp_bench(wp_dtype, degree, enc_fn):
             out_p3u[tid] = res.p3_u
 
         def setup(n, x0_np, l_np, u_np):
-            return dict(
-                kern=kern,
-                n=n,
-                x0=wp.from_numpy(x0_np, dtype=wp_dtype),
-                l=wp.from_numpy(l_np, dtype=wp_dtype),
-                u=wp.from_numpy(u_np, dtype=wp_dtype),
-                p0=wp.zeros(n, dtype=wp_dtype),
-                p1=wp.zeros(n, dtype=wp_dtype),
-                p2=wp.zeros(n, dtype=wp_dtype),
-                p3l=wp.zeros(n, dtype=wp_dtype),
-                p3u=wp.zeros(n, dtype=wp_dtype),
-            )
+            return {
+                "kern": kern,
+                "n": n,
+                "x0": wp.from_numpy(x0_np, dtype=wp_dtype),
+                "l": wp.from_numpy(l_np, dtype=wp_dtype),
+                "u": wp.from_numpy(u_np, dtype=wp_dtype),
+                "p0": wp.zeros(n, dtype=wp_dtype),
+                "p1": wp.zeros(n, dtype=wp_dtype),
+                "p2": wp.zeros(n, dtype=wp_dtype),
+                "p3l": wp.zeros(n, dtype=wp_dtype),
+                "p3u": wp.zeros(n, dtype=wp_dtype),
+            }
 
         def run(s):
             wp.launch(
@@ -453,14 +453,14 @@ def main():
                             continue
                         raise
 
-                    row = dict(
-                        func=func_name,
-                        degree=degree,
-                        dtype=dtype_str,
-                        batch=batch_size,
-                        warp_ms=warp_t * 1000,
-                        warp_rate=batch_size / warp_t,
-                    )
+                    row = {
+                        "func": func_name,
+                        "degree": degree,
+                        "dtype": dtype_str,
+                        "batch": batch_size,
+                        "warp_ms": warp_t * 1000,
+                        "warp_rate": batch_size / warp_t,
+                    }
 
                     line = f"{func_name:>12} {degree:>3} {dtype_str:>7} {fmt_size(batch_size):>6}"
                     line += f"  {warp_t * 1000:9.3f} {fmt_rate(batch_size, warp_t):>10}"

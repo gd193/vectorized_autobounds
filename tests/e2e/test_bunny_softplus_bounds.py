@@ -217,7 +217,7 @@ def gen_boundary_deltas(n_x0, radius, dtype):
             p[ax] = s * radius
             pts.append(tuple(p))
     pts = np.asarray(pts, dtype=np.float32 if dtype == jnp.float32 else np.float64)
-    pts = np.broadcast_to(pts[None, :, :], (n_x0,) + pts.shape).copy()
+    pts = np.broadcast_to(pts[None, :, :], (n_x0, *pts.shape)).copy()
     return jnp.asarray(pts)
 
 

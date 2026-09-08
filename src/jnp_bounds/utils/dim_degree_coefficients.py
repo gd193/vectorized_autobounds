@@ -20,7 +20,7 @@ def dim_degree_to_exponents(key: DimDegreeCacheKey) -> DimDegreeExponentsCacheVa
     # entries for max_degree=M are identical to those for max_degree=N (N>M),
     # which is required by add() and compose_polynomials().
     total_degrees = np.sum(exps, axis=1)
-    sort_keys = tuple(exps[:, i] for i in range(dim - 1, -1, -1)) + (total_degrees,)
+    sort_keys = (*(exps[:, i] for i in range(dim - 1, -1, -1)), total_degrees)
     index_sort = np.lexsort(sort_keys)
     exps = exps[index_sort]
     return (exps,)
