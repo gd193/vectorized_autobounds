@@ -2,23 +2,59 @@
     "typeCheckingMode": "strict",
     
     "reportMissingTypeStubs": "none",
+
+    "extraPaths": [
+        "src",
+        "."
+    ],
+
+    "include": [
+        "src/jnp_bounds",
+        "tests"
+    ],
+
     // files to ignore can be added here if needed
     "exclude": [
+        "src/.venv",
+        "diagnostics",
+        "scratch_space",
         "src/jnp_bounds/jaxpr_editor.py",
         "**.ipynb"
     ],
 
+    // NOTE: first matching root wins, so specific roots must precede ".".
     "executionEnvironments": [
         {
-            "root": ".",
-            
+            // Tests: pytest fixture/parametrize params have no inferable type at
+            // the definition site, so strict's annotation rules are pure noise.
+            // Rules that catch real test bugs (reportArgumentType,
+            // reportIndexIssue, reportAttributeAccessIssue) stay on.
+            "root": "tests",
+
+            "reportUnknownMemberType": "none",
+            "reportUnknownVariableType": "none",
+            "reportUnknownArgumentType": "none",
+            "reportUnknownParameterType": "none",
+            "reportUnknownLambdaType": "none",
+            "reportMissingParameterType": "none",
+            "reportMissingTypeArgument": "none",
+            "reportUntypedFunctionDecorator": "none",
+            "reportInvalidTypeForm": "none",
+        },
+        {
+            "root": "src/jnp_bounds/warp_kernels",
+
             "reportUnknownMemberType": "none",
             "reportUnknownVariableType": "none",
             "reportUnknownArgumentType": "none",
             "reportInvalidTypeForm": "none",
         },
         {
-            "root": "src/jnp_bounds/warp_kernels",
+            "root": ".",
+            
+            "reportUnknownMemberType": "none",
+            "reportUnknownVariableType": "none",
+            "reportUnknownArgumentType": "none",
             "reportInvalidTypeForm": "none",
         }
     ]

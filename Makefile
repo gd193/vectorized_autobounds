@@ -13,10 +13,12 @@
 PY ?= python
 PYTEST ?= pytest
 PYTEST_ARGS ?= -n auto
+RUFF ?= ruff
+PYRIGHT ?= pyright
 PYTHONPATH := $(CURDIR)/src
 export PYTHONPATH
 
-.PHONY: test-fast test test-jax test-warp test-mlp test-all benchmarks diagnostics typecheck clean help
+.PHONY: test-fast test test-jax test-warp test-mlp test-all benchmarks diagnostics lint lint-fix format format-check typecheck check clean help
 
 help:
 	@echo "Targets:"
@@ -26,7 +28,12 @@ help:
 	@echo "  test-warp    — Warp-marked unit + integration tests, excluding MLP tests"
 	@echo "  test-mlp     — dedicated JAX and Warp MLP integration tests"
 	@echo "  test-all     — full suite (fast + integration + e2e)"
-	@echo "  typecheck    — mypy on src/jnp_bounds/"
+	@echo "  lint         — ruff check (config: ruff.toml)"
+	@echo "  lint-fix     — ruff check --fix (safe fixes only)"
+	@echo "  format       — ruff format"
+	@echo "  format-check — ruff format --check (no writes)"
+	@echo "  typecheck    — pyright (config: pyrightconfig.json)"
+	@echo "  check        — lint + format-check + typecheck"
 	@echo "  benchmarks/  — directory with bench scripts (not a make target)"
 	@echo "  diagnostics/ — directory with diagnostic scripts (not a make target)"
 
@@ -50,8 +57,22 @@ test-mlp:
 test-all:
 	$(PYTEST) tests $(PYTEST_ARGS)
 
+lint:
+	$(RUFF) check .
+
+lint-fix:
+	$(RUFF) check --fix .
+
+format:
+	$(RUFF) format .
+
+format-check:
+	$(RUFF) format --check .
+
+check: lint format-check typecheck
+
 typecheck:
-	mypy src/jnp_bounds/ || true
+	$(PYRIGHT)
 
 clean:
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true

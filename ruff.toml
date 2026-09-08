@@ -1,0 +1,70 @@
+# Lint/format config for vectorized_autobounds.
+# Invoke via `make lint` / `make lint-fix` / `make format`.
+
+target-version = "py310"   # matches requires-python in src/pyproject.toml
+line-length = 100
+
+extend-exclude = [
+    "src/.venv",
+    "scratch_space",
+    "diagnostics",
+    "testing_notebooks",
+    "algo_papers",
+    "src/jnp_bounds/jaxpr_editor.py",   # also excluded from pyright
+]
+
+[lint]
+select = [
+    "E", "W",    # pycodestyle
+    "F",         # pyflakes
+    "I",         # import sorting
+    "UP",        # pyupgrade
+    "B",         # bugbear
+    "C4",        # comprehensions
+    "SIM",       # simplify
+    "PIE",       # misc lints
+    "RUF",       # ruff-specific
+    "TRY004",    # type-check-without-type-error
+    "PLW",       # pylint warnings
+    "PLR1716", "PLR0402",
+    "FURB",      # refurb
+    "BLE",       # blind except
+    "NPY",       # numpy-specific
+]
+
+ignore = [
+    "E501",      # line length is the formatter's job, not a lint gate
+    "E741",      # ambiguous names: `l`, `I` are conventional for degree/index math
+    "E731",      # lambda assignment is idiomatic for small kernel closures
+    "RUF001",    # ambiguous unicode: math symbols (×, ≤, α) are deliberate
+    "RUF002",
+    "RUF003",
+    "PLW2901",   # loop-var overwrite is idiomatic in the enclosure pipelines
+    "PLW0108",   # unnecessary-lambda: explicit lambdas keep jax tracing readable
+    "B008",      # function call in default arg (jax/warp decorators)
+    "SIM108",    # ternary-instead-of-if-else hurts readability in numeric code
+    "NPY002",    # legacy np.random is fine in tests/benches
+]
+
+[lint.per-file-ignores]
+# jaxtyping shape strings ("n_permutations", ...) read as undefined names to ruff.
+"src/jnp_bounds/types.py" = ["F821", "F722"]
+"src/jnp_bounds/utils/types.py" = ["F821", "F722"]
+# Warp kernels: jaxtyping/wp dtype strings, plus `wp.func` one-liner bodies.
+"src/jnp_bounds/warp_kernels/**" = ["F821", "F722", "E701", "E702"]
+# `from .types import *` re-export style; unwinding it is a separate refactor.
+"src/jnp_bounds/interval_arithmetic.py" = ["F403", "F405"]
+"src/jnp_bounds/mixed_polynomials_arithmetic.py" = ["F403", "F405"]
+"src/jnp_bounds/elementwise_functions.py" = ["F403", "F405"]
+"src/jnp_bounds/intermediate_enclosures.py" = ["F403", "F405"]
+"src/jnp_bounds/warp_kernels/utils/array_io.py" = ["F403", "F405"]
+# Tests/benches: env + jax config set before imports; unused fixtures on purpose.
+"tests/**" = ["F841", "RUF059", "B023", "E402", "B905"]
+"benchmarks/**" = ["F841", "RUF059", "PLW1510", "BLE001", "E402", "E702", "B905"]
+"tools/**" = ["PLW1510", "BLE001"]
+
+[lint.isort]
+known-first-party = ["jnp_bounds"]
+
+[format]
+docstring-code-format = true
