@@ -16,6 +16,7 @@ Usage:
 
 Exit code 1 if gaps found, 0 if clean. Use in CI as a soft gate.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -26,8 +27,8 @@ from pathlib import Path
 
 # axes the project cares about, and what "full coverage" means for each
 DEFAULT_REQUIRED = {
-    "dim":    {"1", "2", "3"},
-    "dtype":  {"float32", "float64"},
+    "dim": {"1", "2", "3"},
+    "dtype": {"float32", "float64"},
     "degree": {"1", "2", "3"},
 }
 
@@ -137,7 +138,7 @@ def audit_file(path: Path, required: dict[str, set[str]]):
     try:
         tree = ast.parse(src)
     except SyntaxError as e:
-        return [(f"<parse error>", "syntax", {str(e)})]
+        return [("<parse error>", "syntax", {str(e)})]
 
     mod_axes = _module_axes(tree)
     gaps = []
@@ -184,11 +185,18 @@ def parse_axes_arg(items):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("paths", nargs="*", default=["tests/unit"])
-    ap.add_argument("--axes", action="append", default=None,
-                    help='repeatable, e.g. --axes dim=1,2,3 --axes dtype=float32,float64')
-    ap.add_argument("--include-empty", action="store_true",
-                    help="Report tests that have NO parametrize on the axis at all "
-                         "(default: only report partial coverage)")
+    ap.add_argument(
+        "--axes",
+        action="append",
+        default=None,
+        help="repeatable, e.g. --axes dim=1,2,3 --axes dtype=float32,float64",
+    )
+    ap.add_argument(
+        "--include-empty",
+        action="store_true",
+        help="Report tests that have NO parametrize on the axis at all "
+        "(default: only report partial coverage)",
+    )
     args = ap.parse_args()
 
     required = parse_axes_arg(args.axes)

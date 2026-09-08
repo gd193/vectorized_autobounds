@@ -62,9 +62,7 @@ if _WORKER_DTYPE is not None:
 EQX_PATH = os.path.expanduser(
     "~/implicit_surfaces_project/assets/equinox_models/bunny_softplus.eqx"
 )
-MESH_PATH = os.path.expanduser(
-    "~/implicit_surfaces_project/assets/meshes/stanford-bunny.obj"
-)
+MESH_PATH = os.path.expanduser("~/implicit_surfaces_project/assets/meshes/stanford-bunny.obj")
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -143,9 +141,7 @@ def monomials_at(delta, exps_jnp):
 def make_eval_at_delta(dim, max_degree, dtype):
     """Builds eval_at_delta(real, lo, hi, delta) -> (lo_y, hi_y)."""
     exps = np.asarray(dim_degree_to_exponents_cache.np[(dim, max_degree)][0])
-    n_real = (
-        dim_degree_to_coeff_len_cache[(dim, max_degree - 1)] if max_degree > 0 else 0
-    )
+    n_real = dim_degree_to_coeff_len_cache[(dim, max_degree - 1)] if max_degree > 0 else 0
     exps_real = jnp.asarray(exps[:n_real], dtype=dtype)
     exps_intv = jnp.asarray(exps[n_real:], dtype=dtype)
 
@@ -179,9 +175,7 @@ def make_eval_at_delta(dim, max_degree, dtype):
 def build_batched_bound_fn(f, max_degree, use_warp):
     """Returns jit'd batched bound: (x0_b, tr_size_scalar) -> TaylorBounds."""
     implementation = "warp_fused" if use_warp else "jax"
-    per_sample = ab.taylor_bounds(
-        f, max_degree, composition_implementation=implementation
-    )
+    per_sample = ab.taylor_bounds(f, max_degree, composition_implementation=implementation)
     # vmap over x0 only; trust_region_size scalar shared across batch
     batched = jax.jit(
         jax.vmap(
@@ -298,9 +292,7 @@ def violation_stats(f_v, eval_v, real_b, lo_b, hi_b, x0_b, delta_b, tol):
     )
 
 
-def run_validity(
-    label, f, max_degree, use_warp, dtype, x0_b, radius, n_uniform=10_000, seed=0
-):
+def run_validity(label, f, max_degree, use_warp, dtype, x0_b, radius, n_uniform=10_000, seed=0):
     eval_at_delta = make_eval_at_delta(3, max_degree, dtype)
     eval_v_samples = jax.vmap(eval_at_delta, in_axes=(None, None, None, 0))
     eval_v_x0 = jax.jit(jax.vmap(eval_v_samples, in_axes=(0, 0, 0, 0)))
@@ -361,9 +353,7 @@ def run_validity(
             side,
             seed=seed + (1 if side == "upper" else 2),
         )
-        mb, ma, nv, rb, ra = violation_stats(
-            f_v, eval_v_x0, real_b, lo_b, hi_b, x0_b, d_adv, tol
-        )
+        mb, ma, nv, rb, ra = violation_stats(f_v, eval_v_x0, real_b, lo_b, hi_b, x0_b, d_adv, tol)
         mb_a = max(mb_a, mb)
         ma_a = max(ma_a, ma)
         nv_a += nv
@@ -415,10 +405,7 @@ def run_self_consistency(label, f, max_degree, use_warp, dtype, x0_b, radii):
             continue
         # lo <= hi
         if jnp.any(lo_b > hi_b + (1e-6 if dtype == jnp.float32 else 1e-14)):
-            print(
-                f"  [{label} r={r}] FAIL: lo > hi somewhere "
-                f"(max={float(jnp.max(lo_b - hi_b))})"
-            )
+            print(f"  [{label} r={r}] FAIL: lo > hi somewhere (max={float(jnp.max(lo_b - hi_b))})")
             ok = False
             continue
 
@@ -470,9 +457,7 @@ def run_path_parity(label, f, max_degree, dtype, x0_b, radius):
     def diffs(a, b):
         return float(jnp.max(jnp.abs(a - b)))
 
-    d_real = diffs(
-        b_warp.polynomial_enclosure.real_coeffs, b_pure.polynomial_enclosure.real_coeffs
-    )
+    d_real = diffs(b_warp.polynomial_enclosure.real_coeffs, b_pure.polynomial_enclosure.real_coeffs)
     d_lo = diffs(
         b_warp.polynomial_enclosure.interval_coeffs.lower,
         b_pure.polynomial_enclosure.interval_coeffs.lower,
@@ -551,12 +536,7 @@ def run_cross_precision(label, f32, f64, max_degree, x0_b_f32, x0_b_f64, radius)
         cast(b64.polynomial_enclosure.interval_coeffs.upper)
         - cast(b64.polynomial_enclosure.interval_coeffs.lower)
     )
-    ok = (
-        (d_real <= tol)
-        and (d_lo <= tol)
-        and (d_hi <= tol)
-        and (w64 <= w32 * 1.001 + 1e-9)
-    )
+    ok = (d_real <= tol) and (d_lo <= tol) and (d_hi <= tol) and (w64 <= w32 * 1.001 + 1e-9)
     print(
         f"  [{label}] real_diff={d_real:.3e}  lo_diff={d_lo:.3e}  hi_diff={d_hi:.3e}  "
         f"w64/w32={w64 / max(w32, 1e-12):.3f}  → {'OK' if ok else 'FAIL'}"
@@ -609,9 +589,7 @@ def run_worker(args):
         for r in radii:
             for uw in warp_modes:
                 lbl = f"deg={deg} r={r} use_warp={uw}"
-                nv, mv, _ = run_validity(
-                    lbl, fwd, deg, uw, dt, x0_b, r, n_uniform=n_uniform
-                )
+                nv, mv, _ = run_validity(lbl, fwd, deg, uw, dt, x0_b, r, n_uniform=n_uniform)
                 if nv > 0:
                     fail_count += 1
 
@@ -690,24 +668,13 @@ def run_orchestrator(args):
             w32 = float(np.mean(cast(b32["hi"]) - cast(b32["lo"])))
             w64 = float(np.mean(cast(b64["hi"]) - cast(b64["lo"])))
             max_c = float(
-                np.max(
-                    np.abs(
-                        np.concatenate(
-                            [cast(b32["lo"]).ravel(), cast(b32["hi"]).ravel()]
-                        )
-                    )
-                )
+                np.max(np.abs(np.concatenate([cast(b32["lo"]).ravel(), cast(b32["hi"]).ravel()])))
             )
             # fp32 vs fp64 compose drift through 3-layer interval arithmetic
             # at small radius can shift bound positions by up to ~5% of
             # coeff magnitude. Width is preserved (w64/w32 ~= 1).
             tol = max(1e-3, max_c * 5e-2)
-            ok = (
-                (d_real <= tol)
-                and (d_lo <= tol)
-                and (d_hi <= tol)
-                and (w64 <= w32 * 1.001 + 1e-9)
-            )
+            ok = (d_real <= tol) and (d_lo <= tol) and (d_hi <= tol) and (w64 <= w32 * 1.001 + 1e-9)
             status = "OK" if ok else "FAIL"
             print(
                 f"  deg={key[0]} r={key[1]}  real_diff={d_real:.3e}  "

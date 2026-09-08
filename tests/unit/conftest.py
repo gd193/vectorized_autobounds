@@ -8,6 +8,7 @@ output. Suppress at the tier level here.
 
 GPU pinning lives in tests/conftest.py so every tier inherits it.
 """
+
 import warnings
 
 
@@ -17,6 +18,8 @@ def pytest_configure(config):
     # tests that compare to it, etc.). Production callers will still
     # see the warning unless they explicitly silence it.
     from jnp_bounds.interval_arithmetic import ConservativeBilinearWarning
+
     warnings.filterwarnings(
-        "ignore", category=ConservativeBilinearWarning,
+        "ignore",
+        category=ConservativeBilinearWarning,
     )

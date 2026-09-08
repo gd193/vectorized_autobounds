@@ -26,8 +26,7 @@ def _make_mlp(depth: int, seed: int, dtype: Any) -> Callable[[jax.Array], jax.Ar
     params = []
     for layer in range(depth):
         weight = jnp.asarray(
-            rng.normal(size=(sizes[layer], sizes[layer + 1])).astype(np_dtype)
-            * np_dtype(0.25),
+            rng.normal(size=(sizes[layer], sizes[layer + 1])).astype(np_dtype) * np_dtype(0.25),
             dtype=dtype,
         )
         bias = jnp.asarray(
@@ -71,11 +70,7 @@ def test_taylor_bounds_mlp_strictly_contains_sampled_truth(
         [[-0.03, -0.03], [-0.03, 0.03], [0.03, -0.03], [0.03, 0.03], [0.0, 0.0]],
         dtype=np_dtype,
     )
-    interior = (
-        np.random.default_rng(100 + seed)
-        .uniform(-0.03, 0.03, size=(32, 2))
-        .astype(np_dtype)
-    )
+    interior = np.random.default_rng(100 + seed).uniform(-0.03, 0.03, size=(32, 2)).astype(np_dtype)
     deltas = jnp.asarray(np.concatenate([fixed, interior]), dtype=dtype)
 
     def evaluate_delta(delta: jax.Array) -> Interval:

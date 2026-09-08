@@ -1,12 +1,14 @@
 """Core types used in this package."""
 
 import dataclasses
-from typing import Union, Optional, Callable, Sequence, Tuple, Protocol, Literal, cast
-from jnp_bounds.polynomial_layout import layout_from_coeff_len
-from jax.tree_util import register_pytree_node_class
+from collections.abc import Callable, Sequence
+from typing import Literal, Protocol, Union, cast
+
 import jax.numpy as jnp
+from jax.tree_util import register_pytree_node_class
 from jaxtyping import Array, Num, UInt
 
+from jnp_bounds.polynomial_layout import layout_from_coeff_len
 
 jax_NDArray = Num[Array, "*any"]
 jax_IndexArray = UInt[Array, "*any"]
@@ -59,9 +61,7 @@ class DtypePolicy:
         return x.astype(self.storage_dtype)
 
     @classmethod
-    def from_x0(
-        cls, x0: jnp.ndarray, precision_mode: Optional[str] = None
-    ) -> "DtypePolicy":
+    def from_x0(cls, x0: jnp.ndarray, precision_mode: str | None = None) -> "DtypePolicy":
         """Build a policy from x0's dtype + the precision_mode flag.
 
         precision_mode='mixed' → storage=x0.dtype (must be fp32),
@@ -70,9 +70,7 @@ class DtypePolicy:
         storage = jnp.dtype(x0.dtype)
         if precision_mode == "mixed":
             if storage != jnp.dtype(jnp.float32):
-                raise ValueError(
-                    f"precision_mode='mixed' requires fp32 input; got {storage}"
-                )
+                raise ValueError(f"precision_mode='mixed' requires fp32 input; got {storage}")
             compute = jnp.dtype(jnp.float64)
         else:
             compute = storage
@@ -172,11 +170,11 @@ class Interval:
         """Returns the number of dimensions of the interval."""
         return self.lower.ndim
 
-    def __getitem__(self, idx: Union[int, slice]) -> "Interval":
+    def __getitem__(self, idx: int | slice) -> "Interval":
         """Supports indexing and slicing."""
         return Interval(self.lower[idx], self.upper[idx])
 
-    def at_set(self, idx: Union[int, slice], value: "Interval") -> "Interval":
+    def at_set(self, idx: int | slice, value: "Interval") -> "Interval":
         """Functional equivalent of __setitem__: returns a new Interval with updated elements."""
         new_lower = self.lower.at[idx].set(value.lower)
         new_upper = self.upper.at[idx].set(value.upper)
@@ -265,7 +263,7 @@ class MixedIntervalPolynomial:
     def num_interval_coeffs(self) -> int:
         return self.interval_coeffs.shape[0]
 
-    def __getitem__(self, idx: int) -> Union[jax_NDArray, Interval]:
+    def __getitem__(self, idx: int) -> jax_NDArray | Interval:
         if not (-self.num_coeffs < idx < self.num_coeffs):
             raise IndexError("Coefficient index out of range.")
         if idx < 0:
@@ -300,15 +298,13 @@ class MixedIntervalPolynomial:
         cls,
         real_coeffs: jax_NDArray,
         interval_coeffs: Interval,
-        dim: Optional[int] = None,
+        dim: int | None = None,
         basis: PolynomialBasis = "monomial",
     ):
         coeff_len = real_coeffs.shape[0] + interval_coeffs.shape[0]
         if dim is not None:
             layout_from_coeff_len(basis, dim, coeff_len)
-        return cls(
-            real_coeffs=real_coeffs, interval_coeffs=interval_coeffs, basis=basis
-        )
+        return cls(real_coeffs=real_coeffs, interval_coeffs=interval_coeffs, basis=basis)
 
 
 # Type aliases for documentation. Both resolve to MixedIntervalPolynomial;
@@ -335,11 +331,9 @@ class IntermediateEnclosure:
     """An enclosure for some intermediate variable in a Jaxpr expression."""
 
     enclosure: TaylorEnclosure
-    trust_region: Optional[Interval] = None
+    trust_region: Interval | None = None
 
-    def __init__(
-        self, enclosure: TaylorEnclosure, trust_region: Optional[Interval] = None
-    ):
+    def __init__(self, enclosure: TaylorEnclosure, trust_region: Interval | None = None):
         self.enclosure = enclosure
         self.trust_region = trust_region
 
@@ -359,16 +353,12 @@ class IntermediateEnclosure:
         return children, aux_data
 
     @classmethod
-    def tree_unflatten(
-        cls, aux_data: None, children: Tuple[TaylorEnclosure, Optional[Interval]]
-    ):
+    def tree_unflatten(cls, aux_data: None, children: tuple[TaylorEnclosure, Interval | None]):
         enclosure, trust_region = children
         return cls(enclosure=enclosure, trust_region=trust_region)
 
     @classmethod
-    def create(
-        cls, enclosure: TaylorEnclosure, trust_region: Optional[Interval] = None
-    ):
+    def create(cls, enclosure: TaylorEnclosure, trust_region: Interval | None = None):
         return cls(enclosure=enclosure, trust_region=trust_region)
 
 
@@ -376,4 +366,4 @@ class IntermediateEnclosure:
 # outputs takes K IntermediateEnclosure as arguments, plus kwargs for any
 # parameters the primitive has, and returns a tuple of N TaylorEnclosures (or
 # in the special case N=1, a single TaylorEnclosure rather than a tuple).
-PushforwardFunction = Callable[..., Union[TaylorEnclosure, tuple[TaylorEnclosure, ...]]]
+PushforwardFunction = Callable[..., TaylorEnclosure | tuple[TaylorEnclosure, ...]]

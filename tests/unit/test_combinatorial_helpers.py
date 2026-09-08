@@ -43,9 +43,7 @@ def test_combinations_matches_math_comb(n: int, k: int) -> None:
 
 
 @pytest.mark.parametrize("num_terms,total_sum", [(1, 3), (2, 3), (3, 2)])
-def test_generate_k_tuples_numba_enumerates_compositions(
-    num_terms: int, total_sum: int
-) -> None:
+def test_generate_k_tuples_numba_enumerates_compositions(num_terms: int, total_sum: int) -> None:
     rows = np.asarray(generate_k_tuples_numba(num_terms, total_sum))
     assert rows.shape == (comb(total_sum + num_terms - 1, num_terms - 1), num_terms)
     assert np.all(rows >= 0)
@@ -95,9 +93,7 @@ def test_split_inverse_indices_splits_and_rebases_interval_indices():
 
 def test_precompute_integer_power_helpers_maps_expanded_terms_to_basis():
     key = (2, 1, 2)  # dim=2, square of a degree-1 polynomial.
-    k_vecs, unique_exponents, inverse_indices, multinomial = (
-        precompute_integer_power_helpers(key)
-    )
+    k_vecs, unique_exponents, inverse_indices, multinomial = precompute_integer_power_helpers(key)
     basis = dim_degree_to_exponents((2, 1))[0]
     expanded = k_vecs @ basis
     np.testing.assert_array_equal(unique_exponents[inverse_indices], expanded)

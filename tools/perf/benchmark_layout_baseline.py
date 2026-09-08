@@ -307,9 +307,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dims", default="1,2,3", help="comma-separated dimensions")
     parser.add_argument("--degrees", default="1,2,3", help="comma-separated degrees")
-    parser.add_argument(
-        "--dtypes", default="float32", help="comma-separated: float32,float64"
-    )
+    parser.add_argument("--dtypes", default="float32", help="comma-separated: float32,float64")
     parser.add_argument(
         "--batch-sizes", default="1,1024", help="comma-separated batch/data-shape sizes"
     )
@@ -348,22 +346,14 @@ def main() -> None:
                 for degree in degrees:
                     if "metadata_create_degree_exponents_py" in operations:
                         rows.append(
-                            _bench_metadata(
-                                dim, degree, dtype_name, batch_size, args.repeat
-                            )
+                            _bench_metadata(dim, degree, dtype_name, batch_size, args.repeat)
                         )
                     for op in cast(
                         tuple[JitOperationName, ...],
-                        tuple(
-                            x
-                            for x in operations
-                            if x != "metadata_create_degree_exponents_py"
-                        ),
+                        tuple(x for x in operations if x != "metadata_create_degree_exponents_py"),
                     ):
                         rows.append(
-                            _bench_jit_op(
-                                op, dim, degree, dtype_name, batch_size, args.repeat
-                            )
+                            _bench_jit_op(op, dim, degree, dtype_name, batch_size, args.repeat)
                         )
     _write_outputs(rows, _metadata(args), Path(args.out_dir), args.prefix)
 

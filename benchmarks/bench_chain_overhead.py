@@ -19,30 +19,31 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import math
 import os
 import statistics
 import time
-from typing import Callable
+from collections.abc import Callable
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.3")
 
 import jax
 import jax.numpy as jnp
 
-from jnp_bounds.warp_kernels.compose_polynomials.builder import build_compose_kernel
 from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
-
+from jnp_bounds.warp_kernels.compose_polynomials.builder import build_compose_kernel
 
 # ── controlled chain factories ────────────────────────────────────
+
 
 def _make_cublas_op(features: int):
     """Returns a function x -> x @ W that's one cuBLAS SGEMM."""
     W = jnp.asarray(
         jax.random.uniform(jax.random.PRNGKey(0), (features, features), jnp.float32, -0.1, 0.1)
     )
+
     def op(x):
         return x @ W
+
     return op
 
 
@@ -51,34 +52,43 @@ def _make_warp_op(batch: int, features: int, dim: int = 3):
     fused compose kernel at deg=2.
     """
     compose = build_compose_kernel(
-        (batch, features), jnp_dtype=jnp.float32, dim=dim,
-        inner_degree=2, outer_degree=2,
+        (batch, features),
+        jnp_dtype=jnp.float32,
+        dim=dim,
+        inner_degree=2,
+        outer_degree=2,
         function_index=FUNCTION_NAME_MAP["swish"],
         return_jax_ffi_flag=True,
     )
     tr_lo = jnp.full((dim,), -0.2, jnp.float32)
-    tr_hi = jnp.full((dim,),  0.2, jnp.float32)
+    tr_hi = jnp.full((dim,), 0.2, jnp.float32)
+
     def op(real, lo, hi):
         r, il, iu = compose(tr_lo, tr_hi, real, lo, hi)
         return r, il, iu
+
     return op
 
 
 def _cublas_chain(N: int, batch: int, features: int) -> Callable:
     op = _make_cublas_op(features)
+
     def chain(x):
         for _ in range(N):
             x = op(x)
         return x
+
     return chain
 
 
 def _warp_chain(N: int, batch: int, features: int) -> Callable:
     op = _make_warp_op(batch, features)
+
     def chain(real, lo, hi):
         for _ in range(N):
             real, lo, hi = op(real, lo, hi)
         return real, lo, hi
+
     return chain
 
 
@@ -101,6 +111,7 @@ def _alternating_chain(N: int, batch: int, features: int) -> Callable:
             else:
                 real, lo, hi = warp_op(real, lo, hi)
         return real, lo, hi
+
     return chain
 
 
@@ -129,10 +140,12 @@ def _grouped_chain(N: int, batch: int, features: int) -> Callable:
             i += blen
             block_is_cublas = not block_is_cublas
         return real, lo, hi
+
     return chain
 
 
 # ── timing ─────────────────────────────────────────────────────────
+
 
 def _bench(fn, args, warmup=3, iters=30):
     for _ in range(warmup):
@@ -153,7 +166,8 @@ def _linear_fit(points):
     n = len(points)
     xs = [float(x) for x, _ in points]
     ys = [y for _, y in points]
-    xm = sum(xs) / n; ym = sum(ys) / n
+    xm = sum(xs) / n
+    ym = sum(ys) / n
     num = sum((x - xm) * (y - ym) for x, y in zip(xs, ys))
     den = sum((x - xm) ** 2 for x in xs)
     b = num / den if den else 0.0
@@ -162,6 +176,7 @@ def _linear_fit(points):
 
 
 # ── main ──────────────────────────────────────────────────────────
+
 
 def main():
     p = argparse.ArgumentParser()
@@ -172,13 +187,18 @@ def main():
     args = p.parse_args()
 
     B, F = args.batch, args.features
-    num_real = 4; num_intv = 6  # dim=3, deg=2
+    num_real = 4
+    num_intv = 6  # dim=3, deg=2
 
     # Inputs
-    real = jnp.asarray(jax.random.normal(jax.random.PRNGKey(0), (num_real, B, F), jnp.float32) * 0.1)
-    lo   = jnp.asarray(jax.random.normal(jax.random.PRNGKey(1), (num_intv, B, F), jnp.float32) * 0.05)
-    hi   = lo + jnp.asarray(jax.random.uniform(jax.random.PRNGKey(2), (num_intv, B, F), jnp.float32) * 0.02)
-    x    = jnp.asarray(jax.random.normal(jax.random.PRNGKey(3), (B, F), jnp.float32) * 0.1)
+    real = jnp.asarray(
+        jax.random.normal(jax.random.PRNGKey(0), (num_real, B, F), jnp.float32) * 0.1
+    )
+    lo = jnp.asarray(jax.random.normal(jax.random.PRNGKey(1), (num_intv, B, F), jnp.float32) * 0.05)
+    hi = lo + jnp.asarray(
+        jax.random.uniform(jax.random.PRNGKey(2), (num_intv, B, F), jnp.float32) * 0.02
+    )
+    x = jnp.asarray(jax.random.normal(jax.random.PRNGKey(3), (B, F), jnp.float32) * 0.1)
 
     def _wrap(fn):
         if args.no_jit:
@@ -186,10 +206,10 @@ def main():
         return jax.jit(fn)
 
     chains = {
-        "cuBLAS only":  (_cublas_chain, (x,)),
-        "Warp only":    (_warp_chain,  (real, lo, hi)),
-        "alternating":  (_alternating_chain, (real, lo, hi)),
-        "grouped (b5)": (_grouped_chain,     (real, lo, hi)),
+        "cuBLAS only": (_cublas_chain, (x,)),
+        "Warp only": (_warp_chain, (real, lo, hi)),
+        "alternating": (_alternating_chain, (real, lo, hi)),
+        "grouped (b5)": (_grouped_chain, (real, lo, hi)),
     }
 
     print(f"batch={B} features={F}  (jit={'off' if args.no_jit else 'on'})")
@@ -203,9 +223,9 @@ def main():
             per_type[name].append((N, t))
         xs = per_type[name]
         a, b = _linear_fit(xs)
-        line = "  ".join(f"N={n:2d}: {t*1e6:>7.1f}µs" for n, t in xs)
+        line = "  ".join(f"N={n:2d}: {t * 1e6:>7.1f}µs" for n, t in xs)
         print(f"  {name:<15s}  {line}")
-        print(f"  {'':<15s}  fit: intercept={a*1e6:>6.1f}µs   slope={b*1e6:>6.2f}µs/op")
+        print(f"  {'':<15s}  fit: intercept={a * 1e6:>6.1f}µs   slope={b * 1e6:>6.2f}µs/op")
 
     # Compare slopes
     print("─" * 78)

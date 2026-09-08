@@ -76,29 +76,19 @@ class PolynomialLayout(Protocol):
 
     def low_degree_indices_np(self, low_degree: int) -> LowHighAdditionCacheValueNP: ...
 
-    def low_degree_indices_static(
-        self, low_degree: int
-    ) -> LowHighAdditionCacheValueStatic: ...
+    def low_degree_indices_static(self, low_degree: int) -> LowHighAdditionCacheValueStatic: ...
 
-    def low_degree_indices_jnp(
-        self, low_degree: int
-    ) -> LowHighAdditionCacheValueJNP: ...
+    def low_degree_indices_jnp(self, low_degree: int) -> LowHighAdditionCacheValueJNP: ...
 
     def bilinear_metadata_np(self, degree_b: int) -> BilinearExponentsCacheValueNP: ...
 
-    def bilinear_metadata_static(
-        self, degree_b: int
-    ) -> BilinearExponentsCacheValueStatic: ...
+    def bilinear_metadata_static(self, degree_b: int) -> BilinearExponentsCacheValueStatic: ...
 
-    def bilinear_metadata_jnp(
-        self, degree_b: int
-    ) -> BilinearExponentsCacheValueJNP: ...
+    def bilinear_metadata_jnp(self, degree_b: int) -> BilinearExponentsCacheValueJNP: ...
 
     def integer_power_metadata_np(self, power: int) -> PowerHelperCacheValueNP: ...
 
-    def integer_power_metadata_static(
-        self, power: int
-    ) -> PowerHelperCacheValueStatic: ...
+    def integer_power_metadata_static(self, power: int) -> PowerHelperCacheValueStatic: ...
 
     def integer_power_metadata_jnp(self, power: int) -> PowerHelperCacheValueJNP: ...
 
@@ -163,9 +153,7 @@ class MonomialLayout:
 
         return low_high_addition_cache.np[(self.dim, low_degree, self.degree)]
 
-    def low_degree_indices_static(
-        self, low_degree: int
-    ) -> LowHighAdditionCacheValueStatic:
+    def low_degree_indices_static(self, low_degree: int) -> LowHighAdditionCacheValueStatic:
         from jnp_bounds.utils.addition import low_high_addition_cache
 
         return low_high_addition_cache.static[(self.dim, low_degree, self.degree)]
@@ -180,9 +168,7 @@ class MonomialLayout:
 
         return bilinear_exponents_cache.np[(self.dim, self.degree, degree_b)]
 
-    def bilinear_metadata_static(
-        self, degree_b: int
-    ) -> BilinearExponentsCacheValueStatic:
+    def bilinear_metadata_static(self, degree_b: int) -> BilinearExponentsCacheValueStatic:
         from jnp_bounds.utils.bilinear import bilinear_exponents_cache
 
         return bilinear_exponents_cache.static[(self.dim, self.degree, degree_b)]
@@ -207,9 +193,7 @@ class MonomialLayout:
 
         return integer_power_helper_cache.jnp[(self.dim, self.degree, power)]
 
-    def degree_reduction_metadata_np(
-        self, reduction_degree: int
-    ) -> ReductionDegreeCacheValueNP:
+    def degree_reduction_metadata_np(self, reduction_degree: int) -> ReductionDegreeCacheValueNP:
         from jnp_bounds.utils.degree_reduction import degree_reduction_cache
 
         return degree_reduction_cache.np[(self.dim, self.degree, reduction_degree)]
@@ -221,9 +205,7 @@ class MonomialLayout:
 
         return degree_reduction_cache.static[(self.dim, self.degree, reduction_degree)]
 
-    def degree_reduction_metadata_jnp(
-        self, reduction_degree: int
-    ) -> ReductionDegreeCacheValueJNP:
+    def degree_reduction_metadata_jnp(self, reduction_degree: int) -> ReductionDegreeCacheValueJNP:
         from jnp_bounds.utils.degree_reduction import degree_reduction_cache
 
         return degree_reduction_cache.jnp[(self.dim, self.degree, reduction_degree)]
@@ -297,9 +279,7 @@ def require_monomial_basis(basis: str, *, context: str = "operation") -> None:
     try:
         _normalize_basis(basis)
     except NotImplementedError as exc:
-        raise NotImplementedError(
-            f"{context} supports only monomial polynomials today."
-        ) from exc
+        raise NotImplementedError(f"{context} supports only monomial polynomials today.") from exc
 
 
 __all__ = [

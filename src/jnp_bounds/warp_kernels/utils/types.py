@@ -1,17 +1,54 @@
-from jaxtyping import Array, Num
+from typing import TypeAlias
+
 import warp as wp
-from typing import TypeAlias, Dict, Union, Type
+from jaxtyping import Array, Num
 
 jnp_1d_buffer = Num[Array, "N"]
-wp_dtype : TypeAlias = Union[wp.int8, wp.uint8, wp.int16, wp.uint16, wp.int32, wp.uint32, wp.int64, wp.uint64, wp.float16, wp.float32, wp.float64]
-wp_vec2_t : TypeAlias = Union[wp.vec2b, wp.vec2ub, wp.vec2s, wp.vec2us, wp.vec2i, wp.vec2ui, wp.vec2l, wp.vec2ul, wp.vec2h, wp.vec2f, wp.vec2d]
-wp_vec3_t : TypeAlias = Union[wp.vec3b, wp.vec3ub, wp.vec3s, wp.vec3us, wp.vec3i, wp.vec3ui, wp.vec3l, wp.vec3ul, wp.vec3h, wp.vec3f, wp.vec3d]
+wp_dtype: TypeAlias = (
+    wp.int8
+    | wp.uint8
+    | wp.int16
+    | wp.uint16
+    | wp.int32
+    | wp.uint32
+    | wp.int64
+    | wp.uint64
+    | wp.float16
+    | wp.float32
+    | wp.float64
+)
+wp_vec2_t: TypeAlias = (
+    wp.vec2b
+    | wp.vec2ub
+    | wp.vec2s
+    | wp.vec2us
+    | wp.vec2i
+    | wp.vec2ui
+    | wp.vec2l
+    | wp.vec2ul
+    | wp.vec2h
+    | wp.vec2f
+    | wp.vec2d
+)
+wp_vec3_t: TypeAlias = (
+    wp.vec3b
+    | wp.vec3ub
+    | wp.vec3s
+    | wp.vec3us
+    | wp.vec3i
+    | wp.vec3ui
+    | wp.vec3l
+    | wp.vec3ul
+    | wp.vec3h
+    | wp.vec3f
+    | wp.vec3d
+)
 
-wp_tr1_t : TypeAlias = Union[wp.vec2h, wp.vec2f, wp.vec2d]
-wp_tr2_t : TypeAlias = Union[wp.mat22h, wp.mat22f, wp.mat22d]
-wp_tr3_t : TypeAlias = Union[wp.mat33h, wp.mat33f, wp.mat33d]
+wp_tr1_t: TypeAlias = wp.vec2h | wp.vec2f | wp.vec2d
+wp_tr2_t: TypeAlias = wp.mat22h | wp.mat22f | wp.mat22d
+wp_tr3_t: TypeAlias = wp.mat33h | wp.mat33f | wp.mat33d
 
-dtype_to_vec2_map : Dict[Type[wp_dtype], Type[wp_vec2_t]]= {
+dtype_to_vec2_map: dict[type[wp_dtype], type[wp_vec2_t]] = {
     wp.int8: wp.vec2b,
     wp.uint8: wp.vec2ub,
     wp.int16: wp.vec2s,
@@ -26,7 +63,7 @@ dtype_to_vec2_map : Dict[Type[wp_dtype], Type[wp_vec2_t]]= {
 }
 
 
-dtype_to_vec3_map : Dict[Type[wp_dtype], Type[wp_vec3_t]]= {
+dtype_to_vec3_map: dict[type[wp_dtype], type[wp_vec3_t]] = {
     wp.int8: wp.vec3b,
     wp.uint8: wp.vec3ub,
     wp.int16: wp.vec3s,
@@ -40,7 +77,8 @@ dtype_to_vec3_map : Dict[Type[wp_dtype], Type[wp_vec3_t]]= {
     wp.float64: wp.vec3d,
 }
 
-_enclosure_type_cache: Dict = {}
+_enclosure_type_cache: dict = {}
+
 
 def get_enclosure_types(wp_dtype_key):
     """Return (LinearEnclosure, QuadraticEnclosure, CubicEnclosure) Warp struct types for the given wp_dtype."""
@@ -73,7 +111,7 @@ def get_enclosure_types(wp_dtype_key):
     return result
 
 
-dtype_and_dim_to_tr_map : Dict[tuple[Type[wp_dtype], int], Type[Union[wp_tr1_t, wp_tr2_t, wp_tr3_t]]] = {
+dtype_and_dim_to_tr_map: dict[tuple[type[wp_dtype], int], type[wp_tr1_t | wp_tr2_t | wp_tr3_t]] = {
     (wp.float16, 1): wp.vec2h,
     (wp.float32, 1): wp.vec2f,
     (wp.float64, 1): wp.vec2d,

@@ -29,8 +29,10 @@ Tolerance discipline:
 Module-level `required_axes` gate enforces dtype coverage at
 collection time.
 """
+
 import os
 import sys
+
 import numpy as np
 import pytest
 
@@ -39,15 +41,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import jax
 import jax.numpy as jnp
+
 # Enable x64 so fp64 dtype-axis tests can run alongside fp32. Must be set
 # before any jax computation; conftest GPU pin still applies.
 jax.config.update("jax_enable_x64", True)
 import jax.lax
+
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.types import Interval
-
 from tests._helpers import assert_dtype
-
 
 # Every test in this module collectively covers fp32 and fp64.
 # Enforced at collection time by tests/conftest.py.
@@ -86,10 +88,9 @@ def _truth_4corner(a_lo, a_hi, b):
 
     Returns (truth_lo, truth_hi)."""
     b = np.asarray(b)
-    b_pos = np.where(b > 0, b, 0.).astype(b.dtype)
-    b_neg = np.where(b < 0, b, 0.).astype(b.dtype)
-    return (a_lo @ b_pos + a_hi @ b_neg,
-            a_hi @ b_pos + a_lo @ b_neg)
+    b_pos = np.where(b > 0, b, 0.0).astype(b.dtype)
+    b_neg = np.where(b < 0, b, 0.0).astype(b.dtype)
+    return (a_lo @ b_pos + a_hi @ b_neg, a_hi @ b_pos + a_lo @ b_neg)
 
 
 def _sample_x_in_interval(a_lo, a_hi, n_samples, rng):
@@ -113,11 +114,11 @@ def _assert_encloses_4corner(r, a_lo, a_hi, b, K, np_dtype):
     abs_a = np.maximum(np.abs(a_lo), np.abs(a_hi))
     pad = (2 * K + 8) * eps * (abs_a @ np.abs(b))
     assert np.all(out_lo <= truth_lo + pad), (
-        f"lower bound violation: max excess = "
-        f"{np.max(out_lo - truth_lo - pad):.3e}")
+        f"lower bound violation: max excess = {np.max(out_lo - truth_lo - pad):.3e}"
+    )
     assert np.all(truth_hi - pad <= out_hi), (
-        f"upper bound violation: max shortfall = "
-        f"{np.max(truth_hi - pad - out_hi):.3e}")
+        f"upper bound violation: max shortfall = {np.max(truth_hi - pad - out_hi):.3e}"
+    )
 
 
 # ─── sign-pattern edge cases (test enclosure, not equality) ─────────
@@ -164,8 +165,7 @@ def test_matmul_b_straddles_zero_brackets_truth(dtype):
     rng = np.random.default_rng(99)
     a_lo = rng.normal(size=(2, K)).astype(np_dtype) * np_dtype(0.1)
     a_hi = a_lo + rng.uniform(0.001, 0.01, (2, K)).astype(np_dtype)
-    b = (rng.choice([-1.0, 1.0], (K, 3))
-         * rng.uniform(0.5, 2.0, (K, 3))).astype(np_dtype)
+    b = (rng.choice([-1.0, 1.0], (K, 3)) * rng.uniform(0.5, 2.0, (K, 3))).astype(np_dtype)
 
     r = _matmul_iv(a_lo, a_hi, b, dtype=dtype)
     _assert_encloses_4corner(r, a_lo, a_hi, b, K, np_dtype)
@@ -189,8 +189,8 @@ def test_matmul_zero_width_input_widening_only(dtype):
     # dot-product accumulation noise on each side.
     expected_max_width = (4 + 2 * K) * eps * (np.abs(a) @ np.abs(b))
     assert np.all(width <= expected_max_width), (
-        f"point input width > pad bound:\n"
-        f"  width = {width}\n  bound = {expected_max_width}")
+        f"point input width > pad bound:\n  width = {width}\n  bound = {expected_max_width}"
+    )
 
 
 # ─── validity via sampling ────────────────────────────────────────────
@@ -221,10 +221,12 @@ def test_matmul_validity_random_sampling(dtype, K, n_samples):
         slop = (K + 4) * eps * np.maximum(np.abs(truth), eps)
         assert np.all(out_lo <= truth + slop), (
             f"K={K}, dtype={dtype}: lower bound violated, max excess = "
-            f"{np.max(out_lo - truth - slop)}")
+            f"{np.max(out_lo - truth - slop)}"
+        )
         assert np.all(truth - slop <= out_hi), (
             f"K={K}, dtype={dtype}: upper bound violated, max excess = "
-            f"{np.max(truth - slop - out_hi)}")
+            f"{np.max(truth - slop - out_hi)}"
+        )
 
 
 # ─── accumulation-depth scaling ──────────────────────────────────────
@@ -249,32 +251,35 @@ def test_matmul_K_scaling_validity(dtype, K):
 # ─── dimension_numbers variants ──────────────────────────────────────
 
 
-@pytest.mark.parametrize("dim_nums,a_shape,b_shape,truth_op", [
-    ((((1,), (0,)), ((), ())), (4, 8), (8, 6), "a @ b"),
-    ((((0,), (0,)), ((), ())), (8, 4), (8, 6), "a.T @ b"),
-    ((((1,), (1,)), ((), ())), (4, 8), (6, 8), "a @ b.T"),
-    ((((0,), (1,)), ((), ())), (8, 4), (6, 8), "a.T @ b.T"),
-])
+@pytest.mark.parametrize(
+    "dim_nums,a_shape,b_shape,truth_op",
+    [
+        ((((1,), (0,)), ((), ())), (4, 8), (8, 6), "a @ b"),
+        ((((0,), (0,)), ((), ())), (8, 4), (8, 6), "a.T @ b"),
+        ((((1,), (1,)), ((), ())), (4, 8), (6, 8), "a @ b.T"),
+        ((((0,), (1,)), ((), ())), (8, 4), (6, 8), "a.T @ b.T"),
+    ],
+)
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_matmul_dimension_numbers_variants(dtype, dim_nums, a_shape,
-                                           b_shape, truth_op):
+def test_matmul_dimension_numbers_variants(dtype, dim_nums, a_shape, b_shape, truth_op):
     """The dispatcher fast-paths 4 dimension_number tuples. For each,
     verify the output encloses the 4-corner truth computed via direct
     `jax.lax.dot_general` (using the same contraction pattern)."""
     np_dtype = _np_dtype_for(dtype)
-    rng = np.random.default_rng(hash(truth_op) & 0x7fff_ffff)
+    rng = np.random.default_rng(hash(truth_op) & 0x7FFF_FFFF)
     a_lo = rng.normal(size=a_shape).astype(np_dtype) * np_dtype(0.1)
     a_hi = a_lo + rng.uniform(0.001, 0.01, a_shape).astype(np_dtype)
     b = rng.normal(size=b_shape).astype(np_dtype)
 
     r = _matmul_iv(a_lo, a_hi, b, dim_nums=dim_nums, dtype=dtype)
 
-    b_pos = np.where(b > 0, b, 0.).astype(np_dtype)
-    b_neg = np.where(b < 0, b, 0.).astype(np_dtype)
+    b_pos = np.where(b > 0, b, 0.0).astype(np_dtype)
+    b_neg = np.where(b < 0, b, 0.0).astype(np_dtype)
 
     def dg(x, y):
-        return np.asarray(jax.lax.dot_general(
-            jnp.asarray(x, dtype), jnp.asarray(y, dtype), dim_nums))
+        return np.asarray(
+            jax.lax.dot_general(jnp.asarray(x, dtype), jnp.asarray(y, dtype), dim_nums)
+        )
 
     truth_lo = dg(a_lo, b_pos) + dg(a_hi, b_neg)
     truth_hi = dg(a_hi, b_pos) + dg(a_lo, b_neg)
@@ -285,10 +290,8 @@ def test_matmul_dimension_numbers_variants(dtype, dim_nums, a_shape,
     abs_a = np.maximum(np.abs(a_lo), np.abs(a_hi))
     abs_prod = dg(abs_a, np.abs(b))
     pad = (2 * K + 8) * eps * abs_prod
-    assert np.all(out_lo <= truth_lo + pad), (
-        f"{truth_op} dtype={dtype}: lower bound violated")
-    assert np.all(truth_hi - pad <= out_hi), (
-        f"{truth_op} dtype={dtype}: upper bound violated")
+    assert np.all(out_lo <= truth_lo + pad), f"{truth_op} dtype={dtype}: lower bound violated"
+    assert np.all(truth_hi - pad <= out_hi), f"{truth_op} dtype={dtype}: upper bound violated"
 
 
 # ─── batched 3D ───────────────────────────────────────────────────────
@@ -306,12 +309,10 @@ def test_matmul_3d_input_2d_weights(dtype):
     K_coef, B, D_in, D_out = 6, 4, 8, 5
     rng = np.random.default_rng(11)
     a_lo = rng.normal(size=(K_coef, B, D_in)).astype(np_dtype) * np_dtype(0.1)
-    a_hi = a_lo + rng.uniform(0.001, 0.01,
-                              (K_coef, B, D_in)).astype(np_dtype)
+    a_hi = a_lo + rng.uniform(0.001, 0.01, (K_coef, B, D_in)).astype(np_dtype)
     b = rng.normal(size=(D_in, D_out)).astype(np_dtype)
 
-    r = _matmul_iv(a_lo, a_hi, b, dim_nums=(((2,), (0,)), ((), ())),
-                   dtype=dtype)
+    r = _matmul_iv(a_lo, a_hi, b, dim_nums=(((2,), (0,)), ((), ())), dtype=dtype)
     assert r.lower.shape == (K_coef, B, D_out)
     assert r.upper.shape == (K_coef, B, D_out)
 
@@ -338,8 +339,7 @@ def test_matmul_output_width_nonnegative(dtype):
     b = rng.normal(size=(8, 4)).astype(np_dtype)
     r = _matmul_iv(a_lo, a_hi, b, dtype=dtype)
     width = np.asarray(r.upper) - np.asarray(r.lower)
-    assert np.all(width >= -np.finfo(np_dtype).tiny), (
-        f"negative width: min = {np.min(width)}")
+    assert np.all(width >= -np.finfo(np_dtype).tiny), f"negative width: min = {np.min(width)}"
 
 
 # ─── plain array passthrough (non-Interval a) ─────────────────────────
@@ -358,26 +358,29 @@ def test_matmul_plain_array_a_passes_through(dtype):
     b = rng.normal(size=(K, 2)).astype(np_dtype)
 
     out = ia.matrix_multiplication(
-        jnp.asarray(a, dtype), jnp.asarray(b, dtype),
+        jnp.asarray(a, dtype),
+        jnp.asarray(b, dtype),
         dimension_numbers=_DEFAULT_DIM_NUMS,
     )
 
     # Should be a plain array, not an Interval.
     assert not isinstance(out, Interval), (
-        f"expected bare array passthrough, got Interval: {type(out)}")
+        f"expected bare array passthrough, got Interval: {type(out)}"
+    )
 
     # Compare to a direct dot_general on the same dtype — exact match
     # modulo final-bit rounding (no widening applied on the array path).
-    expected = np.asarray(jax.lax.dot_general(
-        jnp.asarray(a, dtype), jnp.asarray(b, dtype),
-        _DEFAULT_DIM_NUMS))
+    expected = np.asarray(
+        jax.lax.dot_general(jnp.asarray(a, dtype), jnp.asarray(b, dtype), _DEFAULT_DIM_NUMS)
+    )
     actual = np.asarray(out)
     eps = np.finfo(np_dtype).eps
     tol = K * eps * np.maximum(np.abs(expected), eps)
     diff = np.abs(actual.astype(np.float64) - expected.astype(np.float64))
     assert np.all(diff <= tol), (
         f"passthrough mismatch dtype={dtype}: max diff = {np.max(diff):.3e}, "
-        f"max tol = {np.max(tol):.3e}")
+        f"max tol = {np.max(tol):.3e}"
+    )
 
 
 # ─── dtype preservation ───────────────────────────────────────────────
@@ -395,5 +398,5 @@ def test_matmul_output_dtype_preserved(dtype):
     b = rng.normal(size=(K, 3)).astype(np_dtype)
 
     r = _matmul_iv(a_lo, a_hi, b, dtype=dtype)
-    assert_dtype(r.lower, dtype, msg=f"lower dtype mismatch: ")
-    assert_dtype(r.upper, dtype, msg=f"upper dtype mismatch: ")
+    assert_dtype(r.lower, dtype, msg="lower dtype mismatch: ")
+    assert_dtype(r.upper, dtype, msg="upper dtype mismatch: ")

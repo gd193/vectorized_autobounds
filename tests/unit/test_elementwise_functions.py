@@ -23,6 +23,7 @@ Conventions:
   - ulp tolerance scales with the number of mul-add ops in the formula
     (sigmoid_derivative case_3 hits ~6 multiplies, so n_ulp=8 there).
 """
+
 from __future__ import annotations
 
 import math
@@ -39,13 +40,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 import jax
 
 jax.config.update("jax_enable_x64", True)
-import jax.numpy as jnp  # noqa: E402
+import jax.numpy as jnp
 
-from jnp_bounds import elementwise_functions as ef  # noqa: E402
-from jnp_bounds.types import Interval  # noqa: E402
-
-from tests._helpers import assert_close  # noqa: E402
-
+from jnp_bounds import elementwise_functions as ef
+from jnp_bounds.types import Interval
+from tests._helpers import assert_close
 
 _DTYPES = [jnp.float32, jnp.float64]
 
@@ -122,16 +121,16 @@ def _sympy_deriv_eval(name: str, order: int, xs: np.ndarray) -> np.ndarray:
 # returns a particular convention at the kink which sympy may differ on.
 
 _SAMPLE_GRIDS = {
-    "abs":        np.linspace(-5.0, 5.0, 21)[1:-1],     # avoid 0 and bdry
-    "exp":        np.linspace(-3.0, 3.0, 17),
-    "log":        np.linspace(0.1, 5.0, 17),
-    "sigmoid":    np.linspace(-5.0, 5.0, 17),
-    "softplus":   np.linspace(-5.0, 5.0, 17),
-    "swish":      np.linspace(-5.0, 5.0, 17),
-    "relu":       np.linspace(-3.0, 3.0, 13),
+    "abs": np.linspace(-5.0, 5.0, 21)[1:-1],  # avoid 0 and bdry
+    "exp": np.linspace(-3.0, 3.0, 17),
+    "log": np.linspace(0.1, 5.0, 17),
+    "sigmoid": np.linspace(-5.0, 5.0, 17),
+    "softplus": np.linspace(-5.0, 5.0, 17),
+    "swish": np.linspace(-5.0, 5.0, 17),
+    "relu": np.linspace(-3.0, 3.0, 13),
     "leaky_relu": np.linspace(-3.0, 3.0, 13),
-    "gelu":       np.linspace(-3.0, 3.0, 17),
-    "hard_silu":  np.linspace(-2.5, 2.5, 13),  # avoid kinks at ±3
+    "gelu": np.linspace(-3.0, 3.0, 17),
+    "hard_silu": np.linspace(-2.5, 2.5, 13),  # avoid kinks at ±3
 }
 
 
@@ -207,9 +206,14 @@ def test_get_function_matches_sympy_derivatives(name, max_order, order, dtype):
     # Use abs_floor=1 to avoid relative tolerance collapsing to zero on
     # near-zero outputs (e.g. softplus(-5) ≈ 0.0067, where 16*eps relative
     # is below the implementation's absolute precision).
-    assert_close(actual[finite], expected[finite], n_ulp=n_ulp,
-                 dtype=np_dt, abs_floor=np_dt(1.0),
-                 msg=f"{name} d{order} {dtype}: ")
+    assert_close(
+        actual[finite],
+        expected[finite],
+        n_ulp=n_ulp,
+        dtype=np_dt,
+        abs_floor=np_dt(1.0),
+        msg=f"{name} d{order} {dtype}: ",
+    )
 
 
 @pytest.mark.parametrize("name", ["relu", "leaky_relu", "abs"])
@@ -224,8 +228,7 @@ def test_get_function_piecewise_order_zero_matches_sympy(name, dtype):
     f = ef.get_function(fid)
     actual = np.asarray(f(jnp.asarray(xs)))
     expected = _sympy_deriv_eval(name, 0, xs.astype(np.float64))
-    assert_close(actual, expected, n_ulp=4,
-                 dtype=_np_dtype_for(dtype), msg=f"{name} d0 {dtype}: ")
+    assert_close(actual, expected, n_ulp=4, dtype=_np_dtype_for(dtype), msg=f"{name} d0 {dtype}: ")
 
 
 @pytest.mark.no_required_axes  # NotImplementedError raise path; dtype-irrelevant
@@ -241,11 +244,20 @@ def test_get_function_unknown_name_raises():
 
 @pytest.mark.parametrize(
     "name,degree",
-    [("exp", 1), ("exp", 2), ("exp", 3), ("sigmoid", 1), ("sigmoid", 2),
-     ("softplus", 3), ("swish", 2), ("log", 1), ("log", 3)])
+    [
+        ("exp", 1),
+        ("exp", 2),
+        ("exp", 3),
+        ("sigmoid", 1),
+        ("sigmoid", 2),
+        ("softplus", 3),
+        ("swish", 2),
+        ("log", 1),
+        ("log", 3),
+    ],
+)
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_taylor_polynomial_coefficients_match_factorial_derivative(
-        name, degree, dtype):
+def test_taylor_polynomial_coefficients_match_factorial_derivative(name, degree, dtype):
     """Coefficient i must equal f^(i)(x0) / i!. Compare directly to
     ``get_function(derivative_id(i))(x0) / FACTORIALS[i]``."""
     rng = np.random.default_rng(seed=20240507)
@@ -263,9 +275,13 @@ def test_taylor_polynomial_coefficients_match_factorial_derivative(
         expected = np.asarray(deriv).astype(np.float64) / fact
         # Single division → 1 ulp; high-order swish derivative chains
         # need a few extra ulps.
-        assert_close(np.asarray(coeffs[i]), expected.astype(np_dt),
-                     n_ulp=16, dtype=np_dt,
-                     msg=f"{name} deg={degree} coeff i={i} {dtype}: ")
+        assert_close(
+            np.asarray(coeffs[i]),
+            expected.astype(np_dt),
+            n_ulp=16,
+            dtype=np_dt,
+            msg=f"{name} deg={degree} coeff i={i} {dtype}: ",
+        )
 
 
 # ─── 4. get_range — soundness bracket ─────────────────────────────────
@@ -279,8 +295,7 @@ def test_taylor_polynomial_coefficients_match_factorial_derivative(
 #     a slack proportional to the constants' precision, which would
 #     mask real bugs. Document as an open gap.
 #   - "swish": local min constant has more digits but still inexact.
-_RANGE_FUNCS = ["exp", "log", "sigmoid", "softplus", "relu",
-                "leaky_relu", "abs"]
+_RANGE_FUNCS = ["exp", "log", "sigmoid", "softplus", "relu", "leaky_relu", "abs"]
 
 
 @pytest.mark.parametrize("name", _RANGE_FUNCS)
@@ -312,10 +327,8 @@ def test_get_range_brackets_dense_samples(name, dtype):
 
     eps = np.finfo(np_dt).eps
     slack = 16 * eps * np.maximum(np.abs(fv), 1.0)
-    assert np.all(fv >= rng_lo[:, None] - slack), (
-        f"{name} {dtype}: get_range lower violated")
-    assert np.all(fv <= rng_hi[:, None] + slack), (
-        f"{name} {dtype}: get_range upper violated")
+    assert np.all(fv >= rng_lo[:, None] - slack), f"{name} {dtype}: get_range lower violated"
+    assert np.all(fv <= rng_hi[:, None] + slack), f"{name} {dtype}: get_range upper violated"
 
 
 @pytest.mark.no_required_axes  # NotImplementedError raise path; dtype-irrelevant
@@ -335,8 +348,7 @@ def test_monotone_over_softplus_is_increasing_everywhere():
     """Softplus is monotonically increasing on all of R."""
     fid = ef.SOFTPLUS
     fdata = ef.get_function_data(fid)
-    region = Interval(jnp.array([-5.0, -1.0, 0.0]),
-                      jnp.array([-1.0, 0.0, 5.0]))
+    region = Interval(jnp.array([-5.0, -1.0, 0.0]), jnp.array([-1.0, 0.0, 5.0]))
     decreasing, increasing = fdata.monotone_over(region)
     assert np.all(np.asarray(increasing))
     assert not np.any(np.asarray(decreasing))
@@ -347,10 +359,11 @@ def test_monotone_over_softplus_is_increasing_everywhere():
     [
         # softplus'' has its single max at 0: increasing on (-inf,0],
         # decreasing on [0,inf), neither on a region straddling 0.
-        (-5.0, -1.0, True,  False),    # left of max → increasing
-        (-2.0,  3.0, False, False),    # straddles → neither
-        ( 0.5,  3.0, False, True),     # right of max → decreasing
-    ])
+        (-5.0, -1.0, True, False),  # left of max → increasing
+        (-2.0, 3.0, False, False),  # straddles → neither
+        (0.5, 3.0, False, True),  # right of max → decreasing
+    ],
+)
 @pytest.mark.no_required_axes  # boolean monotonicity classification; dtype-irrelevant
 def test_monotone_over_softplus_d2_per_region(lo, hi, expect_inc, expect_dec):
     """softplus'' = sigmoid'(x) = sigmoid(x)*(1-sigmoid(x)); it has a max
@@ -399,24 +412,28 @@ def test_taylor_polynomial_coefficients_dtype_preserved(dtype):
     fid = ef.FunctionId("exp")
     x0 = jnp.asarray([0.5, 1.0, -0.5], dtype=dtype)
     coeffs = ef.get_taylor_polynomial_coefficients(fid, 3, x0)
-    assert coeffs.dtype == dtype, (
-        f"expected {dtype}, got {coeffs.dtype}")
+    assert coeffs.dtype == dtype, f"expected {dtype}, got {coeffs.dtype}"
 
 
 # ─── 7. Piecewise function derivative orders 1+ ───────────────────────
 
 
-@pytest.mark.parametrize("name,order", [
-    ("relu",       1),
-    ("leaky_relu", 1),
-    ("abs",        1),
-    ("relu",       2), ("relu",       3),
-    ("leaky_relu", 2), ("leaky_relu", 3),
-    # abs d2 = 2*DiracDelta in sympy (distributional). Production
-    # convention returns 0 off the kink — which matches the distributional
-    # value 0 off the support. We assert prod == 0 directly without
-    # going through sympy lambdify (which can't materialize DiracDelta).
-])
+@pytest.mark.parametrize(
+    "name,order",
+    [
+        ("relu", 1),
+        ("leaky_relu", 1),
+        ("abs", 1),
+        ("relu", 2),
+        ("relu", 3),
+        ("leaky_relu", 2),
+        ("leaky_relu", 3),
+        # abs d2 = 2*DiracDelta in sympy (distributional). Production
+        # convention returns 0 off the kink — which matches the distributional
+        # value 0 off the support. We assert prod == 0 directly without
+        # going through sympy lambdify (which can't materialize DiracDelta).
+    ],
+)
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_piecewise_derivatives_match_sympy_off_kinks(name, order, dtype):
     """Pattern A — order-1+ derivatives of piecewise functions are well
@@ -429,9 +446,14 @@ def test_piecewise_derivatives_match_sympy_off_kinks(name, order, dtype):
     expected = _sympy_deriv_eval(name, order, xs.astype(np.float64))
     finite = np.isfinite(expected)
     np_dt = _np_dtype_for(dtype)
-    assert_close(actual[finite], expected[finite], n_ulp=4,
-                 dtype=np_dt, abs_floor=np_dt(1.0),
-                 msg=f"{name} d{order} {dtype}: ")
+    assert_close(
+        actual[finite],
+        expected[finite],
+        n_ulp=4,
+        dtype=np_dt,
+        abs_floor=np_dt(1.0),
+        msg=f"{name} d{order} {dtype}: ",
+    )
 
 
 @pytest.mark.parametrize("order", [2, 3])
@@ -444,26 +466,30 @@ def test_abs_high_order_derivatives_are_zero_off_kink(order, dtype):
     fid = ef.FunctionId("abs").derivative_id(order)
     actual = np.asarray(ef.get_function(fid)(jnp.asarray(xs)))
     expected = np.zeros_like(actual)
-    assert_close(actual, expected, n_ulp=1, dtype=np_dt,
-                 abs_floor=np_dt(1.0),
-                 msg=f"abs d{order} {dtype}: ")
+    assert_close(
+        actual, expected, n_ulp=1, dtype=np_dt, abs_floor=np_dt(1.0), msg=f"abs d{order} {dtype}: "
+    )
 
 
 @pytest.mark.parametrize("order", [1, 2])
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_hard_silu_derivatives_match_sympy_off_kinks(order, dtype):
     """hard_silu order 1 and 2 are non-zero off kinks; lock the values."""
-    xs = _filter_kinks("hard_silu",
-                       _SAMPLE_GRIDS["hard_silu"].astype(_np_dtype_for(dtype)))
+    xs = _filter_kinks("hard_silu", _SAMPLE_GRIDS["hard_silu"].astype(_np_dtype_for(dtype)))
     fid = ef.FunctionId("hard_silu").derivative_id(order)
     f = ef.get_function(fid)
     actual = np.asarray(f(jnp.asarray(xs)))
     expected = _sympy_deriv_eval("hard_silu", order, xs.astype(np.float64))
     finite = np.isfinite(expected)
     np_dt = _np_dtype_for(dtype)
-    assert_close(actual[finite], expected[finite], n_ulp=8,
-                 dtype=np_dt, abs_floor=np_dt(1.0),
-                 msg=f"hard_silu d{order} {dtype}: ")
+    assert_close(
+        actual[finite],
+        expected[finite],
+        n_ulp=8,
+        dtype=np_dt,
+        abs_floor=np_dt(1.0),
+        msg=f"hard_silu d{order} {dtype}: ",
+    )
 
 
 # ─── 8. monotone_over coverage on remaining FunctionData entries ──────
@@ -472,10 +498,11 @@ def test_hard_silu_derivatives_match_sympy_off_kinks(order, dtype):
 @pytest.mark.parametrize(
     "lo,hi,expect_dec,expect_inc",
     [
-        (-5.0, -2.0, True,  False),    # left of local min (-1.2784...)
-        (-2.0,  0.5, False, False),    # straddles the local min → neither
-        ( 0.0,  3.0, False, True),     # right of local min → increasing
-    ])
+        (-5.0, -2.0, True, False),  # left of local min (-1.2784...)
+        (-2.0, 0.5, False, False),  # straddles the local min → neither
+        (0.0, 3.0, False, True),  # right of local min → increasing
+    ],
+)
 @pytest.mark.no_required_axes  # boolean classification; dtype-irrelevant
 def test_monotone_over_swish_d0_per_region(lo, hi, expect_dec, expect_inc):
     """SWISH has a single local min at -1.2784... so it is decreasing on
@@ -493,8 +520,7 @@ def test_monotone_over_relu_is_increasing_everywhere():
     """RELU is monotonically increasing; the empty-extrema early-return
     branch must hand back the FunctionData boolean unchanged."""
     fdata = ef.get_function_data(ef.RELU)
-    region = Interval(jnp.array([-3.0, 0.0, 1.0]),
-                      jnp.array([0.0, 1.0, 4.0]))
+    region = Interval(jnp.array([-3.0, 0.0, 1.0]), jnp.array([0.0, 1.0, 4.0]))
     decreasing, increasing = fdata.monotone_over(region)
     assert np.all(np.asarray(increasing))
     assert not np.any(np.asarray(decreasing))
@@ -503,10 +529,11 @@ def test_monotone_over_relu_is_increasing_everywhere():
 @pytest.mark.parametrize(
     "lo,hi,expect_dec,expect_inc",
     [
-        (-3.0, -1.0, True,  False),    # left of 0 → decreasing
-        (-2.0,  2.0, False, False),    # straddles → neither
-        ( 0.5,  3.0, False, True),     # right of 0 → increasing
-    ])
+        (-3.0, -1.0, True, False),  # left of 0 → decreasing
+        (-2.0, 2.0, False, False),  # straddles → neither
+        (0.5, 3.0, False, True),  # right of 0 → increasing
+    ],
+)
 @pytest.mark.no_required_axes
 def test_monotone_over_abs_d0_per_region(lo, hi, expect_dec, expect_inc):
     """|x| has a single local minimum at 0: decreasing on (-inf,0],
@@ -547,9 +574,14 @@ def test_even_symmetric_flag_matches_sympy_values(fid, name, order):
     neg = _sympy_deriv_eval(name, order, -xs)
     # f(-x) should equal f(x) for even-symmetric (or -f(x) for odd; the
     # flag asserts even). Compare via sympy ground truth directly.
-    assert_close(neg, pos, n_ulp=8, dtype=np.float64,
-                 abs_floor=1.0,
-                 msg=f"{fid}: sympy disagrees with even_symmetric flag: ")
+    assert_close(
+        neg,
+        pos,
+        n_ulp=8,
+        dtype=np.float64,
+        abs_floor=1.0,
+        msg=f"{fid}: sympy disagrees with even_symmetric flag: ",
+    )
 
 
 # ─── 10. maximum_value / minimum_value direct ─────────────────────────
@@ -561,17 +593,15 @@ def test_maximum_minimum_value_empty_extrema_uses_endpoints(dtype):
     compare only the endpoints — exercises the empty branch."""
     np_dt = _np_dtype_for(dtype)
     x_min = jnp.asarray([-2.0, -1.0, 0.5], dtype=dtype)
-    x_max = jnp.asarray([ 1.0,  3.0, 2.0], dtype=dtype)
+    x_max = jnp.asarray([1.0, 3.0, 2.0], dtype=dtype)
     empty = jnp.asarray([], dtype=dtype)
     f = ef.get_function(ef.EXP)
     actual_max = np.asarray(ef.maximum_value(f, x_min, x_max, empty))
     actual_min = np.asarray(ef.minimum_value(f, x_min, x_max, empty))
     expected_max = np.exp(np.asarray(x_max).astype(np.float64))
     expected_min = np.exp(np.asarray(x_min).astype(np.float64))
-    assert_close(actual_max, expected_max.astype(np_dt), n_ulp=4,
-                 dtype=np_dt, abs_floor=np_dt(1.0))
-    assert_close(actual_min, expected_min.astype(np_dt), n_ulp=4,
-                 dtype=np_dt, abs_floor=np_dt(1.0))
+    assert_close(actual_max, expected_max.astype(np_dt), n_ulp=4, dtype=np_dt, abs_floor=np_dt(1.0))
+    assert_close(actual_min, expected_min.astype(np_dt), n_ulp=4, dtype=np_dt, abs_floor=np_dt(1.0))
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -582,28 +612,29 @@ def test_maximum_value_uses_interior_extremum(dtype):
     # interior point we want maximum_value to find is x=0 (where f=0).
     np_dt = _np_dtype_for(dtype)
     abs_fn = ef.get_function(ef.ABS)
-    f = lambda x: -abs_fn(x)  # noqa: E731
+    f = lambda x: -abs_fn(x)
     x_min = jnp.asarray([-2.0, -3.0], dtype=dtype)
-    x_max = jnp.asarray([ 2.0,  1.5], dtype=dtype)
+    x_max = jnp.asarray([2.0, 1.5], dtype=dtype)
     extrema = jnp.asarray([0.0], dtype=dtype)
     actual = np.asarray(ef.maximum_value(f, x_min, x_max, extrema))
     # Both regions contain 0, where -|0| = 0, which dominates the
     # endpoints -|±2|=-2, -|−3|=−3, -|1.5|=-1.5.
-    assert_close(actual, np.zeros(2, dtype=np_dt), n_ulp=2, dtype=np_dt,
-                 abs_floor=np_dt(1.0))
+    assert_close(actual, np.zeros(2, dtype=np_dt), n_ulp=2, dtype=np_dt, abs_floor=np_dt(1.0))
 
 
 # ─── 11. get_range on extremum-bearing functions, restricted region ───
 
 
-@pytest.mark.parametrize("name,extremum,side", [
-    ("swish", -1.278464542761141, "right"),    # region above the min
-    ("swish", -1.278464542761141, "left"),     # region below the min
-    ("gelu",  -0.751,              "right"),
-])
+@pytest.mark.parametrize(
+    "name,extremum,side",
+    [
+        ("swish", -1.278464542761141, "right"),  # region above the min
+        ("swish", -1.278464542761141, "left"),  # region below the min
+        ("gelu", -0.751, "right"),
+    ],
+)
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_get_range_brackets_when_region_excludes_extrema(
-        name, extremum, side, dtype):
+def test_get_range_brackets_when_region_excludes_extrema(name, extremum, side, dtype):
     """Pattern C — on regions strictly excluding the extremum, get_range
     must bracket f. Avoids the imprecise-extremum-constant slack issue
     documented in the swish/gelu skip-list at lines 274-281."""
@@ -628,10 +659,8 @@ def test_get_range_brackets_when_region_excludes_extrema(
     fv = np.asarray(f(jnp.asarray(xs.astype(np_dt))))
     eps = np.finfo(np_dt).eps
     slack = 32 * eps * np.maximum(np.abs(fv), 1.0)
-    assert np.all(fv >= rng_lo[:, None] - slack), (
-        f"{name} {side} {dtype}: get_range lower violated")
-    assert np.all(fv <= rng_hi[:, None] + slack), (
-        f"{name} {side} {dtype}: get_range upper violated")
+    assert np.all(fv >= rng_lo[:, None] - slack), f"{name} {side} {dtype}: get_range lower violated"
+    assert np.all(fv <= rng_hi[:, None] + slack), f"{name} {side} {dtype}: get_range upper violated"
 
 
 # ─── 12. dtype contract on get_range output ───────────────────────────
@@ -640,13 +669,10 @@ def test_get_range_brackets_when_region_excludes_extrema(
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_get_range_output_dtype_matches_input(dtype):
     """Guards the fp64-widening bug fixed at lines 326-334."""
-    tr = Interval(jnp.asarray([-1.0, 0.0], dtype=dtype),
-                  jnp.asarray([ 1.0, 2.0], dtype=dtype))
+    tr = Interval(jnp.asarray([-1.0, 0.0], dtype=dtype), jnp.asarray([1.0, 2.0], dtype=dtype))
     out = ef.get_range(ef.SIGMOID, tr)
-    assert out.lower.dtype == dtype, (
-        f"lower expected {dtype}, got {out.lower.dtype}")
-    assert out.upper.dtype == dtype, (
-        f"upper expected {dtype}, got {out.upper.dtype}")
+    assert out.lower.dtype == dtype, f"lower expected {dtype}, got {out.lower.dtype}"
+    assert out.upper.dtype == dtype, f"upper expected {dtype}, got {out.upper.dtype}"
 
 
 # ─── 13. log-domain derivative orders 4-5 vs factorial formula ────────
@@ -666,9 +692,14 @@ def test_log_higher_order_derivatives_match_factorial_formula(order, dtype):
     actual = np.asarray(f(jnp.asarray(xs)))
     expected = _sympy_deriv_eval("log", order, xs.astype(np.float64))
     # Higher-order derivatives blow up small-x; n_ulp scales with order.
-    assert_close(actual, expected.astype(np_dt), n_ulp=8 + 4 * order,
-                 dtype=np_dt, abs_floor=np_dt(1.0),
-                 msg=f"log d{order} {dtype}: ")
+    assert_close(
+        actual,
+        expected.astype(np_dt),
+        n_ulp=8 + 4 * order,
+        dtype=np_dt,
+        abs_floor=np_dt(1.0),
+        msg=f"log d{order} {dtype}: ",
+    )
 
 
 @pytest.mark.parametrize("order", [4, 5, 6])
@@ -683,12 +714,22 @@ def test_gelu_higher_order_derivatives_match_sympy_and_jit(order, dtype):
     jitted = np.asarray(jax.jit(f)(x_jax))
     expected = _sympy_deriv_eval("gelu", order, xs.astype(np.float64))
     n_ulp = 16 + 8 * order
-    assert_close(eager, expected.astype(np_dt), n_ulp=n_ulp,
-                 dtype=np_dt, abs_floor=np_dt(1.0),
-                 msg=f"gelu d{order} {dtype}: ")
-    assert_close(jitted, eager, n_ulp=1, dtype=np_dt,
-                 abs_floor=np_dt(1.0),
-                 msg=f"gelu d{order} {dtype} jit/eager: ")
+    assert_close(
+        eager,
+        expected.astype(np_dt),
+        n_ulp=n_ulp,
+        dtype=np_dt,
+        abs_floor=np_dt(1.0),
+        msg=f"gelu d{order} {dtype}: ",
+    )
+    assert_close(
+        jitted,
+        eager,
+        n_ulp=1,
+        dtype=np_dt,
+        abs_floor=np_dt(1.0),
+        msg=f"gelu d{order} {dtype} jit/eager: ",
+    )
 
 
 # ─── 14. taylor coefficients scalar shape branch ──────────────────────
@@ -705,10 +746,8 @@ def test_taylor_coefficients_scalar_x0_shape_branch(dtype):
     assert coeffs.shape == (4,), f"got {coeffs.shape}"
     # f^(k)(0.7)/k! for exp is exp(0.7)/k!.
     e07 = math.exp(0.7)
-    expected = np.array([e07 / math.factorial(k) for k in range(4)],
-                        dtype=np_dt)
-    assert_close(np.asarray(coeffs), expected, n_ulp=16, dtype=np_dt,
-                 abs_floor=np_dt(1.0))
+    expected = np.array([e07 / math.factorial(k) for k in range(4)], dtype=np_dt)
+    assert_close(np.asarray(coeffs), expected, n_ulp=16, dtype=np_dt, abs_floor=np_dt(1.0))
 
 
 # ─── 15. get_range scalar shape branch ────────────────────────────────
@@ -719,8 +758,7 @@ def test_get_range_scalar_trust_region_branch(dtype):
     """``_get_range`` branches on ``x_min.shape == ()`` at lines 311-314
     to lift scalars to 1-D. Exercise with a scalar Interval."""
     np_dt = _np_dtype_for(dtype)
-    tr = Interval(jnp.asarray(-1.0, dtype=dtype),
-                  jnp.asarray( 2.0, dtype=dtype))
+    tr = Interval(jnp.asarray(-1.0, dtype=dtype), jnp.asarray(2.0, dtype=dtype))
     out = ef.get_range(ef.EXP, tr)
     lo = np.asarray(out.lower).reshape(-1)
     hi = np.asarray(out.upper).reshape(-1)
@@ -728,10 +766,12 @@ def test_get_range_scalar_trust_region_branch(dtype):
     # The scalar-input branch lifts to a 1-element 1-D array internally.
     assert lo.shape in ((), (1,))
     assert hi.shape in ((), (1,))
-    assert_close(lo, np.array([np.exp(-1.0)]).astype(np_dt), n_ulp=4,
-                 dtype=np_dt, abs_floor=np_dt(1.0))
-    assert_close(hi, np.array([np.exp(2.0)]).astype(np_dt), n_ulp=4,
-                 dtype=np_dt, abs_floor=np_dt(1.0))
+    assert_close(
+        lo, np.array([np.exp(-1.0)]).astype(np_dt), n_ulp=4, dtype=np_dt, abs_floor=np_dt(1.0)
+    )
+    assert_close(
+        hi, np.array([np.exp(2.0)]).astype(np_dt), n_ulp=4, dtype=np_dt, abs_floor=np_dt(1.0)
+    )
 
 
 # ─── 16. get_function_data unknown name raises ────────────────────────

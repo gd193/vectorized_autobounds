@@ -11,20 +11,18 @@ The composition result = outer(I(z)) has degree = outer_degree:
 No trust region, no degree reduction, no numba dependency.
 """
 
-import numpy as np
 import warp as wp
-from typing import Tuple
 
-from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map
-from jnp_bounds.warp_kernels.utils.misc import ndim_array_from_shape_dtype, wrap_ffi
-from jnp_bounds.warp_kernels.utils.coeff_io import create_real_coeff_io, create_mixed_coeff_io
-from jnp_bounds.warp_kernels.interval_arithmetic import IntervalArithmetic
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
+from jnp_bounds.warp_kernels.interval_arithmetic import IntervalArithmetic
+from jnp_bounds.warp_kernels.utils.coeff_io import create_mixed_coeff_io, create_real_coeff_io
+from jnp_bounds.warp_kernels.utils.misc import ndim_array_from_shape_dtype, wrap_ffi
 from jnp_bounds.warp_kernels.utils.task_metadata import compute_monomial_metadata
+from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map
 
 
 def kernel_compose_inner_deg1_polynomials(
-    data_shape: Tuple[int, ...],
+    data_shape: tuple[int, ...],
     jnp_dtype,
     dim: int,
     outer_degree: int,
@@ -64,16 +62,41 @@ def kernel_compose_inner_deg1_polynomials(
     mono_degrees, mono_mcs, exps_static = compute_monomial_metadata(dim, outer_degree)
 
     # --- IO + Register types ---
-    outer_io = create_mixed_coeff_io(ndim_jaxarrays, outer_degree, 1, storage_wp_dtype,
-                                      data_shape, compute_dtype=compute_wp_dtype)
-    inner_real_io = create_real_coeff_io(ndim_jaxarrays, num_inner_coeffs, storage_wp_dtype,
-                                          data_shape, compute_dtype=compute_wp_dtype)
-    result_io = create_mixed_coeff_io(ndim_jaxarrays, num_real_out, num_intv_out, storage_wp_dtype,
-                                       data_shape, compute_dtype=compute_wp_dtype)
+    outer_io = create_mixed_coeff_io(
+        ndim_jaxarrays,
+        outer_degree,
+        1,
+        storage_wp_dtype,
+        data_shape,
+        compute_dtype=compute_wp_dtype,
+    )
+    inner_real_io = create_real_coeff_io(
+        ndim_jaxarrays,
+        num_inner_coeffs,
+        storage_wp_dtype,
+        data_shape,
+        compute_dtype=compute_wp_dtype,
+    )
+    result_io = create_mixed_coeff_io(
+        ndim_jaxarrays,
+        num_real_out,
+        num_intv_out,
+        storage_wp_dtype,
+        data_shape,
+        compute_dtype=compute_wp_dtype,
+    )
 
-    read_outer_real, read_outer_intv_l, read_outer_intv_u = outer_io.read_real, outer_io.read_intv_l, outer_io.read_intv_u
+    read_outer_real, read_outer_intv_l, read_outer_intv_u = (
+        outer_io.read_real,
+        outer_io.read_intv_l,
+        outer_io.read_intv_u,
+    )
     read_inner_real = inner_real_io.reader
-    write_result_real, write_result_intv_l, write_result_intv_u = result_io.write_real, result_io.write_intv_l, result_io.write_intv_u
+    write_result_real, write_result_intv_l, write_result_intv_u = (
+        result_io.write_real,
+        result_io.write_intv_l,
+        result_io.write_intv_u,
+    )
     outer_real_t, outer_intv_t = outer_io.real_t, outer_io.intv_t
     inner_real_t = inner_real_io.vec_t
     result_real_t, result_intv_t = result_io.real_t, result_io.intv_t
@@ -153,15 +176,22 @@ def kernel_compose_inner_deg1_polynomials(
             result_intv[wp.static(2 * m + 1)] = intv[1]
 
         if wp.static(debug_kernel_flag):
-            wp.printf("tid=%d result_real[0]=%f intv[0]=[%f,%f]\n",
-                      tid, float(result_real[0]),
-                      float(result_intv[0]), float(result_intv[1]))
+            wp.printf(
+                "tid=%d result_real[0]=%f intv[0]=[%f,%f]\n",
+                tid,
+                float(result_real[0]),
+                float(result_intv[0]),
+                float(result_intv[1]),
+            )
 
         # 4. Store results
         write_result_real(result_real_io, result_real, tid)
         write_result_intv_l(result_intv_l_io, result_intv, tid)
         write_result_intv_u(result_intv_u_io, result_intv, tid)
 
-    return wrap_ffi(compose_kernel, data_shape,
-                    ['result_real_io', 'result_intv_l_io', 'result_intv_u_io'],
-                    return_jax_ffi_flag)
+    return wrap_ffi(
+        compose_kernel,
+        data_shape,
+        ["result_real_io", "result_intv_l_io", "result_intv_u_io"],
+        return_jax_ffi_flag,
+    )

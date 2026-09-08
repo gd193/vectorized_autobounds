@@ -11,21 +11,18 @@ Result: degree N (exact, no reduction)
   - Degree N: interval = [pN_l, pN_u] * (multinomial * prod(c1_j^e_j))
 """
 
-import numpy as np
 import warp as wp
-from typing import Tuple
 
-from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map
-from jnp_bounds.warp_kernels.utils.misc import ndim_array_from_shape_dtype, wrap_ffi
-from jnp_bounds.warp_kernels.utils.coeff_io import create_real_coeff_io, create_mixed_coeff_io
-from jnp_bounds.warp_kernels.interval_arithmetic import IntervalArithmetic
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
-from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
+from jnp_bounds.warp_kernels.interval_arithmetic import IntervalArithmetic
+from jnp_bounds.warp_kernels.utils.coeff_io import create_mixed_coeff_io, create_real_coeff_io
+from jnp_bounds.warp_kernels.utils.misc import ndim_array_from_shape_dtype, wrap_ffi
 from jnp_bounds.warp_kernels.utils.task_metadata import compute_monomial_metadata
+from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map
 
 
 def kernel_fused_elementwise_compose_inner_deg1(
-    data_shape: Tuple[int, ...],
+    data_shape: tuple[int, ...],
     jnp_dtype,
     dim: int,
     outer_degree: int,
@@ -67,13 +64,28 @@ def kernel_fused_elementwise_compose_inner_deg1(
     mono_degrees, mono_mcs, exps_static = compute_monomial_metadata(dim, outer_degree)
 
     # --- IO + Register types ---
-    inner_real_io = create_real_coeff_io(ndim_jaxarrays, num_inner_coeffs, storage_wp_dtype,
-                                          data_shape, compute_dtype=compute_wp_dtype)
-    result_io = create_mixed_coeff_io(ndim_jaxarrays, num_real_out, num_intv_out, storage_wp_dtype,
-                                       data_shape, compute_dtype=compute_wp_dtype)
+    inner_real_io = create_real_coeff_io(
+        ndim_jaxarrays,
+        num_inner_coeffs,
+        storage_wp_dtype,
+        data_shape,
+        compute_dtype=compute_wp_dtype,
+    )
+    result_io = create_mixed_coeff_io(
+        ndim_jaxarrays,
+        num_real_out,
+        num_intv_out,
+        storage_wp_dtype,
+        data_shape,
+        compute_dtype=compute_wp_dtype,
+    )
 
     read_inner_real = inner_real_io.reader
-    write_result_real, write_result_intv_l, write_result_intv_u = result_io.write_real, result_io.write_intv_l, result_io.write_intv_u
+    write_result_real, write_result_intv_l, write_result_intv_u = (
+        result_io.write_real,
+        result_io.write_intv_l,
+        result_io.write_intv_u,
+    )
     tr_vector_t = wp.types.vector(length=2 * dim, dtype=compute_wp_dtype)
     inner_real_t = inner_real_io.vec_t
     result_real_t, result_intv_t = result_io.real_t, result_io.intv_t
@@ -84,6 +96,7 @@ def kernel_fused_elementwise_compose_inner_deg1(
     interval_mul_si = ia.mul_si
 
     from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import get_elementwise_enclosures
+
     enclosure_registry = get_elementwise_enclosures(compute_wp_dtype, degree=outer_degree)
 
     if function_index not in enclosure_registry:
@@ -94,6 +107,7 @@ def kernel_fused_elementwise_compose_inner_deg1(
     #   indices 0..outer_degree-1 = real p_k
     #   indices outer_degree, outer_degree+1 = interval [pk_l, pk_u]
     if outer_degree == 2:
+
         @wp.func
         def compute_enclosure(
             x0: compute_wp_dtype, arg_l: compute_wp_dtype, arg_u: compute_wp_dtype
@@ -106,6 +120,7 @@ def kernel_fused_elementwise_compose_inner_deg1(
             result[3] = enc.p2_u
             return result
     else:  # outer_degree == 3
+
         @wp.func
         def compute_enclosure(
             x0: compute_wp_dtype, arg_l: compute_wp_dtype, arg_u: compute_wp_dtype
@@ -133,7 +148,7 @@ def kernel_fused_elementwise_compose_inner_deg1(
         # Load trust region (storage dtype) into compute-dtype packed vector.
         tr_bases = tr_vector_t()
         for d in range(wp.static(dim)):
-            tr_bases[wp.static(2 * d)]     = compute_wp_dtype(tr_lower[wp.static(d)])
+            tr_bases[wp.static(2 * d)] = compute_wp_dtype(tr_lower[wp.static(d)])
             tr_bases[wp.static(2 * d + 1)] = compute_wp_dtype(tr_upper[wp.static(d)])
 
         # Load inner polynomial
@@ -161,9 +176,7 @@ def kernel_fused_elementwise_compose_inner_deg1(
         enc_raw = compute_enclosure(x0, acc_l, acc_u)
 
         # Extract interval part: [pk_l, pk_u]
-        p_intv = interval_t(
-            enc_raw[wp.static(outer_degree)],
-            enc_raw[wp.static(outer_degree + 1)])
+        p_intv = interval_t(enc_raw[wp.static(outer_degree)], enc_raw[wp.static(outer_degree + 1)])
 
         # Force inner constant to 0 for composition
         inner_real[0] = compute_wp_dtype(0)
@@ -212,6 +225,9 @@ def kernel_fused_elementwise_compose_inner_deg1(
         write_result_intv_l(result_intv_l_io, result_intv, tid)
         write_result_intv_u(result_intv_u_io, result_intv, tid)
 
-    return wrap_ffi(fused_compose_kernel, data_shape,
-                    ['result_real_io', 'result_intv_l_io', 'result_intv_u_io'],
-                    return_jax_ffi_flag)
+    return wrap_ffi(
+        fused_compose_kernel,
+        data_shape,
+        ["result_real_io", "result_intv_l_io", "result_intv_u_io"],
+        return_jax_ffi_flag,
+    )

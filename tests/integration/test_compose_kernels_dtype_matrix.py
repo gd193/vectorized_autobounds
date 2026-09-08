@@ -40,6 +40,7 @@ This file gates three plan invariants:
 The existing ``test_warp_enclosures.py`` covers Pattern D for one
 representative fused-deg2 kernel; this file widens to all 8 kernels.
 """
+
 from __future__ import annotations
 
 import jax
@@ -47,28 +48,25 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-
 # Enable x64 BEFORE any jax compute paths run, so fp64 storage and
 # compute_dtype=fp64 mixed-mode tests survive end-to-end.
 jax.config.update("jax_enable_x64", True)
 
-import warp as wp  # noqa: E402
+import warp as wp
 
-from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP  # noqa: E402
-from jnp_bounds.utils.dim_degree_coefficients import (  # noqa: E402
-    dim_degree_to_coeff_len_cache,
-)
-from jnp_bounds.warp_kernels.compose_polynomials.builder import (  # noqa: E402
-    build_compose_kernel,
-)
-from jnp_bounds.enclosure_arithmetic import (  # noqa: E402
+from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
+from jnp_bounds.enclosure_arithmetic import (
     _get_fused_compose_kernel_cached,
     get_compose_kernel,
     get_group_a_kernel,
 )
-
-from tests._helpers import assert_close  # noqa: E402
-
+from jnp_bounds.utils.dim_degree_coefficients import (
+    dim_degree_to_coeff_len_cache,
+)
+from jnp_bounds.warp_kernels.compose_polynomials.builder import (
+    build_compose_kernel,
+)
+from tests._helpers import assert_close
 
 wp.init()
 
@@ -109,8 +107,7 @@ def _zeros(*shape, np_dt):
 # Shared trust region: tight box [-0.5, 0.5]^dim — keeps inputs in the
 # smooth core of every elementwise function used in fused kernels.
 def _trust_region(dim, np_dt):
-    return (np.full((dim,), -0.5, dtype=np_dt),
-            np.full((dim,),  0.5, dtype=np_dt))
+    return (np.full((dim,), -0.5, dtype=np_dt), np.full((dim,), 0.5, dtype=np_dt))
 
 
 def _make_inputs_compose_inner_deg1(dim, batch, np_dt, seed, outer_degree):
@@ -122,17 +119,21 @@ def _make_inputs_compose_inner_deg1(dim, batch, np_dt, seed, outer_degree):
     """
     rng = np.random.default_rng(seed=seed)
     num_inner = 1 + dim
-    num_real_out  = dim_degree_to_coeff_len_cache[(dim, outer_degree - 1)]
-    num_intv_out  = dim_degree_to_coeff_len_cache[(dim, outer_degree)] - num_real_out
+    num_real_out = dim_degree_to_coeff_len_cache[(dim, outer_degree - 1)]
+    num_intv_out = dim_degree_to_coeff_len_cache[(dim, outer_degree)] - num_real_out
 
     outer_real = (rng.uniform(0.5, 3.0, size=(outer_degree, batch))).astype(np_dt)
-    outer_il, outer_iu = _rand_intv(1, batch, np_dt, rng,
-                                    mid_scale=1.0, hw_scale=0.5)
+    outer_il, outer_iu = _rand_intv(1, batch, np_dt, rng, mid_scale=1.0, hw_scale=0.5)
     inner_real = _rand_real(num_inner, batch, np_dt, rng, scale=0.5)
-    return (outer_real, outer_il, outer_iu, inner_real,
-            _zeros(num_real_out, batch, np_dt=np_dt),
-            _zeros(num_intv_out, batch, np_dt=np_dt),
-            _zeros(num_intv_out, batch, np_dt=np_dt))
+    return (
+        outer_real,
+        outer_il,
+        outer_iu,
+        inner_real,
+        _zeros(num_real_out, batch, np_dt=np_dt),
+        _zeros(num_intv_out, batch, np_dt=np_dt),
+        _zeros(num_intv_out, batch, np_dt=np_dt),
+    )
 
 
 def _make_inputs_fused_compose_inner_deg1(dim, batch, np_dt, seed, outer_degree):
@@ -143,14 +144,18 @@ def _make_inputs_fused_compose_inner_deg1(dim, batch, np_dt, seed, outer_degree)
     """
     rng = np.random.default_rng(seed=seed)
     num_inner = 1 + dim
-    num_real_out  = dim_degree_to_coeff_len_cache[(dim, outer_degree - 1)]
-    num_intv_out  = dim_degree_to_coeff_len_cache[(dim, outer_degree)] - num_real_out
+    num_real_out = dim_degree_to_coeff_len_cache[(dim, outer_degree - 1)]
+    num_intv_out = dim_degree_to_coeff_len_cache[(dim, outer_degree)] - num_real_out
     tr_l, tr_u = _trust_region(dim, np_dt)
     inner_real = _rand_real(num_inner, batch, np_dt, rng, scale=0.1)
-    return (tr_l, tr_u, inner_real,
-            _zeros(num_real_out, batch, np_dt=np_dt),
-            _zeros(num_intv_out, batch, np_dt=np_dt),
-            _zeros(num_intv_out, batch, np_dt=np_dt))
+    return (
+        tr_l,
+        tr_u,
+        inner_real,
+        _zeros(num_real_out, batch, np_dt=np_dt),
+        _zeros(num_intv_out, batch, np_dt=np_dt),
+        _zeros(num_intv_out, batch, np_dt=np_dt),
+    )
 
 
 def _make_inputs_degreeN(dim, batch, np_dt, seed, N):
@@ -168,13 +173,10 @@ def _make_inputs_degreeN(dim, batch, np_dt, seed, N):
 
     tr_l, tr_u = _trust_region(dim, np_dt)
     outer_real = (rng.uniform(0.5, 3.0, size=(N, batch))).astype(np_dt)
-    outer_il, outer_iu = _rand_intv(1, batch, np_dt, rng,
-                                    mid_scale=1.0, hw_scale=0.5)
+    outer_il, outer_iu = _rand_intv(1, batch, np_dt, rng, mid_scale=1.0, hw_scale=0.5)
     inner_real = _rand_real(num_real, batch, np_dt, rng, scale=0.1)
     inner_il, inner_iu = _rand_intv(num_intv, batch, np_dt, rng)
-    return (tr_l, tr_u,
-            outer_real, outer_il, outer_iu,
-            inner_real, inner_il, inner_iu)
+    return (tr_l, tr_u, outer_real, outer_il, outer_iu, inner_real, inner_il, inner_iu)
 
 
 def _make_inputs_fused_degreeN(dim, batch, np_dt, seed, N):
@@ -201,66 +203,59 @@ _KERNEL_SPECS = {
     "compose_inner_deg1_outer2": (
         lambda dim: dict(inner_degree=1, outer_degree=2),
         lambda dim, batch, np_dt, seed: _make_inputs_compose_inner_deg1(
-            dim, batch, np_dt, seed, outer_degree=2),
+            dim, batch, np_dt, seed, outer_degree=2
+        ),
         3,
     ),
     "compose_inner_deg1_outer3": (
         lambda dim: dict(inner_degree=1, outer_degree=3),
         lambda dim, batch, np_dt, seed: _make_inputs_compose_inner_deg1(
-            dim, batch, np_dt, seed, outer_degree=3),
+            dim, batch, np_dt, seed, outer_degree=3
+        ),
         3,
     ),
     "degree1": (
         lambda dim: dict(inner_degree=1, outer_degree=1),
-        lambda dim, batch, np_dt, seed: _make_inputs_degreeN(
-            dim, batch, np_dt, seed, N=1),
+        lambda dim, batch, np_dt, seed: _make_inputs_degreeN(dim, batch, np_dt, seed, N=1),
         3,
     ),
     "degree2": (
         lambda dim: dict(inner_degree=2, outer_degree=2),
-        lambda dim, batch, np_dt, seed: _make_inputs_degreeN(
-            dim, batch, np_dt, seed, N=2),
+        lambda dim, batch, np_dt, seed: _make_inputs_degreeN(dim, batch, np_dt, seed, N=2),
         3,
     ),
     "degree3": (
         lambda dim: dict(inner_degree=3, outer_degree=3),
-        lambda dim, batch, np_dt, seed: _make_inputs_degreeN(
-            dim, batch, np_dt, seed, N=3),
+        lambda dim, batch, np_dt, seed: _make_inputs_degreeN(dim, batch, np_dt, seed, N=3),
         3,
     ),
     "fused_compose_inner_deg1_outer2": (
-        lambda dim: dict(inner_degree=1, outer_degree=2,
-                         function_index=_SIGMOID_FIDX),
+        lambda dim: dict(inner_degree=1, outer_degree=2, function_index=_SIGMOID_FIDX),
         lambda dim, batch, np_dt, seed: _make_inputs_fused_compose_inner_deg1(
-            dim, batch, np_dt, seed, outer_degree=2),
+            dim, batch, np_dt, seed, outer_degree=2
+        ),
         3,
     ),
     "fused_compose_inner_deg1_outer3": (
-        lambda dim: dict(inner_degree=1, outer_degree=3,
-                         function_index=_SIGMOID_FIDX),
+        lambda dim: dict(inner_degree=1, outer_degree=3, function_index=_SIGMOID_FIDX),
         lambda dim, batch, np_dt, seed: _make_inputs_fused_compose_inner_deg1(
-            dim, batch, np_dt, seed, outer_degree=3),
+            dim, batch, np_dt, seed, outer_degree=3
+        ),
         3,
     ),
     "fused_elementwise_compose_degree1": (
-        lambda dim: dict(inner_degree=1, outer_degree=1,
-                         function_index=_SIGMOID_FIDX),
-        lambda dim, batch, np_dt, seed: _make_inputs_fused_degreeN(
-            dim, batch, np_dt, seed, N=1),
+        lambda dim: dict(inner_degree=1, outer_degree=1, function_index=_SIGMOID_FIDX),
+        lambda dim, batch, np_dt, seed: _make_inputs_fused_degreeN(dim, batch, np_dt, seed, N=1),
         3,
     ),
     "fused_elementwise_compose_degree2": (
-        lambda dim: dict(inner_degree=2, outer_degree=2,
-                         function_index=_SIGMOID_FIDX),
-        lambda dim, batch, np_dt, seed: _make_inputs_fused_degreeN(
-            dim, batch, np_dt, seed, N=2),
+        lambda dim: dict(inner_degree=2, outer_degree=2, function_index=_SIGMOID_FIDX),
+        lambda dim, batch, np_dt, seed: _make_inputs_fused_degreeN(dim, batch, np_dt, seed, N=2),
         3,
     ),
     "fused_elementwise_compose_degree3": (
-        lambda dim: dict(inner_degree=3, outer_degree=3,
-                         function_index=_SIGMOID_FIDX),
-        lambda dim, batch, np_dt, seed: _make_inputs_fused_degreeN(
-            dim, batch, np_dt, seed, N=3),
+        lambda dim: dict(inner_degree=3, outer_degree=3, function_index=_SIGMOID_FIDX),
+        lambda dim, batch, np_dt, seed: _make_inputs_fused_degreeN(dim, batch, np_dt, seed, N=3),
         3,
     ),
 }
@@ -274,7 +269,9 @@ def _build_and_run(kernel_id, dim, batch, jnp_dt, compute_dtype, np_dt, seed):
     build_fn, make_inputs_fn, n_outputs = _KERNEL_SPECS[kernel_id]
     kw = build_fn(dim)
     fused_ffi = build_compose_kernel(
-        (batch,), jnp_dt, dim,
+        (batch,),
+        jnp_dt,
+        dim,
         compute_dtype=compute_dtype,
         return_jax_ffi_flag=True,
         **kw,
@@ -302,23 +299,26 @@ def _build_and_run(kernel_id, dim, batch, jnp_dt, compute_dtype, np_dt, seed):
 # ---------------------------------------------------------------------------
 pytestmark = pytest.mark.warp
 
+
 @pytest.mark.parametrize("kernel_id", list(_KERNEL_SPECS.keys()))
-@pytest.mark.parametrize("storage_jnp,storage_np", [
-    (jnp.float32, np.float32),
-    (jnp.float64, np.float64),
-])
+@pytest.mark.parametrize(
+    "storage_jnp,storage_np",
+    [
+        (jnp.float32, np.float32),
+        (jnp.float64, np.float64),
+    ],
+)
 def test_compose_kernel_default_compute_matches_explicit_storage(
-        kernel_id, storage_jnp, storage_np):
+    kernel_id, storage_jnp, storage_np
+):
     """Building with ``compute_dtype=None`` must produce byte-equal
     output to building with ``compute_dtype=storage_dtype``. Locks the
     no-op-refactor invariant from the mixed-precision plan."""
     dim, batch = 3, 64
     seed = 20240509
 
-    out_default = _build_and_run(
-        kernel_id, dim, batch, storage_jnp, None, storage_np, seed)
-    out_explicit = _build_and_run(
-        kernel_id, dim, batch, storage_jnp, storage_jnp, storage_np, seed)
+    out_default = _build_and_run(kernel_id, dim, batch, storage_jnp, None, storage_np, seed)
+    out_explicit = _build_and_run(kernel_id, dim, batch, storage_jnp, storage_jnp, storage_np, seed)
 
     assert len(out_default) == len(out_explicit)
     for i, (d, e) in enumerate(zip(out_default, out_explicit)):
@@ -326,7 +326,8 @@ def test_compose_kernel_default_compute_matches_explicit_storage(
         # ``_build_and_run`` is lossless for fp32 inputs but
         # ``array_equal`` should still succeed bit-exactly.
         np.testing.assert_array_equal(
-            d.astype(storage_np), e.astype(storage_np),
+            d.astype(storage_np),
+            e.astype(storage_np),
             err_msg=(
                 f"{kernel_id} (storage={storage_np.__name__}) output {i} "
                 "differs between compute_dtype=None and "
@@ -341,8 +342,7 @@ def test_compose_kernel_default_compute_matches_explicit_storage(
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("kernel_id", list(_KERNEL_SPECS.keys()))
 @pytest.mark.parametrize("dim", [1, 2, 3])
-def test_compose_kernel_mixed_precision_matches_fp64_within_fp32_ulp(
-        kernel_id, dim):
+def test_compose_kernel_mixed_precision_matches_fp64_within_fp32_ulp(kernel_id, dim):
     """The 'mixed' regime (fp32 storage + fp64 compute) must agree with
     pure fp64 within fp32 storage ulp.  Mixed mode delivers fp64
     *arithmetic* on fp32 *storage*, so the only error source is the
@@ -359,22 +359,23 @@ def test_compose_kernel_mixed_precision_matches_fp64_within_fp32_ulp(
     batch = 64
     seed = 20240510
 
-    out_fp64 = _build_and_run(
-        kernel_id, dim, batch, jnp.float64, jnp.float64, np.float64, seed)
-    out_mixed = _build_and_run(
-        kernel_id, dim, batch, jnp.float32, jnp.float64, np.float32, seed)
+    out_fp64 = _build_and_run(kernel_id, dim, batch, jnp.float64, jnp.float64, np.float64, seed)
+    out_mixed = _build_and_run(kernel_id, dim, batch, jnp.float32, jnp.float64, np.float32, seed)
 
     assert len(out_fp64) == len(out_mixed)
     for i, (m, f) in enumerate(zip(out_mixed, out_fp64)):
         # Pin tolerance to fp32 storage eps (regardless of `f`'s fp64
         # dtype) — the storage cast is the error source.
         assert_close(
-            m, f,
+            m,
+            f,
             n_ulp=128,
             dtype=np.float32,
             abs_floor=1e-2,
-            msg=(f"{kernel_id} (dim={dim}) output {i}: "
-                 "mixed (fp32 storage / fp64 compute) vs fp64 — "),
+            msg=(
+                f"{kernel_id} (dim={dim}) output {i}: "
+                "mixed (fp32 storage / fp64 compute) vs fp64 — "
+            ),
         )
 
 
@@ -389,7 +390,7 @@ def test_get_compose_kernel_cache_key_includes_compute_dtype():
     kernel."""
     args = ((64,), jnp.float32, 2, 2)
     k_default_compute = get_compose_kernel(*args, compute_dtype=jnp.float32)
-    k_mixed_compute   = get_compose_kernel(*args, compute_dtype=jnp.float64)
+    k_mixed_compute = get_compose_kernel(*args, compute_dtype=jnp.float64)
     assert k_default_compute is not k_mixed_compute, (
         "get_compose_kernel returned the same kernel for "
         "compute_dtype=fp32 and compute_dtype=fp64; cache key is "

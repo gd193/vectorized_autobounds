@@ -31,14 +31,14 @@ Caller-side discipline:
 Failure messages report worst-element location, raw diff, tolerance, and
 the actual ulp distance so debugging is mechanical.
 """
+
 import numpy as np
 
 
 def _eps_for(dtype):
     """Machine epsilon for the given (numpy) floating dtype."""
     if not np.issubdtype(dtype, np.floating):
-        raise TypeError(
-            f"_eps_for requires a floating dtype, got {dtype!r}")
+        raise TypeError(f"_eps_for requires a floating dtype, got {dtype!r}")
     return np.finfo(dtype).eps
 
 
@@ -64,8 +64,7 @@ def _per_elem_tol(expected, *, n_ulp, dtype, abs_floor=None):
     return n_ulp * eps * np.maximum(np.abs(expected), abs_floor)
 
 
-def assert_close(actual, expected, *, n_ulp=4, dtype=None, abs_floor=None,
-                 msg=""):
+def assert_close(actual, expected, *, n_ulp=4, dtype=None, abs_floor=None, msg=""):
     """Assert |actual - expected| ≤ n_ulp × eps × max(|expected|, abs_floor)
     per element.
 
@@ -87,8 +86,7 @@ def assert_close(actual, expected, *, n_ulp=4, dtype=None, abs_floor=None,
     e = np.asarray(expected)
 
     if a.shape != e.shape:
-        raise AssertionError(
-            f"{msg}shape mismatch: actual {a.shape} vs expected {e.shape}")
+        raise AssertionError(f"{msg}shape mismatch: actual {a.shape} vs expected {e.shape}")
 
     use_dtype = dtype if dtype is not None else e.dtype
     if not np.issubdtype(use_dtype, np.floating):
@@ -96,8 +94,8 @@ def assert_close(actual, expected, *, n_ulp=4, dtype=None, abs_floor=None,
         if not np.array_equal(a, e):
             mismatches = int(np.sum(a != e))
             raise AssertionError(
-                f"{msg}integer arrays differ: {mismatches} mismatches "
-                f"(actual={a}, expected={e})")
+                f"{msg}integer arrays differ: {mismatches} mismatches (actual={a}, expected={e})"
+            )
         return
 
     tol = _per_elem_tol(e, n_ulp=n_ulp, dtype=use_dtype, abs_floor=abs_floor)
@@ -127,8 +125,7 @@ def assert_close(actual, expected, *, n_ulp=4, dtype=None, abs_floor=None,
     )
 
 
-def assert_brackets(interval, value, *, n_ulp=1, dtype=None,
-                    abs_floor=None, msg=""):
+def assert_brackets(interval, value, *, n_ulp=1, dtype=None, abs_floor=None, msg=""):
     """Assert `interval.lower ≤ value ≤ interval.upper` per element, with
     at most `n_ulp` slop on each side.
 
@@ -157,18 +154,15 @@ def assert_brackets(interval, value, *, n_ulp=1, dtype=None,
     v = np.asarray(value)
 
     if lo.shape != hi.shape:
-        raise AssertionError(
-            f"{msg}interval lower/upper shape mismatch: {lo.shape} vs {hi.shape}")
+        raise AssertionError(f"{msg}interval lower/upper shape mismatch: {lo.shape} vs {hi.shape}")
     if v.shape != lo.shape:
-        raise AssertionError(
-            f"{msg}value shape {v.shape} doesn't match interval shape {lo.shape}")
+        raise AssertionError(f"{msg}value shape {v.shape} doesn't match interval shape {lo.shape}")
 
     use_dtype = dtype if dtype is not None else v.dtype
     if not np.issubdtype(use_dtype, np.floating):
         # Integer interval: exact bracketing.
         if not (np.all(lo <= v) and np.all(v <= hi)):
-            raise AssertionError(
-                f"{msg}value {v} not in integer interval [{lo}, {hi}]")
+            raise AssertionError(f"{msg}value {v} not in integer interval [{lo}, {hi}]")
         return
 
     # Tolerance computed against the value's magnitude (the thing being
@@ -205,5 +199,4 @@ def assert_dtype(arr, dtype, *, msg=""):
     actual = np.asarray(arr).dtype
     expected = np.dtype(dtype)
     if actual != expected:
-        raise AssertionError(
-            f"{msg}dtype mismatch: actual {actual}, expected {expected}")
+        raise AssertionError(f"{msg}dtype mismatch: actual {actual}, expected {expected}")

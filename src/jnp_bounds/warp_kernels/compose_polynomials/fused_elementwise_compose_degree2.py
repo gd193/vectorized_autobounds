@@ -1,20 +1,21 @@
 import jax.numpy as jnp
 import warp as wp
-from typing import Tuple
-
-from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map
-from jnp_bounds.warp_kernels.utils.misc import ndim_array_from_shape_dtype, wrap_ffi
-from jnp_bounds.warp_kernels.utils.coeff_io import create_mixed_coeff_io
-from jnp_bounds.warp_kernels.interval_arithmetic import IntervalArithmetic
 
 from jnp_bounds.utils.degree_reduction import degree_reduction_cache
-from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache, dim_degree_to_exponents_cache
+from jnp_bounds.utils.dim_degree_coefficients import (
+    dim_degree_to_coeff_len_cache,
+    dim_degree_to_exponents_cache,
+)
 from jnp_bounds.utils.integer_power import integer_power_helper_cache
+from jnp_bounds.warp_kernels.interval_arithmetic import IntervalArithmetic
+from jnp_bounds.warp_kernels.utils.coeff_io import create_mixed_coeff_io
+from jnp_bounds.warp_kernels.utils.misc import ndim_array_from_shape_dtype, wrap_ffi
 from jnp_bounds.warp_kernels.utils.task_metadata import build_grouped_tasks
-from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
+from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map
+
 
 def kernel_fused_elementwise_compose_degree2(
-    data_shape: Tuple[int, ...],
+    data_shape: tuple[int, ...],
     jnp_dtype,
     dim: int,
     function_index: int,
@@ -51,7 +52,8 @@ def kernel_fused_elementwise_compose_degree2(
     num_interval_inner_coeffs = num_total_inner_coeffs - num_real_inner_coeffs
 
     total_batch_size = 1
-    for s in data_shape: total_batch_size *= s
+    for s in data_shape:
+        total_batch_size *= s
 
     # --- Metadata Preparation (Grouped Execution Graph) ---
     k_vec_all, _, inv_idx, mc_all = integer_power_helper_cache.static[(dim, 2, 2)]
@@ -60,10 +62,22 @@ def kernel_fused_elementwise_compose_degree2(
     is_integer_target = jnp.issubdtype(jnp_dtype, jnp.integer)
     py_cast = int if is_integer_target else float
 
-    (task_target_indices, task_tr_exponents_flat, task_multinomial_coeffs,
-     task_inner_exponents_flat, task_start_offsets
-     ) = build_grouped_tasks(k_vec_all, inv_idx, mc_all, factored_rules,
-                             num_real_inner_coeffs, num_total_inner_coeffs, dim, py_cast)
+    (
+        task_target_indices,
+        task_tr_exponents_flat,
+        task_multinomial_coeffs,
+        task_inner_exponents_flat,
+        task_start_offsets,
+    ) = build_grouped_tasks(
+        k_vec_all,
+        inv_idx,
+        mc_all,
+        factored_rules,
+        num_real_inner_coeffs,
+        num_total_inner_coeffs,
+        dim,
+        py_cast,
+    )
 
     NUM_TASKS = len(task_target_indices)
     INNER_COEFF_LEN_MINUS_1 = num_total_inner_coeffs - 1
@@ -72,17 +86,28 @@ def kernel_fused_elementwise_compose_degree2(
     # I/O bound to storage_wp_dtype; the readers/writers in coeff_io auto-cast
     # to/from compute_wp_dtype at the boundary.
     inner_io = create_mixed_coeff_io(
-        ndim_jaxarrays, num_real_inner_coeffs, num_interval_inner_coeffs,
-        storage_wp_dtype, data_shape,
+        ndim_jaxarrays,
+        num_real_inner_coeffs,
+        num_interval_inner_coeffs,
+        storage_wp_dtype,
+        data_shape,
         compute_dtype=compute_wp_dtype,
         print_debug=debug_read_flag or debug_write_flag,
     )
 
-    read_real_inner, read_intv_lower, read_intv_upper = inner_io.read_real, inner_io.read_intv_l, inner_io.read_intv_u
-    write_real_inner, write_intv_lower, write_intv_upper = inner_io.write_real, inner_io.write_intv_l, inner_io.write_intv_u
+    read_real_inner, read_intv_lower, read_intv_upper = (
+        inner_io.read_real,
+        inner_io.read_intv_l,
+        inner_io.read_intv_u,
+    )
+    write_real_inner, write_intv_lower, write_intv_upper = (
+        inner_io.write_real,
+        inner_io.write_intv_l,
+        inner_io.write_intv_u,
+    )
 
     # tr_vector_t is the in-register packed trust region (compute precision).
-    tr_vector_t = wp.types.vector(length=2*dim, dtype=compute_wp_dtype)
+    tr_vector_t = wp.types.vector(length=2 * dim, dtype=compute_wp_dtype)
     inner_coeffs_real_t, inner_coeffs_intv_t = inner_io.real_t, inner_io.intv_t
     result_real_t, result_intv_t = inner_io.real_t, inner_io.intv_t
 
@@ -96,8 +121,9 @@ def kernel_fused_elementwise_compose_degree2(
     deg2_exponents = exponents_raw[num_real_inner_coeffs:]
 
     from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import get_elementwise_enclosures
+
     enclosure_registry = get_elementwise_enclosures(compute_wp_dtype, degree=2)
-    
+
     # Select enclosure function
     if function_index not in enclosure_registry:
         raise ValueError(f"Unsupported function index: {function_index}")
@@ -107,34 +133,34 @@ def kernel_fused_elementwise_compose_degree2(
     def eval_inner_poly_tr(
         tr_bases: tr_vector_t,
         inner_coeffs_real: inner_coeffs_real_t,
-        inner_coeffs_intv: inner_coeffs_intv_t
+        inner_coeffs_intv: inner_coeffs_intv_t,
     ) -> interval_t:
         acc_l = inner_coeffs_real[0]
         acc_u = inner_coeffs_real[0]
 
         for d in range(wp.static(dim)):
             c = inner_coeffs_real[wp.static(d + 1)]
-            z_l = tr_bases[wp.static(2*d)]
-            z_u = tr_bases[wp.static(2*d + 1)]
+            z_l = tr_bases[wp.static(2 * d)]
+            z_u = tr_bases[wp.static(2 * d + 1)]
             v1, v2 = c * z_l, c * z_u
             acc_l += wp.min(v1, v2)
             acc_u += wp.max(v1, v2)
 
         for i in range(wp.static(num_interval_inner_coeffs)):
-            c_l, c_u = inner_coeffs_intv[wp.static(2*i)], inner_coeffs_intv[wp.static(2*i + 1)]
+            c_l, c_u = inner_coeffs_intv[wp.static(2 * i)], inner_coeffs_intv[wp.static(2 * i + 1)]
             c_intv = interval_t(c_l, c_u)
 
             term_val = interval_t(compute_wp_dtype(1), compute_wp_dtype(1))
-            
+
             for d in range(wp.static(dim)):
                 exp = wp.static(int(deg2_exponents[i][d]))
                 if wp.static(exp == 1):
-                    z_intv = interval_t(tr_bases[wp.static(2*d)], tr_bases[wp.static(2*d+1)])
+                    z_intv = interval_t(tr_bases[wp.static(2 * d)], tr_bases[wp.static(2 * d + 1)])
                     term_val = interval_mul_ii(term_val, z_intv)
                 elif wp.static(exp == 2):
-                    z_intv = interval_t(tr_bases[wp.static(2*d)], tr_bases[wp.static(2*d+1)])
+                    z_intv = interval_t(tr_bases[wp.static(2 * d)], tr_bases[wp.static(2 * d + 1)])
                     term_val = interval_mul_ii(term_val, interval_square_i(z_intv))
-            
+
             prod = interval_mul_ii(c_intv, term_val)
             acc_l += prod[0]
             acc_u += prod[1]
@@ -152,9 +178,11 @@ def kernel_fused_elementwise_compose_degree2(
     # at a time would help, but is risky against bunny test tolerances.
     @wp.kernel(enable_backward=False, launch_bounds=(256, 4))
     def fused_compose_kernel(
-        tr_lower: wp.array1d(dtype=storage_wp_dtype), tr_upper: wp.array1d(dtype=storage_wp_dtype),
+        tr_lower: wp.array1d(dtype=storage_wp_dtype),
+        tr_upper: wp.array1d(dtype=storage_wp_dtype),
         inner_real_coeffs_io: wp_ndarray_t,
-        inner_intv_lower_io: wp_ndarray_t, inner_intv_upper_io: wp_ndarray_t,
+        inner_intv_lower_io: wp_ndarray_t,
+        inner_intv_upper_io: wp_ndarray_t,
     ):
         tid = wp.tid()
 
@@ -162,12 +190,12 @@ def kernel_fused_elementwise_compose_degree2(
         # cast is identity when storage == compute.
         tr_bases = tr_vector_t()
         for d in range(wp.static(dim)):
-            tr_bases[wp.static(2*d)]   = compute_wp_dtype(tr_lower[wp.static(d)])
-            tr_bases[wp.static(2*d+1)] = compute_wp_dtype(tr_upper[wp.static(d)])
+            tr_bases[wp.static(2 * d)] = compute_wp_dtype(tr_lower[wp.static(d)])
+            tr_bases[wp.static(2 * d + 1)] = compute_wp_dtype(tr_upper[wp.static(d)])
 
         inner_coeffs_real = inner_coeffs_real_t()
         inner_coeffs_intv = inner_coeffs_intv_t()
-        
+
         inner_coeffs_real = read_real_inner(inner_real_coeffs_io, inner_coeffs_real, tid)
         inner_coeffs_intv = read_intv_lower(inner_intv_lower_io, inner_coeffs_intv, tid)
         inner_coeffs_intv = read_intv_upper(inner_intv_upper_io, inner_coeffs_intv, tid)
@@ -189,28 +217,41 @@ def kernel_fused_elementwise_compose_degree2(
 
         result_intv = result_intv_t()
         for i in range(wp.static(num_interval_inner_coeffs)):
-            l, u = inner_coeffs_intv[wp.static(2*i)], inner_coeffs_intv[wp.static(2*i+1)]
-            v1, v2 = p1_outer*l, p1_outer*u
-            result_intv[wp.static(2*i)] = wp.min(v1, v2)
-            result_intv[wp.static(2*i+1)] = wp.max(v1, v2)
+            l, u = inner_coeffs_intv[wp.static(2 * i)], inner_coeffs_intv[wp.static(2 * i + 1)]
+            v1, v2 = p1_outer * l, p1_outer * u
+            result_intv[wp.static(2 * i)] = wp.min(v1, v2)
+            result_intv[wp.static(2 * i + 1)] = wp.max(v1, v2)
 
         for t in range(wp.static(NUM_TASKS)):
             acc_l, acc_u = compute_wp_dtype(0), compute_wp_dtype(0)
-            for term_idx in range(wp.static(task_start_offsets[t]), wp.static(task_start_offsets[t+1])):
+            for term_idx in range(
+                wp.static(task_start_offsets[t]), wp.static(task_start_offsets[t + 1])
+            ):
                 mult_coeff = compute_wp_dtype(wp.static(task_multinomial_coeffs[term_idx]))
                 prod_enclosure = interval_t(compute_wp_dtype(1), compute_wp_dtype(1))
                 for j in range(wp.static(INNER_COEFF_LEN_MINUS_1)):
-                    exp = wp.static(task_inner_exponents_flat[term_idx * INNER_COEFF_LEN_MINUS_1 + j])
+                    exp = wp.static(
+                        task_inner_exponents_flat[term_idx * INNER_COEFF_LEN_MINUS_1 + j]
+                    )
                     if wp.static(exp > 0):
                         base_idx = wp.static(j + 1)
                         if wp.static(base_idx < num_real_inner_coeffs):
                             val_real = inner_coeffs_real[wp.static(base_idx)]
-                            prod_enclosure = interval_mul_si(val_real if wp.static(exp==1) else val_real * val_real, prod_enclosure)
+                            prod_enclosure = interval_mul_si(
+                                val_real if wp.static(exp == 1) else val_real * val_real,
+                                prod_enclosure,
+                            )
                         else:
                             mapped_idx = wp.static(base_idx - num_real_inner_coeffs)
-                            val_intv = interval_t(inner_coeffs_intv[wp.static(2*mapped_idx)], inner_coeffs_intv[wp.static(2*mapped_idx+1)])
-                            prod_enclosure = interval_mul_ii(prod_enclosure, val_intv if wp.static(exp==1) else interval_square_i(val_intv))
-                
+                            val_intv = interval_t(
+                                inner_coeffs_intv[wp.static(2 * mapped_idx)],
+                                inner_coeffs_intv[wp.static(2 * mapped_idx + 1)],
+                            )
+                            prod_enclosure = interval_mul_ii(
+                                prod_enclosure,
+                                val_intv if wp.static(exp == 1) else interval_square_i(val_intv),
+                            )
+
                 if wp.static(task_multinomial_coeffs[term_idx] >= 0.0):
                     acc_l += prod_enclosure[0] * mult_coeff
                     acc_u += prod_enclosure[1] * mult_coeff
@@ -223,20 +264,26 @@ def kernel_fused_elementwise_compose_degree2(
 
             for d in range(wp.static(dim)):
                 z_exp = wp.static(task_tr_exponents_flat[t * dim + d])
-                if wp.static(z_exp == 1): 
-                    task_enclosure = interval_mul_ii(task_enclosure, interval_t(tr_bases[wp.static(2*d)], tr_bases[wp.static(2*d+1)]))
+                if wp.static(z_exp == 1):
+                    task_enclosure = interval_mul_ii(
+                        task_enclosure,
+                        interval_t(tr_bases[wp.static(2 * d)], tr_bases[wp.static(2 * d + 1)]),
+                    )
                 elif wp.static(z_exp == 2):
-                    z_intv = interval_t(tr_bases[wp.static(2*d)], tr_bases[wp.static(2*d+1)])
+                    z_intv = interval_t(tr_bases[wp.static(2 * d)], tr_bases[wp.static(2 * d + 1)])
                     task_enclosure = interval_mul_ii(task_enclosure, interval_square_i(z_intv))
-            
+
             target_idx = wp.static(task_target_indices[t])
-            result_intv[wp.static(2*target_idx)] += task_enclosure[0]
-            result_intv[wp.static(2*target_idx+1)] += task_enclosure[1]
+            result_intv[wp.static(2 * target_idx)] += task_enclosure[0]
+            result_intv[wp.static(2 * target_idx + 1)] += task_enclosure[1]
 
         write_real_inner(inner_real_coeffs_io, result_real, tid)
         write_intv_lower(inner_intv_lower_io, result_intv, tid)
         write_intv_upper(inner_intv_upper_io, result_intv, tid)
 
-    return wrap_ffi(fused_compose_kernel, data_shape,
-                    ['inner_real_coeffs_io', 'inner_intv_lower_io', 'inner_intv_upper_io'],
-                    return_jax_ffi_flag)
+    return wrap_ffi(
+        fused_compose_kernel,
+        data_shape,
+        ["inner_real_coeffs_io", "inner_intv_lower_io", "inner_intv_upper_io"],
+        return_jax_ffi_flag,
+    )

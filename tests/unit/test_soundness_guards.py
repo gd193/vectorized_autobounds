@@ -6,8 +6,10 @@ Tests for the four fixes shipped to address latent unsoundness:
   - power: ±inf saturation for negative exponent over zero-touching interval
   - intersect: NaN saturation when disjoint
 """
+
 import os
 import sys
+
 import numpy as np
 import pytest
 
@@ -16,14 +18,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import jax
 import jax.numpy as jnp
+
 # Enable x64 so fp64 dtype-axis tests can run alongside fp32. Must be set
 # before any jax computation; conftest GPU pin still applies.
 jax.config.update("jax_enable_x64", True)
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.types import Interval
-
 from tests._helpers import assert_close
-
 
 # Dtype matrix for parametrize widening. Both fp32 and fp64 must hit the
 # same code paths; fp64 is just a wider dtype, not a different algorithm.
@@ -64,10 +65,8 @@ def test_apply_elementwise_fn_default_increasing(dtype):
     np_dtype = _np_dtype_for(dtype)
     a = _iv([0.0, 1.0], [1.0, 2.0], dtype=dtype)
     r = ia.apply_elementwise_fn(a, jnp.exp)
-    assert_close(r.lower, np.asarray([np.exp(0.0), np.exp(1.0)], np_dtype),
-                 n_ulp=4, dtype=dtype)
-    assert_close(r.upper, np.asarray([np.exp(1.0), np.exp(2.0)], np_dtype),
-                 n_ulp=4, dtype=dtype)
+    assert_close(r.lower, np.asarray([np.exp(0.0), np.exp(1.0)], np_dtype), n_ulp=4, dtype=dtype)
+    assert_close(r.upper, np.asarray([np.exp(1.0), np.exp(2.0)], np_dtype), n_ulp=4, dtype=dtype)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -78,10 +77,8 @@ def test_apply_elementwise_fn_decreasing_swaps_endpoints(dtype):
     np_dtype = _np_dtype_for(dtype)
     a = _iv([1.0, 2.0], [2.0, 3.0], dtype=dtype)
     r = ia.apply_elementwise_fn(a, lambda x: -x, monotone="decreasing")
-    assert_close(r.lower, np.asarray([-2.0, -3.0], np_dtype),
-                 n_ulp=1, dtype=dtype)
-    assert_close(r.upper, np.asarray([-1.0, -2.0], np_dtype),
-                 n_ulp=1, dtype=dtype)
+    assert_close(r.lower, np.asarray([-2.0, -3.0], np_dtype), n_ulp=1, dtype=dtype)
+    assert_close(r.upper, np.asarray([-1.0, -2.0], np_dtype), n_ulp=1, dtype=dtype)
 
 
 @pytest.mark.no_required_axes  # ValueError raise path; dtype-irrelevant
@@ -97,8 +94,7 @@ def test_apply_elementwise_fn_array_input_passes_through(dtype):
     np_dtype = _np_dtype_for(dtype)
     a = _arr([1.0, 2.0], dtype=dtype)
     r = ia.apply_elementwise_fn(a, jnp.exp)
-    assert_close(r, np.asarray([np.exp(1.0), np.exp(2.0)], np_dtype),
-                 n_ulp=4, dtype=dtype)
+    assert_close(r, np.asarray([np.exp(1.0), np.exp(2.0)], np_dtype), n_ulp=4, dtype=dtype)
 
 
 # ─── Item 9: arbitrary_product_bilinear shape guard ──────────────────
@@ -366,8 +362,7 @@ def test_apply_elementwise_fn_decreasing_array_passthrough(dtype):
     np_dtype = _np_dtype_for(dtype)
     a = _arr([1.0, 2.0], dtype=dtype)
     r = ia.apply_elementwise_fn(a, lambda x: -x, monotone="decreasing")
-    assert_close(r, np.asarray([-1.0, -2.0], np_dtype),
-                 n_ulp=1, dtype=dtype)
+    assert_close(r, np.asarray([-1.0, -2.0], np_dtype), n_ulp=1, dtype=dtype)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)

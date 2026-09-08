@@ -1,12 +1,14 @@
 import functools
+import inspect
 import os
 import warnings
-from typing import Callable, Sequence, Union, Tuple, Any, cast, overload, Dict
-import inspect
+from collections.abc import Callable, Sequence
+from typing import Any, cast, overload
 
-from jnp_bounds.types import *
 import jax
 import jax.numpy as jnp
+
+from jnp_bounds.types import *
 
 WIDEN_MATMUL = True  # Whether to use the mean-radius method for matmul
 
@@ -28,17 +30,13 @@ class ConservativeBilinearWarning(UserWarning):
     ``pytest.mark.filterwarnings`` for finer control.
     """
 
-    pass
-
 
 _SUPPRESS_CONSERVATIVE_BILINEAR_WARNING = bool(
     int(os.environ.get("JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING", "0"))
 )
 
 
-def unary_interval_operator(
-    unary_op: Callable[..., jax_NDArray], interval_arg: int = 0
-):
+def unary_interval_operator(unary_op: Callable[..., jax_NDArray], interval_arg: int = 0):
     def operator_decorator(
         func: Callable[..., IntervalInput],
     ) -> Callable[..., IntervalInput]:
@@ -64,7 +62,7 @@ def unary_interval_operator(
 
 
 def binary_interval_operator(
-    binary_op: Callable[..., jax_NDArray], interval_args: Tuple[int, int] = (0, 1)
+    binary_op: Callable[..., jax_NDArray], interval_args: tuple[int, int] = (0, 1)
 ):
     def operator_decorator(
         func: Callable[..., IntervalInput],
@@ -252,15 +250,13 @@ def arbitrary_product_bilinear(
                 bilinear(a.upper, b.upper),
             ]
         )
-        return Interval(
-            jnp.min(endpoint_products, axis=0), jnp.max(endpoint_products, axis=0)
-        )
+        return Interval(jnp.min(endpoint_products, axis=0), jnp.max(endpoint_products, axis=0))
     else:
         raise ValueError("Invalid types for arbitrary_product_bilinear.")
 
 
 def matrix_multiplication(
-    a: IntervalInput, b: jax_NDMatrix, **params: Dict[Any, Any]
+    a: IntervalInput, b: jax_NDMatrix, **params: dict[Any, Any]
 ) -> IntervalInput:
     """Interval @ matrix via LU-form (split rhs into positive/negative parts).
 
@@ -383,7 +379,7 @@ def multiply(a: jax_NDArray, b: Interval) -> Interval: ...
 @overload
 def multiply(a: Interval, b: Interval) -> Interval: ...
 @binary_interval_operator(binary_op=jnp.multiply)
-def multiply(a: IntervalInput, b: Union[Number, IntervalInput]) -> IntervalInput:
+def multiply(a: IntervalInput, b: Number | IntervalInput) -> IntervalInput:
     """Interval multiplication."""
     return arbitrary_bilinear(a, b, jnp.multiply, assume_product=True)
 
@@ -482,12 +478,10 @@ def intersect(a: IntervalInput, b: IntervalInput) -> IntervalInput:
 def prod(a: IntervalInput, axis: int = 0, unroll: bool = True) -> IntervalInput:
     """Interval product along an axis."""
     a = cast(Interval, a)
-    interval_to_scan = Interval(
-        jnp.moveaxis(a.lower, axis, 0), jnp.moveaxis(a.upper, axis, 0)
-    )
+    interval_to_scan = Interval(jnp.moveaxis(a.lower, axis, 0), jnp.moveaxis(a.upper, axis, 0))
     init = to_interval(jnp.ones(interval_to_scan.shape[1:], dtype=a.lower.dtype))
 
-    def scan_fn(carry: Interval, x: Interval) -> Tuple[Interval, None]:
+    def scan_fn(carry: Interval, x: Interval) -> tuple[Interval, None]:
         new_carry = multiply(carry, x)
         return new_carry, None
 
@@ -565,9 +559,7 @@ def at_set(a: Interval, indices: IndexInput, values: Interval) -> Interval: ...
 def at_set(a: Interval, indices: IndexInput, values: Numeric) -> Interval: ...
 
 
-def at_set(
-    a: IntervalInput, indices: IndexInput, values: Union[Interval, Numeric]
-) -> IntervalInput:
+def at_set(a: IntervalInput, indices: IndexInput, values: Interval | Numeric) -> IntervalInput:
     if isinstance(a, jnp.ndarray) and not isinstance(values, Interval):
         return a.at[indices].set(values)
     elif isinstance(a, jnp.ndarray) and isinstance(values, Interval):
@@ -596,9 +588,7 @@ def at_add(a: Interval, indices: IndexInput, values: Interval) -> Interval: ...
 def at_add(a: Interval, indices: IndexInput, values: Numeric) -> Interval: ...
 
 
-def at_add(
-    a: IntervalInput, indices: IndexInput, values: Union[Numeric, IntervalInput]
-) -> IntervalInput:
+def at_add(a: IntervalInput, indices: IndexInput, values: Numeric | IntervalInput) -> IntervalInput:
 
     if isinstance(a, jnp.ndarray) and not isinstance(values, Interval):
         return a.at[indices].add(values)

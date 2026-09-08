@@ -185,11 +185,7 @@ def _warp_kern_deg2_f64(enc_fn):
 
 def _warp_coeffs_deg2(name, x0, arg_l, arg_u, wp_dtype):
     enc_fn = get_elementwise_enclosures(wp_dtype, 2)[FUNCTION_NAME_MAP[name]]
-    kern = (
-        _warp_kern_deg2_f32(enc_fn)
-        if wp_dtype is wp.float32
-        else _warp_kern_deg2_f64(enc_fn)
-    )
+    kern = _warp_kern_deg2_f32(enc_fn) if wp_dtype is wp.float32 else _warp_kern_deg2_f64(enc_fn)
     n = len(x0)
     wp_x0 = wp.from_numpy(x0, dtype=wp_dtype)
     wp_l = wp.from_numpy(arg_l, dtype=wp_dtype)
@@ -200,9 +196,7 @@ def _warp_coeffs_deg2(name, x0, arg_l, arg_u, wp_dtype):
     p2u = wp.zeros(n, dtype=wp_dtype)
     wp.launch(kern, dim=n, inputs=[wp_x0, wp_l, wp_u, p0, p1, p2l, p2u])
     wp.synchronize()
-    return np.column_stack([p0.numpy(), p1.numpy(), p2l.numpy(), p2u.numpy()]).astype(
-        np.float64
-    )
+    return np.column_stack([p0.numpy(), p1.numpy(), p2l.numpy(), p2u.numpy()]).astype(np.float64)
 
 
 _WP_DTYPES = [
@@ -215,9 +209,7 @@ _WP_DTYPES = [
 @pytest.mark.warp
 @pytest.mark.parametrize("name", _AGREEMENT_FUNCS)
 @pytest.mark.parametrize("jnp_dt,np_dt,wp_dt,dt_str", _WP_DTYPES)
-def test_jax_and_warp_enclosures_agree_on_taylor_coeffs_deg2(
-    name, jnp_dt, np_dt, wp_dt, dt_str
-):
+def test_jax_and_warp_enclosures_agree_on_taylor_coeffs_deg2(name, jnp_dt, np_dt, wp_dt, dt_str):
     """The warp-kernel deg-2 enclosure and the JAX reference must agree
     on the deterministic Taylor coefficients (``p0``, ``p1``) — these
     are pinned by ``f(x0)`` and ``f'(x0)``, so any divergence beyond

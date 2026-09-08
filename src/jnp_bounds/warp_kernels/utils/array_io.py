@@ -1,41 +1,71 @@
+from collections.abc import Callable
+from typing import Any
+
 import warp as wp
+
 from jnp_bounds.warp_kernels.utils.types import *
-from typing import Callable, Any, TypeAlias, Tuple
 
 
 class Array1dReaderWriter:
     """Old reader/writer for specialized 1D cases."""
-    def __init__(self, io_len: int, buffer_shape: tuple[int], dtype: wp_dtype, print_debug: bool = False):
+
+    def __init__(
+        self, io_len: int, buffer_shape: tuple[int], dtype: wp_dtype, print_debug: bool = False
+    ):
         self.io_len = io_len
         self.buffer_shape = buffer_shape
         self.dtype = dtype
         self.print_debug = print_debug
 
-    def strided_input_reader(self, input_stride: int, input_start_index: int, buffer_stride: int, buffer_offset: int) -> Callable:
+    def strided_input_reader(
+        self, input_stride: int, input_start_index: int, buffer_stride: int, buffer_offset: int
+    ) -> Callable:
         LENGTH = self.io_len
         DEBUG = self.print_debug
+
         @wp.func
         def read_fn(input: wp.array1d(dtype=self.dtype), local_buffer: Any, tid: wp.int32) -> Any:
-            for i_ker in range(0, wp.static(LENGTH)):
+            for i_ker in range(wp.static(LENGTH)):
                 input_index = wp.static((i_ker + input_start_index) * input_stride) + tid
                 buffer_index = wp.static((i_ker * buffer_stride) + buffer_offset)
                 local_buffer[buffer_index] = input[input_index]
                 if wp.static(DEBUG):
-                    wp.printf("Array1dRead: tid %d, ker %d -> idx %d, val %f -> buff %d\n", tid, i_ker, input_index, float(input[input_index]), buffer_index)
+                    wp.printf(
+                        "Array1dRead: tid %d, ker %d -> idx %d, val %f -> buff %d\n",
+                        tid,
+                        i_ker,
+                        input_index,
+                        float(input[input_index]),
+                        buffer_index,
+                    )
             return local_buffer
+
         return read_fn
 
-    def strided_output_writer(self, output_stride: int, buffer_stride: int, buffer_offset: int) -> Callable:
+    def strided_output_writer(
+        self, output_stride: int, buffer_stride: int, buffer_offset: int
+    ) -> Callable:
         LENGTH = self.io_len
         DEBUG = self.print_debug
+
         @wp.func
-        def write_fn(output: wp.array1d(dtype=self.dtype), local_buffer: Any, tid: wp.int32) -> None:
+        def write_fn(
+            output: wp.array1d(dtype=self.dtype), local_buffer: Any, tid: wp.int32
+        ) -> None:
             for i in range(wp.static(LENGTH)):
                 buf_index = wp.static(i * buffer_stride + buffer_offset)
                 out_index = wp.static(i * output_stride) + tid
                 output[out_index] = local_buffer[buf_index]
                 if wp.static(DEBUG):
-                    wp.printf("Array1dWrite: tid %d, i %d -> buff %d, val %f -> out %d\n", tid, i, buf_index, float(local_buffer[buf_index]), out_index)
+                    wp.printf(
+                        "Array1dWrite: tid %d, i %d -> buff %d, val %f -> out %d\n",
+                        tid,
+                        i,
+                        buf_index,
+                        float(local_buffer[buf_index]),
+                        out_index,
+                    )
+
         return write_fn
 
 
@@ -55,18 +85,28 @@ class ArrayAccessor:
         when these differ. When they're equal the cast is an identity
         no-op.
     """
-    def __init__(self, ndim: int, io_len: int, local_buffer_shape: Tuple[int, ...], dtype: wp_dtype,
-                 batch_shape: Tuple[int, ...] = (), print_debug: bool = False,
-                 compute_dtype: wp_dtype = None):
+
+    def __init__(
+        self,
+        ndim: int,
+        io_len: int,
+        local_buffer_shape: tuple[int, ...],
+        dtype: wp_dtype,
+        batch_shape: tuple[int, ...] = (),
+        print_debug: bool = False,
+        compute_dtype: wp_dtype = None,
+    ):
         self.io_len = io_len
-        self.dtype = dtype                                # storage dtype
+        self.dtype = dtype  # storage dtype
         self.compute_dtype = compute_dtype if compute_dtype is not None else dtype
         self.ndim = ndim
         self.local_buffer_shape = local_buffer_shape
         self.batch_shape = batch_shape
         self.print_debug = print_debug
 
-    def reader(self, input_stride: int, input_start_index: int, buffer_stride: int, buffer_offset: int) -> Callable:
+    def reader(
+        self, input_stride: int, input_start_index: int, buffer_stride: int, buffer_offset: int
+    ) -> Callable:
         LENGTH = self.io_len
         NDIM = self.ndim
         DEBUG = self.print_debug
@@ -81,29 +121,57 @@ class ArrayAccessor:
         # bug across deg=1/2 compose kernels where every batch element
         # past the first received garbage.
         FEATURES = self.batch_shape[0] if len(self.batch_shape) >= 1 else 1
-        is_int = (self.dtype in [wp.int8, wp.uint8, wp.int16, wp.uint16, wp.int32, wp.uint32, wp.int64, wp.uint64])
+        is_int = self.dtype in [
+            wp.int8,
+            wp.uint8,
+            wp.int16,
+            wp.uint16,
+            wp.int32,
+            wp.uint32,
+            wp.int64,
+            wp.uint64,
+        ]
         # Storage→compute cast on read. When self.compute_dtype == self.dtype
         # this is an identity cast that the compiler removes.
         COMPUTE_DTYPE = self.compute_dtype
 
         if NDIM == 1:
+
             @wp.func
-            def read_fn(input: wp.array1d(dtype=self.dtype), local_buffer: Any, tid: wp.int32) -> Any:
+            def read_fn(
+                input: wp.array1d(dtype=self.dtype), local_buffer: Any, tid: wp.int32
+            ) -> Any:
                 for i in range(wp.static(LENGTH)):
                     coeff_idx = wp.int32(wp.static(i + input_start_index))
                     buffer_index = wp.static(i * buffer_stride + buffer_offset)
                     local_buffer[buffer_index] = COMPUTE_DTYPE(input[coeff_idx])
                     if wp.static(DEBUG):
                         if wp.static(is_int):
-                            wp.printf("Read1D: tid %d, coeff %d -> buff %d, val %d\n", tid, coeff_idx, buffer_index, int(local_buffer[buffer_index]))
+                            wp.printf(
+                                "Read1D: tid %d, coeff %d -> buff %d, val %d\n",
+                                tid,
+                                coeff_idx,
+                                buffer_index,
+                                int(local_buffer[buffer_index]),
+                            )
                         else:
-                            wp.printf("Read1D: tid %d, coeff %d -> buff %d, val %f\n", tid, coeff_idx, buffer_index, float(local_buffer[buffer_index]))
+                            wp.printf(
+                                "Read1D: tid %d, coeff %d -> buff %d, val %f\n",
+                                tid,
+                                coeff_idx,
+                                buffer_index,
+                                float(local_buffer[buffer_index]),
+                            )
                 return local_buffer
+
             return read_fn
 
         elif NDIM == 2:
+
             @wp.func
-            def read_fn(input: wp.array2d(dtype=self.dtype), local_buffer: Any, tid: wp.int32) -> Any:
+            def read_fn(
+                input: wp.array2d(dtype=self.dtype), local_buffer: Any, tid: wp.int32
+            ) -> Any:
                 # tid = vmap_batch * FEATURES + feature_idx under JAX vmap;
                 # without vmap, vmap_batch == 0 and tid == feature_idx.
                 vmap_batch = tid / wp.int32(wp.static(FEATURES))
@@ -112,18 +180,36 @@ class ArrayAccessor:
                 for i in range(wp.static(LENGTH)):
                     coeff_idx = wp.int32(wp.static(i * input_stride + input_start_index))
                     buffer_index = wp.static(i * buffer_stride + buffer_offset)
-                    local_buffer[buffer_index] = COMPUTE_DTYPE(input[row_offset + coeff_idx, feature_idx])
+                    local_buffer[buffer_index] = COMPUTE_DTYPE(
+                        input[row_offset + coeff_idx, feature_idx]
+                    )
                     if wp.static(DEBUG):
                         if wp.static(is_int):
-                            wp.printf("Read2D: tid %d, coeff %d -> buff %d, val %d\n", tid, coeff_idx, buffer_index, int(local_buffer[buffer_index]))
+                            wp.printf(
+                                "Read2D: tid %d, coeff %d -> buff %d, val %d\n",
+                                tid,
+                                coeff_idx,
+                                buffer_index,
+                                int(local_buffer[buffer_index]),
+                            )
                         else:
-                            wp.printf("Read2D: tid %d, coeff %d -> buff %d, val %f\n", tid, coeff_idx, buffer_index, float(local_buffer[buffer_index]))
+                            wp.printf(
+                                "Read2D: tid %d, coeff %d -> buff %d, val %f\n",
+                                tid,
+                                coeff_idx,
+                                buffer_index,
+                                float(local_buffer[buffer_index]),
+                            )
                 return local_buffer
+
             return read_fn
 
         elif NDIM == 3:
+
             @wp.func
-            def read_fn(input: wp.array3d(dtype=self.dtype), local_buffer: Any, tid: wp.int32) -> Any:
+            def read_fn(
+                input: wp.array3d(dtype=self.dtype), local_buffer: Any, tid: wp.int32
+            ) -> Any:
                 ti = tid // wp.int32(wp.static(B2))
                 tj = tid % wp.int32(wp.static(B2))
                 for i in range(wp.static(LENGTH)):
@@ -132,58 +218,123 @@ class ArrayAccessor:
                     local_buffer[buffer_index] = COMPUTE_DTYPE(input[coeff_idx, ti, tj])
                     if wp.static(DEBUG):
                         if wp.static(is_int):
-                            wp.printf("Read3D: tid %d (%d,%d), coeff %d -> buff %d, val %d\n", tid, ti, tj, coeff_idx, buffer_index, int(local_buffer[buffer_index]))
+                            wp.printf(
+                                "Read3D: tid %d (%d,%d), coeff %d -> buff %d, val %d\n",
+                                tid,
+                                ti,
+                                tj,
+                                coeff_idx,
+                                buffer_index,
+                                int(local_buffer[buffer_index]),
+                            )
                         else:
-                            wp.printf("Read3D: tid %d (%d,%d), coeff %d -> buff %d, val %f\n", tid, ti, tj, coeff_idx, buffer_index, float(local_buffer[buffer_index]))
+                            wp.printf(
+                                "Read3D: tid %d (%d,%d), coeff %d -> buff %d, val %f\n",
+                                tid,
+                                ti,
+                                tj,
+                                coeff_idx,
+                                buffer_index,
+                                float(local_buffer[buffer_index]),
+                            )
                 return local_buffer
+
             return read_fn
         else:
             raise ValueError(f"Unsupported NDIM: {NDIM}")
 
-    def writer(self, output_stride: int, output_start_index: int, buffer_stride: int, buffer_offset: int) -> Callable:
+    def writer(
+        self, output_stride: int, output_start_index: int, buffer_stride: int, buffer_offset: int
+    ) -> Callable:
         LENGTH = self.io_len
         NDIM = self.ndim
         DEBUG = self.print_debug
         B2 = self.batch_shape[1] if len(self.batch_shape) > 1 else 1
         FEATURES = self.batch_shape[0] if len(self.batch_shape) >= 1 else 1
-        is_int = (self.dtype in [wp.int8, wp.uint8, wp.int16, wp.uint16, wp.int32, wp.uint32, wp.int64, wp.uint64])
+        is_int = self.dtype in [
+            wp.int8,
+            wp.uint8,
+            wp.int16,
+            wp.uint16,
+            wp.int32,
+            wp.uint32,
+            wp.int64,
+            wp.uint64,
+        ]
         # Compute→storage cast on write (identity when storage == compute).
         STORAGE_DTYPE = self.dtype
 
         if NDIM == 1:
+
             @wp.func
-            def write_fn(output: wp.array1d(dtype=self.dtype), local_buffer: Any, tid: wp.int32) -> None:
+            def write_fn(
+                output: wp.array1d(dtype=self.dtype), local_buffer: Any, tid: wp.int32
+            ) -> None:
                 for i in range(wp.static(LENGTH)):
                     coeff_idx = wp.int32(wp.static(i + output_start_index))
                     buffer_index = wp.static(i * buffer_stride + buffer_offset)
                     output[coeff_idx] = STORAGE_DTYPE(local_buffer[buffer_index])
                     if wp.static(DEBUG):
                         if wp.static(is_int):
-                            wp.printf("Write1D: tid %d, coeff %d <- buff %d, val %d\n", tid, coeff_idx, buffer_index, int(local_buffer[buffer_index]))
+                            wp.printf(
+                                "Write1D: tid %d, coeff %d <- buff %d, val %d\n",
+                                tid,
+                                coeff_idx,
+                                buffer_index,
+                                int(local_buffer[buffer_index]),
+                            )
                         else:
-                            wp.printf("Write1D: tid %d, coeff %d <- buff %d, val %f\n", tid, coeff_idx, buffer_index, float(local_buffer[buffer_index]))
+                            wp.printf(
+                                "Write1D: tid %d, coeff %d <- buff %d, val %f\n",
+                                tid,
+                                coeff_idx,
+                                buffer_index,
+                                float(local_buffer[buffer_index]),
+                            )
+
             return write_fn
 
         elif NDIM == 2:
+
             @wp.func
-            def write_fn(output: wp.array2d(dtype=self.dtype), local_buffer: Any, tid: wp.int32) -> None:
+            def write_fn(
+                output: wp.array2d(dtype=self.dtype), local_buffer: Any, tid: wp.int32
+            ) -> None:
                 vmap_batch = tid / wp.int32(wp.static(FEATURES))
                 feature_idx = tid % wp.int32(wp.static(FEATURES))
                 row_offset = vmap_batch * wp.int32(wp.static(LENGTH))
                 for i in range(wp.static(LENGTH)):
                     coeff_idx = wp.int32(wp.static(i * output_stride + output_start_index))
                     buffer_index = wp.static(i * buffer_stride + buffer_offset)
-                    output[row_offset + coeff_idx, feature_idx] = STORAGE_DTYPE(local_buffer[buffer_index])
+                    output[row_offset + coeff_idx, feature_idx] = STORAGE_DTYPE(
+                        local_buffer[buffer_index]
+                    )
                     if wp.static(DEBUG):
                         if wp.static(is_int):
-                            wp.printf("Write2D: tid %d, coeff %d <- buff %d, val %d\n", tid, coeff_idx, buffer_index, int(local_buffer[buffer_index]))
+                            wp.printf(
+                                "Write2D: tid %d, coeff %d <- buff %d, val %d\n",
+                                tid,
+                                coeff_idx,
+                                buffer_index,
+                                int(local_buffer[buffer_index]),
+                            )
                         else:
-                            wp.printf("Write2D: tid %d, coeff %d <- buff %d, val %f\n", tid, coeff_idx, buffer_index, float(local_buffer[buffer_index]))
+                            wp.printf(
+                                "Write2D: tid %d, coeff %d <- buff %d, val %f\n",
+                                tid,
+                                coeff_idx,
+                                buffer_index,
+                                float(local_buffer[buffer_index]),
+                            )
+
             return write_fn
 
         elif NDIM == 3:
+
             @wp.func
-            def write_fn(output: wp.array3d(dtype=self.dtype), local_buffer: Any, tid: wp.int32) -> None:
+            def write_fn(
+                output: wp.array3d(dtype=self.dtype), local_buffer: Any, tid: wp.int32
+            ) -> None:
                 ti = tid // wp.int32(wp.static(B2))
                 tj = tid % wp.int32(wp.static(B2))
                 for i in range(wp.static(LENGTH)):
@@ -192,9 +343,26 @@ class ArrayAccessor:
                     output[coeff_idx, ti, tj] = STORAGE_DTYPE(local_buffer[buffer_index])
                     if wp.static(DEBUG):
                         if wp.static(is_int):
-                            wp.printf("Write3D: tid %d (%d,%d), coeff %d <- buff %d, val %d\n", tid, ti, tj, coeff_idx, buffer_index, int(local_buffer[buffer_index]))
+                            wp.printf(
+                                "Write3D: tid %d (%d,%d), coeff %d <- buff %d, val %d\n",
+                                tid,
+                                ti,
+                                tj,
+                                coeff_idx,
+                                buffer_index,
+                                int(local_buffer[buffer_index]),
+                            )
                         else:
-                            wp.printf("Write3D: tid %d (%d,%d), coeff %d <- buff %d, val %f\n", tid, ti, tj, coeff_idx, buffer_index, float(local_buffer[buffer_index]))
+                            wp.printf(
+                                "Write3D: tid %d (%d,%d), coeff %d <- buff %d, val %f\n",
+                                tid,
+                                ti,
+                                tj,
+                                coeff_idx,
+                                buffer_index,
+                                float(local_buffer[buffer_index]),
+                            )
+
             return write_fn
         else:
             raise ValueError(f"Unsupported NDIM: {NDIM}")

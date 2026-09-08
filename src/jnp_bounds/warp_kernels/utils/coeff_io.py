@@ -7,22 +7,31 @@ coefficients.
 """
 
 from collections import namedtuple
+
 import warp as wp
 
 from jnp_bounds.warp_kernels.utils.array_io import ArrayAccessor
 
+RealCoeffIO = namedtuple("RealCoeffIO", ["reader", "writer", "vec_t"])
 
-RealCoeffIO = namedtuple('RealCoeffIO', ['reader', 'writer', 'vec_t'])
+MixedCoeffIO = namedtuple(
+    "MixedCoeffIO",
+    [
+        "read_real",
+        "read_intv_l",
+        "read_intv_u",
+        "write_real",
+        "write_intv_l",
+        "write_intv_u",
+        "real_t",
+        "intv_t",
+    ],
+)
 
-MixedCoeffIO = namedtuple('MixedCoeffIO', [
-    'read_real', 'read_intv_l', 'read_intv_u',
-    'write_real', 'write_intv_l', 'write_intv_u',
-    'real_t', 'intv_t',
-])
 
-
-def create_real_coeff_io(ndim, num_coeffs, wp_dtype, data_shape,
-                         print_debug=False, compute_dtype=None):
+def create_real_coeff_io(
+    ndim, num_coeffs, wp_dtype, data_shape, print_debug=False, compute_dtype=None
+):
     """Create I/O for a real-only coefficient set.
 
     Args:
@@ -36,8 +45,15 @@ def create_real_coeff_io(ndim, num_coeffs, wp_dtype, data_shape,
     """
     if compute_dtype is None:
         compute_dtype = wp_dtype
-    acc = ArrayAccessor(ndim, num_coeffs, (num_coeffs,), wp_dtype, data_shape,
-                        print_debug=print_debug, compute_dtype=compute_dtype)
+    acc = ArrayAccessor(
+        ndim,
+        num_coeffs,
+        (num_coeffs,),
+        wp_dtype,
+        data_shape,
+        print_debug=print_debug,
+        compute_dtype=compute_dtype,
+    )
     return RealCoeffIO(
         reader=acc.reader(1, 0, 1, 0),
         writer=acc.writer(1, 0, 1, 0),
@@ -45,8 +61,9 @@ def create_real_coeff_io(ndim, num_coeffs, wp_dtype, data_shape,
     )
 
 
-def create_mixed_coeff_io(ndim, num_real, num_intv, wp_dtype, data_shape,
-                          print_debug=False, compute_dtype=None):
+def create_mixed_coeff_io(
+    ndim, num_real, num_intv, wp_dtype, data_shape, print_debug=False, compute_dtype=None
+):
     """Create I/O for a mixed-interval coefficient set (real + interval).
 
     Args:
@@ -60,10 +77,24 @@ def create_mixed_coeff_io(ndim, num_real, num_intv, wp_dtype, data_shape,
     """
     if compute_dtype is None:
         compute_dtype = wp_dtype
-    acc_real = ArrayAccessor(ndim, num_real, (num_real,), wp_dtype, data_shape,
-                             print_debug=print_debug, compute_dtype=compute_dtype)
-    acc_intv = ArrayAccessor(ndim, num_intv, (num_intv * 2,), wp_dtype, data_shape,
-                             print_debug=print_debug, compute_dtype=compute_dtype)
+    acc_real = ArrayAccessor(
+        ndim,
+        num_real,
+        (num_real,),
+        wp_dtype,
+        data_shape,
+        print_debug=print_debug,
+        compute_dtype=compute_dtype,
+    )
+    acc_intv = ArrayAccessor(
+        ndim,
+        num_intv,
+        (num_intv * 2,),
+        wp_dtype,
+        data_shape,
+        print_debug=print_debug,
+        compute_dtype=compute_dtype,
+    )
     return MixedCoeffIO(
         read_real=acc_real.reader(1, 0, 1, 0),
         read_intv_l=acc_intv.reader(1, 0, 2, 0),

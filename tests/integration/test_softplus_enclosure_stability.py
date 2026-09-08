@@ -56,11 +56,7 @@ def test_stable_softplus_ratio_matches_high_precision_reference(dtype: Any):
     eps = np.finfo(np.float32 if dtype == jnp.float32 else np.float64).eps
     deltas = [
         0.0,
-        *[
-            sign * m * eps ** (1 / 3)
-            for m in (1e-3, 1e-2, 1e-1, 1.0)
-            for sign in (-1, 1)
-        ],
+        *[sign * m * eps ** (1 / 3) for m in (1e-3, 1e-2, 1e-1, 1.0) for sign in (-1, 1)],
     ]
     for x0 in (-40.0, -20.0, -1.0, 0.0, 1.0, 20.0, 40.0):
         for delta in deltas:
@@ -99,9 +95,7 @@ def test_softplus_theorem2_endpoints_are_outward_and_sharp(dtype: Any):
             a_fp = _scalar(a)
             b_fp = _scalar(b)
             critical = min(b_fp, max(-x0_fp, a_fp))
-            exact_lo = min(
-                _scalar(_mp_q(x0_fp, a_fp - x0_fp)), _scalar(_mp_q(x0_fp, b_fp - x0_fp))
-            )
+            exact_lo = min(_scalar(_mp_q(x0_fp, a_fp - x0_fp)), _scalar(_mp_q(x0_fp, b_fp - x0_fp)))
             exact_hi = _scalar(_mp_q(x0_fp, critical - x0_fp))
             np_dtype = np.float32 if dtype == jnp.float32 else np.float64
             scale = max(abs(exact_lo), abs(exact_hi), np.finfo(np_dtype).tiny)
@@ -155,9 +149,7 @@ def test_softplus_enclosure_contains_high_precision_function_values(dtype: Any):
         lower = p + min(p2_lo * t * t, p2_hi * t * t)
         upper = p + max(p2_lo * t * t, p2_hi * t * t)
         coefficient_slack = 2 * _scalar(np.spacing(np.asarray(c0, dtype=np_dtype)))
-        coefficient_slack += (
-            2 * _scalar(np.spacing(np.asarray(c1, dtype=np_dtype))) * abs(t)
-        )
+        coefficient_slack += 2 * _scalar(np.spacing(np.asarray(c1, dtype=np_dtype))) * abs(t)
         assert truth >= lower - coefficient_slack
         assert truth <= upper + coefficient_slack
 
@@ -175,9 +167,7 @@ def test_softplus_p2_intervals_are_nested(dtype: Any):
             Interval(x0 - r, x0 + r),
             2,
         )
-        intervals.append(
-            (_scalar(enc.interval_coeffs.lower), _scalar(enc.interval_coeffs.upper))
-        )
+        intervals.append((_scalar(enc.interval_coeffs.lower), _scalar(enc.interval_coeffs.upper)))
     for inner, outer in zip(intervals[:-1], intervals[1:], strict=True):
         assert outer[0] <= inner[0]
         assert outer[1] >= inner[1]

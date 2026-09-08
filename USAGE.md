@@ -15,20 +15,22 @@ from jnp_bounds import autobounds as ab
 from jnp_bounds.interval_arithmetic import Interval
 import jax, jax.numpy as jnp
 
+
 def f(x):
     return some_jax_expression(x)
+
 
 per_sample = ab.taylor_bounds(
     f,
     max_degree=2,
-    use_warp=True,                # warp-FFI compose (fast); see below
-    precision_mode=None,          # None / "fp32" / "mixed" / "fp64"; see below
+    use_warp=True,  # warp-FFI compose (fast); see below
+    precision_mode=None,  # None / "fp32" / "mixed" / "fp64"; see below
 )
 batched = jax.jit(jax.vmap(per_sample, in_axes=(0, None, None)))
 
 trust_region = Interval(
     lower=jnp.array([-0.05, -0.05, -0.05], jnp.float32),
-    upper=jnp.array([ 0.05,  0.05,  0.05], jnp.float32),
+    upper=jnp.array([0.05, 0.05, 0.05], jnp.float32),
 )
 result = batched(x_batch, trust_region, None)
 # result.x0                                          : (batch, dim)

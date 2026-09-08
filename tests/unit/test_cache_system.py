@@ -21,6 +21,7 @@ Together these gates are what every downstream call site assumes —
 ``mixed_polynomials_arithmetic.compose_polynomials`` lines 471-475 which
 relies on a populate-on-demand contract.
 """
+
 from __future__ import annotations
 
 import jax
@@ -30,10 +31,10 @@ import pytest
 
 from jnp_bounds.utils.cache_system import CacheSystem, LazyCache
 
-
 # ---------------------------------------------------------------------------
 # Miss / hit / distinct-key behavior
 # ---------------------------------------------------------------------------
+
 
 def test_lazy_cache_miss_invokes_factory_and_returns_value():
     """First call for a key must call the factory and return its result.
@@ -94,6 +95,7 @@ def test_lazy_cache_distinct_keys_produce_distinct_entries():
 # Failure-mode propagation
 # ---------------------------------------------------------------------------
 
+
 def test_lazy_cache_factory_exception_propagates_and_does_not_pollute():
     """A factory that raises must surface the exception unchanged. The
     failed key must NOT be cached as ``None`` / a partial value — a
@@ -133,6 +135,7 @@ def test_lazy_cache_factory_exception_propagates_and_does_not_pollute():
 # ---------------------------------------------------------------------------
 # clear() / __getitem__ / warmup
 # ---------------------------------------------------------------------------
+
 
 def test_lazy_cache_clear_empties_state_and_recomputes():
     """``clear()`` drops all entries; subsequent ``get`` must call the
@@ -211,6 +214,7 @@ def test_lazy_cache_warmup_deduplicates_repeat_keys():
 # JAX Tracer special-case: must NOT cache traced values
 # ---------------------------------------------------------------------------
 
+
 def test_lazy_cache_does_not_cache_jax_tracer_results():
     """If the factory returns a ``jax.core.Tracer`` (happens when a
     cache miss occurs inside a ``jit``-traced function), the production
@@ -237,8 +241,7 @@ def test_lazy_cache_does_not_cache_jax_tracer_results():
     _ = traced(jnp.asarray(0.0))
     # Production contract: tracer was returned but NOT inserted.
     assert "k_tracer" not in cache._cache, (
-        "Tracer values must not be cached (production special-case in "
-        "LazyCache.get)"
+        "Tracer values must not be cached (production special-case in LazyCache.get)"
     )
 
     # Now a plain (untraced) call: factory runs again, concrete value cached.
@@ -250,6 +253,7 @@ def test_lazy_cache_does_not_cache_jax_tracer_results():
 # ---------------------------------------------------------------------------
 # __repr__
 # ---------------------------------------------------------------------------
+
 
 def test_lazy_cache_repr_reports_name_and_size():
     cache = LazyCache(factory=lambda k: k, name="my_cache")
@@ -264,6 +268,7 @@ def test_lazy_cache_repr_reports_name_and_size():
 # ---------------------------------------------------------------------------
 # CacheSystem triple-tier semantics
 # ---------------------------------------------------------------------------
+
 
 def _make_np_payload(key):
     """Master factory: returns a nested structure mixing np.ndarray,

@@ -30,15 +30,15 @@ Usage:
   python test_compose_unified.py --bench  # + benchmarks
 """
 
+import argparse
 import os
 import sys
 import time
-import argparse
 from math import factorial
-import numpy as np
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 import warp as wp
 
@@ -46,12 +46,12 @@ pytestmark = pytest.mark.warp
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../")))
 
+from jnp_bounds.utils.degree_reduction import degree_reduction_cache
 from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_to_coeff_len_cache,
     dim_degree_to_exponents_cache,
 )
 from jnp_bounds.utils.integer_power import integer_power_helper_cache
-from jnp_bounds.utils.degree_reduction import degree_reduction_cache
 from jnp_bounds.warp_kernels.compose_polynomials.builder import build_compose_kernel
 
 
@@ -59,9 +59,7 @@ def _as_int(value):
     try:
         return int(value)
     except Exception as exc:
-        raise ValueError(
-            f"expected an integer-compatible value, got {value!r}"
-        ) from exc
+        raise ValueError(f"expected an integer-compatible value, got {value!r}") from exc
 
 
 def _as_float(value):
@@ -205,9 +203,7 @@ def python_compose_degree1_ref(outer_real, outer_intv, inner_intv_flat, dim):
 def _build_power_metadata(dim, N, power):
     """Build grouped-task metadata for inner^power with degree-N reduction."""
     N_r_inner = dim_degree_to_coeff_len_cache[(dim, N - 1)]
-    k_vec_all, _, inv_idx, m_coeff_all = integer_power_helper_cache.static[
-        (dim, N, power)
-    ]
+    k_vec_all, _, inv_idx, m_coeff_all = integer_power_helper_cache.static[(dim, N, power)]
 
     active = [i for i, k in enumerate(k_vec_all) if k[0] == 0]
     contribs = {
@@ -426,9 +422,7 @@ def _check_group_a_correctness(dim, outer_degree, batch=1024, bench=False):
     )
 
     args = [
-        wp.array(
-            np.repeat(outer_real[:, None], batch, 1), dtype=wp_dtype, device=device
-        ),
+        wp.array(np.repeat(outer_real[:, None], batch, 1), dtype=wp_dtype, device=device),
         wp.array(
             np.repeat(np.array([outer_intv[0]])[:, None], batch, 1),
             dtype=wp_dtype,
@@ -439,9 +433,7 @@ def _check_group_a_correctness(dim, outer_degree, batch=1024, bench=False):
             dtype=wp_dtype,
             device=device,
         ),
-        wp.array(
-            np.repeat(inner_real[:, None], batch, 1), dtype=wp_dtype, device=device
-        ),
+        wp.array(np.repeat(inner_real[:, None], batch, 1), dtype=wp_dtype, device=device),
         wp.zeros((num_real_out, batch), dtype=wp_dtype, device=device),
         wp.zeros((num_intv_out, batch), dtype=wp_dtype, device=device),
         wp.zeros((num_intv_out, batch), dtype=wp_dtype, device=device),
@@ -520,26 +512,16 @@ def _check_group_b_n1_correctness(dim, batch=1024, bench=False):
     args = [
         wp.array(tr_l, dtype=wp_dtype, device=device),
         wp.array(tr_u, dtype=wp_dtype, device=device),
-        wp.array(
-            np.repeat(outer_real[:, None], batch, 1), dtype=wp_dtype, device=device
-        ),
-        wp.array(
-            np.repeat(outer_intv_l[:, None], batch, 1), dtype=wp_dtype, device=device
-        ),
-        wp.array(
-            np.repeat(outer_intv_u[:, None], batch, 1), dtype=wp_dtype, device=device
-        ),
+        wp.array(np.repeat(outer_real[:, None], batch, 1), dtype=wp_dtype, device=device),
+        wp.array(np.repeat(outer_intv_l[:, None], batch, 1), dtype=wp_dtype, device=device),
+        wp.array(np.repeat(outer_intv_u[:, None], batch, 1), dtype=wp_dtype, device=device),
         wp.array(
             np.repeat(np.zeros((1,), dtype=np.float64)[:, None], batch, 1),
             dtype=wp_dtype,
             device=device,
         ),
-        wp.array(
-            np.repeat(inner_intv_l[:, None], batch, 1), dtype=wp_dtype, device=device
-        ),
-        wp.array(
-            np.repeat(inner_intv_u[:, None], batch, 1), dtype=wp_dtype, device=device
-        ),
+        wp.array(np.repeat(inner_intv_l[:, None], batch, 1), dtype=wp_dtype, device=device),
+        wp.array(np.repeat(inner_intv_u[:, None], batch, 1), dtype=wp_dtype, device=device),
     ]
 
     wp.launch(kernel, dim=batch, inputs=args, device=device)
@@ -579,9 +561,7 @@ def _check_group_b_n1_correctness(dim, batch=1024, bench=False):
 # ===================================================================
 
 
-def _check_group_b_n2_correctness(
-    dim, np_dtype, wp_dtype, jnp_dtype, batch, bench=False
-):
+def _check_group_b_n2_correctness(dim, np_dtype, wp_dtype, jnp_dtype, batch, bench=False):
     """Verify Group B N=2 Warp compose kernel against Python reference."""
     use_int = np.issubdtype(np_dtype, np.integer)
     tag = f"GroupB N=2 dim={dim} {np_dtype.__name__} batch={batch}"
@@ -872,17 +852,17 @@ def _check_multi_shape_n2(dim=2):
 
 def _check_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
     """Compare JAX, Warp-compose, and Fused-Warp pipelines for N=2."""
-    from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
-    from jnp_bounds.types import Interval, MixedIntervalPolynomial
+    from jnp_bounds import mixed_polynomials_arithmetic as ipoly
     from jnp_bounds.elementwise_functions import (
+        EXP,
+        FUNCTION_NAME_MAP,
         SIGMOID,
         SOFTPLUS,
-        EXP,
         SWISH,
-        FUNCTION_NAME_MAP,
     )
+    from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
     from jnp_bounds.primitive_enclosures import get_elementwise_taylor_enclosure
-    from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+    from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
     dtype = jnp.float32
     num_real = dim_degree_to_coeff_len_cache[(dim, 1)]
@@ -894,30 +874,20 @@ def _check_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
         upper=jnp.full((dim,), 0.5, dtype=dtype),
     )
     ea = TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
-    compose_ffi = build_compose_kernel(
-        (batch_size,), dtype, dim, inner_degree=2, outer_degree=2
-    )
+    compose_ffi = build_compose_kernel((batch_size,), dtype, dim, inner_degree=2, outer_degree=2)
 
     def _jax_pipeline(ea, encl_fn, poly, tr, func):
         x0 = poly.real_coeffs[0]
-        arg_range = ipoly.enclose_in_trust_region(
-            poly, tr, max_degree=0
-        ).interval_coeffs[0]
-        enc = jax.vmap(encl_fn, in_axes=(None, 0, 0, None), out_axes=1)(
-            func, x0, arg_range, 2
-        )
+        arg_range = ipoly.enclose_in_trust_region(poly, tr, max_degree=0).interval_coeffs[0]
+        enc = jax.vmap(encl_fn, in_axes=(None, 0, 0, None), out_axes=1)(func, x0, arg_range, 2)
         return ipoly.enclose_in_trust_region(
             ipoly.compose_polynomials(enc, poly, dim_inner=ea.dim), tr, max_degree=2
         )
 
     def _warp_pipeline(ea, encl_fn, poly, tr, compose_ffi, func):
         x0 = poly.real_coeffs[0]
-        arg_range = ipoly.enclose_in_trust_region(
-            poly, tr, max_degree=0
-        ).interval_coeffs[0]
-        enc = jax.vmap(encl_fn, in_axes=(None, 0, 0, None), out_axes=1)(
-            func, x0, arg_range, 2
-        )
+        arg_range = ipoly.enclose_in_trust_region(poly, tr, max_degree=0).interval_coeffs[0]
+        enc = jax.vmap(encl_fn, in_axes=(None, 0, 0, None), out_axes=1)(func, x0, arg_range, 2)
         r, il, iu = compose_ffi(
             tr.lower,
             tr.upper,
@@ -928,9 +898,7 @@ def _check_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
             poly.interval_coeffs.lower,
             poly.interval_coeffs.upper,
         )
-        return MixedIntervalPolynomial(
-            real_coeffs=r, interval_coeffs=Interval(lower=il, upper=iu)
-        )
+        return MixedIntervalPolynomial(real_coeffs=r, interval_coeffs=Interval(lower=il, upper=iu))
 
     def _fused_pipeline(poly, tr, fused_ffi):
         r, il, iu = fused_ffi(
@@ -940,9 +908,7 @@ def _check_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
             poly.interval_coeffs.lower,
             poly.interval_coeffs.upper,
         )
-        return MixedIntervalPolynomial(
-            real_coeffs=r, interval_coeffs=Interval(lower=il, upper=iu)
-        )
+        return MixedIntervalPolynomial(real_coeffs=r, interval_coeffs=Interval(lower=il, upper=iu))
 
     funcs = [
         (SIGMOID, "sigmoid"),
@@ -955,16 +921,10 @@ def _check_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
 
     for target_func, func_name in funcs:
         key, k1, k2 = jax.random.split(key, 3)
-        real_coeffs = (
-            jax.random.normal(k1, shape=(num_real, batch_size), dtype=dtype) * 0.1
-        )
+        real_coeffs = jax.random.normal(k1, shape=(num_real, batch_size), dtype=dtype) * 0.1
         real_coeffs = real_coeffs.at[0].set(0.0)
-        intv_mid = (
-            jax.random.normal(k2, shape=(num_intv, batch_size), dtype=dtype) * 0.1
-        )
-        intv_hw = (
-            jax.random.uniform(k2, shape=(num_intv, batch_size), dtype=dtype) * 0.01
-        )
+        intv_mid = jax.random.normal(k2, shape=(num_intv, batch_size), dtype=dtype) * 0.1
+        intv_hw = jax.random.uniform(k2, shape=(num_intv, batch_size), dtype=dtype) * 0.01
         input_poly = MixedIntervalPolynomial(
             real_coeffs=real_coeffs,
             interval_coeffs=Interval(intv_mid - intv_hw, intv_mid + intv_hw),
@@ -980,9 +940,7 @@ def _check_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
         )
 
         jax_fn = jax.jit(
-            lambda p: _jax_pipeline(
-                ea, get_elementwise_taylor_enclosure, p, tr, func=target_func
-            )
+            lambda p: _jax_pipeline(ea, get_elementwise_taylor_enclosure, p, tr, func=target_func)
         )
         warp_fn = jax.jit(
             lambda p: _warp_pipeline(
@@ -1005,25 +963,17 @@ def _check_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
 
         d_real = _as_float(jnp.abs(res_jax.real_coeffs - res_warp.real_coeffs).max())
         d_il = _as_float(
-            jnp.abs(
-                res_jax.interval_coeffs.lower - res_warp.interval_coeffs.lower
-            ).max()
+            jnp.abs(res_jax.interval_coeffs.lower - res_warp.interval_coeffs.lower).max()
         )
         d_iu = _as_float(
-            jnp.abs(
-                res_jax.interval_coeffs.upper - res_warp.interval_coeffs.upper
-            ).max()
+            jnp.abs(res_jax.interval_coeffs.upper - res_warp.interval_coeffs.upper).max()
         )
         d_real_f = _as_float(jnp.abs(res_jax.real_coeffs - res_fused.real_coeffs).max())
         d_il_f = _as_float(
-            jnp.abs(
-                res_jax.interval_coeffs.lower - res_fused.interval_coeffs.lower
-            ).max()
+            jnp.abs(res_jax.interval_coeffs.lower - res_fused.interval_coeffs.lower).max()
         )
         d_iu_f = _as_float(
-            jnp.abs(
-                res_jax.interval_coeffs.upper - res_fused.interval_coeffs.upper
-            ).max()
+            jnp.abs(res_jax.interval_coeffs.upper - res_fused.interval_coeffs.upper).max()
         )
 
         tol = 1e-4
@@ -1045,9 +995,7 @@ def _check_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
                     r = fn(input_poly)
                     r.real_coeffs.block_until_ready()
                 dur = (time.perf_counter() - t0) / n_bench_iters
-                print(
-                    f"    {label:6s}: {dur * 1000:.3f} ms  ({batch_size / dur / 1e6:.1f} M/sec)"
-                )
+                print(f"    {label:6s}: {dur * 1000:.3f} ms  ({batch_size / dur / 1e6:.1f} M/sec)")
 
     return all_ok
 
@@ -1072,17 +1020,15 @@ def _check_jax_vs_warp(dim=3, batch_size=10000, bench=False, n_bench_iters=20):
 # ===================================================================
 
 
-def _vmap_check_group_b(
-    dim, dtype, inner_degree, function_name, batch=8, features=16, tol=None
-):
+def _vmap_check_group_b(dim, dtype, inner_degree, function_name, batch=8, features=16, tol=None):
     """Run fused Group B (inner=outer=N) under jax.vmap, compare per
     batch element against ipoly.compose_polynomials. Returns bool pass.
     """
-    from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP, FunctionId
     from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+    from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP, FunctionId
+    from jnp_bounds.interval_arithmetic import Interval
     from jnp_bounds.primitive_enclosures import get_elementwise_taylor_enclosure
     from jnp_bounds.types import MixedIntervalPolynomial
-    from jnp_bounds.interval_arithmetic import Interval
 
     N = inner_degree
     num_real = dim_degree_to_coeff_len_cache[(dim, N - 1)]
@@ -1151,15 +1097,13 @@ def _vmap_check_group_b(
     return ok
 
 
-def _vmap_check_group_a(
-    dim, dtype, outer_degree, function_name, batch=8, features=16, tol=None
-):
+def _vmap_check_group_a(dim, dtype, outer_degree, function_name, batch=8, features=16, tol=None):
     """Run fused Group A (inner=1, outer>1) under jax.vmap."""
-    from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP, FunctionId
     from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+    from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP, FunctionId
+    from jnp_bounds.interval_arithmetic import Interval
     from jnp_bounds.primitive_enclosures import get_elementwise_taylor_enclosure
     from jnp_bounds.types import MixedIntervalPolynomial
-    from jnp_bounds.interval_arithmetic import Interval
 
     num_real_in = dim_degree_to_coeff_len_cache[(dim, 1)]
     num_real_out = dim_degree_to_coeff_len_cache[(dim, outer_degree - 1)]
@@ -1517,9 +1461,7 @@ def _check_fused_a(dim, outer_degree, batch=64, bench=False):
 
         p0 = out_real[0, 0]
         p0_ok = np.isclose(p0, expected_p0, atol=1e-10)
-        other_real_zero = (
-            np.allclose(out_real[1:, 0], 0, atol=1e-10) if num_real_out > 1 else True
-        )
+        other_real_zero = np.allclose(out_real[1:, 0], 0, atol=1e-10) if num_real_out > 1 else True
         intv_zero = np.allclose(out_intv_l[:, 0], 0, atol=1e-10) and np.allclose(
             out_intv_u[:, 0], 0, atol=1e-10
         )
@@ -1554,9 +1496,7 @@ def test_group_a_python_oracle(dim, outer_degree):
 
 @pytest.mark.parametrize("dim", [1, 2])
 def test_group_b_n1_python_oracle(dim):
-    assert _check_group_b_n1_correctness(dim, batch=64), (
-        f"Group B N=1 mismatch: dim={dim}"
-    )
+    assert _check_group_b_n1_correctness(dim, batch=64), f"Group B N=1 mismatch: dim={dim}"
 
 
 @pytest.mark.parametrize(
@@ -1567,9 +1507,9 @@ def test_group_b_n1_python_oracle(dim):
     ],
 )
 def test_group_b_n2_python_oracle(dim, np_dtype, wp_dtype, jnp_dtype):
-    assert _check_group_b_n2_correctness(
-        dim, np_dtype, wp_dtype, jnp_dtype, batch=64
-    ), f"Group B N=2 mismatch: dim={dim}, dtype={np_dtype}"
+    assert _check_group_b_n2_correctness(dim, np_dtype, wp_dtype, jnp_dtype, batch=64), (
+        f"Group B N=2 mismatch: dim={dim}, dtype={np_dtype}"
+    )
 
 
 def test_group_b_n3_python_oracle():
@@ -1599,9 +1539,7 @@ def main():
     print("  Group B N=1: inner=outer=deg1")
     print("=" * 60)
     for dim in [1, 2, 3]:
-        results[("B1", dim)] = _check_group_b_n1_correctness(
-            dim, batch=1024, bench=args.bench
-        )
+        results[("B1", dim)] = _check_group_b_n1_correctness(dim, batch=1024, bench=args.bench)
 
     # --- Group B N=2 (existing) ---
     print("\n" + "=" * 60)
@@ -1620,9 +1558,7 @@ def main():
     print("  Group B N=3: inner=outer=deg3")
     print("=" * 60)
     for dim in [2, 3]:
-        results[("B3", dim)] = _check_group_b_n3_correctness(
-            dim, batch=1024, bench=args.bench
-        )
+        results[("B3", dim)] = _check_group_b_n3_correctness(dim, batch=1024, bench=args.bench)
 
     # --- Multi-shape ---
     print("\n" + "=" * 60)
@@ -1634,17 +1570,13 @@ def main():
     print("\n" + "=" * 60)
     print("  JAX vs Warp vs Fused-Warp (N=2)")
     print("=" * 60)
-    results[("jax-vs-warp",)] = _check_jax_vs_warp(
-        dim=3, batch_size=10000, bench=args.bench
-    )
+    results[("jax-vs-warp",)] = _check_jax_vs_warp(dim=3, batch_size=10000, bench=args.bench)
 
     # --- vmap correctness regression test ---
     print("\n" + "=" * 60)
     print("  JAX vmap over FFI-wrapped kernels (regression)")
     print("=" * 60)
-    results[("vmap",)] = _check_jax_vmap_correctness(
-        batch=8, features=16, bench=args.bench
-    )
+    results[("vmap",)] = _check_jax_vmap_correctness(batch=8, features=16, bench=args.bench)
 
     # --- Fused Group B N=1 ---
     print("\n" + "=" * 60)
@@ -1666,9 +1598,7 @@ def main():
     print("=" * 60)
     for outer_deg in [2, 3]:
         for dim in [1, 2, 3]:
-            results[("fused_A", outer_deg, dim)] = _check_fused_a(
-                dim, outer_deg, bench=args.bench
-            )
+            results[("fused_A", outer_deg, dim)] = _check_fused_a(dim, outer_deg, bench=args.bench)
 
     # --- Summary ---
     n_pass = sum(1 for v in results.values() if isinstance(v, bool) and v)
@@ -1676,9 +1606,7 @@ def main():
     n_skip = sum(1 for v in results.values() if v is None)
     n_total = len(results)
     print(f"\n{'=' * 60}")
-    print(
-        f"SUMMARY  {n_pass} passed / {n_fail} failed / {n_skip} skipped  (of {n_total})"
-    )
+    print(f"SUMMARY  {n_pass} passed / {n_fail} failed / {n_skip} skipped  (of {n_total})")
     print("=" * 60)
     for k, v in results.items():
         if isinstance(v, bool) and not v:

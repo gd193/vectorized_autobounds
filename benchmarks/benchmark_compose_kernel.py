@@ -26,7 +26,7 @@ import argparse
 import os
 import sys
 import time
-from typing import Callable
+from collections.abc import Callable
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.9")
 
@@ -44,6 +44,7 @@ if _PRECISION_MODE not in ("fp32", "mixed", "fp64"):
     raise SystemExit(f"--precision-mode must be one of fp32/mixed/fp64; got {_PRECISION_MODE!r}")
 
 import jax
+
 if _PRECISION_MODE in ("mixed", "fp64"):
     jax.config.update("jax_enable_x64", True)
 if _PRECISION_MODE == "mixed":
@@ -66,10 +67,10 @@ def _make_inputs(batch: int, d_hidden: int, key: jax.Array, dtype=jnp.float32):
     data_shape=(batch, d_hidden).  Values roughly match what the neural field
     produces: small real coefficients, tight interval coefficients."""
     data_shape = (batch, d_hidden)
-    num_real_inner = dim_degree_to_coeff_len_cache[(DIM, 1)]   # 4
+    num_real_inner = dim_degree_to_coeff_len_cache[(DIM, 1)]  # 4
     num_intv_inner = dim_degree_to_coeff_len_cache[(DIM, 2)] - num_real_inner  # 6
-    num_real_outer = dim_degree_to_coeff_len_cache[(1, 1)]     # 2
-    num_intv_outer = dim_degree_to_coeff_len_cache[(1, 2)] - num_real_outer    # 1
+    num_real_outer = dim_degree_to_coeff_len_cache[(1, 1)]  # 2
+    num_intv_outer = dim_degree_to_coeff_len_cache[(1, 2)] - num_real_outer  # 1
 
     k1, k2, k3, k4, k5, k6 = jax.random.split(key, 6)
     inner_real = jax.random.normal(k1, (num_real_inner,) + data_shape, dtype) * 0.1
@@ -83,11 +84,11 @@ def _make_inputs(batch: int, d_hidden: int, key: jax.Array, dtype=jnp.float32):
     outer_hw = jax.random.uniform(k6, (num_intv_outer,) + data_shape, dtype) * 0.01
 
     inner = MixedIntervalPolynomial(
-        real_coeffs=inner_real,
-        interval_coeffs=Interval(inner_mid - inner_hw, inner_mid + inner_hw))
+        real_coeffs=inner_real, interval_coeffs=Interval(inner_mid - inner_hw, inner_mid + inner_hw)
+    )
     outer = MixedIntervalPolynomial(
-        real_coeffs=outer_real,
-        interval_coeffs=Interval(outer_mid - outer_hw, outer_mid + outer_hw))
+        real_coeffs=outer_real, interval_coeffs=Interval(outer_mid - outer_hw, outer_mid + outer_hw)
+    )
 
     trust_region = Interval(
         lower=jnp.full((DIM,), -0.5, dtype=dtype),
@@ -117,18 +118,19 @@ def _bytes_accessed(fn, *args) -> int:
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument(
-        "--batch-sizes", type=str, default="1,10,100,1000,5000,10000")
+    parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--batch-sizes", type=str, default="1,10,100,1000,5000,10000")
     parser.add_argument("--d-hidden", type=int, default=256)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument(
-        "--precision-mode", type=str, default="fp32",
+        "--precision-mode",
+        type=str,
+        default="fp32",
         choices=("fp32", "mixed", "fp64"),
         help="storage/compute dtypes for the warp kernel: fp32=storage+compute fp32, "
-             "mixed=fp32 storage with fp64 compute, fp64=both fp64")
+        "mixed=fp32 storage with fp64 compute, fp64=both fp64",
+    )
     args = parser.parse_args()
 
     storage_dt = jnp.float64 if args.precision_mode == "fp64" else jnp.float32
@@ -136,15 +138,17 @@ def main():
 
     batch_sizes = [int(b) for b in args.batch_sizes.split(",") if b]
     print(f"Device: {jax.devices()[0]}")
-    print(f"dim={DIM}  max_degree={MAX_DEGREE}  d_hidden={args.d_hidden}  "
-          f"warmup={args.warmup}  iters={args.iters}")
-    print(f"precision_mode={args.precision_mode}  storage={storage_dt.__name__}  "
-          f"compute={compute_dt.__name__}")
+    print(
+        f"dim={DIM}  max_degree={MAX_DEGREE}  d_hidden={args.d_hidden}  "
+        f"warmup={args.warmup}  iters={args.iters}"
+    )
+    print(
+        f"precision_mode={args.precision_mode}  storage={storage_dt.__name__}  "
+        f"compute={compute_dt.__name__}"
+    )
     print()
 
-    cols = ["Batch", "N_elem",
-            "jax ms", "warp ms", "speedup",
-            "jax accMB", "warp accMB"]
+    cols = ["Batch", "N_elem", "jax ms", "warp ms", "speedup", "jax accMB", "warp accMB"]
     widths = [6, 10, 9, 9, 9, 11, 11]
     print(" | ".join(f"{c:<{w}}" for c, w in zip(cols, widths)))
     print("-" * (sum(widths) + 3 * (len(widths) - 1)))
@@ -158,7 +162,9 @@ def main():
         kernel = build_compose_kernel(
             data_shape=(batch, args.d_hidden),
             jnp_dtype=storage_dt,
-            dim=DIM, inner_degree=MAX_DEGREE, outer_degree=MAX_DEGREE,
+            dim=DIM,
+            inner_degree=MAX_DEGREE,
+            outer_degree=MAX_DEGREE,
             compute_dtype=compute_dt,
         )
 
@@ -168,13 +174,10 @@ def main():
         # usage via ``taylor_bounds``).
         def _jax_inner(o_r, o_il, o_iu, i_r, i_il, i_iu):
             return ipoly.compose_polynomials(
-                MixedIntervalPolynomial(
-                    real_coeffs=o_r,
-                    interval_coeffs=Interval(o_il, o_iu)),
-                MixedIntervalPolynomial(
-                    real_coeffs=i_r,
-                    interval_coeffs=Interval(i_il, i_iu)),
-                dim_inner=DIM)
+                MixedIntervalPolynomial(real_coeffs=o_r, interval_coeffs=Interval(o_il, o_iu)),
+                MixedIntervalPolynomial(real_coeffs=i_r, interval_coeffs=Interval(i_il, i_iu)),
+                dim_inner=DIM,
+            )
 
         def _warp_inner(lo, up, o_r, o_il, o_iu, i_r, i_il, i_iu):
             return kernel(lo, up, o_r, o_il, o_iu, i_r, i_il, i_iu)
@@ -184,14 +187,24 @@ def main():
 
         def jax_call():
             return jit_jax(
-                outer.real_coeffs, outer.interval_coeffs.lower, outer.interval_coeffs.upper,
-                inner.real_coeffs, inner.interval_coeffs.lower, inner.interval_coeffs.upper)
+                outer.real_coeffs,
+                outer.interval_coeffs.lower,
+                outer.interval_coeffs.upper,
+                inner.real_coeffs,
+                inner.interval_coeffs.lower,
+                inner.interval_coeffs.upper,
+            )
 
         def warp_call():
             return jit_warp(
-                tr.lower, tr.upper,
-                outer.real_coeffs, outer.interval_coeffs.lower, outer.interval_coeffs.upper,
-                inner.real_coeffs, inner.interval_coeffs.lower, inner.interval_coeffs.upper,
+                tr.lower,
+                tr.upper,
+                outer.real_coeffs,
+                outer.interval_coeffs.lower,
+                outer.interval_coeffs.upper,
+                inner.real_coeffs,
+                inner.interval_coeffs.lower,
+                inner.interval_coeffs.upper,
             )
 
         t_jax = _time(jax_call, args.warmup, args.iters)
@@ -199,14 +212,23 @@ def main():
 
         jax_acc = _bytes_accessed(
             _jax_inner,
-            outer.real_coeffs, outer.interval_coeffs.lower, outer.interval_coeffs.upper,
-            inner.real_coeffs, inner.interval_coeffs.lower, inner.interval_coeffs.upper,
+            outer.real_coeffs,
+            outer.interval_coeffs.lower,
+            outer.interval_coeffs.upper,
+            inner.real_coeffs,
+            inner.interval_coeffs.lower,
+            inner.interval_coeffs.upper,
         )
         warp_acc = _bytes_accessed(
             _warp_inner,
-            tr.lower, tr.upper,
-            outer.real_coeffs, outer.interval_coeffs.lower, outer.interval_coeffs.upper,
-            inner.real_coeffs, inner.interval_coeffs.lower, inner.interval_coeffs.upper,
+            tr.lower,
+            tr.upper,
+            outer.real_coeffs,
+            outer.interval_coeffs.lower,
+            outer.interval_coeffs.upper,
+            inner.real_coeffs,
+            inner.interval_coeffs.lower,
+            inner.interval_coeffs.upper,
         )
 
         n_elem = batch * args.d_hidden
@@ -216,8 +238,8 @@ def main():
             f"{t_jax * 1e3:.3f}",
             f"{t_warp * 1e3:.3f}",
             f"{t_jax / t_warp:.2f}x",
-            f"{jax_acc / (1024 ** 2):.2f}",
-            f"{warp_acc / (1024 ** 2):.2f}",
+            f"{jax_acc / (1024**2):.2f}",
+            f"{warp_acc / (1024**2):.2f}",
         ]
         print(" | ".join(f"{c:<{w}}" for c, w in zip(row, widths)))
 

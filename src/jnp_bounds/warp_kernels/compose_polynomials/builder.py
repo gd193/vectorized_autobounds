@@ -25,16 +25,14 @@ Usage:
                                   inner_degree=1, outer_degree=2, function_index=1)
 """
 
-from typing import Tuple, Optional
-
 
 def build_compose_kernel(
-    data_shape: Tuple[int, ...],
+    data_shape: tuple[int, ...],
     jnp_dtype,
     dim: int,
     inner_degree: int,
     outer_degree: int,
-    function_index: Optional[int] = None,
+    function_index: int | None = None,
     return_jax_ffi_flag: bool = True,
     compute_dtype=None,
     **kwargs,
@@ -76,8 +74,11 @@ def build_compose_kernel(
             from jnp_bounds.warp_kernels.compose_polynomials.fused_compose_inner_deg1 import (
                 kernel_fused_elementwise_compose_inner_deg1,
             )
+
             return kernel_fused_elementwise_compose_inner_deg1(
-                data_shape, jnp_dtype, dim,
+                data_shape,
+                jnp_dtype,
+                dim,
                 outer_degree=outer_degree,
                 function_index=function_index,
                 compute_dtype=compute_dtype,
@@ -88,8 +89,11 @@ def build_compose_kernel(
             from jnp_bounds.warp_kernels.compose_polynomials.compose_inner_deg1 import (
                 kernel_compose_inner_deg1_polynomials,
             )
+
             return kernel_compose_inner_deg1_polynomials(
-                data_shape, jnp_dtype, dim,
+                data_shape,
+                jnp_dtype,
+                dim,
                 outer_degree=outer_degree,
                 compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
@@ -110,8 +114,11 @@ def build_compose_kernel(
             from jnp_bounds.warp_kernels.compose_polynomials.fused_elementwise_compose_degree1 import (
                 kernel_fused_elementwise_compose_degree1,
             )
+
             return kernel_fused_elementwise_compose_degree1(
-                data_shape, jnp_dtype, dim,
+                data_shape,
+                jnp_dtype,
+                dim,
                 function_index=function_index,
                 compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
@@ -121,8 +128,11 @@ def build_compose_kernel(
             from jnp_bounds.warp_kernels.compose_polynomials.degree1 import (
                 kernel_compose_degree1_polynomials,
             )
+
             return kernel_compose_degree1_polynomials(
-                data_shape, jnp_dtype, dim,
+                data_shape,
+                jnp_dtype,
+                dim,
                 compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
                 **kwargs,
@@ -133,8 +143,11 @@ def build_compose_kernel(
             from jnp_bounds.warp_kernels.compose_polynomials.fused_elementwise_compose_degree2 import (
                 kernel_fused_elementwise_compose_degree2,
             )
+
             return kernel_fused_elementwise_compose_degree2(
-                data_shape, jnp_dtype, dim,
+                data_shape,
+                jnp_dtype,
+                dim,
                 function_index=function_index,
                 compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
@@ -144,8 +157,11 @@ def build_compose_kernel(
             from jnp_bounds.warp_kernels.compose_polynomials.degree2 import (
                 kernel_compose_degree2_polynomials,
             )
+
             return kernel_compose_degree2_polynomials(
-                data_shape, jnp_dtype, dim,
+                data_shape,
+                jnp_dtype,
+                dim,
                 compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
                 **kwargs,
@@ -156,8 +172,11 @@ def build_compose_kernel(
             from jnp_bounds.warp_kernels.compose_polynomials.fused_elementwise_compose_degree3 import (
                 kernel_fused_elementwise_compose_degree3,
             )
+
             return kernel_fused_elementwise_compose_degree3(
-                data_shape, jnp_dtype, dim,
+                data_shape,
+                jnp_dtype,
+                dim,
                 function_index=function_index,
                 compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
@@ -167,8 +186,11 @@ def build_compose_kernel(
             from jnp_bounds.warp_kernels.compose_polynomials.degree3 import (
                 kernel_compose_degree3_polynomials,
             )
+
             return kernel_compose_degree3_polynomials(
-                data_shape, jnp_dtype, dim,
+                data_shape,
+                jnp_dtype,
+                dim,
                 compute_dtype=compute_dtype,
                 return_jax_ffi_flag=return_jax_ffi_flag,
                 **kwargs,

@@ -13,19 +13,16 @@ Result: p0 + [p1_l, p1_u] * [c1_i_l, c1_i_u] * z_i  for each i
 Follows the same signature pattern as degree2.py for API consistency.
 """
 
-import numpy as np
 import warp as wp
-from typing import Tuple
 
-from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map
-from jnp_bounds.warp_kernels.utils.misc import ndim_array_from_shape_dtype, wrap_ffi
-from jnp_bounds.warp_kernels.utils.coeff_io import create_mixed_coeff_io
 from jnp_bounds.warp_kernels.interval_arithmetic import IntervalArithmetic
-from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
+from jnp_bounds.warp_kernels.utils.coeff_io import create_mixed_coeff_io
+from jnp_bounds.warp_kernels.utils.misc import ndim_array_from_shape_dtype, wrap_ffi
+from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map
 
 
 def kernel_compose_degree1_polynomials(
-    data_shape: Tuple[int, ...],
+    data_shape: tuple[int, ...],
     jnp_dtype,
     dim: int,
     return_jax_ffi_flag: bool = True,
@@ -53,14 +50,16 @@ def kernel_compose_degree1_polynomials(
     wp_ndarray_t = ndim_array_from_shape_dtype(ndim_jaxarrays, storage_wp_dtype)
     interval_t = dtype_to_vec2_map[compute_wp_dtype]
 
-    num_real = 1          # constant term only
-    num_intv = dim        # one interval per dimension
+    num_real = 1  # constant term only
+    num_intv = dim  # one interval per dimension
 
     # --- IO + Register types ---
-    outer_io = create_mixed_coeff_io(ndim_jaxarrays, 1, 1, storage_wp_dtype,
-                                      data_shape, compute_dtype=compute_wp_dtype)
-    inner_io = create_mixed_coeff_io(ndim_jaxarrays, 1, dim, storage_wp_dtype,
-                                      data_shape, compute_dtype=compute_wp_dtype)
+    outer_io = create_mixed_coeff_io(
+        ndim_jaxarrays, 1, 1, storage_wp_dtype, data_shape, compute_dtype=compute_wp_dtype
+    )
+    inner_io = create_mixed_coeff_io(
+        ndim_jaxarrays, 1, dim, storage_wp_dtype, data_shape, compute_dtype=compute_wp_dtype
+    )
 
     read_outer_real = outer_io.read_real
     read_outer_intv_l, read_outer_intv_u = outer_io.read_intv_l, outer_io.read_intv_u
@@ -113,15 +112,24 @@ def kernel_compose_degree1_polynomials(
             result_intv[wp.static(2 * i + 1)] = prod[1]
 
         if wp.static(debug_kernel_flag):
-            wp.printf("tid=%d p0=%f p1=[%f,%f] result_intv[0]=[%f,%f]\n",
-                      tid, float(p0), float(p1[0]), float(p1[1]),
-                      float(result_intv[0]), float(result_intv[1]))
+            wp.printf(
+                "tid=%d p0=%f p1=[%f,%f] result_intv[0]=[%f,%f]\n",
+                tid,
+                float(p0),
+                float(p1[0]),
+                float(p1[1]),
+                float(result_intv[0]),
+                float(result_intv[1]),
+            )
 
         # 4. Store results
         write_inner_real(inner_real_io, result_real, tid)
         write_inner_intv_l(inner_intv_l_io, result_intv, tid)
         write_inner_intv_u(inner_intv_u_io, result_intv, tid)
 
-    return wrap_ffi(compose_kernel, data_shape,
-                    ['inner_real_io', 'inner_intv_l_io', 'inner_intv_u_io'],
-                    return_jax_ffi_flag)
+    return wrap_ffi(
+        compose_kernel,
+        data_shape,
+        ["inner_real_io", "inner_intv_l_io", "inner_intv_u_io"],
+        return_jax_ffi_flag,
+    )

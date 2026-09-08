@@ -358,6 +358,5 @@ def test_fused_compose_kernel_cache_distinguishes_compute_dtype():
         _get_fused_compose_kernel_cached.cache_clear()
 
     assert len(sentinels) == 2, (
-        f"compute_dtype not in fused cache key — got {len(sentinels)} "
-        f"builds, expected 2"
+        f"compute_dtype not in fused cache key — got {len(sentinels)} builds, expected 2"
     )

@@ -29,10 +29,7 @@ def _arithmetic(**kwargs: Any) -> TaylorEnclosureArithmetic:
 
 def test_legacy_composition_switches_are_not_public_parameters():
     assert "use_warp" not in inspect.signature(autobounds.taylor_bounds).parameters
-    assert (
-        "use_warp_enclosure"
-        not in inspect.signature(TaylorEnclosureArithmetic).parameters
-    )
+    assert "use_warp_enclosure" not in inspect.signature(TaylorEnclosureArithmetic).parameters
 
 
 def test_default_composition_implementation_is_jax():
@@ -90,9 +87,7 @@ def test_custom_composition_algorithm_is_called():
 def _dispatch_polynomial(degree: int) -> MixedIntervalPolynomial:
     return MixedIntervalPolynomial.create(
         real_coeffs=jnp.arange(degree, dtype=jnp.float32),
-        interval_coeffs=Interval(
-            jnp.ones(1, dtype=jnp.float32), jnp.ones(1, dtype=jnp.float32)
-        ),
+        interval_coeffs=Interval(jnp.ones(1, dtype=jnp.float32), jnp.ones(1, dtype=jnp.float32)),
         dim=1,
     )
 

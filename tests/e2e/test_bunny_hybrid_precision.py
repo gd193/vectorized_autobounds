@@ -57,9 +57,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 EQX_PATH = os.path.expanduser(
     "~/implicit_surfaces_project/assets/equinox_models/bunny_softplus.eqx"
 )
-MESH_PATH = os.path.expanduser(
-    "~/implicit_surfaces_project/assets/meshes/stanford-bunny.obj"
-)
+MESH_PATH = os.path.expanduser("~/implicit_surfaces_project/assets/meshes/stanford-bunny.obj")
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -140,9 +138,7 @@ if _WORKER_MODE is not None:
         )
         mlp = eqx.tree_deserialise_leaves(EQX_PATH, skeleton)
         cast = lambda x: (
-            x.astype(dtype)
-            if (eqx.is_array(x) and jnp.issubdtype(x.dtype, jnp.floating))
-            else x
+            x.astype(dtype) if (eqx.is_array(x) and jnp.issubdtype(x.dtype, jnp.floating)) else x
         )
         mlp = jax.tree_util.tree_map(cast, mlp)
         weights = [l.weight for l in mlp.layers]
@@ -407,9 +403,7 @@ def run_orchestrator(args):
 
     # Per-cell comparison
     print("\n" + "=" * 110)
-    print(
-        "Per-cell validity-gap comparison (raw_below = how far the lo bound 'eats' truth)"
-    )
+    print("Per-cell validity-gap comparison (raw_below = how far the lo bound 'eats' truth)")
     print("=" * 110)
     print(
         f"{'deg':>3s} {'r':>6s}  "

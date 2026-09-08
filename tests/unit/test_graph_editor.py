@@ -54,9 +54,7 @@ def test_operation_subs_rewrites_inputs_and_outputs_only() -> None:
     assert operation == op("add", ("x", "c"), ("y",))
 
 
-def test_computation_graph_intermediate_variables_includes_inputs_outputs_and_ops() -> (
-    None
-):
+def test_computation_graph_intermediate_variables_includes_inputs_outputs_and_ops() -> None:
     subject = graph(
         (
             op("sin", ("x",), ("u",)),
@@ -91,10 +89,7 @@ def test_match_success_returns_consistent_variable_map() -> None:
 
     assert mapping == {"p_x": "x", "p_y": "y", "p_z": "z"}
     assert mapping is not None
-    assert (
-        tuple(operation.subs(mapping) for operation in pattern.operations)
-        == subject.operations
-    )
+    assert tuple(operation.subs(mapping) for operation in pattern.operations) == subject.operations
 
 
 def test_match_rejects_data_arity_and_length_mismatches() -> None:
@@ -113,42 +108,26 @@ def test_match_rejects_data_arity_and_length_mismatches() -> None:
         ),
     )
     for pattern, subject in cases:
-        assert (
-            graph_editor.match(pattern.operations, subject.operations, can_bind_all)
-            is None
-        )
+        assert graph_editor.match(pattern.operations, subject.operations, can_bind_all) is None
 
 
 def test_match_rejects_inconsistent_repeated_pattern_variable() -> None:
     pattern = graph((op("add", ("x", "x"), ("y",)),))
     subject = graph((op("add", ("a", "b"), ("out",)),))
 
-    assert (
-        graph_editor.match(pattern.operations, subject.operations, can_bind_all) is None
-    )
+    assert graph_editor.match(pattern.operations, subject.operations, can_bind_all) is None
 
 
 def test_match_respects_can_bind_for_first_binding() -> None:
     pattern = graph((op("add", ("x", "const_one"), ("y",)),))
     subject = graph((op("add", ("a", "literal_one"), ("out",)),))
 
-    assert (
-        graph_editor.match(
-            pattern.operations, subject.operations, can_bind_no_constants
-        )
-        is None
-    )
+    assert graph_editor.match(pattern.operations, subject.operations, can_bind_no_constants) is None
 
 
-def test_replace_rewrites_single_contiguous_window_and_preserves_graph_metadata() -> (
-    None
-):
-    pattern = graph(
-        (op("add1", ("p_x",), ("p_y",)),), inputs=("p_x",), outputs=("p_y",)
-    )
-    replacement = graph(
-        (op("sub1", ("p_x",), ("p_y",)),), inputs=("p_x",), outputs=("p_y",)
-    )
+def test_replace_rewrites_single_contiguous_window_and_preserves_graph_metadata() -> None:
+    pattern = graph((op("add1", ("p_x",), ("p_y",)),), inputs=("p_x",), outputs=("p_y",))
+    replacement = graph((op("sub1", ("p_x",), ("p_y",)),), inputs=("p_x",), outputs=("p_y",))
     subject = graph(
         (
             op("neg", ("x",), ("u",)),
@@ -220,12 +199,8 @@ def test_replace_leaves_no_match_subject_operations_unchanged() -> None:
     assert rewritten.data == subject.data
 
 
-def test_replace_can_insert_multi_operation_replacement_with_internal_variable() -> (
-    None
-):
-    pattern = graph(
-        (op("square", ("p_x",), ("p_y",)),), inputs=("p_x",), outputs=("p_y",)
-    )
+def test_replace_can_insert_multi_operation_replacement_with_internal_variable() -> None:
+    pattern = graph((op("square", ("p_x",), ("p_y",)),), inputs=("p_x",), outputs=("p_y",))
     replacement = graph(
         (
             op("add", ("p_x", "const_one"), ("tmp",)),

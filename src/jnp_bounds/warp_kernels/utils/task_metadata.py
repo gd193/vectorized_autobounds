@@ -37,14 +37,14 @@ def compute_monomial_metadata(dim, max_degree):
                 mc //= factorial(int(e))
             mono_mcs.append(float(mc))
 
-    exps_static = [[int(exps_all[i][j]) for j in range(dim)]
-                   for i in range(num_total)]
+    exps_static = [[int(exps_all[i][j]) for j in range(dim)] for i in range(num_total)]
 
     return mono_degrees, mono_mcs, exps_static
 
 
-def build_grouped_tasks(k_vec_all, inv_idx, mc_all, factored_rules,
-                        num_real, num_total, dim, py_cast):
+def build_grouped_tasks(
+    k_vec_all, inv_idx, mc_all, factored_rules, num_real, num_total, dim, py_cast
+):
     """Build grouped task metadata from power helper and reduction caches.
 
     Args:
@@ -75,10 +75,12 @@ def build_grouped_tasks(k_vec_all, inv_idx, mc_all, factored_rules,
             if key not in grouped:
                 grouped[key] = []
             for k_idx in contribs.get(rule[1][i], []):
-                grouped[key].append({
-                    "inner_exponents": k_vec_all[active[k_idx]],
-                    "coeff": py_cast(mc_all[active[k_idx]]),
-                })
+                grouped[key].append(
+                    {
+                        "inner_exponents": k_vec_all[active[k_idx]],
+                        "coeff": py_cast(mc_all[active[k_idx]]),
+                    }
+                )
 
     targets, tr_flat, mcs, k_flat, starts = [], [], [], [], [0]
     for (t, z_exps), terms in grouped.items():

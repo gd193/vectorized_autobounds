@@ -161,16 +161,12 @@ def _run_cell(precision_mode: str | None, x64: bool, use_warp: bool) -> dict[str
             detail = "worker produced no JSON output"
             if output:
                 detail += f"; output tail: {output}"
-            return _worker_error(
-                "WorkerEmptyOutput", precision_mode, x64, use_warp, detail
-            )
+            return _worker_error("WorkerEmptyOutput", precision_mode, x64, use_warp, detail)
         try:
             with out.open() as fp:
                 return json.load(fp)
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            return _worker_error(
-                "WorkerInvalidOutput", precision_mode, x64, use_warp, str(exc)
-            )
+            return _worker_error("WorkerInvalidOutput", precision_mode, x64, use_warp, str(exc))
     finally:
         out.unlink(missing_ok=True)
 
@@ -193,9 +189,7 @@ try:
 
     @pytest.mark.parametrize("precision_mode", [None, "fp32", "mixed", "fp64"])
     @pytest.mark.parametrize("x64", [False, True])
-    @pytest.mark.parametrize(
-        "use_warp", [False, pytest.param(True, marks=pytest.mark.warp)]
-    )
+    @pytest.mark.parametrize("use_warp", [False, pytest.param(True, marks=pytest.mark.warp)])
     def test_taylor_bounds_dispatch(precision_mode, x64, use_warp):
         skip = _expected_skip(precision_mode, x64)
         if skip:
@@ -209,8 +203,7 @@ try:
         # Storage dtype contract: fp32 in fp32/None/mixed, fp64 in fp64
         expected_dt = "float64" if precision_mode == "fp64" else "float32"
         assert r["real_dtype"] == expected_dt, (
-            f"expected {expected_dt}, got {r['real_dtype']} for "
-            f"precision_mode={precision_mode!r}"
+            f"expected {expected_dt}, got {r['real_dtype']} for precision_mode={precision_mode!r}"
         )
 
     def test_run_cell_invokes_this_module_and_cleans_output(
@@ -218,9 +211,7 @@ try:
     ) -> None:
         seen: dict[str, list[str]] = {}
 
-        def fake_run(
-            argv: list[str], **kwargs: Any
-        ) -> subprocess.CompletedProcess[bytes]:
+        def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             seen["argv"] = argv
             Path(argv[-1]).write_text(
                 json.dumps({"ok": True, "real_finite": True, "real_dtype": "float32"})
@@ -239,9 +230,7 @@ try:
     def test_run_cell_nonzero_is_crash_even_with_precreated_output(
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        def fake_run(
-            argv: list[str], **kwargs: Any
-        ) -> subprocess.CompletedProcess[bytes]:
+        def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             assert Path(argv[-1]).exists()
             return subprocess.CompletedProcess(
                 argv, 2, stdout=b"worker stdout", stderr=b"worker stderr"
@@ -267,24 +256,22 @@ if __name__ == "__main__" and WORKER_FLAG not in sys.argv:
     print(f"{'precision_mode':>16s} {'x64':>5s} {'use_warp':>10s}  result")
     print("-" * 60)
     fails = 0
-    for pm, x64, uw in product(
-        [None, "fp32", "mixed", "fp64"], [False, True], [False, True]
-    ):
+    for pm, x64, uw in product([None, "fp32", "mixed", "fp64"], [False, True], [False, True]):
         skip = _expected_skip(pm, x64)
         if skip:
-            print(f"{str(pm):>16s} {str(x64):>5s} {str(uw):>10s}  SKIP ({skip})")
+            print(f"{pm!s:>16s} {x64!s:>5s} {uw!s:>10s}  SKIP ({skip})")
             continue
         r = _run_cell(pm, x64, uw)
         if r["ok"] and r.get("real_finite"):
             expected_dt = "float64" if pm == "fp64" else "float32"
             if r["real_dtype"] == expected_dt:
-                print(f"{str(pm):>16s} {str(x64):>5s} {str(uw):>10s}  OK")
+                print(f"{pm!s:>16s} {x64!s:>5s} {uw!s:>10s}  OK")
                 continue
             else:
                 msg = f"dtype mismatch: expected {expected_dt}, got {r['real_dtype']}"
         else:
             msg = f"{r.get('err_type', '?')}: {str(r.get('err', '?'))[:80]}"
-        print(f"{str(pm):>16s} {str(x64):>5s} {str(uw):>10s}  FAIL — {msg}")
+        print(f"{pm!s:>16s} {x64!s:>5s} {uw!s:>10s}  FAIL — {msg}")
         fails += 1
     print()
     print(f"{'PASS' if fails == 0 else f'FAIL ({fails} failures)'}")

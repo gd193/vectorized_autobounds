@@ -1,16 +1,16 @@
-from typing import Tuple, List
 import warp as wp
 
 
-def get_stride(data_shape: Tuple[int, ...]) -> int:
+def get_stride(data_shape: tuple[int, ...]) -> int:
     stride = 1
     for dim in data_shape:
         stride *= dim
     return stride
 
 
-def wrap_ffi(kernel, data_shape: Tuple[int, ...], in_out_argnames: List[str],
-             return_jax_ffi_flag: bool):
+def wrap_ffi(
+    kernel, data_shape: tuple[int, ...], in_out_argnames: list[str], return_jax_ffi_flag: bool
+):
     """Wrap a Warp kernel as a JAX FFI callable if requested.
 
     All compose/fused kernels use the same jax_kernel() call pattern; this
@@ -18,10 +18,11 @@ def wrap_ffi(kernel, data_shape: Tuple[int, ...], in_out_argnames: List[str],
     """
     if return_jax_ffi_flag:
         from warp.jax_experimental.ffi import jax_kernel
+
         return jax_kernel(
             kernel,
             launch_dims=data_shape,
-            vmap_method='broadcast_all',
+            vmap_method="broadcast_all",
             num_outputs=len(in_out_argnames),
             in_out_argnames=in_out_argnames,
         )
@@ -39,4 +40,6 @@ def ndim_array_from_shape_dtype(ndim: int, dtype: wp_dtype) -> wp.array:
     elif ndim == 4:
         return wp.array4d(dtype=dtype)
     else:
-        raise ValueError(f"Unsupported number of dimensions: {ndim}. Supported dimensions are 1 to 4.")
+        raise ValueError(
+            f"Unsupported number of dimensions: {ndim}. Supported dimensions are 1 to 4."
+        )

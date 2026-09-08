@@ -32,6 +32,7 @@ import tempfile
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../")))
 
 import shutil
+
 import warp as wp
 
 from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
@@ -43,10 +44,21 @@ _warp_cache = os.path.expanduser(f"~/.cache/warp/{wp.__version__}")
 if os.path.isdir(_warp_cache):
     shutil.rmtree(_warp_cache)
 
-FUNC_MAP = {name: FUNCTION_NAME_MAP[name] for name in [
-    "abs", "exp", "log", "sigmoid", "softplus", "swish",
-    "relu", "leaky_relu", "gelu", "hard_silu",
-]}
+FUNC_MAP = {
+    name: FUNCTION_NAME_MAP[name]
+    for name in [
+        "abs",
+        "exp",
+        "log",
+        "sigmoid",
+        "softplus",
+        "swish",
+        "relu",
+        "leaky_relu",
+        "gelu",
+        "hard_silu",
+    ]
+}
 
 # SM_86 (A40) specs
 SM_MAX_REGS = 65536
@@ -58,6 +70,7 @@ REG_ALLOC_GRAN = 8  # registers allocated in multiples of 8
 # Compile a single kernel and return cache dir path
 # ---------------------------------------------------------------------------
 
+
 def compile_kernel(func_name, degree, wp_dtype):
     """Compile one enclosure kernel, return (kernel, cache_dir_path)."""
     func_id = FUNC_MAP[func_name]
@@ -67,33 +80,44 @@ def compile_kernel(func_name, degree, wp_dtype):
     LinearEnc, QuadraticEnc, _CubicEnc = get_enclosure_types(wp_dtype)
 
     if degree == 1:
+
         @wp.kernel(enable_backward=False)
-        def kern(x0: wp.array(dtype=wp_dtype),
-                 arg_l: wp.array(dtype=wp_dtype),
-                 arg_u: wp.array(dtype=wp_dtype),
-                 out: wp.array(dtype=LinearEnc)):
+        def kern(
+            x0: wp.array(dtype=wp_dtype),
+            arg_l: wp.array(dtype=wp_dtype),
+            arg_u: wp.array(dtype=wp_dtype),
+            out: wp.array(dtype=LinearEnc),
+        ):
             tid = wp.tid()
             out[tid] = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
+
         out = wp.zeros(1, dtype=LinearEnc)
     elif degree == 2:
+
         @wp.kernel(enable_backward=False)
-        def kern(x0: wp.array(dtype=wp_dtype),
-                 arg_l: wp.array(dtype=wp_dtype),
-                 arg_u: wp.array(dtype=wp_dtype),
-                 out: wp.array(dtype=QuadraticEnc)):
+        def kern(
+            x0: wp.array(dtype=wp_dtype),
+            arg_l: wp.array(dtype=wp_dtype),
+            arg_u: wp.array(dtype=wp_dtype),
+            out: wp.array(dtype=QuadraticEnc),
+        ):
             tid = wp.tid()
             out[tid] = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
+
         out = wp.zeros(1, dtype=QuadraticEnc)
     else:  # degree 3
+
         @wp.kernel(enable_backward=False)
-        def kern(x0: wp.array(dtype=wp_dtype),
-                 arg_l: wp.array(dtype=wp_dtype),
-                 arg_u: wp.array(dtype=wp_dtype),
-                 out_p0: wp.array(dtype=wp_dtype),
-                 out_p1: wp.array(dtype=wp_dtype),
-                 out_p2: wp.array(dtype=wp_dtype),
-                 out_p3l: wp.array(dtype=wp_dtype),
-                 out_p3u: wp.array(dtype=wp_dtype)):
+        def kern(
+            x0: wp.array(dtype=wp_dtype),
+            arg_l: wp.array(dtype=wp_dtype),
+            arg_u: wp.array(dtype=wp_dtype),
+            out_p0: wp.array(dtype=wp_dtype),
+            out_p1: wp.array(dtype=wp_dtype),
+            out_p2: wp.array(dtype=wp_dtype),
+            out_p3l: wp.array(dtype=wp_dtype),
+            out_p3u: wp.array(dtype=wp_dtype),
+        ):
             tid = wp.tid()
             res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
             out_p0[tid] = res.p0
@@ -101,6 +125,7 @@ def compile_kernel(func_name, degree, wp_dtype):
             out_p2[tid] = res.p2
             out_p3l[tid] = res.p3_l
             out_p3u[tid] = res.p3_u
+
         out = None
 
     # Launch once to trigger compilation
@@ -133,6 +158,7 @@ def compile_kernel(func_name, degree, wp_dtype):
 # Analyze .cu source
 # ---------------------------------------------------------------------------
 
+
 def analyze_cu(cache_dir):
     """Analyze generated CUDA C++ source."""
     cu_files = glob.glob(os.path.join(cache_dir, "*.cu"))
@@ -159,6 +185,7 @@ def analyze_cu(cache_dir):
 # ---------------------------------------------------------------------------
 # Run ptxas and parse output
 # ---------------------------------------------------------------------------
+
 
 def run_ptxas(cache_dir, arch):
     """Run ptxas -v on PTX, return parsed metrics and cubin path."""
@@ -190,7 +217,9 @@ def run_ptxas(cache_dir, arch):
     try:
         result = subprocess.run(
             [ptxas_bin, "-v", f"-arch=sm_{arch}", tmp_ptx.name, "-o", tmp_cubin.name],
-            capture_output=True, text=True, timeout=60
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
         output = result.stdout + result.stderr
 
@@ -209,7 +238,10 @@ def run_ptxas(cache_dir, arch):
         fn_blocks = re.split(r"Compiling entry function", output)
         for block in fn_blocks:
             if "forward" in block:
-                m = re.search(r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads", block)
+                m = re.search(
+                    r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
+                    block,
+                )
                 if m:
                     metrics["stack_frame"] = int(m.group(1))
                     metrics["spill_stores"] = int(m.group(2))
@@ -225,7 +257,10 @@ def run_ptxas(cache_dir, arch):
 
         # If no "forward" found, just parse the first/only entry function
         if metrics["registers"] == 0:
-            m = re.search(r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads", output)
+            m = re.search(
+                r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
+                output,
+            )
             if m:
                 metrics["stack_frame"] = int(m.group(1))
                 metrics["spill_stores"] = int(m.group(2))
@@ -251,14 +286,14 @@ def run_ptxas(cache_dir, arch):
 # Run cuobjdump for SASS analysis
 # ---------------------------------------------------------------------------
 
+
 def analyze_sass(cubin_path):
     """Count SASS instructions and branches."""
     if not cubin_path or not os.path.exists(cubin_path):
         return None
 
     result = subprocess.run(
-        ["cuobjdump", "-sass", cubin_path],
-        capture_output=True, text=True, timeout=30
+        ["cuobjdump", "-sass", cubin_path], capture_output=True, text=True, timeout=30
     )
     sass = result.stdout
 
@@ -283,6 +318,7 @@ def analyze_sass(cubin_path):
 # Compute theoretical occupancy
 # ---------------------------------------------------------------------------
 
+
 def compute_occupancy(regs_per_thread, arch=86):
     """Compute theoretical occupancy for sm_86."""
     if regs_per_thread == 0:
@@ -299,6 +335,7 @@ def compute_occupancy(regs_per_thread, arch=86):
 # ---------------------------------------------------------------------------
 # Status flags
 # ---------------------------------------------------------------------------
+
 
 def get_status_flags(metrics, sass_info):
     """Return list of status flags."""
@@ -317,12 +354,13 @@ def get_status_flags(metrics, sass_info):
         flags.append("LOW_OCC")
     if sass_info and sass_info.get("branch_pct", 0) > 10:
         flags.append("BRANCHY")
-    return flags if flags else ["OK"]
+    return flags or ["OK"]
 
 
 # ---------------------------------------------------------------------------
 # Single kernel diagnostic
 # ---------------------------------------------------------------------------
+
 
 def diagnose_one(func_name, degree, dtype_str, show_sass=False, show_cu=False):
     """Diagnose a single kernel. Returns dict of results."""
@@ -384,9 +422,9 @@ def diagnose_one(func_name, degree, dtype_str, show_sass=False, show_cu=False):
 
 def print_single_report(r):
     """Print detailed report for a single kernel."""
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print(f"  {r['func']} deg{r['degree']} {r['dtype']}")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
     print(f"  .cu lines:       {r['cu_lines']}")
     print(f"  entry points:    {r['entry_points']}  (expect 1 with enable_backward=False)")
     print(f"  registers:       {r['registers']}")
@@ -396,24 +434,38 @@ def print_single_report(r):
     print(f"  occupancy:       {r['occupancy']:.0f}% ({r['active_warps']}/{SM_MAX_WARPS} warps)")
     if r["sass"]:
         s = r["sass"]
-        print(f"  SASS instrs:     {s['total_instrs']}  ({s['branch_instrs']} branches, {s['branch_pct']:.1f}% branch ratio)")
+        print(
+            f"  SASS instrs:     {s['total_instrs']}  ({s['branch_instrs']} branches, {s['branch_pct']:.1f}% branch ratio)"
+        )
         print(f"  predicated:      {s['pred_instrs']} instructions")
     print(f"  status:          {r['status']}")
 
     if "cu_source" in r:
-        print(f"\n{'─'*60}")
+        print(f"\n{'─' * 60}")
         print("  CUDA C++ SOURCE")
-        print(f"{'─'*60}")
+        print(f"{'─' * 60}")
         print(r["cu_source"])
 
 
 def write_csv(results, csv_path):
     """Write results to CSV file."""
     fieldnames = [
-        "func", "degree", "dtype", "cu_lines", "entry_points",
-        "registers", "spill_stores", "spill_loads", "stack_frame", "smem",
-        "occupancy", "active_warps",
-        "sass_instrs", "branch_instrs", "branch_pct", "pred_instrs",
+        "func",
+        "degree",
+        "dtype",
+        "cu_lines",
+        "entry_points",
+        "registers",
+        "spill_stores",
+        "spill_loads",
+        "stack_frame",
+        "smem",
+        "occupancy",
+        "active_warps",
+        "sass_instrs",
+        "branch_instrs",
+        "branch_pct",
+        "pred_instrs",
         "status",
     ]
     with open(csv_path, "w", newline="") as f:
@@ -439,14 +491,16 @@ def print_summary_table(results):
         header += f" {'sass':>6} {'br%':>5}"
     header += f"  {'status'}"
 
-    print(f"\n{'='*len(header)}")
+    print(f"\n{'=' * len(header)}")
     print(header)
-    print(f"{'='*len(header)}")
+    print(f"{'=' * len(header)}")
 
     for r in results:
-        line = (f"{r['func']:>12} {r['degree']:>3} {r['dtype']:>7} "
-                f"{r['registers']:>5} {r['spill_stores']:>8} {r['spill_loads']:>8} "
-                f"{r['stack_frame']:>5} {r['occupancy']:>4.0f}%")
+        line = (
+            f"{r['func']:>12} {r['degree']:>3} {r['dtype']:>7} "
+            f"{r['registers']:>5} {r['spill_stores']:>8} {r['spill_loads']:>8} "
+            f"{r['stack_frame']:>5} {r['occupancy']:>4.0f}%"
+        )
         if has_sass:
             if r["sass"]:
                 line += f" {r['sass']['total_instrs']:>6} {r['sass']['branch_pct']:>4.1f}%"
@@ -459,6 +513,7 @@ def print_summary_table(results):
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
 
 def main():
     parser = argparse.ArgumentParser(description="Diagnose warp enclosure kernels")
@@ -493,13 +548,24 @@ def main():
                         results.append(r)
                     except Exception as e:
                         print(f"  FAILED: {func_name} deg{degree} {dtype_str}: {e}")
-                        results.append({
-                            "func": func_name, "degree": degree, "dtype": dtype_str,
-                            "cu_lines": 0, "entry_points": 0, "registers": 0,
-                            "spill_stores": 0, "spill_loads": 0, "stack_frame": 0,
-                            "smem": 0, "occupancy": 0, "active_warps": 0,
-                            "sass": None, "status": "COMPILE_FAIL",
-                        })
+                        results.append(
+                            {
+                                "func": func_name,
+                                "degree": degree,
+                                "dtype": dtype_str,
+                                "cu_lines": 0,
+                                "entry_points": 0,
+                                "registers": 0,
+                                "spill_stores": 0,
+                                "spill_loads": 0,
+                                "stack_frame": 0,
+                                "smem": 0,
+                                "occupancy": 0,
+                                "active_warps": 0,
+                                "sass": None,
+                                "status": "COMPILE_FAIL",
+                            }
+                        )
 
         print_summary_table(results)
 
@@ -516,8 +582,7 @@ def main():
         print(f"  {low_occ} with <50% occupancy")
 
     elif args.func:
-        r = diagnose_one(args.func, args.degree, args.dtype,
-                         show_sass=args.sass, show_cu=args.cu)
+        r = diagnose_one(args.func, args.degree, args.dtype, show_sass=args.sass, show_cu=args.cu)
         print_single_report(r)
         if args.csv:
             write_csv([r], args.csv)

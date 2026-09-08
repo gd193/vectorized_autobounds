@@ -32,7 +32,6 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-
 DEFAULT_SKIP_MODULE_PARTS = {
     "__pycache__",
     ".pytest_cache",
@@ -104,19 +103,15 @@ def collect_source_symbols(src_root: Path, *, include_methods: bool) -> list[Sym
             continue
         mod = module_name(path, src_root)
         for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_public(
-                node.name
-            ):
-                symbols.append(
-                    Symbol(mod, node.name, "function", str(path), node.lineno)
-                )
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_public(node.name):
+                symbols.append(Symbol(mod, node.name, "function", str(path), node.lineno))
             elif isinstance(node, ast.ClassDef) and is_public(node.name):
                 symbols.append(Symbol(mod, node.name, "class", str(path), node.lineno))
                 if include_methods:
                     for child in node.body:
-                        if isinstance(
-                            child, (ast.FunctionDef, ast.AsyncFunctionDef)
-                        ) and is_public(child.name):
+                        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and is_public(
+                            child.name
+                        ):
                             symbols.append(
                                 Symbol(
                                     mod,
@@ -144,9 +139,7 @@ class TestUsageVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        if node.module and (
-            node.module == "jnp_bounds" or node.module.startswith("jnp_bounds.")
-        ):
+        if node.module and (node.module == "jnp_bounds" or node.module.startswith("jnp_bounds.")):
             for alias in node.names:
                 if alias.name == "*":
                     continue
@@ -225,15 +218,11 @@ def is_symbol_used(sym: Symbol, used_names: set[str], used_fqnames: set[str]) ->
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--src", default="src/jnp_bounds", help="source package root")
-    parser.add_argument(
-        "--tests", nargs="+", default=["tests"], help="test roots/files"
-    )
+    parser.add_argument("--tests", nargs="+", default=["tests"], help="test roots/files")
     parser.add_argument(
         "--include-methods", action="store_true", help="also audit public class methods"
     )
-    parser.add_argument(
-        "--json", action="store_true", help="emit machine-readable JSON"
-    )
+    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     parser.add_argument(
         "--ignore",
         action="append",
@@ -270,9 +259,7 @@ def main() -> int:
                         "test_name_tokens": len(used_names),
                         "test_fqname_tokens": len(used_fqnames),
                     },
-                    "unreferenced": [
-                        asdict(sym) | {"fqname": sym.fqname} for sym in missing
-                    ],
+                    "unreferenced": [asdict(sym) | {"fqname": sym.fqname} for sym in missing],
                     "parse_errors": parse_errors,
                 },
                 indent=2,
@@ -286,12 +273,8 @@ def main() -> int:
         )
         for mod in sorted(by_module):
             print(f"\n{mod}:")
-            for sym in sorted(
-                by_module[mod], key=lambda s: (s.path, s.line, s.qualname)
-            ):
-                print(
-                    f"  {sym.kind:8s} {sym.qualname}  ({Path(sym.path).as_posix()}:{sym.line})"
-                )
+            for sym in sorted(by_module[mod], key=lambda s: (s.path, s.line, s.qualname)):
+                print(f"  {sym.kind:8s} {sym.qualname}  ({Path(sym.path).as_posix()}:{sym.line})")
         if parse_errors:
             print("\nParse errors:", file=sys.stderr)
             for path, errors in parse_errors.items():

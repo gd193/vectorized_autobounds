@@ -10,6 +10,7 @@ Tolerance discipline (see tests/_helpers.py):
 
 import os
 import sys
+
 import numpy as np
 import pytest
 
@@ -24,9 +25,7 @@ import jax.numpy as jnp
 jax.config.update("jax_enable_x64", True)
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.types import Interval
-
-from tests._helpers import assert_close, assert_brackets, assert_dtype
-
+from tests._helpers import assert_brackets, assert_close, assert_dtype
 
 # Dtype matrix for parametrize widening. Both fp32 and fp64 must hit the
 # same code paths; fp64 is just a wider dtype, not a different algorithm.
@@ -250,12 +249,8 @@ def test_matrix_multiplication_widen_includes_eps_padding():
     a_iv_small = _iv([[0.001]], [[0.002]])
     a_iv_large = _iv([[1.0]], [[2.0]])
     b = _arr([[1.0]])
-    r_small = ia.matrix_multiplication(
-        a_iv_small, b, dimension_numbers=(((1,), (0,)), ((), ()))
-    )
-    r_large = ia.matrix_multiplication(
-        a_iv_large, b, dimension_numbers=(((1,), (0,)), ((), ()))
-    )
+    r_small = ia.matrix_multiplication(a_iv_small, b, dimension_numbers=(((1,), (0,)), ((), ())))
+    r_large = ia.matrix_multiplication(a_iv_large, b, dimension_numbers=(((1,), (0,)), ((), ())))
     width_small = float(np.asarray(r_small.upper - r_small.lower).flatten()[0])
     width_large = float(np.asarray(r_large.upper - r_large.lower).flatten()[0])
     pad_small = width_small - 0.001  # raw width 0.001
@@ -383,9 +378,7 @@ def test_segment_sum_soundness_bracket_via_sampling():
     u = rng.uniform(0.0, 1.0, size=(256, K)).astype(np.float32)
     x = a_lo_n[None, :] + u * (a_hi_n - a_lo_n)[None, :]
     truth = np.asarray(
-        jax.vmap(lambda sample: jax.ops.segment_sum(sample, segs, num_segments=4))(
-            jnp.asarray(x)
-        )
+        jax.vmap(lambda sample: jax.ops.segment_sum(sample, segs, num_segments=4))(jnp.asarray(x))
     )
     eps32 = np.finfo(np.float32).eps
     # Per-segment ulp slack scales with segment-element count K.
@@ -427,12 +420,8 @@ def test_segment_sum_empty_segment_yields_zero():
     out_lo = np.asarray(r.lower)
     out_hi = np.asarray(r.upper)
     # Segments 2 and 3 must be exactly zero (additive identity).
-    assert out_lo[2] == 0.0 and out_lo[3] == 0.0, (
-        f"empty-segment lower not zero: {out_lo}"
-    )
-    assert out_hi[2] == 0.0 and out_hi[3] == 0.0, (
-        f"empty-segment upper not zero: {out_hi}"
-    )
+    assert out_lo[2] == 0.0 and out_lo[3] == 0.0, f"empty-segment lower not zero: {out_lo}"
+    assert out_hi[2] == 0.0 and out_hi[3] == 0.0, f"empty-segment upper not zero: {out_hi}"
     # Segments 0 and 1 should match the partial sums.
     assert_close(out_lo[:2], np.float32([3.0, 3.0]), n_ulp=2)
     assert_close(out_hi[:2], np.float32([4.0, 3.5]), n_ulp=2)
@@ -527,21 +516,15 @@ def test_zeros_dtype_pinned():
 def test_ones_like():
     a = _iv([0.0, 1.0], [1.0, 2.0])
     o = ia.ones_like(a)
-    assert_close(
-        o, np.float32([1.0, 1.0]), n_ulp=0, abs_floor=np.finfo(np.float32).tiny
-    )
+    assert_close(o, np.float32([1.0, 1.0]), n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
 
 
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_zeros_like_interval():
     a = _iv([0.0, 1.0], [1.0, 2.0])
     z = ia.zeros_like_interval(a)
-    assert_close(
-        z.lower, np.float32([0.0, 0.0]), n_ulp=0, abs_floor=np.finfo(np.float32).tiny
-    )
-    assert_close(
-        z.upper, np.float32([0.0, 0.0]), n_ulp=0, abs_floor=np.finfo(np.float32).tiny
-    )
+    assert_close(z.lower, np.float32([0.0, 0.0]), n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    assert_close(z.upper, np.float32([0.0, 0.0]), n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
 
 
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
@@ -572,12 +555,8 @@ def test_append_concatenates_intervals():
     a = _iv([1.0], [2.0])
     b = _iv([3.0], [4.0])
     r = ia.append(a, b, axis=0)
-    assert_close(
-        r.lower, np.float32([1.0, 3.0]), n_ulp=0, abs_floor=np.finfo(np.float32).tiny
-    )
-    assert_close(
-        r.upper, np.float32([2.0, 4.0]), n_ulp=0, abs_floor=np.finfo(np.float32).tiny
-    )
+    assert_close(r.lower, np.float32([1.0, 3.0]), n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    assert_close(r.upper, np.float32([2.0, 4.0]), n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
 
 
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
@@ -1144,9 +1123,7 @@ def test_apply_elementwise_fn_array_pass_through():
     a = _arr([0.0, 1.0, 2.0])
     r = ia.apply_elementwise_fn(a, jnp.exp)
     # Result is a bare array, not an Interval.
-    assert not isinstance(r, Interval), (
-        f"expected bare array pass-through, got {type(r).__name__}"
-    )
+    assert not isinstance(r, Interval), f"expected bare array pass-through, got {type(r).__name__}"
     assert_close(r, np.float32([np.exp(0.0), np.exp(1.0), np.exp(2.0)]), n_ulp=4)
 
 
@@ -1166,9 +1143,7 @@ def test_at_set_array_base_array_value():
     a = _arr([10.0, 20.0, 30.0])
     r = ia.at_set(a, 1, 99.0)
     assert not isinstance(r, Interval)
-    assert_close(
-        r, np.float32([10.0, 99.0, 30.0]), n_ulp=0, abs_floor=np.finfo(np.float32).tiny
-    )
+    assert_close(r, np.float32([10.0, 99.0, 30.0]), n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
 
 
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
@@ -1826,9 +1801,7 @@ def _sample_in(a_lo, a_hi, n_samples, rng):
         ([-2.0], [3.0], [-1.0], [4.0]),  # both straddle (conservative case)
     ],
 )
-def test_arbitrary_bilinear_encloses_4corner_truth_scalar_mul(
-    a_lo, a_hi, b_lo, b_hi, dtype
-):
+def test_arbitrary_bilinear_encloses_4corner_truth_scalar_mul(a_lo, a_hi, b_lo, b_hi, dtype):
     """`arbitrary_bilinear` (assume_product=False) is a CONSERVATIVE
     enclosure — it splits each operand into positive/negative parts
     and bounds the product via 4 sign-pattern terms. The result is
@@ -1929,9 +1902,7 @@ def test_arbitrary_bilinear_dot_general_vector_vector_validity(dtype):
     b_lo = rng.normal(size=(K,)).astype(np_dtype) * 0.5
     b_hi = b_lo + rng.uniform(0.01, 0.1, (K,)).astype(np_dtype)
 
-    bilinear = lambda x, y: jax.lax.dot_general(
-        x, y, dimension_numbers=(((0,), (0,)), ((), ()))
-    )
+    bilinear = lambda x, y: jax.lax.dot_general(x, y, dimension_numbers=(((0,), (0,)), ((), ())))
 
     r = ia.arbitrary_bilinear(
         Interval(_arr(a_lo, dtype), _arr(a_hi, dtype)),
@@ -1947,12 +1918,8 @@ def test_arbitrary_bilinear_dot_general_vector_vector_validity(dtype):
         for y in _sample_in(b_lo, b_hi, 5, rng):
             truth = float(x @ y)
             slop = (K + 4) * eps * max(abs(truth), eps)
-            assert out_lo <= truth + slop, (
-                f"lower violated: {out_lo} > {truth} + {slop}"
-            )
-            assert truth - slop <= out_hi, (
-                f"upper violated: {truth} - {slop} > {out_hi}"
-            )
+            assert out_lo <= truth + slop, f"lower violated: {out_lo} > {truth} + {slop}"
+            assert truth - slop <= out_hi, f"upper violated: {truth} - {slop} > {out_hi}"
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -2022,9 +1989,7 @@ def test_arbitrary_bilinear_output_width_nonnegative(dtype):
         assume_product=False,
     )
     width = np.asarray(r.upper) - np.asarray(r.lower)
-    assert np.all(width >= -np.finfo(np_dtype).tiny), (
-        f"negative width: min = {np.min(width)}"
-    )
+    assert np.all(width >= -np.finfo(np_dtype).tiny), f"negative width: min = {np.min(width)}"
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -2058,9 +2023,7 @@ def test_arbitrary_bilinear_emits_conservative_warning_on_interval_interval():
             r = ia.arbitrary_bilinear(a, b, lambda x, y: x * y, assume_product=False)
         # Force trace by accessing result.
         _ = np.asarray(r.lower)
-        matched = [
-            w for w in caught if issubclass(w.category, ia.ConservativeBilinearWarning)
-        ]
+        matched = [w for w in caught if issubclass(w.category, ia.ConservativeBilinearWarning)]
         assert len(matched) >= 1, (
             f"expected ConservativeBilinearWarning, got categories: "
             f"{[w.category.__name__ for w in caught]}"
@@ -2085,12 +2048,8 @@ def test_arbitrary_bilinear_suppresses_warning_when_flag_set():
             _w.simplefilter("always", ia.ConservativeBilinearWarning)
             r = ia.arbitrary_bilinear(a, b, lambda x, y: x * y, assume_product=False)
             _ = np.asarray(r.lower)
-        matched = [
-            w for w in caught if issubclass(w.category, ia.ConservativeBilinearWarning)
-        ]
-        assert len(matched) == 0, (
-            f"warning was emitted despite suppression flag: {matched}"
-        )
+        matched = [w for w in caught if issubclass(w.category, ia.ConservativeBilinearWarning)]
+        assert len(matched) == 0, f"warning was emitted despite suppression flag: {matched}"
     finally:
         ia._SUPPRESS_CONSERVATIVE_BILINEAR_WARNING = saved
 
@@ -2289,12 +2248,8 @@ def test_multiply_bracket_soundness_random():
         y = b_lo + v * (b_hi - b_lo)
         truth = x * y
         slop = 4 * eps32 * np.maximum(np.abs(truth), eps32)
-        assert np.all(out_lo <= truth + slop), (
-            f"lower violated: out_lo={out_lo}, truth={truth}"
-        )
-        assert np.all(truth <= out_hi + slop), (
-            f"upper violated: out_hi={out_hi}, truth={truth}"
-        )
+        assert np.all(out_lo <= truth + slop), f"lower violated: out_lo={out_lo}, truth={truth}"
+        assert np.all(truth <= out_hi + slop), f"upper violated: out_hi={out_hi}, truth={truth}"
 
 
 # ─── power: bracket-soundness via random sampling (Pattern C) ────────
@@ -2310,9 +2265,7 @@ def test_power_bracket_soundness_random_positive_base():
     a_lo = rng.uniform(0.1, 2.0, (K,)).astype(np.float32)
     a_hi = a_lo + rng.uniform(0.1, 0.5, (K,)).astype(np.float32)
     for exp in (1, 2, 3):
-        r = ia.power(
-            Interval(_arr(a_lo), _arr(a_hi)), jnp.asarray(exp, dtype=jnp.int32)
-        )
+        r = ia.power(Interval(_arr(a_lo), _arr(a_hi)), jnp.asarray(exp, dtype=jnp.int32))
         out_lo = np.asarray(r.lower)
         out_hi = np.asarray(r.upper)
         eps32 = np.finfo(np.float32).eps
@@ -2375,9 +2328,7 @@ def test_multiply_inclusion_monotonicity():
     a_hi = aprime_hi - 0.1 * (aprime_hi - aprime_lo)
     b_lo = bprime_lo + 0.1 * (bprime_hi - bprime_lo)
     b_hi = bprime_hi - 0.1 * (bprime_hi - bprime_lo)
-    inner = ia.multiply(
-        Interval(_arr(a_lo), _arr(a_hi)), Interval(_arr(b_lo), _arr(b_hi))
-    )
+    inner = ia.multiply(Interval(_arr(a_lo), _arr(a_hi)), Interval(_arr(b_lo), _arr(b_hi)))
     outer = ia.multiply(
         Interval(_arr(aprime_lo), _arr(aprime_hi)),
         Interval(_arr(bprime_lo), _arr(bprime_hi)),
@@ -2402,12 +2353,8 @@ def test_negative_involution_returns_input_bitwise():
     a_hi = a_lo + rng.uniform(0.1, 1.0, (K,)).astype(np.float32)
     a = Interval(_arr(a_lo), _arr(a_hi))
     r = ia.negative(ia.negative(a))
-    assert_close(
-        np.asarray(r.lower), a_lo, n_ulp=0, abs_floor=np.finfo(np.float32).tiny
-    )
-    assert_close(
-        np.asarray(r.upper), a_hi, n_ulp=0, abs_floor=np.finfo(np.float32).tiny
-    )
+    assert_close(np.asarray(r.lower), a_lo, n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper), a_hi, n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
 
 
 # ─── intersect: idempotence (a ∩ a = a) on random intervals ──────────
@@ -2423,12 +2370,8 @@ def test_intersect_idempotence_random():
     a_hi = a_lo + rng.uniform(0.01, 1.0, (K,)).astype(np.float32)
     a = Interval(_arr(a_lo), _arr(a_hi))
     r = ia.intersect(a, a)
-    assert_close(
-        np.asarray(r.lower), a_lo, n_ulp=0, abs_floor=np.finfo(np.float32).tiny
-    )
-    assert_close(
-        np.asarray(r.upper), a_hi, n_ulp=0, abs_floor=np.finfo(np.float32).tiny
-    )
+    assert_close(np.asarray(r.lower), a_lo, n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
+    assert_close(np.asarray(r.upper), a_hi, n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
 
 
 # ─── subtract: cross-product Interval × array ─────────────────────────

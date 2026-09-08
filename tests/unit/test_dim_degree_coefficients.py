@@ -38,6 +38,7 @@ under test.) **Never raises** — for any (dim ≥ 1, coeff_len ≥ 1) it
 keeps growing ``degree`` until the basis fits. Hence the "univariate
 guard" in compose_polynomials cannot rely on it.
 """
+
 from __future__ import annotations
 
 from math import comb
@@ -59,10 +60,10 @@ from jnp_bounds.utils.dim_degree_coefficients import (
     number_exponents_with_degree_leq_d,
 )
 
-
 # ---------------------------------------------------------------------------
 # Sympy oracle for graded-lex exponent enumeration
 # ---------------------------------------------------------------------------
+
 
 def _sympy_exponents(dim: int, degree: int) -> list[tuple[int, ...]]:
     """Build ground-truth exponent list matching the production layout.
@@ -85,8 +86,7 @@ def _sympy_exponents(dim: int, degree: int) -> list[tuple[int, ...]]:
     # (so it sorts as the lex-major variable), then ``syms[dim-2]``, ..., ``syms[0]``.
     # Sympy's ``monoms()`` always returns the exponent tuple in the order of
     # ``Poly(*syms)``'s ``syms`` argument — independent of monomial_key's var list.
-    mons = sorted(itermonomials(syms, degree),
-                  key=monomial_key("grlex", list(reversed(syms))))
+    mons = sorted(itermonomials(syms, degree), key=monomial_key("grlex", list(reversed(syms))))
     out: list[tuple[int, ...]] = []
     for m in mons:
         p = sp.Poly(m, *syms)
@@ -103,20 +103,24 @@ def _sympy_exponents(dim: int, degree: int) -> list[tuple[int, ...]]:
 # dim_degree_to_coeff_len: forward direction
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("dim,degree,expected", [
-    # In dim D and total degree ≤ N, the number of monomials is C(D+N, D).
-    (1, 0, 1),
-    (1, 1, 2),     # 1, x
-    (1, 2, 3),     # 1, x, x^2
-    (1, 3, 4),
-    (2, 0, 1),
-    (2, 1, 3),     # 1, x, y
-    (2, 2, 6),     # 1, x, y, x^2, xy, y^2
-    (2, 3, 10),
-    (3, 1, 4),
-    (3, 2, 10),
-    (3, 3, 20),
-])
+
+@pytest.mark.parametrize(
+    "dim,degree,expected",
+    [
+        # In dim D and total degree ≤ N, the number of monomials is C(D+N, D).
+        (1, 0, 1),
+        (1, 1, 2),  # 1, x
+        (1, 2, 3),  # 1, x, x^2
+        (1, 3, 4),
+        (2, 0, 1),
+        (2, 1, 3),  # 1, x, y
+        (2, 2, 6),  # 1, x, y, x^2, xy, y^2
+        (2, 3, 10),
+        (3, 1, 4),
+        (3, 2, 10),
+        (3, 3, 20),
+    ],
+)
 def test_dim_degree_to_coeff_len_matches_binomial_count(dim, degree, expected):
     """Number of monomials in dim D, total degree ≤ N is C(D+N, D).
     The cache must agree (and the math match the closed-form binomial).
@@ -132,25 +136,28 @@ def test_dim_degree_to_coeff_len_matches_binomial_count(dim, degree, expected):
 # dim_coeff_len_to_degree: inverse direction (the dead-code-guard subject)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("dim,coeff_len,expected_degree", [
-    # Boundary: 1 coeff = constant only, degree 0.
-    (1, 1, 0),
-    (2, 1, 0),
-    (3, 1, 0),
-    # Univariate: (1, k+1) → degree k (basis size = k+1).
-    (1, 2, 1),
-    (1, 3, 2),
-    (1, 4, 3),
-    (1, 5, 4),
-    # Multivariate exact-fit: dim=2 deg=1 has 3 coeffs.
-    (2, 3, 1),
-    (2, 6, 2),     # dim=2 deg=2 has 6 coeffs
-    (2, 10, 3),
-    (3, 4, 1),     # dim=3 deg=1 has 4 coeffs
-    (3, 10, 2),    # dim=3 deg=2 has 10 coeffs
-])
-def test_dim_coeff_len_to_degree_smallest_fitting_degree(
-        dim, coeff_len, expected_degree):
+
+@pytest.mark.parametrize(
+    "dim,coeff_len,expected_degree",
+    [
+        # Boundary: 1 coeff = constant only, degree 0.
+        (1, 1, 0),
+        (2, 1, 0),
+        (3, 1, 0),
+        # Univariate: (1, k+1) → degree k (basis size = k+1).
+        (1, 2, 1),
+        (1, 3, 2),
+        (1, 4, 3),
+        (1, 5, 4),
+        # Multivariate exact-fit: dim=2 deg=1 has 3 coeffs.
+        (2, 3, 1),
+        (2, 6, 2),  # dim=2 deg=2 has 6 coeffs
+        (2, 10, 3),
+        (3, 4, 1),  # dim=3 deg=1 has 4 coeffs
+        (3, 10, 2),  # dim=3 deg=2 has 10 coeffs
+    ],
+)
+def test_dim_coeff_len_to_degree_smallest_fitting_degree(dim, coeff_len, expected_degree):
     """``dim_coeff_len_to_degree((dim, coeff_len))`` returns the smallest
     ``degree`` such that ``coeff_len_for(dim, degree) >= coeff_len``.
     """
@@ -159,22 +166,23 @@ def test_dim_coeff_len_to_degree_smallest_fitting_degree(
     # Spec: smallest ``degree`` with basis ≥ coeff_len.
     assert dim_degree_to_coeff_len((dim, expected_degree)) >= coeff_len
     if expected_degree > 0:
-        assert dim_degree_to_coeff_len(
-            (dim, expected_degree - 1)) < coeff_len
+        assert dim_degree_to_coeff_len((dim, expected_degree - 1)) < coeff_len
 
 
-@pytest.mark.parametrize("dim,coeff_len", [
-    # These coeff_len values do NOT correspond to any exact basis size
-    # in the chosen dimension (e.g. dim=2 has bases of size 1, 3, 6, 10
-    # — there is no basis of size 4 or 5). The lookup must still return
-    # the smallest fitting degree, *not* raise.
-    (2, 4),  # smallest ≥ 4 in dim 2 is 6 (degree 2)
-    (2, 5),  # ditto
-    (3, 5),  # dim=3 sizes are 1, 4, 10, 20 — smallest ≥ 5 is 10 (deg 2)
-    (3, 9),
-])
-def test_dim_coeff_len_to_degree_non_basis_size_does_not_raise(
-        dim, coeff_len):
+@pytest.mark.parametrize(
+    "dim,coeff_len",
+    [
+        # These coeff_len values do NOT correspond to any exact basis size
+        # in the chosen dimension (e.g. dim=2 has bases of size 1, 3, 6, 10
+        # — there is no basis of size 4 or 5). The lookup must still return
+        # the smallest fitting degree, *not* raise.
+        (2, 4),  # smallest ≥ 4 in dim 2 is 6 (degree 2)
+        (2, 5),  # ditto
+        (3, 5),  # dim=3 sizes are 1, 4, 10, 20 — smallest ≥ 5 is 10 (deg 2)
+        (3, 9),
+    ],
+)
+def test_dim_coeff_len_to_degree_non_basis_size_does_not_raise(dim, coeff_len):
     """The lookup populates on demand for ANY (dim ≥ 1, coeff_len ≥ 1)
     pair. It never raises ``KeyError`` — which is why the
     ``try/except KeyError`` guard at compose_polynomials lines 471-475
@@ -212,12 +220,27 @@ def test_dim_coeff_len_to_degree_does_not_reject_multivariate_outer():
 # dim_degree_to_exponents: structural correctness of the monomial layout
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("dim,degree", [
-    (1, 0), (1, 1), (1, 2), (1, 3), (1, 4),
-    (2, 0), (2, 1), (2, 2), (2, 3),
-    (3, 0), (3, 1), (3, 2), (3, 3),
-    (4, 2), (5, 2),
-])
+
+@pytest.mark.parametrize(
+    "dim,degree",
+    [
+        (1, 0),
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (1, 4),
+        (2, 0),
+        (2, 1),
+        (2, 2),
+        (2, 3),
+        (3, 0),
+        (3, 1),
+        (3, 2),
+        (3, 3),
+        (4, 2),
+        (5, 2),
+    ],
+)
 def test_dim_degree_to_exponents_matches_sympy_grlex(dim, degree):
     """Production exponent enumeration must equal sympy's grlex (vars reversed).
 
@@ -233,18 +256,31 @@ def test_dim_degree_to_exponents_matches_sympy_grlex(dim, degree):
     assert [tuple(row) for row in prod.tolist()] == expected
 
 
-@pytest.mark.parametrize("dim,degree", [
-    (1, 5), (2, 4), (3, 3), (4, 2), (5, 2),
-])
+@pytest.mark.parametrize(
+    "dim,degree",
+    [
+        (1, 5),
+        (2, 4),
+        (3, 3),
+        (4, 2),
+        (5, 2),
+    ],
+)
 def test_dim_degree_to_exponents_count_equals_binomial(dim, degree):
     """|{exps : sum ≤ N, dim D}| = C(D+N, D)."""
     prod = dim_degree_to_exponents((dim, degree))[0]
     assert prod.shape == (comb(dim + degree, dim), dim)
 
 
-@pytest.mark.parametrize("dim,degree", [
-    (1, 4), (2, 3), (3, 3), (4, 2),
-])
+@pytest.mark.parametrize(
+    "dim,degree",
+    [
+        (1, 4),
+        (2, 3),
+        (3, 3),
+        (4, 2),
+    ],
+)
 def test_dim_degree_to_exponents_total_degree_filter(dim, degree):
     """Every row has ``sum(row) <= degree`` and every valid multi-index is
     present exactly once."""
@@ -257,13 +293,16 @@ def test_dim_degree_to_exponents_total_degree_filter(dim, degree):
     assert len(rows) == prod.shape[0]
 
 
-@pytest.mark.parametrize("dim,low,high", [
-    (1, 2, 5),
-    (2, 1, 3),
-    (2, 2, 4),
-    (3, 1, 3),
-    (4, 1, 2),
-])
+@pytest.mark.parametrize(
+    "dim,low,high",
+    [
+        (1, 2, 5),
+        (2, 1, 3),
+        (2, 2, 4),
+        (3, 1, 3),
+        (4, 1, 2),
+    ],
+)
 def test_dim_degree_to_exponents_prefix_stable_across_degrees(dim, low, high):
     """The first ``coeff_len(dim, low)`` rows of the ``(dim, high)`` table
     must equal the entire ``(dim, low)`` table. This is the contract on
@@ -295,12 +334,27 @@ def test_dim_degree_to_exponents_graded_order_explicit():
 # number_exponents_with_degree_leq_d / dim_degree_leq_degree_cache
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("dim,degree,leq_degree", [
-    (1, 3, 0), (1, 3, 1), (1, 3, 2), (1, 3, 3),
-    (2, 3, 0), (2, 3, 1), (2, 3, 2), (2, 3, 3),
-    (3, 3, 0), (3, 3, 1), (3, 3, 2), (3, 3, 3),
-    (4, 2, 0), (4, 2, 1), (4, 2, 2),
-])
+
+@pytest.mark.parametrize(
+    "dim,degree,leq_degree",
+    [
+        (1, 3, 0),
+        (1, 3, 1),
+        (1, 3, 2),
+        (1, 3, 3),
+        (2, 3, 0),
+        (2, 3, 1),
+        (2, 3, 2),
+        (2, 3, 3),
+        (3, 3, 0),
+        (3, 3, 1),
+        (3, 3, 2),
+        (3, 3, 3),
+        (4, 2, 0),
+        (4, 2, 1),
+        (4, 2, 2),
+    ],
+)
 def test_number_exponents_leq_matches_binomial_count(dim, degree, leq_degree):
     """In the basis ``(dim, degree)``, the number of exponent vectors with
     total degree ≤ ``leq_degree`` is C(dim+leq_degree, dim) (independent of
@@ -324,9 +378,14 @@ def test_number_exponents_leq_zero_is_one(dim, degree):
     assert number_exponents_with_degree_leq_d((dim, degree, 0)) == 1
 
 
-@pytest.mark.parametrize("dim,degree,leq_degree", [
-    (1, 2, 5), (2, 2, 4), (3, 1, 3),
-])
+@pytest.mark.parametrize(
+    "dim,degree,leq_degree",
+    [
+        (1, 2, 5),
+        (2, 2, 4),
+        (3, 1, 3),
+    ],
+)
 def test_number_exponents_leq_above_max_equals_total(dim, degree, leq_degree):
     """If ``leq_degree > degree``, the filter is vacuous and we get the full
     basis size (not the binomial for ``leq_degree``)."""
@@ -339,12 +398,23 @@ def test_number_exponents_leq_above_max_equals_total(dim, degree, leq_degree):
 # Round-trip: coeff_len ↔ degree for exact basis sizes
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("dim,degree", [
-    (1, 0), (1, 1), (1, 4),
-    (2, 0), (2, 1), (2, 2), (2, 3),
-    (3, 1), (3, 2), (3, 3),
-    (4, 2),
-])
+
+@pytest.mark.parametrize(
+    "dim,degree",
+    [
+        (1, 0),
+        (1, 1),
+        (1, 4),
+        (2, 0),
+        (2, 1),
+        (2, 2),
+        (2, 3),
+        (3, 1),
+        (3, 2),
+        (3, 3),
+        (4, 2),
+    ],
+)
 def test_coeff_len_to_degree_inverts_dim_degree_to_coeff_len(dim, degree):
     """For exact basis sizes (= C(dim+degree, dim)), the inverse lookup
     returns exactly the original ``degree``."""

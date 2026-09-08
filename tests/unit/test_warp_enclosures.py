@@ -22,6 +22,7 @@ Python-3.14 closure-annotation note:
   globals (``_arr_t_f32`` / ``_arr_t_f64``) and annotate kernels with
   those names directly.
 """
+
 from __future__ import annotations
 
 import math
@@ -35,16 +36,15 @@ from scipy.special import erf as scipy_erf
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
 import jax
+
 jax.config.update("jax_enable_x64", True)
-import jax.numpy as jnp  # noqa: E402
+import jax.numpy as jnp
+import warp as wp
 
-import warp as wp  # noqa: E402
-
-from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP  # noqa: E402
-from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import (  # noqa: E402
+from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
+from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import (
     get_elementwise_enclosures,
 )
-
 
 wp.init()
 
@@ -59,30 +59,29 @@ _arr_t_f64 = wp.array(dtype=wp.float64)
 # Per-function ground truth + safe domains (unit-tier — small batches)
 # ---------------------------------------------------------------------------
 _NP_GT = {
-    "abs":        lambda x: np.abs(x),
-    "exp":        lambda x: np.exp(x),
-    "log":        lambda x: np.log(np.maximum(x, 1e-300)),
-    "sigmoid":    lambda x: np.where(x >= 0, 1.0/(1.0+np.exp(-x)),
-                                     np.exp(x)/(1.0+np.exp(x))),
-    "softplus":   lambda x: np.log1p(np.exp(-np.abs(x))) + np.maximum(x, 0.0),
-    "swish":      lambda x: x / (1.0 + np.exp(-x)),
-    "relu":       lambda x: np.maximum(0.0, x),
+    "abs": lambda x: np.abs(x),
+    "exp": lambda x: np.exp(x),
+    "log": lambda x: np.log(np.maximum(x, 1e-300)),
+    "sigmoid": lambda x: np.where(x >= 0, 1.0 / (1.0 + np.exp(-x)), np.exp(x) / (1.0 + np.exp(x))),
+    "softplus": lambda x: np.log1p(np.exp(-np.abs(x))) + np.maximum(x, 0.0),
+    "swish": lambda x: x / (1.0 + np.exp(-x)),
+    "relu": lambda x: np.maximum(0.0, x),
     "leaky_relu": lambda x: np.where(x > 0, x, 0.01 * x),
-    "gelu":       lambda x: 0.5 * x * (1.0 + scipy_erf(x / math.sqrt(2.0))),
-    "hard_silu":  lambda x: x * np.clip((x + 3.0) / 6.0, 0.0, 1.0),
+    "gelu": lambda x: 0.5 * x * (1.0 + scipy_erf(x / math.sqrt(2.0))),
+    "hard_silu": lambda x: x * np.clip((x + 3.0) / 6.0, 0.0, 1.0),
 }
 
 _DOMAINS = {
-    "abs":        ((-3.0,  3.0), (0.05, 0.5)),
-    "exp":        ((-2.0,  2.0), (0.05, 0.5)),
-    "log":        (( 0.5,  3.0), (0.05, 0.3)),
-    "sigmoid":    ((-3.0,  3.0), (0.05, 0.5)),
-    "softplus":   ((-3.0,  3.0), (0.05, 0.5)),
-    "swish":      ((-3.0,  3.0), (0.05, 0.5)),
-    "relu":       ((-2.0,  2.0), (0.05, 0.3)),
-    "leaky_relu": ((-2.0,  2.0), (0.05, 0.3)),
-    "gelu":       ((-2.0,  2.0), (0.05, 0.3)),
-    "hard_silu":  ((-2.5,  2.5), (0.05, 0.3)),
+    "abs": ((-3.0, 3.0), (0.05, 0.5)),
+    "exp": ((-2.0, 2.0), (0.05, 0.5)),
+    "log": ((0.5, 3.0), (0.05, 0.3)),
+    "sigmoid": ((-3.0, 3.0), (0.05, 0.5)),
+    "softplus": ((-3.0, 3.0), (0.05, 0.5)),
+    "swish": ((-3.0, 3.0), (0.05, 0.5)),
+    "relu": ((-2.0, 2.0), (0.05, 0.3)),
+    "leaky_relu": ((-2.0, 2.0), (0.05, 0.3)),
+    "gelu": ((-2.0, 2.0), (0.05, 0.3)),
+    "hard_silu": ((-2.5, 2.5), (0.05, 0.3)),
 }
 
 _FUNC_NAMES = list(_DOMAINS.keys())
@@ -112,99 +111,119 @@ pytestmark = [
 # ---------------------------------------------------------------------------
 def _make_warp_launch_f32(degree, enc_fn):
     if degree == 1:
+
         @wp.kernel
-        def kern(x0:      _arr_t_f32,
-                 arg_l:   _arr_t_f32,
-                 arg_u:   _arr_t_f32,
-                 out_p0:  _arr_t_f32,
-                 out_p1l: _arr_t_f32,
-                 out_p1u: _arr_t_f32):
+        def kern(
+            x0: _arr_t_f32,
+            arg_l: _arr_t_f32,
+            arg_u: _arr_t_f32,
+            out_p0: _arr_t_f32,
+            out_p1l: _arr_t_f32,
+            out_p1u: _arr_t_f32,
+        ):
             tid = wp.tid()
             res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
             out_p0[tid] = res.p0
             out_p1l[tid] = res.p1_l
             out_p1u[tid] = res.p1_u
     elif degree == 2:
+
         @wp.kernel
-        def kern(x0:      _arr_t_f32,
-                 arg_l:   _arr_t_f32,
-                 arg_u:   _arr_t_f32,
-                 out_p0:  _arr_t_f32,
-                 out_p1:  _arr_t_f32,
-                 out_p2l: _arr_t_f32,
-                 out_p2u: _arr_t_f32):
+        def kern(
+            x0: _arr_t_f32,
+            arg_l: _arr_t_f32,
+            arg_u: _arr_t_f32,
+            out_p0: _arr_t_f32,
+            out_p1: _arr_t_f32,
+            out_p2l: _arr_t_f32,
+            out_p2u: _arr_t_f32,
+        ):
             tid = wp.tid()
             res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
-            out_p0[tid]  = res.p0
-            out_p1[tid]  = res.p1
+            out_p0[tid] = res.p0
+            out_p1[tid] = res.p1
             out_p2l[tid] = res.p2_l
             out_p2u[tid] = res.p2_u
     else:
+
         @wp.kernel
-        def kern(x0:      _arr_t_f32,
-                 arg_l:   _arr_t_f32,
-                 arg_u:   _arr_t_f32,
-                 out_p0:  _arr_t_f32,
-                 out_p1:  _arr_t_f32,
-                 out_p2:  _arr_t_f32,
-                 out_p3l: _arr_t_f32,
-                 out_p3u: _arr_t_f32):
+        def kern(
+            x0: _arr_t_f32,
+            arg_l: _arr_t_f32,
+            arg_u: _arr_t_f32,
+            out_p0: _arr_t_f32,
+            out_p1: _arr_t_f32,
+            out_p2: _arr_t_f32,
+            out_p3l: _arr_t_f32,
+            out_p3u: _arr_t_f32,
+        ):
             tid = wp.tid()
             res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
-            out_p0[tid]  = res.p0
-            out_p1[tid]  = res.p1
-            out_p2[tid]  = res.p2
+            out_p0[tid] = res.p0
+            out_p1[tid] = res.p1
+            out_p2[tid] = res.p2
             out_p3l[tid] = res.p3_l
             out_p3u[tid] = res.p3_u
+
     return kern
 
 
 def _make_warp_launch_f64(degree, enc_fn):
     if degree == 1:
+
         @wp.kernel
-        def kern(x0:      _arr_t_f64,
-                 arg_l:   _arr_t_f64,
-                 arg_u:   _arr_t_f64,
-                 out_p0:  _arr_t_f64,
-                 out_p1l: _arr_t_f64,
-                 out_p1u: _arr_t_f64):
+        def kern(
+            x0: _arr_t_f64,
+            arg_l: _arr_t_f64,
+            arg_u: _arr_t_f64,
+            out_p0: _arr_t_f64,
+            out_p1l: _arr_t_f64,
+            out_p1u: _arr_t_f64,
+        ):
             tid = wp.tid()
             res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
             out_p0[tid] = res.p0
             out_p1l[tid] = res.p1_l
             out_p1u[tid] = res.p1_u
     elif degree == 2:
+
         @wp.kernel
-        def kern(x0:      _arr_t_f64,
-                 arg_l:   _arr_t_f64,
-                 arg_u:   _arr_t_f64,
-                 out_p0:  _arr_t_f64,
-                 out_p1:  _arr_t_f64,
-                 out_p2l: _arr_t_f64,
-                 out_p2u: _arr_t_f64):
+        def kern(
+            x0: _arr_t_f64,
+            arg_l: _arr_t_f64,
+            arg_u: _arr_t_f64,
+            out_p0: _arr_t_f64,
+            out_p1: _arr_t_f64,
+            out_p2l: _arr_t_f64,
+            out_p2u: _arr_t_f64,
+        ):
             tid = wp.tid()
             res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
-            out_p0[tid]  = res.p0
-            out_p1[tid]  = res.p1
+            out_p0[tid] = res.p0
+            out_p1[tid] = res.p1
             out_p2l[tid] = res.p2_l
             out_p2u[tid] = res.p2_u
     else:
+
         @wp.kernel
-        def kern(x0:      _arr_t_f64,
-                 arg_l:   _arr_t_f64,
-                 arg_u:   _arr_t_f64,
-                 out_p0:  _arr_t_f64,
-                 out_p1:  _arr_t_f64,
-                 out_p2:  _arr_t_f64,
-                 out_p3l: _arr_t_f64,
-                 out_p3u: _arr_t_f64):
+        def kern(
+            x0: _arr_t_f64,
+            arg_l: _arr_t_f64,
+            arg_u: _arr_t_f64,
+            out_p0: _arr_t_f64,
+            out_p1: _arr_t_f64,
+            out_p2: _arr_t_f64,
+            out_p3l: _arr_t_f64,
+            out_p3u: _arr_t_f64,
+        ):
             tid = wp.tid()
             res = enc_fn(x0[tid], arg_l[tid], arg_u[tid])
-            out_p0[tid]  = res.p0
-            out_p1[tid]  = res.p1
-            out_p2[tid]  = res.p2
+            out_p0[tid] = res.p0
+            out_p1[tid] = res.p1
+            out_p2[tid] = res.p2
             out_p3l[tid] = res.p3_l
             out_p3u[tid] = res.p3_u
+
     return kern
 
 
@@ -216,39 +235,39 @@ def _build_launcher(wp_dtype, degree, enc_fn):
 
     def launch(n, x0_np, l_np, u_np):
         wp_x0 = wp.from_numpy(x0_np, dtype=wp_dtype)
-        wp_l  = wp.from_numpy(l_np,  dtype=wp_dtype)
-        wp_u  = wp.from_numpy(u_np,  dtype=wp_dtype)
+        wp_l = wp.from_numpy(l_np, dtype=wp_dtype)
+        wp_u = wp.from_numpy(u_np, dtype=wp_dtype)
         if degree == 1:
-            p0  = wp.zeros(n, dtype=wp_dtype)
+            p0 = wp.zeros(n, dtype=wp_dtype)
             p1l = wp.zeros(n, dtype=wp_dtype)
             p1u = wp.zeros(n, dtype=wp_dtype)
             wp.launch(kern, dim=n, inputs=[wp_x0, wp_l, wp_u, p0, p1l, p1u])
             wp.synchronize()
             arr0 = p0.numpy()
-            return np.column_stack([arr0, p1l.numpy(), p1u.numpy(),
-                                    np.zeros((n, 2), dtype=arr0.dtype)])
+            return np.column_stack(
+                [arr0, p1l.numpy(), p1u.numpy(), np.zeros((n, 2), dtype=arr0.dtype)]
+            )
         if degree == 2:
-            p0  = wp.zeros(n, dtype=wp_dtype)
-            p1  = wp.zeros(n, dtype=wp_dtype)
+            p0 = wp.zeros(n, dtype=wp_dtype)
+            p1 = wp.zeros(n, dtype=wp_dtype)
             p2l = wp.zeros(n, dtype=wp_dtype)
             p2u = wp.zeros(n, dtype=wp_dtype)
             wp.launch(kern, dim=n, inputs=[wp_x0, wp_l, wp_u, p0, p1, p2l, p2u])
             wp.synchronize()
             arr0 = p0.numpy()
-            return np.column_stack([arr0, p1.numpy(), p2l.numpy(),
-                                    p2u.numpy(),
-                                    np.zeros((n, 1), dtype=arr0.dtype)])
+            return np.column_stack(
+                [arr0, p1.numpy(), p2l.numpy(), p2u.numpy(), np.zeros((n, 1), dtype=arr0.dtype)]
+            )
         # degree 3
-        p0  = wp.zeros(n, dtype=wp_dtype)
-        p1  = wp.zeros(n, dtype=wp_dtype)
-        p2  = wp.zeros(n, dtype=wp_dtype)
+        p0 = wp.zeros(n, dtype=wp_dtype)
+        p1 = wp.zeros(n, dtype=wp_dtype)
+        p2 = wp.zeros(n, dtype=wp_dtype)
         p3l = wp.zeros(n, dtype=wp_dtype)
         p3u = wp.zeros(n, dtype=wp_dtype)
-        wp.launch(kern, dim=n,
-                  inputs=[wp_x0, wp_l, wp_u, p0, p1, p2, p3l, p3u])
+        wp.launch(kern, dim=n, inputs=[wp_x0, wp_l, wp_u, p0, p1, p2, p3l, p3u])
         wp.synchronize()
-        return np.column_stack([p0.numpy(), p1.numpy(), p2.numpy(),
-                                p3l.numpy(), p3u.numpy()])
+        return np.column_stack([p0.numpy(), p1.numpy(), p2.numpy(), p3l.numpy(), p3u.numpy()])
+
     return launch
 
 
@@ -293,7 +312,7 @@ def test_warp_unit_validity(name, degree, dtype, jnp_dt, wp_dt, np_dt):
     rng = np.random.default_rng(seed=0xBEAD + degree)
     n = 256
     x0 = rng.uniform(x_lo, x_hi, n).astype(np_dt)
-    w  = rng.uniform(w_lo, w_hi, n).astype(np_dt)
+    w = rng.uniform(w_lo, w_hi, n).astype(np_dt)
     arg_l = (x0 - w).astype(np_dt)
     arg_u = (x0 + w).astype(np_dt)
     if name == "log":
@@ -311,11 +330,8 @@ def test_warp_unit_validity(name, degree, dtype, jnp_dt, wp_dt, np_dt):
     legacy_floor = 1e-4 if np_dt == np.float32 else 1e-9
     tol = max(slack, legacy_floor)
 
-    v = _bracket_violation(name, x0, arg_l, arg_u, coeffs, degree,
-                           n_samples=128)
-    assert v <= tol, (
-        f"warp {name} d{degree} {dtype}: bracket violation "
-        f"{v:.3e} > tol={tol:.3e}")
+    v = _bracket_violation(name, x0, arg_l, arg_u, coeffs, degree, n_samples=128)
+    assert v <= tol, f"warp {name} d{degree} {dtype}: bracket violation {v:.3e} > tol={tol:.3e}"
 
 
 @pytest.mark.parametrize("name", _FUNC_NAMES)
@@ -327,7 +343,7 @@ def test_warp_unit_no_nan_or_inf(name, degree, dtype, jnp_dt, wp_dt, np_dt):
     rng = np.random.default_rng(seed=0xFEED + degree)
     n = 256
     x0 = rng.uniform(x_lo, x_hi, n).astype(np_dt)
-    w  = rng.uniform(w_lo, w_hi, n).astype(np_dt)
+    w = rng.uniform(w_lo, w_hi, n).astype(np_dt)
     arg_l = (x0 - w).astype(np_dt)
     arg_u = (x0 + w).astype(np_dt)
     if name == "log":
@@ -337,10 +353,8 @@ def test_warp_unit_no_nan_or_inf(name, degree, dtype, jnp_dt, wp_dt, np_dt):
     enc_fn = get_elementwise_enclosures(wp_dt, degree)[FUNCTION_NAME_MAP[name]]
     launch = _build_launcher(wp_dt, degree, enc_fn)
     coeffs = launch(n, x0, arg_l, arg_u)
-    assert not np.isnan(coeffs).any(), \
-        f"warp {name} d{degree} {dtype}: NaN in output coeffs"
-    assert not np.isinf(coeffs).any(), \
-        f"warp {name} d{degree} {dtype}: Inf in output coeffs"
+    assert not np.isnan(coeffs).any(), f"warp {name} d{degree} {dtype}: NaN in output coeffs"
+    assert not np.isinf(coeffs).any(), f"warp {name} d{degree} {dtype}: Inf in output coeffs"
 
 
 @pytest.mark.parametrize("degree", [1, 2, 3])
@@ -353,7 +367,8 @@ def test_warp_registry_contains_all_functions(degree, dtype):
     for name, idx in FUNCTION_NAME_MAP.items():
         assert idx in registry, (
             f"warp registry missing function {name} (idx={idx}) for "
-            f"wp_dtype={dtype} degree={degree}")
+            f"wp_dtype={dtype} degree={degree}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -367,9 +382,7 @@ def test_warp_registry_contains_all_functions(degree, dtype):
 @pytest.mark.parametrize("name", _FUNC_NAMES)
 @pytest.mark.parametrize("degree", [1, 2, 3])
 @pytest.mark.parametrize("dtype,jnp_dt,wp_dt,np_dt", _DTYPE_SETS)
-def test_warp_degenerate_interval_p0_matches_truth(
-    name, degree, dtype, jnp_dt, wp_dt, np_dt
-):
+def test_warp_degenerate_interval_p0_matches_truth(name, degree, dtype, jnp_dt, wp_dt, np_dt):
     """Degenerate interval — `arg_l == arg_u == x0` so the enclosure
     collapses to evaluating `p0` at `x0`, and the only valid scalar
     value is `f(x0)` itself. Pattern A-style identity check that
@@ -390,16 +403,16 @@ def test_warp_degenerate_interval_p0_matches_truth(
     # boundaries so the degenerate branch is exercised at the worst case
     # for each function.
     anchors = {
-        "abs":        [0.0,  1e-8, -1e-8, 1.0, -1.0],
-        "relu":       [0.0,  1e-8, -1e-8, 1.0, -1.0],
-        "leaky_relu": [0.0,  1e-8, -1e-8, 1.0, -1.0],
-        "hard_silu":  [-3.0, -3.0 + 1e-6, 0.0, 3.0 - 1e-6, 3.0],
-        "gelu":       [0.0,  1.0,  -1.0,  2.0, -2.0],
-        "sigmoid":    [0.0,  1.0,  -1.0,  2.0, -2.0],
-        "swish":      [0.0,  1.0,  -1.0,  2.0, -2.0],
-        "softplus":   [0.0,  1.0,  -1.0,  2.0, -2.0],
-        "exp":        [0.0,  1.0,  -1.0,  2.0, -2.0],
-        "log":        [1e-2, 0.1,  0.5,   1.0,  2.0],
+        "abs": [0.0, 1e-8, -1e-8, 1.0, -1.0],
+        "relu": [0.0, 1e-8, -1e-8, 1.0, -1.0],
+        "leaky_relu": [0.0, 1e-8, -1e-8, 1.0, -1.0],
+        "hard_silu": [-3.0, -3.0 + 1e-6, 0.0, 3.0 - 1e-6, 3.0],
+        "gelu": [0.0, 1.0, -1.0, 2.0, -2.0],
+        "sigmoid": [0.0, 1.0, -1.0, 2.0, -2.0],
+        "swish": [0.0, 1.0, -1.0, 2.0, -2.0],
+        "softplus": [0.0, 1.0, -1.0, 2.0, -2.0],
+        "exp": [0.0, 1.0, -1.0, 2.0, -2.0],
+        "log": [1e-2, 0.1, 0.5, 1.0, 2.0],
     }[name]
     anchors_np = np.asarray(anchors, dtype=np_dt)
     x0 = np.concatenate([anchors_np, x0[: n - anchors_np.size]]).astype(np_dt)
@@ -425,8 +438,8 @@ def test_warp_degenerate_interval_p0_matches_truth(
 
     err = np.max(np.abs(p0 - truth))
     assert err <= tol, (
-        f"warp {name} d{degree} {dtype} degenerate-interval: "
-        f"|p0 - f(x0)|={err:.3e} > tol={tol:.3e}")
+        f"warp {name} d{degree} {dtype} degenerate-interval: |p0 - f(x0)|={err:.3e} > tol={tol:.3e}"
+    )
 
     # Bracket cells must also bracket the truth in the degenerate case.
     # Coeff layout: see `_build_launcher`. Worst-case column-pair indices:
@@ -447,9 +460,7 @@ def test_warp_degenerate_interval_p0_matches_truth(
 @pytest.mark.parametrize("name", ["relu", "leaky_relu", "abs", "hard_silu"])
 @pytest.mark.parametrize("degree", [1, 2, 3])
 @pytest.mark.parametrize("dtype,jnp_dt,wp_dt,np_dt", _DTYPE_SETS)
-def test_warp_piecewise_kink_bracket_holds(
-    name, degree, dtype, jnp_dt, wp_dt, np_dt
-):
+def test_warp_piecewise_kink_bracket_holds(name, degree, dtype, jnp_dt, wp_dt, np_dt):
     """Pattern C — bracket validity at the kinks of piecewise functions.
 
     The random-width validity test sets `x0 = uniform(x_lo, x_hi)`; the
@@ -459,18 +470,17 @@ def test_warp_piecewise_kink_bracket_holds(
     ``enclosure_hard_silu`` (lines 1128, 1132) are not exercised.
     """
     kinks = {
-        "abs":        [0.0],
-        "relu":       [0.0],
+        "abs": [0.0],
+        "relu": [0.0],
         "leaky_relu": [0.0],
-        "hard_silu":  [-3.0, 3.0],
+        "hard_silu": [-3.0, 3.0],
     }[name]
     rng = np.random.default_rng(seed=0xC0DE + degree)
     # For each kink, place `x0` slightly off it and pick the interval so
     # that the kink lies strictly inside (arg_l, arg_u).
     rows = []
     for k in kinks:
-        for off, w in [(-0.5, 1.0), (0.5, 1.0), (-1e-3, 0.5),
-                       (1e-3, 0.5), (0.0, 0.8)]:
+        for off, w in [(-0.5, 1.0), (0.5, 1.0), (-1e-3, 0.5), (1e-3, 0.5), (0.0, 0.8)]:
             x0_v = k + off
             rows.append((x0_v, x0_v - w, x0_v + w))
             # And a degenerate-interval sample exactly at the kink to
@@ -489,10 +499,8 @@ def test_warp_piecewise_kink_bracket_holds(
     launch = _build_launcher(wp_dt, degree, enc_fn)
     coeffs = launch(n, x0, arg_l, arg_u)
 
-    assert not np.isnan(coeffs).any(), (
-        f"warp {name} d{degree} {dtype} kink: NaN in coeffs")
-    assert not np.isinf(coeffs).any(), (
-        f"warp {name} d{degree} {dtype} kink: Inf in coeffs")
+    assert not np.isnan(coeffs).any(), f"warp {name} d{degree} {dtype} kink: NaN in coeffs"
+    assert not np.isinf(coeffs).any(), f"warp {name} d{degree} {dtype} kink: Inf in coeffs"
 
     eps = np.finfo(np_dt).eps
     pts = np.stack([arg_l, x0, arg_u]).astype(np.float64)
@@ -504,8 +512,7 @@ def test_warp_piecewise_kink_bracket_holds(
     legacy_floor = 1e-4 if np_dt == np.float32 else 1e-9
     tol = max(slack, legacy_floor)
 
-    v = _bracket_violation(name, x0, arg_l, arg_u, coeffs, degree,
-                           n_samples=257)
+    v = _bracket_violation(name, x0, arg_l, arg_u, coeffs, degree, n_samples=257)
     assert v <= tol, (
-        f"warp {name} d{degree} {dtype} kink: bracket violation "
-        f"{v:.3e} > tol={tol:.3e}")
+        f"warp {name} d{degree} {dtype} kink: bracket violation {v:.3e} > tol={tol:.3e}"
+    )

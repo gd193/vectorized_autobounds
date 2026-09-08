@@ -25,17 +25,17 @@ from jnp_bounds import interval_arithmetic
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
 from jnp_bounds.types import (
-  DtypePolicy,
-  ElementwiseTaylorEnclosure,
-  Interval,
-  IntervalInput,
-  MixedIntervalPolynomial,
-  TaylorEnclosure,
-  jax_NDArray,
+    DtypePolicy,
+    ElementwiseTaylorEnclosure,
+    Interval,
+    IntervalInput,
+    MixedIntervalPolynomial,
+    TaylorEnclosure,
+    jax_NDArray,
 )
 from jnp_bounds.utils.dim_degree_coefficients import (
-  dim_coeff_len_to_degree_cache,
-  dim_degree_to_coeff_len_cache,
+    dim_coeff_len_to_degree_cache,
+    dim_degree_to_coeff_len_cache,
 )
 from jnp_bounds.warp_kernels.compose_polynomials.builder import build_compose_kernel
 
@@ -54,606 +54,591 @@ CompositionImplementation = Literal["jax", "warp", "warp_fused"]
 
 
 class CompositionAlgorithm(Protocol):
-  """Strategy for composing an outer and inner Taylor enclosure."""
+    """Strategy for composing an outer and inner Taylor enclosure."""
 
-  def __call__(
-    self,
+    def __call__(
+        self,
+        arithmetic: "TaylorEnclosureArithmetic",
+        elementwise_enclosure: ElementwiseTaylorEnclosure,
+        arg_enclosure: TaylorEnclosure,
+        dim_arg_enclosure: int,
+    ) -> MixedIntervalPolynomial: ...
+
+
+def _standard_composition_algorithm(
     arithmetic: "TaylorEnclosureArithmetic",
     elementwise_enclosure: ElementwiseTaylorEnclosure,
     arg_enclosure: TaylorEnclosure,
     dim_arg_enclosure: int,
-  ) -> MixedIntervalPolynomial: ...
-
-
-def _standard_composition_algorithm(
-  arithmetic: "TaylorEnclosureArithmetic",
-  elementwise_enclosure: ElementwiseTaylorEnclosure,
-  arg_enclosure: TaylorEnclosure,
-  dim_arg_enclosure: int,
 ) -> MixedIntervalPolynomial:
-  return arithmetic.compose_standard_enclosures(
-    elementwise_enclosure, arg_enclosure, dim_arg_enclosure
-  )
+    return arithmetic.compose_standard_enclosures(
+        elementwise_enclosure, arg_enclosure, dim_arg_enclosure
+    )
 
 
 def _resolve_compute_dtype(precision_mode: str | None, storage_dtype: Any) -> Any:
-  """Map (precision_mode, storage_dtype) -> compute_dtype, validating combos.
+    """Map (precision_mode, storage_dtype) -> compute_dtype, validating combos.
 
-  None and matching modes return ``storage_dtype`` (no-op refactor).
-  "mixed" requires fp32 storage and returns fp64. Mode/dtype mismatches
-  raise ValueError — no silent demotion (per the design doc).
-  """
-  is_f32 = jnp.issubdtype(storage_dtype, jnp.float32)
-  is_f64 = jnp.issubdtype(storage_dtype, jnp.float64)
-  if precision_mode is None:
-    return storage_dtype
-  if precision_mode == "fp32":
-    if not is_f32:
-      raise ValueError(
-        f"precision_mode='fp32' requires fp32 input, got {storage_dtype}"
-      )
-    return jnp.float32
-  if precision_mode == "fp64":
-    if not is_f64:
-      raise ValueError(
-        f"precision_mode='fp64' requires fp64 input, got {storage_dtype}"
-      )
-    return jnp.float64
-  if precision_mode == "mixed":
-    if not is_f32:
-      raise ValueError(
-        f"precision_mode='mixed' requires fp32 storage; "
-        f"got {storage_dtype}. Use 'fp64' for fp64-everywhere."
-      )
-    return jnp.float64
-  raise ValueError(
-    f"unknown precision_mode {precision_mode!r}; "
-    f"expected one of {_PRECISION_MODES} or None"
-  )
+    None and matching modes return ``storage_dtype`` (no-op refactor).
+    "mixed" requires fp32 storage and returns fp64. Mode/dtype mismatches
+    raise ValueError — no silent demotion (per the design doc).
+    """
+    is_f32 = jnp.issubdtype(storage_dtype, jnp.float32)
+    is_f64 = jnp.issubdtype(storage_dtype, jnp.float64)
+    if precision_mode is None:
+        return storage_dtype
+    if precision_mode == "fp32":
+        if not is_f32:
+            raise ValueError(f"precision_mode='fp32' requires fp32 input, got {storage_dtype}")
+        return jnp.float32
+    if precision_mode == "fp64":
+        if not is_f64:
+            raise ValueError(f"precision_mode='fp64' requires fp64 input, got {storage_dtype}")
+        return jnp.float64
+    if precision_mode == "mixed":
+        if not is_f32:
+            raise ValueError(
+                f"precision_mode='mixed' requires fp32 storage; "
+                f"got {storage_dtype}. Use 'fp64' for fp64-everywhere."
+            )
+        return jnp.float64
+    raise ValueError(
+        f"unknown precision_mode {precision_mode!r}; expected one of {_PRECISION_MODES} or None"
+    )
 
 
 class TaylorEnclosureArithmetic:
-  """Taylor enclosure arithmetic via jax.numpy backend.
+    """Taylor enclosure arithmetic via jax.numpy backend.
 
-  Given a specified trust region and maximum polynomial degree D,
-  this class allows you to perform arithmetic operations on
-  TaylorEnclosures, and get back TaylorEnclosures of degree <= D.
+    Given a specified trust region and maximum polynomial degree D,
+    this class allows you to perform arithmetic operations on
+    TaylorEnclosures, and get back TaylorEnclosures of degree <= D.
 
-  What does it mean to perform arithmetic operations on Taylor enclosures?
-  Let op(arg_0(x), arg_1(x)) be some binary operation (such as addition or
-  multiplication).  Let enclosure_i be a Taylor enclosure for arg_i:
+    What does it mean to perform arithmetic operations on Taylor enclosures?
+    Let op(arg_0(x), arg_1(x)) be some binary operation (such as addition or
+    multiplication).  Let enclosure_i be a Taylor enclosure for arg_i:
 
-      arg_i(x) in enclosure_i(x)  for x-x0 in trust_region.
+        arg_i(x) in enclosure_i(x)  for x-x0 in trust_region.
 
-  Then, op(enclosure_0, enclosure_1) is a Taylor enclosure f, such that:
+    Then, op(enclosure_0, enclosure_1) is a Taylor enclosure f, such that:
 
-      op(arg_0(x), arg_1(x)) in f(x)  for x-x0 in trust_region.
+        op(arg_0(x), arg_1(x)) in f(x)  for x-x0 in trust_region.
 
-  Example usage:
-    import jax.numpy as jnp
-    trust_region = (jnp.zeros((3,)), jnp.array([1, 2, 3]))
-    arithmetic = TaylorEnclosureArithmetic(2, trust_region)
-    arithmetic.power(
-        TaylorEnclosure((0, 1),
-        4
-    )  # ==> quadratic TaylorEnclosure of x**4, valid for x in trust_region
-  """
-
-  composition_algorithm: CompositionAlgorithm
-  composition_implementation: CompositionImplementation
-
-  def __init__(
-    self,
-    max_degree: int,
-    trust_region: Interval,
-    precision_mode: str | None = None,
-    policy: DtypePolicy | None = None,
-    composition_algorithm: CompositionAlgorithm | None = None,
-    composition_implementation: CompositionImplementation | None = None,
-  ):
-    """Initializer.
-
-    Args:
-      max_degree: the maximum degree polynomial output by any of the functions
-        in this class
-      trust_region: an interval that contains x-x0 (not x!).
-      composition_algorithm: mathematical composition strategy. Defaults to
-        the existing polynomial-composition algorithm.
-      composition_implementation: implementation of the standard algorithm:
-        ``"jax"``, ``"warp"``, or ``"warp_fused"``.
-      precision_mode: one of "fp32", "mixed", "fp64", or None (default,
-        compute_dtype = storage_dtype — no behavioural change). "mixed"
-        runs all per-thread arithmetic in fp64 while keeping fp32 storage
-        — strictly tighter bounds than "fp32" at ~30–50% kernel cost.
-        Only used by Warp implementations; ignored by JAX.
-      policy: dtype policy threaded through allocation sites in the bound
-        walk. If None, derived from ``trust_region.lower.dtype`` and
-        ``precision_mode``.
+    Example usage:
+      import jax.numpy as jnp
+      trust_region = (jnp.zeros((3,)), jnp.array([1, 2, 3]))
+      arithmetic = TaylorEnclosureArithmetic(2, trust_region)
+      arithmetic.power(
+          TaylorEnclosure((0, 1),
+          4
+      )  # ==> quadratic TaylorEnclosure of x**4, valid for x in trust_region
     """
-    self.max_degree = max_degree
-    self.trust_region = trust_region
-    if composition_implementation is None:
-      composition_implementation = "jax"
-    if composition_implementation not in _COMPOSITION_IMPLEMENTATIONS:
-      raise ValueError(
-        f"unknown composition_implementation {composition_implementation!r}; "
-        f"expected one of {_COMPOSITION_IMPLEMENTATIONS}"
-      )
-    if composition_algorithm is not None and not callable(composition_algorithm):
-      raise TypeError("composition_algorithm must be callable")
-    self.composition_algorithm = (
-      _standard_composition_algorithm
-      if composition_algorithm is None
-      else composition_algorithm
-    )
-    self.composition_implementation = composition_implementation
-    if precision_mode is not None and precision_mode not in _PRECISION_MODES:
-      raise ValueError(
-        f"unknown precision_mode {precision_mode!r}; "
-        f"expected one of {_PRECISION_MODES} or None"
-      )
-    self.precision_mode = precision_mode
-    if policy is None:
-      policy = DtypePolicy.from_x0(trust_region.lower, precision_mode)
-    self.policy = policy
-    if self.composition_implementation != "jax":
-      print(
-        f"Using WARP for Taylor Enclosure Arithmetic (precision_mode={precision_mode})"
-      )
 
-  @property
-  def dim(self) -> int:
-    # return self.trust_region.shape[-1]
-    return self.trust_region.shape[0]
+    composition_algorithm: CompositionAlgorithm
+    composition_implementation: CompositionImplementation
 
-  def add(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
-    """Returns the (possibly-truncated) sum of two TaylorEnclosures."""
-    sum_ab = ipoly.add(a, b, self.dim)
-    return self._truncate_if_necessary(sum_ab)
-
-  def arbitrary_bilinear(
-    self,
-    a: TaylorEnclosure,
-    b: TaylorEnclosure,
-    pairwise_bilinear: Callable[[IntervalInput, IntervalInput], IntervalInput],
-    output_data_shape: tuple[int],
-  ) -> TaylorEnclosure:
-    """Applies an arbitrary bilinear operation to two TaylorEnclosures.
-
-    Args:
-      a: a TaylorEnclosure
-      b: a TaylorEnclosure
-      pairwise_batched_bilinear: a callable that takes parameters (u, v, p, q),
-        and returns the result of applying some underlying operation 'bilinear'
-        to various pairs of arguments, where the first argument is indexed by
-        the last p dimensions of u, and the second argument is indexed by the
-        last q dimensions of v.
-
-        In the special case p=q=1,
-
-            pairwise_batched_bilinear(u, v, 1, 1)[..., i, j]
-
-                == bilinear(u[..., i], v[..., j])  for all i, j.
-
-        In the general case, for all tuples I = (i_1, i_2, ..., i_p), and
-        J = (j_1, j_2, ..., j_q),
-
-            pairwise_batched_bilinear(u, v, p, q)[(...,) + I + J]
-
-                == bilinear(u[(...,) + I], v[(...,) + J]) .
-
-    Returns:
-      a TaylorEnclosure c, such that for x-x0 in self.trust_region:
-
-        arg_0 in a(x) and arg_1 in b(x) ==> bilinear(arg0, arg1) in c(x)
-
-      where 'bilinear' is pairwise_batched_bilinear's underlying operation.
-    """
-    # Our goal is to compute a Taylor enclosure for bilinear(a, b), where:
-    #
-    #    a = sum_i <a[i], (x-x0)^i>
-    #    b = sum_j <b[j], (x-x0)^j>
-    #
-    # Here, we use ^ to denote self.set_arithmetic.outer_power, and we use
-    # <u, v> to denote self.set_arithmetic.tensordot(u, v, v.ndim).
-    #
-    # Using bilinearity, we can show:
-    #
-    #    bilinear(a, b)
-    #        == sum_{i, j} bilinear(<a[i], (x-x0)^i>, <b[i], (x-x0)^j>).
-    #
-    # Thus, it suffices to compute a Taylor enclosure for each term, and then
-    # sum those up.
-    #
-    # How do we compute a Taylor enclosure for each term?  It can be shown that:
-    #
-    #     bilinear(<a[i], (x-x0)^i>, <b[j], (x-x0)^j>)
-    #     == bilinear(pairwise_batched_bilinear(a[i], b[j], i*x_ndim, j*x_ndim),
-    #                 (x-x0)^(i+j)) .
-    #
-    # If i + j <= self.max_degree, we use simply use this formula to return
-    # the coefficient for term (i, j).  Otherwise, we make use of the trust
-    # region to enclose the left hand side in terms of (x-x0)^self.max_degree.
-    self._validate_taylor_enclosure(a)
-    self._validate_taylor_enclosure(b)
-    bil_result_polynomial = ipoly.arbitrary_bilinear(
-      a, b, pairwise_bilinear, output_data_shape=output_data_shape, dim=self.dim
-    )
-    return self._truncate_if_necessary(bil_result_polynomial)
-
-  def compose_enclosures(
-    self,
-    elementwise_enclosure: ElementwiseTaylorEnclosure,
-    arg_enclosure: TaylorEnclosure,
-    dim_arg_enclosure: int,
-  ) -> MixedIntervalPolynomial:
-    """Compose enclosures using the configured mathematical strategy."""
-    self._validate_taylor_enclosure(arg_enclosure)
-    if dim_arg_enclosure != self.dim:
-      raise ValueError((dim_arg_enclosure, self.dim))
-    return self.composition_algorithm(
-      self, elementwise_enclosure, arg_enclosure, dim_arg_enclosure
-    )
-
-  def compose_standard_enclosures(
-    self,
-    elementwise_enclosure: ElementwiseTaylorEnclosure,
-    arg_enclosure: TaylorEnclosure,
-    dim_arg_enclosure: int,
-  ) -> MixedIntervalPolynomial:
-    """Existing polynomial-composition algorithm and its implementations."""
-    self._validate_taylor_enclosure(arg_enclosure)
-    if dim_arg_enclosure != self.dim:
-      raise ValueError((dim_arg_enclosure, self.dim))
-
-    if (
-      self.composition_implementation in ("warp", "warp_fused")
-      and arg_enclosure.degree(dim=self.dim) == self.max_degree
+    def __init__(
+        self,
+        max_degree: int,
+        trust_region: Interval,
+        precision_mode: str | None = None,
+        policy: DtypePolicy | None = None,
+        composition_algorithm: CompositionAlgorithm | None = None,
+        composition_implementation: CompositionImplementation | None = None,
     ):
-      # The compose kernel at degree N is built expecting the inner in
-      # its canonical mixed form:
-      #   real_coeffs   — degrees 0..N-1 (= coeffs(dim, N-1) entries)
-      #   intv_coeffs   — degree-N monomials (= coeffs(dim, N)-coeffs(dim, N-1))
-      # An enclosure that hasn't yet accumulated degree-N uncertainty
-      # (e.g. the identity polynomial, or after only affine + constant
-      # ops) stores ALL coefficients in real_coeffs and has an empty
-      # interval_coeffs tensor. The Group A branch below handles this
-      # for max_degree >= 2 by doing a real→(real + flipped-intv)
-      # packing; we do the analogous conversion here for the general
-      # case so the kernel's input shape contract is met even when the
-      # top-degree interval part is empty. This also fixes the
-      # Warp-FFI `buffer.data is None` crash observed at max_degree=1.
-      inner_real = arg_enclosure.real_coeffs
-      inner_intv_lo = arg_enclosure.interval_coeffs.lower
-      inner_intv_hi = arg_enclosure.interval_coeffs.upper
-      if arg_enclosure.num_interval_coeffs == 0:
-        num_real_kept = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree - 1)]
-        # Split the flat real-only storage into (kept-real, promoted-
-        # interval-lo=hi) pieces.  The Warp compose kernel takes the
-        # interval arrays as in/out-aliased buffers: the FFI writes the
-        # compose result into the same backing storage. Share-nothing
-        # JAX slices of one source array can confuse that aliasing under
-        # vmap's broadcast_all dispatch, so materialize each sub-array
-        # into its own buffer with jnp.array(...).
-        kept = jnp.array(inner_real[:num_real_kept])
-        promoted_lo = jnp.array(inner_real[num_real_kept:])
-        promoted_hi = jnp.array(inner_real[num_real_kept:])
-        inner_real = kept
-        inner_intv_lo = promoted_lo
-        inner_intv_hi = promoted_hi
-      compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
-      compose_kernel = get_compose_kernel(
-        data_shape=arg_enclosure.data_shape,
-        dtype=arg_enclosure.dtype,
-        dim=self.dim,
-        max_degree=self.max_degree,
-        compute_dtype=compute_dtype,
-      )
-      new_real, new_lo, new_hi = compose_kernel(
-        self.trust_region.lower,
-        self.trust_region.upper,
-        elementwise_enclosure.real_coeffs,
-        elementwise_enclosure.interval_coeffs.lower,
-        elementwise_enclosure.interval_coeffs.upper,
-        inner_real,
-        inner_intv_lo,
-        inner_intv_hi,
-      )
-      return MixedIntervalPolynomial(
-        real_coeffs=new_real,
-        interval_coeffs=Interval(lower=new_lo, upper=new_hi),
-      )
+        """Initializer.
 
-    if (
-      self.composition_implementation in ("warp", "warp_fused")
-      and arg_enclosure.degree(dim=self.dim) == 1
-      and self.max_degree > 1
-    ):
-      compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
-      kernel = get_group_a_kernel(
-        data_shape=arg_enclosure.data_shape,
-        dtype=arg_enclosure.dtype,
-        dim=self.dim,
-        outer_degree=self.max_degree,
-        compute_dtype=compute_dtype,
-      )
-      # Pack inner as all-real: [c0, c1_1, ..., c1_dim]
-      # Degree-1 inner has real constant + interval linear terms that are
-      # degenerate (lower == upper) by construction (identity polynomial).
-      # The polynomial stores degree-1 monomials in reverse-lex order
-      # (z_dim, z_{dim-1}, ..., z_1), but the kernel expects variable-index
-      # order (z_1, z_2, ..., z_dim), so we flip the linear coefficients.
-      inner_real = jnp.concatenate(
-        [
-          arg_enclosure.real_coeffs,
-          jnp.flip(arg_enclosure.interval_coeffs.lower, axis=0),
-        ],
-        axis=0,
-      )
-      # Allocate result buffers
-      num_real_out = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree - 1)]
-      num_intv_out = (
-        dim_degree_to_coeff_len_cache[(self.dim, self.max_degree)] - num_real_out
-      )
-      data_shape = arg_enclosure.data_shape
-      dtype = arg_enclosure.dtype
-      result_r = jnp.zeros((num_real_out,) + data_shape, dtype=dtype)
-      result_il = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
-      result_iu = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
-      result_r, result_il, result_iu = kernel(
-        elementwise_enclosure.real_coeffs,
-        elementwise_enclosure.interval_coeffs.lower,
-        elementwise_enclosure.interval_coeffs.upper,
-        inner_real,
-        result_r,
-        result_il,
-        result_iu,
-      )
-      return MixedIntervalPolynomial(
-        real_coeffs=result_r, interval_coeffs=Interval(lower=result_il, upper=result_iu)
-      )
+        Args:
+          max_degree: the maximum degree polynomial output by any of the functions
+            in this class
+          trust_region: an interval that contains x-x0 (not x!).
+          composition_algorithm: mathematical composition strategy. Defaults to
+            the existing polynomial-composition algorithm.
+          composition_implementation: implementation of the standard algorithm:
+            ``"jax"``, ``"warp"``, or ``"warp_fused"``.
+          precision_mode: one of "fp32", "mixed", "fp64", or None (default,
+            compute_dtype = storage_dtype — no behavioural change). "mixed"
+            runs all per-thread arithmetic in fp64 while keeping fp32 storage
+            — strictly tighter bounds than "fp32" at ~30–50% kernel cost.
+            Only used by Warp implementations; ignored by JAX.
+          policy: dtype policy threaded through allocation sites in the bound
+            walk. If None, derived from ``trust_region.lower.dtype`` and
+            ``precision_mode``.
+        """
+        self.max_degree = max_degree
+        self.trust_region = trust_region
+        if composition_implementation is None:
+            composition_implementation = "jax"
+        if composition_implementation not in _COMPOSITION_IMPLEMENTATIONS:
+            raise ValueError(
+                f"unknown composition_implementation {composition_implementation!r}; "
+                f"expected one of {_COMPOSITION_IMPLEMENTATIONS}"
+            )
+        if composition_algorithm is not None and not callable(composition_algorithm):
+            raise TypeError("composition_algorithm must be callable")
+        self.composition_algorithm = (
+            _standard_composition_algorithm
+            if composition_algorithm is None
+            else composition_algorithm
+        )
+        self.composition_implementation = composition_implementation
+        if precision_mode is not None and precision_mode not in _PRECISION_MODES:
+            raise ValueError(
+                f"unknown precision_mode {precision_mode!r}; "
+                f"expected one of {_PRECISION_MODES} or None"
+            )
+        self.precision_mode = precision_mode
+        if policy is None:
+            policy = DtypePolicy.from_x0(trust_region.lower, precision_mode)
+        self.policy = policy
+        if self.composition_implementation != "jax":
+            print(f"Using WARP for Taylor Enclosure Arithmetic (precision_mode={precision_mode})")
 
-    return ipoly.compose_polynomials(
-      elementwise_enclosure,
-      arg_enclosure,
-      dim_arg_enclosure,
-    )
+    @property
+    def dim(self) -> int:
+        # return self.trust_region.shape[-1]
+        return self.trust_region.shape[0]
 
-  def divide(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
-    raise NotImplementedError("Division is not yet implemented.")
+    def add(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
+        """Returns the (possibly-truncated) sum of two TaylorEnclosures."""
+        sum_ab = ipoly.add(a, b, self.dim)
+        return self._truncate_if_necessary(sum_ab)
 
-  def get_elementwise_fun(
-    self,
-    get_elementwise_enclosure: Callable[[jax_NDArray, Interval, int], TaylorEnclosure],
-  ) -> Callable[[TaylorEnclosure, Interval | None], TaylorEnclosure]:
-    """Returns elementwise function that inputs/output TaylorEnclosures."""
-    # If the activation has a Warp-registered fused kernel, remember its
-    # function_index up-front so the hot-path branch below can avoid the
-    # JAX arg_range + primitive + compose + truncate chain entirely.
-    fused_function_index = (
-      _try_get_function_index(get_elementwise_enclosure)
-      if (
-        self.composition_algorithm is _standard_composition_algorithm
-        and self.composition_implementation == "warp_fused"
-      )
-      else None
-    )
-
-    def func(
-      arg_enclosure: TaylorEnclosure, arg_trust_region: Interval | None = None
+    def arbitrary_bilinear(
+        self,
+        a: TaylorEnclosure,
+        b: TaylorEnclosure,
+        pairwise_bilinear: Callable[[IntervalInput, IntervalInput], IntervalInput],
+        output_data_shape: tuple[int],
     ) -> TaylorEnclosure:
-      self._validate_taylor_enclosure(arg_enclosure)
+        """Applies an arbitrary bilinear operation to two TaylorEnclosures.
 
-      # ── Fused Warp fast path ─────────────────────────────────────────
-      # The fused kernel computes arg_range, primitive enclosure, compose,
-      # and trust-region truncation internally — everything in one launch.
-      if fused_function_index is not None:
-        inner_degree = dim_coeff_len_to_degree_cache[
-          (self.dim, arg_enclosure.num_coeffs)
-        ]
+        Args:
+          a: a TaylorEnclosure
+          b: a TaylorEnclosure
+          pairwise_batched_bilinear: a callable that takes parameters (u, v, p, q),
+            and returns the result of applying some underlying operation 'bilinear'
+            to various pairs of arguments, where the first argument is indexed by
+            the last p dimensions of u, and the second argument is indexed by the
+            last q dimensions of v.
 
-        # Group B: inner_degree == outer_degree == max_degree (≥ 2).
-        if inner_degree == self.max_degree and inner_degree >= 2:
-          compute_dtype = _resolve_compute_dtype(
-            self.precision_mode, arg_enclosure.dtype
-          )
-          kernel = _get_fused_compose_kernel_cached(
-            data_shape=arg_enclosure.data_shape,
-            dtype=arg_enclosure.dtype,
-            dim=self.dim,
-            inner_degree=inner_degree,
-            outer_degree=self.max_degree,
-            function_index=fused_function_index,
-            compute_dtype=compute_dtype,
-          )
-          r, il, iu = kernel(
-            self.trust_region.lower,
-            self.trust_region.upper,
-            arg_enclosure.real_coeffs,
-            arg_enclosure.interval_coeffs.lower,
-            arg_enclosure.interval_coeffs.upper,
-          )
-          return MixedIntervalPolynomial(
-            real_coeffs=r,
-            interval_coeffs=Interval(lower=il, upper=iu),
-          )
+            In the special case p=q=1,
 
-        # Group A: inner_degree == 1, outer_degree == max_degree > 1.
-        # Kernels (fused + non-fused) now use the correct grlex
-        # ``inner_real[dim - j]`` indexing, matching
-        # ``ipoly.compose_polynomials``.  Pack inner as [real_coeffs;
-        # flip(intv_lower)] — for a true degree-1 inner the intv part
-        # is empty, so only the real part matters.  Storage order is
-        # preserved (NO flip on real_coeffs) because the kernel reads
-        # it in grlex convention directly.
-        if (
-          inner_degree == 1 and self.max_degree > 1 and self.max_degree in (2, 3)
-        ):  # fused supports N∈{2,3}
-          inner_real = jnp.concatenate(
-            [
-              arg_enclosure.real_coeffs,
-              jnp.flip(arg_enclosure.interval_coeffs.lower, axis=0),
-            ],
-            axis=0,
-          )
-          compute_dtype = _resolve_compute_dtype(
-            self.precision_mode, arg_enclosure.dtype
-          )
-          kernel = _get_fused_compose_kernel_cached(
-            data_shape=arg_enclosure.data_shape,
-            dtype=arg_enclosure.dtype,
-            dim=self.dim,
-            inner_degree=1,
-            outer_degree=self.max_degree,
-            function_index=fused_function_index,
-            compute_dtype=compute_dtype,
-          )
-          num_real_out = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree - 1)]
-          num_intv_out = (
-            dim_degree_to_coeff_len_cache[(self.dim, self.max_degree)] - num_real_out
-          )
-          data_shape = arg_enclosure.data_shape
-          dtype = arg_enclosure.dtype
-          out_r_buf = jnp.zeros((num_real_out,) + data_shape, dtype=dtype)
-          out_il_buf = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
-          out_iu_buf = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
-          r, il, iu = kernel(
-            self.trust_region.lower,
-            self.trust_region.upper,
-            inner_real,
-            out_r_buf,
-            out_il_buf,
-            out_iu_buf,
-          )
-          return MixedIntervalPolynomial(
-            real_coeffs=r,
-            interval_coeffs=Interval(lower=il, upper=iu),
-          )
+                pairwise_batched_bilinear(u, v, 1, 1)[..., i, j]
 
-      # ── Fallback: original pure-JAX + non-fused-Warp-compose path ──
-      if arg_trust_region is None:
-        degree_0_enclosure = ipoly.enclose_in_trust_region(
-          arg_enclosure, self.trust_region, 0
+                    == bilinear(u[..., i], v[..., j])  for all i, j.
+
+            In the general case, for all tuples I = (i_1, i_2, ..., i_p), and
+            J = (j_1, j_2, ..., j_q),
+
+                pairwise_batched_bilinear(u, v, p, q)[(...,) + I + J]
+
+                    == bilinear(u[(...,) + I], v[(...,) + J]) .
+
+        Returns:
+          a TaylorEnclosure c, such that for x-x0 in self.trust_region:
+
+            arg_0 in a(x) and arg_1 in b(x) ==> bilinear(arg0, arg1) in c(x)
+
+          where 'bilinear' is pairwise_batched_bilinear's underlying operation.
+        """
+        # Our goal is to compute a Taylor enclosure for bilinear(a, b), where:
+        #
+        #    a = sum_i <a[i], (x-x0)^i>
+        #    b = sum_j <b[j], (x-x0)^j>
+        #
+        # Here, we use ^ to denote self.set_arithmetic.outer_power, and we use
+        # <u, v> to denote self.set_arithmetic.tensordot(u, v, v.ndim).
+        #
+        # Using bilinearity, we can show:
+        #
+        #    bilinear(a, b)
+        #        == sum_{i, j} bilinear(<a[i], (x-x0)^i>, <b[i], (x-x0)^j>).
+        #
+        # Thus, it suffices to compute a Taylor enclosure for each term, and then
+        # sum those up.
+        #
+        # How do we compute a Taylor enclosure for each term?  It can be shown that:
+        #
+        #     bilinear(<a[i], (x-x0)^i>, <b[j], (x-x0)^j>)
+        #     == bilinear(pairwise_batched_bilinear(a[i], b[j], i*x_ndim, j*x_ndim),
+        #                 (x-x0)^(i+j)) .
+        #
+        # If i + j <= self.max_degree, we use simply use this formula to return
+        # the coefficient for term (i, j).  Otherwise, we make use of the trust
+        # region to enclose the left hand side in terms of (x-x0)^self.max_degree.
+        self._validate_taylor_enclosure(a)
+        self._validate_taylor_enclosure(b)
+        bil_result_polynomial = ipoly.arbitrary_bilinear(
+            a, b, pairwise_bilinear, output_data_shape=output_data_shape, dim=self.dim
         )
+        return self._truncate_if_necessary(bil_result_polynomial)
+
+    def compose_enclosures(
+        self,
+        elementwise_enclosure: ElementwiseTaylorEnclosure,
+        arg_enclosure: TaylorEnclosure,
+        dim_arg_enclosure: int,
+    ) -> MixedIntervalPolynomial:
+        """Compose enclosures using the configured mathematical strategy."""
+        self._validate_taylor_enclosure(arg_enclosure)
+        if dim_arg_enclosure != self.dim:
+            raise ValueError((dim_arg_enclosure, self.dim))
+        return self.composition_algorithm(
+            self, elementwise_enclosure, arg_enclosure, dim_arg_enclosure
+        )
+
+    def compose_standard_enclosures(
+        self,
+        elementwise_enclosure: ElementwiseTaylorEnclosure,
+        arg_enclosure: TaylorEnclosure,
+        dim_arg_enclosure: int,
+    ) -> MixedIntervalPolynomial:
+        """Existing polynomial-composition algorithm and its implementations."""
+        self._validate_taylor_enclosure(arg_enclosure)
+        if dim_arg_enclosure != self.dim:
+            raise ValueError((dim_arg_enclosure, self.dim))
+
         if (
-          degree_0_enclosure.num_real_coeffs != 0
-          or degree_0_enclosure.num_interval_coeffs != 1
+            self.composition_implementation in ("warp", "warp_fused")
+            and arg_enclosure.degree(dim=self.dim) == self.max_degree
         ):
-          raise ValueError(degree_0_enclosure)
-        arg_trust_region = degree_0_enclosure.interval_coeffs[0]
-      x0 = arg_enclosure[0]
-      if isinstance(x0, Interval):
-        x0 = x0.lower
-      if arg_trust_region.ndim == 0:
-        raise ValueError(
-          arg_trust_region.ndim
-        )  # x0 is a scalar, need to implement without vmap
-      else:
-        # axis 0 is the coefficient axis of the polynomial, so we vmap over axis 1 else the coefficents get mixed up
-        elementwise_enclosure = jax.vmap(
-          get_elementwise_enclosure, in_axes=(0, 0, None), out_axes=1
-        )(x0, arg_trust_region, self.max_degree)
-        elementwise_enclosure = cast(ElementwiseTaylorEnclosure, elementwise_enclosure)
-        # compose enclosures handles vmap internally (might change it in the future to be consistent with other functions)
-        composition_enclosure = self.compose_enclosures(
-          elementwise_enclosure, arg_enclosure, self.dim
+            # The compose kernel at degree N is built expecting the inner in
+            # its canonical mixed form:
+            #   real_coeffs   — degrees 0..N-1 (= coeffs(dim, N-1) entries)
+            #   intv_coeffs   — degree-N monomials (= coeffs(dim, N)-coeffs(dim, N-1))
+            # An enclosure that hasn't yet accumulated degree-N uncertainty
+            # (e.g. the identity polynomial, or after only affine + constant
+            # ops) stores ALL coefficients in real_coeffs and has an empty
+            # interval_coeffs tensor. The Group A branch below handles this
+            # for max_degree >= 2 by doing a real→(real + flipped-intv)
+            # packing; we do the analogous conversion here for the general
+            # case so the kernel's input shape contract is met even when the
+            # top-degree interval part is empty. This also fixes the
+            # Warp-FFI `buffer.data is None` crash observed at max_degree=1.
+            inner_real = arg_enclosure.real_coeffs
+            inner_intv_lo = arg_enclosure.interval_coeffs.lower
+            inner_intv_hi = arg_enclosure.interval_coeffs.upper
+            if arg_enclosure.num_interval_coeffs == 0:
+                num_real_kept = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree - 1)]
+                # Split the flat real-only storage into (kept-real, promoted-
+                # interval-lo=hi) pieces.  The Warp compose kernel takes the
+                # interval arrays as in/out-aliased buffers: the FFI writes the
+                # compose result into the same backing storage. Share-nothing
+                # JAX slices of one source array can confuse that aliasing under
+                # vmap's broadcast_all dispatch, so materialize each sub-array
+                # into its own buffer with jnp.array(...).
+                kept = jnp.array(inner_real[:num_real_kept])
+                promoted_lo = jnp.array(inner_real[num_real_kept:])
+                promoted_hi = jnp.array(inner_real[num_real_kept:])
+                inner_real = kept
+                inner_intv_lo = promoted_lo
+                inner_intv_hi = promoted_hi
+            compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
+            compose_kernel = get_compose_kernel(
+                data_shape=arg_enclosure.data_shape,
+                dtype=arg_enclosure.dtype,
+                dim=self.dim,
+                max_degree=self.max_degree,
+                compute_dtype=compute_dtype,
+            )
+            new_real, new_lo, new_hi = compose_kernel(
+                self.trust_region.lower,
+                self.trust_region.upper,
+                elementwise_enclosure.real_coeffs,
+                elementwise_enclosure.interval_coeffs.lower,
+                elementwise_enclosure.interval_coeffs.upper,
+                inner_real,
+                inner_intv_lo,
+                inner_intv_hi,
+            )
+            return MixedIntervalPolynomial(
+                real_coeffs=new_real,
+                interval_coeffs=Interval(lower=new_lo, upper=new_hi),
+            )
+
+        if (
+            self.composition_implementation in ("warp", "warp_fused")
+            and arg_enclosure.degree(dim=self.dim) == 1
+            and self.max_degree > 1
+        ):
+            compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
+            kernel = get_group_a_kernel(
+                data_shape=arg_enclosure.data_shape,
+                dtype=arg_enclosure.dtype,
+                dim=self.dim,
+                outer_degree=self.max_degree,
+                compute_dtype=compute_dtype,
+            )
+            # Pack inner as all-real: [c0, c1_1, ..., c1_dim]
+            # Degree-1 inner has real constant + interval linear terms that are
+            # degenerate (lower == upper) by construction (identity polynomial).
+            # The polynomial stores degree-1 monomials in reverse-lex order
+            # (z_dim, z_{dim-1}, ..., z_1), but the kernel expects variable-index
+            # order (z_1, z_2, ..., z_dim), so we flip the linear coefficients.
+            inner_real = jnp.concatenate(
+                [
+                    arg_enclosure.real_coeffs,
+                    jnp.flip(arg_enclosure.interval_coeffs.lower, axis=0),
+                ],
+                axis=0,
+            )
+            # Allocate result buffers
+            num_real_out = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree - 1)]
+            num_intv_out = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree)] - num_real_out
+            data_shape = arg_enclosure.data_shape
+            dtype = arg_enclosure.dtype
+            result_r = jnp.zeros((num_real_out,) + data_shape, dtype=dtype)
+            result_il = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
+            result_iu = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
+            result_r, result_il, result_iu = kernel(
+                elementwise_enclosure.real_coeffs,
+                elementwise_enclosure.interval_coeffs.lower,
+                elementwise_enclosure.interval_coeffs.upper,
+                inner_real,
+                result_r,
+                result_il,
+                result_iu,
+            )
+            return MixedIntervalPolynomial(
+                real_coeffs=result_r, interval_coeffs=Interval(lower=result_il, upper=result_iu)
+            )
+
+        return ipoly.compose_polynomials(
+            elementwise_enclosure,
+            arg_enclosure,
+            dim_arg_enclosure,
         )
-        # composition_enclosure = jax.vmap(self.compose_enclosures, in_axes=(1, 1, None), out_axes=1)(elementwise_enclosure, arg_enclosure, self.dim)
-        return jax.vmap(self._truncate_if_necessary, in_axes=(1,), out_axes=(1))(
-          composition_enclosure
+
+    def divide(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
+        raise NotImplementedError("Division is not yet implemented.")
+
+    def get_elementwise_fun(
+        self,
+        get_elementwise_enclosure: Callable[[jax_NDArray, Interval, int], TaylorEnclosure],
+    ) -> Callable[[TaylorEnclosure, Interval | None], TaylorEnclosure]:
+        """Returns elementwise function that inputs/output TaylorEnclosures."""
+        # If the activation has a Warp-registered fused kernel, remember its
+        # function_index up-front so the hot-path branch below can avoid the
+        # JAX arg_range + primitive + compose + truncate chain entirely.
+        fused_function_index = (
+            _try_get_function_index(get_elementwise_enclosure)
+            if (
+                self.composition_algorithm is _standard_composition_algorithm
+                and self.composition_implementation == "warp_fused"
+            )
+            else None
         )
 
-    return func
+        def func(
+            arg_enclosure: TaylorEnclosure, arg_trust_region: Interval | None = None
+        ) -> TaylorEnclosure:
+            self._validate_taylor_enclosure(arg_enclosure)
 
-  def multiply(
-    self,
-    a: TaylorEnclosure,
-    b: TaylorEnclosure,
-  ) -> TaylorEnclosure:
-    """Returns elementwise product of two TaylorEnclosures."""
-    self._validate_taylor_enclosure(a)
-    self._validate_taylor_enclosure(b)
-    product = ipoly.multiply_interval_polynomials(a, b, self.dim)
-    return self._truncate_if_necessary(product)
+            # ── Fused Warp fast path ─────────────────────────────────────────
+            # The fused kernel computes arg_range, primitive enclosure, compose,
+            # and trust-region truncation internally — everything in one launch.
+            if fused_function_index is not None:
+                inner_degree = dim_coeff_len_to_degree_cache[(self.dim, arg_enclosure.num_coeffs)]
 
-  def negative(self, a: TaylorEnclosure) -> TaylorEnclosure:
-    """Returns the negative of a TaylorEnclosure."""
-    self._validate_taylor_enclosure(a)
-    return MixedIntervalPolynomial.create(
-      real_coeffs=-a.real_coeffs,
-      interval_coeffs=interval_arithmetic.negative(a.interval_coeffs),
-    )
+                # Group B: inner_degree == outer_degree == max_degree (≥ 2).
+                if inner_degree == self.max_degree and inner_degree >= 2:
+                    compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
+                    kernel = _get_fused_compose_kernel_cached(
+                        data_shape=arg_enclosure.data_shape,
+                        dtype=arg_enclosure.dtype,
+                        dim=self.dim,
+                        inner_degree=inner_degree,
+                        outer_degree=self.max_degree,
+                        function_index=fused_function_index,
+                        compute_dtype=compute_dtype,
+                    )
+                    r, il, iu = kernel(
+                        self.trust_region.lower,
+                        self.trust_region.upper,
+                        arg_enclosure.real_coeffs,
+                        arg_enclosure.interval_coeffs.lower,
+                        arg_enclosure.interval_coeffs.upper,
+                    )
+                    return MixedIntervalPolynomial(
+                        real_coeffs=r,
+                        interval_coeffs=Interval(lower=il, upper=iu),
+                    )
 
-  def power(self, a: TaylorEnclosure, p: float) -> TaylorEnclosure:
-    """Returns a TaylorEnclosure for a**p, of degree <= self.max_degree."""
-    self._validate_taylor_enclosure(a)
-    if p >= 0 and p.is_integer():
-      result = ipoly.integer_power(a, round(p), self.dim)
-      return self._truncate_if_necessary(result)
-    else:
-      raise NotImplementedError("Non-integer powers are not yet implemented.")
+                # Group A: inner_degree == 1, outer_degree == max_degree > 1.
+                # Kernels (fused + non-fused) now use the correct grlex
+                # ``inner_real[dim - j]`` indexing, matching
+                # ``ipoly.compose_polynomials``.  Pack inner as [real_coeffs;
+                # flip(intv_lower)] — for a true degree-1 inner the intv part
+                # is empty, so only the real part matters.  Storage order is
+                # preserved (NO flip on real_coeffs) because the kernel reads
+                # it in grlex convention directly.
+                if (
+                    inner_degree == 1 and self.max_degree > 1 and self.max_degree in (2, 3)
+                ):  # fused supports N∈{2,3}
+                    inner_real = jnp.concatenate(
+                        [
+                            arg_enclosure.real_coeffs,
+                            jnp.flip(arg_enclosure.interval_coeffs.lower, axis=0),
+                        ],
+                        axis=0,
+                    )
+                    compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
+                    kernel = _get_fused_compose_kernel_cached(
+                        data_shape=arg_enclosure.data_shape,
+                        dtype=arg_enclosure.dtype,
+                        dim=self.dim,
+                        inner_degree=1,
+                        outer_degree=self.max_degree,
+                        function_index=fused_function_index,
+                        compute_dtype=compute_dtype,
+                    )
+                    num_real_out = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree - 1)]
+                    num_intv_out = (
+                        dim_degree_to_coeff_len_cache[(self.dim, self.max_degree)] - num_real_out
+                    )
+                    data_shape = arg_enclosure.data_shape
+                    dtype = arg_enclosure.dtype
+                    out_r_buf = jnp.zeros((num_real_out,) + data_shape, dtype=dtype)
+                    out_il_buf = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
+                    out_iu_buf = jnp.zeros((num_intv_out,) + data_shape, dtype=dtype)
+                    r, il, iu = kernel(
+                        self.trust_region.lower,
+                        self.trust_region.upper,
+                        inner_real,
+                        out_r_buf,
+                        out_il_buf,
+                        out_iu_buf,
+                    )
+                    return MixedIntervalPolynomial(
+                        real_coeffs=r,
+                        interval_coeffs=Interval(lower=il, upper=iu),
+                    )
 
-  def subtract(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
-    self._validate_taylor_enclosure(a)
-    self._validate_taylor_enclosure(b)
-    return self.add(a, self.negative(b))
+            # ── Fallback: original pure-JAX + non-fused-Warp-compose path ──
+            if arg_trust_region is None:
+                degree_0_enclosure = ipoly.enclose_in_trust_region(
+                    arg_enclosure, self.trust_region, 0
+                )
+                if (
+                    degree_0_enclosure.num_real_coeffs != 0
+                    or degree_0_enclosure.num_interval_coeffs != 1
+                ):
+                    raise ValueError(degree_0_enclosure)
+                arg_trust_region = degree_0_enclosure.interval_coeffs[0]
+            x0 = arg_enclosure[0]
+            if isinstance(x0, Interval):
+                x0 = x0.lower
+            if arg_trust_region.ndim == 0:
+                raise ValueError(
+                    arg_trust_region.ndim
+                )  # x0 is a scalar, need to implement without vmap
+            else:
+                # axis 0 is the coefficient axis of the polynomial, so we vmap over axis 1 else the coefficents get mixed up
+                elementwise_enclosure = jax.vmap(
+                    get_elementwise_enclosure, in_axes=(0, 0, None), out_axes=1
+                )(x0, arg_trust_region, self.max_degree)
+                elementwise_enclosure = cast(ElementwiseTaylorEnclosure, elementwise_enclosure)
+                # compose enclosures handles vmap internally (might change it in the future to be consistent with other functions)
+                composition_enclosure = self.compose_enclosures(
+                    elementwise_enclosure, arg_enclosure, self.dim
+                )
+                # composition_enclosure = jax.vmap(self.compose_enclosures, in_axes=(1, 1, None), out_axes=1)(elementwise_enclosure, arg_enclosure, self.dim)
+                return jax.vmap(self._truncate_if_necessary, in_axes=(1,), out_axes=(1))(
+                    composition_enclosure
+                )
 
-  def _truncate_if_necessary(self, a: MixedIntervalPolynomial) -> TaylorEnclosure:
-    return ipoly.enclose_in_trust_region(a, self.trust_region, self.max_degree)
+        return func
 
-  def _validate_taylor_enclosure(self, a: TaylorEnclosure):
-    degree_a = dim_coeff_len_to_degree_cache[(self.dim, a.num_coeffs)]
-    if degree_a > self.max_degree:
-      raise ValueError((degree_a, self.max_degree, a))
+    def multiply(
+        self,
+        a: TaylorEnclosure,
+        b: TaylorEnclosure,
+    ) -> TaylorEnclosure:
+        """Returns elementwise product of two TaylorEnclosures."""
+        self._validate_taylor_enclosure(a)
+        self._validate_taylor_enclosure(b)
+        product = ipoly.multiply_interval_polynomials(a, b, self.dim)
+        return self._truncate_if_necessary(product)
+
+    def negative(self, a: TaylorEnclosure) -> TaylorEnclosure:
+        """Returns the negative of a TaylorEnclosure."""
+        self._validate_taylor_enclosure(a)
+        return MixedIntervalPolynomial.create(
+            real_coeffs=-a.real_coeffs,
+            interval_coeffs=interval_arithmetic.negative(a.interval_coeffs),
+        )
+
+    def power(self, a: TaylorEnclosure, p: float) -> TaylorEnclosure:
+        """Returns a TaylorEnclosure for a**p, of degree <= self.max_degree."""
+        self._validate_taylor_enclosure(a)
+        if p >= 0 and p.is_integer():
+            result = ipoly.integer_power(a, round(p), self.dim)
+            return self._truncate_if_necessary(result)
+        else:
+            raise NotImplementedError("Non-integer powers are not yet implemented.")
+
+    def subtract(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
+        self._validate_taylor_enclosure(a)
+        self._validate_taylor_enclosure(b)
+        return self.add(a, self.negative(b))
+
+    def _truncate_if_necessary(self, a: MixedIntervalPolynomial) -> TaylorEnclosure:
+        return ipoly.enclose_in_trust_region(a, self.trust_region, self.max_degree)
+
+    def _validate_taylor_enclosure(self, a: TaylorEnclosure):
+        degree_a = dim_coeff_len_to_degree_cache[(self.dim, a.num_coeffs)]
+        if degree_a > self.max_degree:
+            raise ValueError((degree_a, self.max_degree, a))
 
 
 def map_over_enclosure(
-  a: TaylorEnclosure, fun: Callable[[jnp.ndarray], jnp.ndarray]
+    a: TaylorEnclosure, fun: Callable[[jnp.ndarray], jnp.ndarray]
 ) -> TaylorEnclosure:
-  """Apply a function to each coefficient in a TaylorEnclosure."""
-  new_real_coeffs = jax.vmap(fun)(a.real_coeffs)
-  new_interval_lower = jax.vmap(fun)(a.interval_coeffs.lower)
-  new_interval_upper = jax.vmap(fun)(a.interval_coeffs.upper)
-  new_interval_coeffs = Interval(new_interval_lower, new_interval_upper)
-  return MixedIntervalPolynomial.create(
-    real_coeffs=new_real_coeffs, interval_coeffs=new_interval_coeffs
-  )
+    """Apply a function to each coefficient in a TaylorEnclosure."""
+    new_real_coeffs = jax.vmap(fun)(a.real_coeffs)
+    new_interval_lower = jax.vmap(fun)(a.interval_coeffs.lower)
+    new_interval_upper = jax.vmap(fun)(a.interval_coeffs.upper)
+    new_interval_coeffs = Interval(new_interval_lower, new_interval_upper)
+    return MixedIntervalPolynomial.create(
+        real_coeffs=new_real_coeffs, interval_coeffs=new_interval_coeffs
+    )
 
 
 @functools.cache
 def get_group_a_kernel(
-  data_shape: tuple[int, ...],
-  dtype: Any,
-  dim: int,
-  outer_degree: int,
-  compute_dtype: Any = None,
+    data_shape: tuple[int, ...],
+    dtype: Any,
+    dim: int,
+    outer_degree: int,
+    compute_dtype: Any = None,
 ) -> Callable[..., Any]:
-  return build_compose_kernel(
-    data_shape=data_shape,
-    jnp_dtype=dtype,
-    dim=dim,
-    inner_degree=1,
-    outer_degree=outer_degree,
-    compute_dtype=compute_dtype,
-  )
+    return build_compose_kernel(
+        data_shape=data_shape,
+        jnp_dtype=dtype,
+        dim=dim,
+        inner_degree=1,
+        outer_degree=outer_degree,
+        compute_dtype=compute_dtype,
+    )
 
 
 @functools.cache
 def get_compose_kernel(
-  data_shape: tuple[int, ...],
-  dtype: Any,
-  dim: int,
-  max_degree: int,
-  compute_dtype: Any = None,
+    data_shape: tuple[int, ...],
+    dtype: Any,
+    dim: int,
+    max_degree: int,
+    compute_dtype: Any = None,
 ) -> Callable[..., Any]:
-  return build_compose_kernel(
-    data_shape=data_shape,
-    jnp_dtype=dtype,
-    dim=dim,
-    inner_degree=max_degree,
-    outer_degree=max_degree,
-    compute_dtype=compute_dtype,
-  )
+    return build_compose_kernel(
+        data_shape=data_shape,
+        jnp_dtype=dtype,
+        dim=dim,
+        inner_degree=max_degree,
+        outer_degree=max_degree,
+        compute_dtype=compute_dtype,
+    )
 
 
 # ── Fused-kernel fast path ──────────────────────────────────────────
@@ -665,46 +650,46 @@ def get_compose_kernel(
 
 
 def _try_get_function_index(get_enclosure: Callable[..., Any]) -> int | None:
-  """Extract an integer function_index from a pushforward callable.
+    """Extract an integer function_index from a pushforward callable.
 
-  Activations register as
-  ``functools.partial(get_elementwise_taylor_enclosure, FUNCTION_ID, ...)``
-  (see ``primitive_enclosures.py``).  If the first partial-bound arg is a
-  ``FunctionId`` with a name in ``FUNCTION_NAME_MAP``, return the index.
-  Otherwise return ``None`` and the caller should fall back to the
-  pure-JAX path.
-  """
-  if isinstance(get_enclosure, functools.partial) and get_enclosure.args:
-    fid = get_enclosure.args[0]
-    name = getattr(fid, "name", None)
-    if name is not None:
-      return FUNCTION_NAME_MAP.get(name)
-  return None
+    Activations register as
+    ``functools.partial(get_elementwise_taylor_enclosure, FUNCTION_ID, ...)``
+    (see ``primitive_enclosures.py``).  If the first partial-bound arg is a
+    ``FunctionId`` with a name in ``FUNCTION_NAME_MAP``, return the index.
+    Otherwise return ``None`` and the caller should fall back to the
+    pure-JAX path.
+    """
+    if isinstance(get_enclosure, functools.partial) and get_enclosure.args:
+        fid = get_enclosure.args[0]
+        name = getattr(fid, "name", None)
+        if name is not None:
+            return FUNCTION_NAME_MAP.get(name)
+    return None
 
 
 @functools.cache
 def _get_fused_compose_kernel_cached(
-  data_shape: tuple[int, ...],
-  dtype: Any,
-  dim: int,
-  inner_degree: int,
-  outer_degree: int,
-  function_index: int,
-  compute_dtype: Any = None,
+    data_shape: tuple[int, ...],
+    dtype: Any,
+    dim: int,
+    inner_degree: int,
+    outer_degree: int,
+    function_index: int,
+    compute_dtype: Any = None,
 ) -> Callable[..., Any]:
-  """Build+cache a JAX FFI wrapping the fused elementwise+compose kernel.
+    """Build+cache a JAX FFI wrapping the fused elementwise+compose kernel.
 
-  Passing ``function_index`` triggers the fused dispatch in
-  ``build_compose_kernel``:
-    - inner=1,outer>1 → fused_compose_inner_deg1
-    - inner==outer    → fused_elementwise_compose_degree{N}
-  """
-  return build_compose_kernel(
-    data_shape=data_shape,
-    jnp_dtype=dtype,
-    dim=dim,
-    inner_degree=inner_degree,
-    outer_degree=outer_degree,
-    function_index=function_index,
-    compute_dtype=compute_dtype,
-  )
+    Passing ``function_index`` triggers the fused dispatch in
+    ``build_compose_kernel``:
+      - inner=1,outer>1 → fused_compose_inner_deg1
+      - inner==outer    → fused_elementwise_compose_degree{N}
+    """
+    return build_compose_kernel(
+        data_shape=data_shape,
+        jnp_dtype=dtype,
+        dim=dim,
+        inner_degree=inner_degree,
+        outer_degree=outer_degree,
+        function_index=function_index,
+        compute_dtype=compute_dtype,
+    )

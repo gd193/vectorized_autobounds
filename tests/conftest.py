@@ -113,9 +113,7 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
     return False
 
 
-def pytest_collection_modifyitems(
-    config: pytest.Config, items: list[pytest.Item]
-) -> None:
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Per-test enforcement: a test marked (directly or via module-
     level `pytestmark`) with `required_axes(axis=values, ...)` must
     have its parametrize cells collectively cover every declared
@@ -162,11 +160,8 @@ def pytest_collection_modifyitems(
             missing = required_str - seen[axis]
             if missing:
                 gaps.append(
-                    f"  {base}: axis '{axis}' missing {sorted(missing)} "
-                    f"(saw {sorted(seen[axis])})"
+                    f"  {base}: axis '{axis}' missing {sorted(missing)} (saw {sorted(seen[axis])})"
                 )
 
     if gaps:
-        raise pytest.UsageError(
-            "required_axes coverage gaps detected:\n" + "\n".join(gaps)
-        )
+        raise pytest.UsageError("required_axes coverage gaps detected:\n" + "\n".join(gaps))

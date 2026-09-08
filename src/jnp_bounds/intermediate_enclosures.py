@@ -1,118 +1,110 @@
 import functools
-from typing import Callable, Union, List, Set, Tuple, Mapping
+from collections.abc import Callable, Mapping
 
 import jax
-import jax.numpy as jnp
 import jax.extend as jex
+import jax.numpy as jnp
 
-from jnp_bounds import interval_arithmetic
-from jnp_bounds import enclosure_arithmetic
-from jnp_bounds import primitive_enclosures
+from jnp_bounds import enclosure_arithmetic, interval_arithmetic, primitive_enclosures
 from jnp_bounds.types import *
 
-
-_PRIMITIVE_NAMES : Set[str] = set()
+_PRIMITIVE_NAMES: set[str] = set()
 # Rewrite rules are callables that return (pattern Jaxpr, replacement Jaxpr)
 # pairs.  We make them callables because the Jaxpr returned by jax.make_jaxpr
 # depends on how Jax is configured (in particular whether float64 is enabled),
 # and we need to use the Jaxprs that match whatever configuration is being
 # used when the rule is applied.
-_JAXPR_REWRITE_RULES :list[Callable[[], tuple[jex.core.Jaxpr, jex.core.Jaxpr]]] = []  # type: list[Callable[[], tuple[jax.core.Jaxpr, jax.core.Jaxpr]]]
+_JAXPR_REWRITE_RULES: list[Callable[[], tuple[jex.core.Jaxpr, jex.core.Jaxpr]]] = []  # type: list[Callable[[], tuple[jax.core.Jaxpr, jax.core.Jaxpr]]]
 # Dict from Jax Primitive to ElementwiseEnclosureGeneratingFunction.
 # TODO(mstreeter): support more elementwise functions.
 _ELEMENTWISE_PRIMITIVE_ENCLOSURES = {
     jax.lax.abs_p: primitive_enclosures.abs_enclosure,
-    jax.lax.cbrt_p: (
-        functools.partial(primitive_enclosures.pow_enclosure, 1/3)),
+    jax.lax.cbrt_p: (functools.partial(primitive_enclosures.pow_enclosure, 1 / 3)),
     jax.lax.exp_p: primitive_enclosures.exp_enclosure,
     jax.lax.log_p: primitive_enclosures.log_enclosure,
     jax.lax.logistic_p: primitive_enclosures.sigmoid_enclosure,
-    jax.lax.rsqrt_p: (
-        functools.partial(primitive_enclosures.pow_enclosure, -.5)),
-    jax.lax.sqrt_p: (
-        functools.partial(primitive_enclosures.pow_enclosure, .5)),
+    jax.lax.rsqrt_p: (functools.partial(primitive_enclosures.pow_enclosure, -0.5)),
+    jax.lax.sqrt_p: (functools.partial(primitive_enclosures.pow_enclosure, 0.5)),
 }
 
-_PRIMITIVE_NAMES : Set[str] = set()
+_PRIMITIVE_NAMES: set[str] = set()
 # Rewrite rules are callables that return (pattern Jaxpr, replacement Jaxpr)
 # pairs.  We make them callables because the Jaxpr returned by jax.make_jaxpr
 # depends on how Jax is configured (in particular whether float64 is enabled),
 # and we need to use the Jaxprs that match whatever configuration is being
 # used when the rule is applied.
-_JAXPR_REWRITE_RULES : List[Callable[[], tuple[jex.core.Jaxpr, jex.core.Jaxpr]]] = []
+_JAXPR_REWRITE_RULES: list[Callable[[], tuple[jex.core.Jaxpr, jex.core.Jaxpr]]] = []
 
 # Set of primitives that can be applied separately to each coefficient of a
 # TaylorEnclosure.
-_PASS_THRU_PRIMITIVES = frozenset([
-    jax.lax.convert_element_type_p,
-    jax.lax.reshape_p,
-    jax.lax.reduce_sum_p,
-    jax.lax.reduce_window_sum_p,
-    jax.lax.squeeze_p,
-    jax.lax.transpose_p,
-    # TODO(mstreeter): add more of these
-])
+_PASS_THRU_PRIMITIVES = frozenset(
+    [
+        jax.lax.convert_element_type_p,
+        jax.lax.reshape_p,
+        jax.lax.reduce_sum_p,
+        jax.lax.reduce_window_sum_p,
+        jax.lax.squeeze_p,
+        jax.lax.transpose_p,
+        # TODO(mstreeter): add more of these
+    ]
+)
 
 
 def register_elementwise_primitive(
-    p: jex.core.Primitive,
-    get_enclosure: ElementwiseEnclosureGeneratingFunction):
-  """Register an enclosure-generating function for a user-defined primitive.
+    p: jex.core.Primitive, get_enclosure: ElementwiseEnclosureGeneratingFunction
+):
+    """Register an enclosure-generating function for a user-defined primitive.
 
-  Args:
-    p: a jex.core.Primitive
-    get_enclosure: an ElementwiseEnclosureGeneratingFunction for p.
-  """
-  _ELEMENTWISE_PRIMITIVE_ENCLOSURES[p] = get_enclosure
-
+    Args:
+      p: a jex.core.Primitive
+      get_enclosure: an ElementwiseEnclosureGeneratingFunction for p.
+    """
+    _ELEMENTWISE_PRIMITIVE_ENCLOSURES[p] = get_enclosure
 
 
 def _register_elementwise_function(
     f: Callable[[jnp.ndarray], jnp.ndarray],
     get_enclosure: ElementwiseEnclosureGeneratingFunction,
 ):
-  """Register enclosure-generating function for elementwise Jax function."""
-  name = f'__autobound_{f.__name__}__'
-  if name in _PRIMITIVE_NAMES:
-    raise ValueError(f)
-  _PRIMITIVE_NAMES.add(name)
-  p = jex.core.Primitive(name)
-  p.def_abstract_eval(
-      lambda x: jax.core.ShapedArray(x.shape, x.dtype))
-  # Register one rewrite rule per supported dtype. Under x64=True with
-  # fp32 input (the mixed-precision case), the default `jnp.array([0.])`
-  # prototype lands at fp64 and the resulting jaxpr only pattern-matches
-  # fp64 inputs — fp32 softplus stays as `jit_p` and the bound walker
-  # falls into NotImplementedError. Generating both fp32 and fp64
-  # variants makes pattern-matching dtype-aware.
-  for _dt in (jnp.float32, jnp.float64):
-    # Registration happens at import time, often before callers enable x64.
-    # Build the fp64 prototype under an explicit x64 context so it is not
-    # silently truncated to fp32 and the nested ``jit[softplus]`` rewrite is
-    # available regardless of import/config ordering.
-    with jax.enable_x64(_dt == jnp.float64):
-      proto = jnp.array([0.0], dtype=_dt)
-      pattern = jax.make_jaxpr(f)(proto).jaxpr
-      replacement = jax.make_jaxpr(p.bind)(proto).jaxpr
-    _JAXPR_REWRITE_RULES.append(
-        lambda pattern=pattern, replacement=replacement: (pattern, replacement)
-    )
-  register_elementwise_primitive(p, get_enclosure)
+    """Register enclosure-generating function for elementwise Jax function."""
+    name = f"__autobound_{f.__name__}__"
+    if name in _PRIMITIVE_NAMES:
+        raise ValueError(f)
+    _PRIMITIVE_NAMES.add(name)
+    p = jex.core.Primitive(name)
+    p.def_abstract_eval(lambda x: jax.core.ShapedArray(x.shape, x.dtype))
+    # Register one rewrite rule per supported dtype. Under x64=True with
+    # fp32 input (the mixed-precision case), the default `jnp.array([0.])`
+    # prototype lands at fp64 and the resulting jaxpr only pattern-matches
+    # fp64 inputs — fp32 softplus stays as `jit_p` and the bound walker
+    # falls into NotImplementedError. Generating both fp32 and fp64
+    # variants makes pattern-matching dtype-aware.
+    for _dt in (jnp.float32, jnp.float64):
+        # Registration happens at import time, often before callers enable x64.
+        # Build the fp64 prototype under an explicit x64 context so it is not
+        # silently truncated to fp32 and the nested ``jit[softplus]`` rewrite is
+        # available regardless of import/config ordering.
+        with jax.enable_x64(_dt == jnp.float64):
+            proto = jnp.array([0.0], dtype=_dt)
+            pattern = jax.make_jaxpr(f)(proto).jaxpr
+            replacement = jax.make_jaxpr(p.bind)(proto).jaxpr
+        _JAXPR_REWRITE_RULES.append(
+            lambda pattern=pattern, replacement=replacement: (pattern, replacement)
+        )
+    register_elementwise_primitive(p, get_enclosure)
 
 
-_register_elementwise_function(jax.nn.sigmoid,
-                               primitive_enclosures.sigmoid_enclosure)
-_register_elementwise_function(jax.nn.softplus,
-                               primitive_enclosures.softplus_enclosure)
-_register_elementwise_function(jax.nn.swish,
-                               primitive_enclosures.swish_enclosure)
-_register_elementwise_function(jax.nn.relu,
-                               primitive_enclosures.relu_enclosure)
+_register_elementwise_function(jax.nn.sigmoid, primitive_enclosures.sigmoid_enclosure)
+_register_elementwise_function(jax.nn.softplus, primitive_enclosures.softplus_enclosure)
+_register_elementwise_function(jax.nn.swish, primitive_enclosures.swish_enclosure)
+_register_elementwise_function(jax.nn.relu, primitive_enclosures.relu_enclosure)
 
 
-def _broadcast_in_dim_pushforward_fun(intermediate: IntermediateEnclosure, 
-                                      shape: Tuple[int, ...], 
-                                      broadcast_dimensions: Tuple[int, ...]) -> IntermediateEnclosure:
+def _broadcast_in_dim_pushforward_fun(
+    intermediate: IntermediateEnclosure,
+    shape: tuple[int, ...],
+    broadcast_dimensions: tuple[int, ...],
+) -> IntermediateEnclosure:
     """Enclosure-generating function for jax.lax.broadcast_in_dim."""
     enclosure = intermediate.enclosure
 
@@ -123,160 +115,190 @@ def _broadcast_in_dim_pushforward_fun(intermediate: IntermediateEnclosure,
 
 
 def constant_intermediate_enclosure(val: jax_NDArray) -> IntermediateEnclosure:
-  # Pin empty interval-coeff arrays to val's dtype: under x64=True with
-  # fp32 input, jnp.array([]) defaults to fp64 and the dtype mismatch
-  # propagates through downstream concatenations (e.g. Group A inner_real
-  # construction in enclosure_arithmetic), breaking mixed-precision
-  # dispatch.
-  empty = jnp.array([], dtype=val.dtype)
-  return IntermediateEnclosure(
-      enclosure=MixedIntervalPolynomial.create(
-          jnp.expand_dims(val, axis=0),
-          Interval(empty, empty)),
-      trust_region=Interval(val, val))
+    # Pin empty interval-coeff arrays to val's dtype: under x64=True with
+    # fp32 input, jnp.array([]) defaults to fp64 and the dtype mismatch
+    # propagates through downstream concatenations (e.g. Group A inner_real
+    # construction in enclosure_arithmetic), breaking mixed-precision
+    # dispatch.
+    empty = jnp.array([], dtype=val.dtype)
+    return IntermediateEnclosure(
+        enclosure=MixedIntervalPolynomial.create(
+            jnp.expand_dims(val, axis=0), Interval(empty, empty)
+        ),
+        trust_region=Interval(val, val),
+    )
 
 
-def _conv_general_dilated_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic):
-  """Returns function that implements conv_general_dilated on enclosures."""
-  def fun(lhs_intermediate: IntermediateEnclosure,
-          rhs_intermediate: IntermediateEnclosure,
-          outvars: list[jex.core.Var],
-          **params):
+def _conv_general_dilated_pushforward_fun(
+    arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic,
+):
+    """Returns function that implements conv_general_dilated on enclosures."""
 
-    def pairwise_batched_bilinear(
-        a: jnp.ndarray, b: jnp.ndarray, p: int, q: int
-    ) -> jnp.ndarray:
-      def move_last_n_dims_to_front(x: jnp.ndarray, n: int):
-        if n == 0:
-          return x
-        perm = tuple(range(x.ndim - n, x.ndim)) + tuple(range(x.ndim - n))
-        transposed = jnp.transpose(x, axes=perm)
-        return jnp.reshape(transposed, (-1,) + x.shape[:x.ndim-n])
+    def fun(
+        lhs_intermediate: IntermediateEnclosure,
+        rhs_intermediate: IntermediateEnclosure,
+        outvars: list[jex.core.Var],
+        **params,
+    ):
 
-      raise NotImplementedError("conv_general_dilated not yet supported with new enclosures")
-      a_reshaped = move_last_n_dims_to_front(a, p)
-      b_reshaped = move_last_n_dims_to_front(b, q)
+        def pairwise_batched_bilinear(
+            a: jnp.ndarray, b: jnp.ndarray, p: int, q: int
+        ) -> jnp.ndarray:
+            def move_last_n_dims_to_front(x: jnp.ndarray, n: int):
+                if n == 0:
+                    return x
+                perm = tuple(range(x.ndim - n, x.ndim)) + tuple(range(x.ndim - n))
+                transposed = jnp.transpose(x, axes=perm)
+                return jnp.reshape(transposed, (-1,) + x.shape[: x.ndim - n])
 
-      c = jax.lax.conv_general_dilated_p.bind(a_reshaped, b_reshaped, **params)
-      if p == 0 and q == 0:
-        return c
-      elif p == 0 or q == 0:
-        raise NotImplementedError((p, q))
-      c_perm = tuple(range(2, c.ndim)) + (0, 1)
-      c_transposed = jnp.transpose(c, axes=c_perm)
-      return jnp.reshape(c_transposed,
-                         c.shape[2:] + a.shape[a.ndim-p:] + b.shape[b.ndim-q:])
+            raise NotImplementedError("conv_general_dilated not yet supported with new enclosures")
+            a_reshaped = move_last_n_dims_to_front(a, p)
+            b_reshaped = move_last_n_dims_to_front(b, q)
 
-    return arithmetic.arbitrary_bilinear(
-        lhs_intermediate.enclosure,
-        rhs_intermediate.enclosure,
-        pairwise_batched_bilinear)
-  return fun
+            c = jax.lax.conv_general_dilated_p.bind(a_reshaped, b_reshaped, **params)
+            if p == 0 and q == 0:
+                return c
+            elif p == 0 or q == 0:
+                raise NotImplementedError((p, q))
+            c_perm = tuple(range(2, c.ndim)) + (0, 1)
+            c_transposed = jnp.transpose(c, axes=c_perm)
+            return jnp.reshape(
+                c_transposed, c.shape[2:] + a.shape[a.ndim - p :] + b.shape[b.ndim - q :]
+            )
+
+        return arithmetic.arbitrary_bilinear(
+            lhs_intermediate.enclosure, rhs_intermediate.enclosure, pairwise_batched_bilinear
+        )
+
+    return fun
 
 
 def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic):
-  """Returns function that implements dot_general on enclosures."""
-  def fun(lhs_intermediate: IntermediateEnclosure,
-          rhs_intermediate: IntermediateEnclosure,
-          outvars: list[jex.core.Var],
-          **params):
-    if len(outvars) != 1:
-      raise NotImplementedError("dot_general with multiple outputs not supported")
-    
-    # if rhs_intermediate is a simply a vector, i.e. data_shape is (1, N) or (N, 1)
-    # then we can use assume_product=True for better performance (tighter enclosures)
-    def dot_product(a: IntervalInput, b: IntervalInput) -> IntervalInput:
-      bilinear = functools.partial(jax.lax.dot_general, **params)
-      return interval_arithmetic.arbitrary_bilinear(a, b, bilinear, assume_product=True)
-    
-    def pairwise_batched_bilinear(a: IntervalInput, b: IntervalInput) -> IntervalInput:
-      bilinear = functools.partial(jax.lax.dot_general, **params)
-      return interval_arithmetic.arbitrary_bilinear(a, b, bilinear, assume_product=False)
-    
-    #dot prduct case
-    if rhs_intermediate.enclosure.data_shape in ((1, outvars[0].aval.shape[-1]), (outvars[0].aval.shape[-1], 1)):
-      pushforward_fn = dot_product
-    # matrix multiplication with constant rhs matrix case
-    elif params.get('dimension_numbers', None) in (
-      (((0,), (0,)), ((), ())),
-      (((1,), (0,)), ((), ())),
-      (((0,), (1,)), ((), ())),
-      (((1,), (1,)), ((), ())),
-    ) and rhs_intermediate.enclosure.num_coeffs == 1 and rhs_intermediate.enclosure.num_real_coeffs == 1:
-      pushforward_fn = jax.jit(functools.partial(interval_arithmetic.matrix_multiplication, **params))
-    else:
-      pushforward_fn = pairwise_batched_bilinear
+    """Returns function that implements dot_general on enclosures."""
 
-    return arithmetic.arbitrary_bilinear(
-        lhs_intermediate.enclosure,
-        rhs_intermediate.enclosure,
-        pushforward_fn,
-        output_data_shape=outvars[0].aval.shape,
-    )
-  return fun
+    def fun(
+        lhs_intermediate: IntermediateEnclosure,
+        rhs_intermediate: IntermediateEnclosure,
+        outvars: list[jex.core.Var],
+        **params,
+    ):
+        if len(outvars) != 1:
+            raise NotImplementedError("dot_general with multiple outputs not supported")
+
+        # if rhs_intermediate is a simply a vector, i.e. data_shape is (1, N) or (N, 1)
+        # then we can use assume_product=True for better performance (tighter enclosures)
+        def dot_product(a: IntervalInput, b: IntervalInput) -> IntervalInput:
+            bilinear = functools.partial(jax.lax.dot_general, **params)
+            return interval_arithmetic.arbitrary_bilinear(a, b, bilinear, assume_product=True)
+
+        def pairwise_batched_bilinear(a: IntervalInput, b: IntervalInput) -> IntervalInput:
+            bilinear = functools.partial(jax.lax.dot_general, **params)
+            return interval_arithmetic.arbitrary_bilinear(a, b, bilinear, assume_product=False)
+
+        # dot prduct case
+        if rhs_intermediate.enclosure.data_shape in (
+            (1, outvars[0].aval.shape[-1]),
+            (outvars[0].aval.shape[-1], 1),
+        ):
+            pushforward_fn = dot_product
+        # matrix multiplication with constant rhs matrix case
+        elif (
+            params.get("dimension_numbers")
+            in (
+                (((0,), (0,)), ((), ())),
+                (((1,), (0,)), ((), ())),
+                (((0,), (1,)), ((), ())),
+                (((1,), (1,)), ((), ())),
+            )
+            and rhs_intermediate.enclosure.num_coeffs == 1
+            and rhs_intermediate.enclosure.num_real_coeffs == 1
+        ):
+            pushforward_fn = jax.jit(
+                functools.partial(interval_arithmetic.matrix_multiplication, **params)
+            )
+        else:
+            pushforward_fn = pairwise_batched_bilinear
+
+        return arithmetic.arbitrary_bilinear(
+            lhs_intermediate.enclosure,
+            rhs_intermediate.enclosure,
+            pushforward_fn,
+            output_data_shape=outvars[0].aval.shape,
+        )
+
+    return fun
 
 
 def _elementwise_pushforward_fun(arithmetic, get_enclosure):
-  f = arithmetic.get_elementwise_fun(get_enclosure)
-  def g(intermediate, **params):
-    return f(intermediate.enclosure, intermediate.trust_region)
-  return g
+    f = arithmetic.get_elementwise_fun(get_enclosure)
+
+    def g(intermediate, **params):
+        return f(intermediate.enclosure, intermediate.trust_region)
+
+    return g
 
 
 def _pass_thru_pushforward_fun(primitive):
-  def fun(intermediate, **params):
-    return enclosure_arithmetic.map_over_enclosure(intermediate.enclosure, functools.partial(primitive.bind, **params))
-  return fun
+    def fun(intermediate, **params):
+        return enclosure_arithmetic.map_over_enclosure(
+            intermediate.enclosure, functools.partial(primitive.bind, **params)
+        )
+
+    return fun
 
 
 def pushforward_funs(
-    arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic
+    arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic,
 ) -> dict[jex.core.Primitive, PushforwardFunction]:
-  """Returns dict from primitive to function that inputs/outputs enclosures."""
-  def pushforward_integer_pow(intermediate, y: int, **params):
-    return arithmetic.power(intermediate.enclosure, y)
+    """Returns dict from primitive to function that inputs/outputs enclosures."""
 
-  def pushforward_pow(intermediate_0, intermediate_1, **params):
-    if not intermediate_1.is_constant():
-      raise NotImplementedError()
-    exponent = float(intermediate_1.constant_value())
-    return arithmetic.power(intermediate_0.enclosure, exponent)
+    def pushforward_integer_pow(intermediate, y: int, **params):
+        return arithmetic.power(intermediate.enclosure, y)
 
-  def wrap(f):
-    def g(*args, **params):
-      return f(*[intermediate.enclosure for intermediate in args])
-    return g
+    def pushforward_pow(intermediate_0, intermediate_1, **params):
+        if not intermediate_1.is_constant():
+            raise NotImplementedError()
+        exponent = float(intermediate_1.constant_value())
+        return arithmetic.power(intermediate_0.enclosure, exponent)
 
-  primitive_to_enclosure_fun = {
-      jax.lax.add_p: wrap(arithmetic.add),
-      jax.lax.div_p: wrap(arithmetic.divide),
-      jax.lax.integer_pow_p: pushforward_integer_pow,
-      jax.lax.mul_p: wrap(arithmetic.multiply),
-      jax.lax.neg_p: wrap(arithmetic.negative),
-      jax.lax.pow_p: pushforward_pow,
-      jax.lax.sub_p: wrap(arithmetic.subtract),
-      # TODO(mstreeter): handle all bilinear primitives in a uniform way.
-      jax.lax.dot_general_p: _dot_general_pushforward_fun(arithmetic),
-      #jax.lax.conv_general_dilated_p: _conv_general_dilated_pushforward_fun(arithmetic),
-      jax.lax.broadcast_in_dim_p: _broadcast_in_dim_pushforward_fun,
-  }
-  primitive_to_enclosure_fun.update({
-      primitive: _elementwise_pushforward_fun(arithmetic, get_enclosure)
-      for primitive, get_enclosure in _ELEMENTWISE_PRIMITIVE_ENCLOSURES.items()
-  })
-  primitive_to_enclosure_fun.update({
-      primitive: _pass_thru_pushforward_fun(primitive)
-      for primitive in _PASS_THRU_PRIMITIVES
-  })
-  return primitive_to_enclosure_fun
+    def wrap(f):
+        def g(*args, **params):
+            return f(*[intermediate.enclosure for intermediate in args])
+
+        return g
+
+    primitive_to_enclosure_fun = {
+        jax.lax.add_p: wrap(arithmetic.add),
+        jax.lax.div_p: wrap(arithmetic.divide),
+        jax.lax.integer_pow_p: pushforward_integer_pow,
+        jax.lax.mul_p: wrap(arithmetic.multiply),
+        jax.lax.neg_p: wrap(arithmetic.negative),
+        jax.lax.pow_p: pushforward_pow,
+        jax.lax.sub_p: wrap(arithmetic.subtract),
+        # TODO(mstreeter): handle all bilinear primitives in a uniform way.
+        jax.lax.dot_general_p: _dot_general_pushforward_fun(arithmetic),
+        # jax.lax.conv_general_dilated_p: _conv_general_dilated_pushforward_fun(arithmetic),
+        jax.lax.broadcast_in_dim_p: _broadcast_in_dim_pushforward_fun,
+    }
+    primitive_to_enclosure_fun.update(
+        {
+            primitive: _elementwise_pushforward_fun(arithmetic, get_enclosure)
+            for primitive, get_enclosure in _ELEMENTWISE_PRIMITIVE_ENCLOSURES.items()
+        }
+    )
+    primitive_to_enclosure_fun.update(
+        {primitive: _pass_thru_pushforward_fun(primitive) for primitive in _PASS_THRU_PRIMITIVES}
+    )
+    return primitive_to_enclosure_fun
 
 
-def get_intermediate(invar: Union[jex.core.Var, jex.core.Literal], 
-                     var_to_intermediate: Union[Mapping[jex.core.Var, IntermediateEnclosure], \
-                                                Mapping[Union[jex.core.Var, jex.core.Literal], IntermediateEnclosure]]) -> IntermediateEnclosure:
+def get_intermediate(
+    invar: jex.core.Var | jex.core.Literal,
+    var_to_intermediate: Mapping[jex.core.Var, IntermediateEnclosure]
+    | Mapping[jex.core.Var | jex.core.Literal, IntermediateEnclosure],
+) -> IntermediateEnclosure:
     if isinstance(invar, jex.core.Var):
         return var_to_intermediate[invar]
     else:
         assert isinstance(invar, jex.core.Literal)
         return constant_intermediate_enclosure(invar.val)
-

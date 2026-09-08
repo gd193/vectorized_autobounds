@@ -20,6 +20,7 @@ Coverage:
 The kernel does not expose a ``compute_dtype`` parameter (storage =
 compute), so Pattern D is N/A.
 """
+
 from __future__ import annotations
 
 import jax
@@ -27,27 +28,24 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-
 # Enable x64 BEFORE any jax/jnp_bounds compute paths run, so fp64
 # polynomial coefficients survive end-to-end without silent truncation
 # to fp32 (the warp kernel itself accepts fp64; truncation upstream
 # would mask numerical-equivalence failures).
 jax.config.update("jax_enable_x64", True)
 
-import warp as wp  # noqa: E402
+import warp as wp
 
-from jnp_bounds import mixed_polynomials_arithmetic as ipoly  # noqa: E402
-from jnp_bounds.types import Interval, MixedIntervalPolynomial  # noqa: E402
-from jnp_bounds.utils.dim_degree_coefficients import (  # noqa: E402
+from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+from jnp_bounds.types import Interval, MixedIntervalPolynomial
+from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_to_coeff_len_cache,
     dim_degree_to_exponents_cache,
 )
-from jnp_bounds.warp_kernels.degree_reduction.degree_reduction import (  # noqa: E402
+from jnp_bounds.warp_kernels.degree_reduction.degree_reduction import (
     kernel_degree_reduction,
 )
-
-from tests._helpers import assert_brackets, assert_close  # noqa: E402
-
+from tests._helpers import assert_brackets, assert_close
 
 # Single warp init at import; safe to call repeatedly.
 wp.init()
@@ -56,6 +54,7 @@ wp.init()
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _make_random_poly(dim, orig_degree, batch, dtype, seed):
     """Build a fully-interval ``MixedIntervalPolynomial`` of degree
@@ -128,19 +127,23 @@ def _eval_interval_poly_at(poly, x, dim, orig_degree):
 
 pytestmark = pytest.mark.warp
 
+
 @pytest.mark.parametrize("dim", [1, 2, 3])
-@pytest.mark.parametrize("dtype,n_ulp", [
-    # ulp budget matches the kernel's accumulation depth: per target
-    # slot the kernel sums up to ~num_total_orig terms (15 for dim=2
-    # deg=4, 35 for dim=3 deg=4); each term is an interval-times-
-    # interval-monomial mul (4-corner), then accumulated as l/u sums.
-    # Worst-case ulp per output slot ≈ 4 * num_terms ≈ 60–140.  We pick
-    # 128 to stay safely above worst-case dim=3 reduction noise on fp32
-    # while still flagging gross divergence; fp64 is identical because
-    # ``assert_close`` scales ulp by dtype eps.
-    (jnp.float32, 128),
-    (jnp.float64, 128),
-])
+@pytest.mark.parametrize(
+    "dtype,n_ulp",
+    [
+        # ulp budget matches the kernel's accumulation depth: per target
+        # slot the kernel sums up to ~num_total_orig terms (15 for dim=2
+        # deg=4, 35 for dim=3 deg=4); each term is an interval-times-
+        # interval-monomial mul (4-corner), then accumulated as l/u sums.
+        # Worst-case ulp per output slot ≈ 4 * num_terms ≈ 60–140.  We pick
+        # 128 to stay safely above worst-case dim=3 reduction noise on fp32
+        # while still flagging gross divergence; fp64 is identical because
+        # ``assert_close`` scales ulp by dtype eps.
+        (jnp.float32, 128),
+        (jnp.float64, 128),
+    ],
+)
 def test_warp_degree_reduction_matches_jax(dim, dtype, n_ulp):
     """Warp degree-reduction must produce the same interval bounds as
     the JAX reference (``ipoly.enclose_in_trust_region``) up to ulp
@@ -152,37 +155,52 @@ def test_warp_degree_reduction_matches_jax(dim, dtype, n_ulp):
     tr = _make_trust_region(dim, dtype, seed=11)
 
     # JAX reference.
-    jax_fn = jax.jit(
-        lambda p, t: ipoly.enclose_in_trust_region(p, t, max_degree=target_degree))
+    jax_fn = jax.jit(lambda p, t: ipoly.enclose_in_trust_region(p, t, max_degree=target_degree))
     res_jax = jax_fn(poly, tr)
     res_jax.interval_coeffs.lower.block_until_ready()
 
     # Warp. num_real_orig = num_real_target = 0 (poly is all-interval).
     num_total_target = dim_degree_to_coeff_len_cache[(dim, target_degree)]
     warp_ffi = kernel_degree_reduction(
-        (batch,), dtype, dim,
-        orig_degree=orig_degree, target_degree=target_degree,
-        num_real_orig=0, num_real_target=0)
+        (batch,),
+        dtype,
+        dim,
+        orig_degree=orig_degree,
+        target_degree=target_degree,
+        num_real_orig=0,
+        num_real_target=0,
+    )
 
     target_l_init = jnp.zeros((num_total_target, batch), dtype=dtype)
     target_u_init = jnp.zeros((num_total_target, batch), dtype=dtype)
     il_w, iu_w = warp_ffi(
-        tr.lower, tr.upper,
-        poly.interval_coeffs.lower, poly.interval_coeffs.upper,
-        target_l_init, target_u_init)
+        tr.lower,
+        tr.upper,
+        poly.interval_coeffs.lower,
+        poly.interval_coeffs.upper,
+        target_l_init,
+        target_u_init,
+    )
     il_w.block_until_ready()
 
-    assert_close(np.asarray(il_w), np.asarray(res_jax.interval_coeffs.lower),
-                 n_ulp=n_ulp,
-                 msg=f"warp lower != jax lower (dim={dim}, dtype={dtype}): ")
-    assert_close(np.asarray(iu_w), np.asarray(res_jax.interval_coeffs.upper),
-                 n_ulp=n_ulp,
-                 msg=f"warp upper != jax upper (dim={dim}, dtype={dtype}): ")
+    assert_close(
+        np.asarray(il_w),
+        np.asarray(res_jax.interval_coeffs.lower),
+        n_ulp=n_ulp,
+        msg=f"warp lower != jax lower (dim={dim}, dtype={dtype}): ",
+    )
+    assert_close(
+        np.asarray(iu_w),
+        np.asarray(res_jax.interval_coeffs.upper),
+        n_ulp=n_ulp,
+        msg=f"warp upper != jax upper (dim={dim}, dtype={dtype}): ",
+    )
 
 
 # ---------------------------------------------------------------------------
 # Pattern C: soundness bracket on sampled trust-region points
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
@@ -207,16 +225,25 @@ def test_warp_degree_reduction_brackets_truth_on_sampled_points(dim, dtype):
 
     num_total_target = dim_degree_to_coeff_len_cache[(dim, target_degree)]
     warp_ffi = kernel_degree_reduction(
-        (batch,), dtype, dim,
-        orig_degree=orig_degree, target_degree=target_degree,
-        num_real_orig=0, num_real_target=0)
+        (batch,),
+        dtype,
+        dim,
+        orig_degree=orig_degree,
+        target_degree=target_degree,
+        num_real_orig=0,
+        num_real_target=0,
+    )
 
     target_l_init = jnp.zeros((num_total_target, batch), dtype=dtype)
     target_u_init = jnp.zeros((num_total_target, batch), dtype=dtype)
     il_w, iu_w = warp_ffi(
-        tr.lower, tr.upper,
-        poly.interval_coeffs.lower, poly.interval_coeffs.upper,
-        target_l_init, target_u_init)
+        tr.lower,
+        tr.upper,
+        poly.interval_coeffs.lower,
+        poly.interval_coeffs.upper,
+        target_l_init,
+        target_u_init,
+    )
     il_w.block_until_ready()
 
     rng = np.random.default_rng(seed=12345)
@@ -246,9 +273,9 @@ def test_warp_degree_reduction_brackets_truth_on_sampled_points(dim, dtype):
     # stochastic uniform mix. A sound bracket must enclose *every* one.
     u_mix = rng.uniform(size=orig_lo.shape).astype(np.asarray(orig_lo).dtype)
     truth_realizations = {
-        "lo":         orig_lo,
-        "mid":        0.5 * (orig_lo + orig_hi),
-        "hi":         orig_hi,
+        "lo": orig_lo,
+        "mid": 0.5 * (orig_lo + orig_hi),
+        "hi": orig_hi,
         "stochastic": orig_lo + u_mix * (orig_hi - orig_lo),
     }
     for name, truth in truth_realizations.items():
@@ -256,8 +283,7 @@ def test_warp_degree_reduction_brackets_truth_on_sampled_points(dim, dtype):
             Interval(lower=red_lo, upper=red_hi),
             truth,
             n_ulp=n_ulp,
-            msg=(f"reduced bracket fails to enclose orig.{name} "
-                 f"(dim={dim}, dtype={dtype}): "),
+            msg=(f"reduced bracket fails to enclose orig.{name} (dim={dim}, dtype={dtype}): "),
         )
 
 
@@ -266,12 +292,16 @@ def test_warp_degree_reduction_brackets_truth_on_sampled_points(dim, dtype):
 # JAX reference so any future divergence is loud.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("tr_lo,tr_hi,expected_low,expected_hi", [
-    # p(z) = z^2 reduced over [-1, 1]: coeff_1 picks up [-1, 1].
-    (-1.0, 1.0, -1.0, 1.0),
-    # p(z) = z^2 reduced over [0, 2]: coeff_1 picks up [0, 2].
-    (0.0,  2.0,  0.0, 2.0),
-])
+
+@pytest.mark.parametrize(
+    "tr_lo,tr_hi,expected_low,expected_hi",
+    [
+        # p(z) = z^2 reduced over [-1, 1]: coeff_1 picks up [-1, 1].
+        (-1.0, 1.0, -1.0, 1.0),
+        # p(z) = z^2 reduced over [0, 2]: coeff_1 picks up [0, 2].
+        (0.0, 2.0, 0.0, 2.0),
+    ],
+)
 def test_warp_degree_reduction_1d_z_squared(tr_lo, tr_hi, expected_low, expected_hi):
     """Migrated from the legacy ``test_minimal_reduction.py``: the 1D
     p(z) = z^2 case has hand-checkable target output. Reducing degree
@@ -285,28 +315,46 @@ def test_warp_degree_reduction_1d_z_squared(tr_lo, tr_hi, expected_low, expected
     # Interval coefficients: [0, 0, 1] — i.e. p(z) = z^2.
     il = jnp.array([[0.0], [0.0], [1.0]], dtype=dtype)
     iu = jnp.array([[0.0], [0.0], [1.0]], dtype=dtype)
-    tr = Interval(jnp.array([tr_lo], dtype=dtype),
-                  jnp.array([tr_hi], dtype=dtype))
+    tr = Interval(jnp.array([tr_lo], dtype=dtype), jnp.array([tr_hi], dtype=dtype))
 
     warp_ffi = kernel_degree_reduction(
-        (batch,), dtype, dim,
-        orig_degree=orig_degree, target_degree=target_degree,
-        num_real_orig=0, num_real_target=0)
+        (batch,),
+        dtype,
+        dim,
+        orig_degree=orig_degree,
+        target_degree=target_degree,
+        num_real_orig=0,
+        num_real_target=0,
+    )
     target_l_init = jnp.zeros((2, batch), dtype=dtype)
     target_u_init = jnp.zeros((2, batch), dtype=dtype)
     il_w, iu_w = warp_ffi(tr.lower, tr.upper, il, iu, target_l_init, target_u_init)
     il_w.block_until_ready()
 
     # Coeff 0 must remain [0, 0]; coeff 1 picks up [tr_lo, tr_hi].
-    assert_close(np.asarray(il_w[0]), np.zeros((batch,)), n_ulp=1,
-                 dtype=np.float64,
-                 msg="coeff 0 lower must remain 0: ")
-    assert_close(np.asarray(iu_w[0]), np.zeros((batch,)), n_ulp=1,
-                 dtype=np.float64,
-                 msg="coeff 0 upper must remain 0: ")
-    assert_close(np.asarray(il_w[1]),
-                 np.array([expected_low], dtype=np.float64), n_ulp=4,
-                 msg="coeff 1 lower != expected: ")
-    assert_close(np.asarray(iu_w[1]),
-                 np.array([expected_hi], dtype=np.float64), n_ulp=4,
-                 msg="coeff 1 upper != expected: ")
+    assert_close(
+        np.asarray(il_w[0]),
+        np.zeros((batch,)),
+        n_ulp=1,
+        dtype=np.float64,
+        msg="coeff 0 lower must remain 0: ",
+    )
+    assert_close(
+        np.asarray(iu_w[0]),
+        np.zeros((batch,)),
+        n_ulp=1,
+        dtype=np.float64,
+        msg="coeff 0 upper must remain 0: ",
+    )
+    assert_close(
+        np.asarray(il_w[1]),
+        np.array([expected_low], dtype=np.float64),
+        n_ulp=4,
+        msg="coeff 1 lower != expected: ",
+    )
+    assert_close(
+        np.asarray(iu_w[1]),
+        np.array([expected_hi], dtype=np.float64),
+        n_ulp=4,
+        msg="coeff 1 upper != expected: ",
+    )

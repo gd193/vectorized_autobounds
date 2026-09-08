@@ -67,9 +67,7 @@ class TaylorBounds:
         return children, aux_data
 
     @classmethod
-    def tree_unflatten(
-        cls, aux_data: None, children: tuple[jax_NDArray, TaylorEnclosure]
-    ):
+    def tree_unflatten(cls, aux_data: None, children: tuple[jax_NDArray, TaylorEnclosure]):
         """Reconstructs the object from auxiliary data and children."""
         x0, polynomial_enclosure = children
 
@@ -88,8 +86,7 @@ def taylor_bounds(
     precision_mode: str | None = None,
     trace_hook: Callable[..., None] | None = None,
     composition_algorithm: enclosure_arithmetic.CompositionAlgorithm | None = None,
-    composition_implementation: enclosure_arithmetic.CompositionImplementation
-    | None = None,
+    composition_implementation: enclosure_arithmetic.CompositionImplementation | None = None,
 ) -> Callable[..., TaylorBounds]:
     """Returns version of f that returns a TaylorBounds object.
 
@@ -198,9 +195,7 @@ def taylor_bounds(
             raise ValueError(f"too many positional args: {len(pos_args)}")
 
         if trust_region_size is not None and x_trust_region is not None:
-            raise ValueError(
-                "Only one of x_trust_region or trust_region_size should be provided"
-            )
+            raise ValueError("Only one of x_trust_region or trust_region_size should be provided")
         elif trust_region_size is not None:
             assert trust_region_size.ndim == 0 or trust_region_size.shape == x0.shape
             trust_region = Interval(
@@ -211,9 +206,7 @@ def taylor_bounds(
             assert x_trust_region.lower.shape == x0.shape
             trust_region = interval_arithmetic.subtract(x_trust_region, x0)
         else:
-            raise ValueError(
-                "Either x_trust_region or trust_region_size must be provided"
-            )
+            raise ValueError("Either x_trust_region or trust_region_size must be provided")
 
         # Build a single dtype policy at the bound-walk entry; arithmetic
         # carries it on .policy for allocation sites downstream to use
@@ -228,9 +221,7 @@ def taylor_bounds(
             composition_algorithm=composition_algorithm,
             composition_implementation=composition_implementation,
         )
-        primitive_to_enclosure_fun = intermediate_enclosures.pushforward_funs(
-            arithmetic
-        )
+        primitive_to_enclosure_fun = intermediate_enclosures.pushforward_funs(arithmetic)
 
         # degree_0_arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(0, trust_region)
         # primitive_to_enclosure_fun0 = intermediate_enclosures.pushforward_funs(degree_0_arithmetic)
@@ -241,9 +232,7 @@ def taylor_bounds(
         # Constvars: anything ``f`` still closes over (rare once params are
         # lifted to runtime args, but supported for completeness).
         var_to_intermediate = {
-            var: intermediate_enclosures.constant_intermediate_enclosure(
-                jnp.asarray(val)
-            )
+            var: intermediate_enclosures.constant_intermediate_enclosure(jnp.asarray(val))
             for var, val in zip(jaxpr.constvars, closed_jaxpr.consts)
         }
         # All invars except the last correspond to runtime ``f_param_args``
@@ -261,10 +250,8 @@ def taylor_bounds(
                 f"f signature mismatch"
             )
         for var, val in zip(jaxpr.invars[:-1], flat_param_leaves):
-            var_to_intermediate[var] = (
-                intermediate_enclosures.constant_intermediate_enclosure(
-                    jnp.asarray(val)
-                )
+            var_to_intermediate[var] = intermediate_enclosures.constant_intermediate_enclosure(
+                jnp.asarray(val)
             )
 
         # Pin all created arrays to x0's dtype. Otherwise under x64=True with
@@ -294,8 +281,8 @@ def taylor_bounds(
 
         assert len(closed_jaxpr.consts) == len(jaxpr.constvars)
         # x0 is the LAST invar (param invars precede it); bind its enclosure here.
-        var_to_intermediate[jaxpr.invars[-1]] = (
-            intermediate_enclosures.IntermediateEnclosure(enclosure=x0_enclosure)
+        var_to_intermediate[jaxpr.invars[-1]] = intermediate_enclosures.IntermediateEnclosure(
+            enclosure=x0_enclosure
         )
 
         for eqn in jaxpr.eqns:
@@ -310,23 +297,17 @@ def taylor_bounds(
                 fun = primitive_to_enclosure_fun.get(eqn.primitive)
                 if fun is None:
                     raise NotImplementedError(eqn.primitive)
-                outvar_enclosures = fun(
-                    *invar_intermediates, outvars=eqn.outvars, **eqn.params
-                )
+                outvar_enclosures = fun(*invar_intermediates, outvars=eqn.outvars, **eqn.params)
                 if len(eqn.outvars) == 1:
                     outvar_enclosures = (outvar_enclosures,)
                 if propagate_trust_regions:
-                    raise NotImplementedError(
-                        "propagate_trust_regions=True not implemented yet"
-                    )
+                    raise NotImplementedError("propagate_trust_regions=True not implemented yet")
                     fun0 = primitive_to_enclosure_fun0.get(eqn.primitive)
                     assert fun0 is not None
                     assert all(i.trust_region is not None for i in invar_intermediates)
                     invar_degree_0_intermediates = [
                         _IntermediateEnclosure(
-                            enclosure=types.TaylorEnclosure(
-                                (intermediate.trust_region,)
-                            )
+                            enclosure=types.TaylorEnclosure((intermediate.trust_region,))
                         )
                         for intermediate in invar_intermediates
                     ]
@@ -337,16 +318,12 @@ def taylor_bounds(
                         outvar_degree_0_enclosures_a = [outvar_degree_0_enclosures_a]
                     assert len(outvar_degree_0_enclosures_a) == len(outvar_enclosures)
                     outvar_degree_0_enclosures_b = [
-                        enclosure_arithmetic.enclose_enclosure(
-                            enclosure, trust_region, 0, jnp
-                        )
+                        enclosure_arithmetic.enclose_enclosure(enclosure, trust_region, 0, jnp)
                         for enclosure in outvar_enclosures
                     ]
                     outvar_trust_regions = [
                         _intersect_intervals(a[0], b[0])
-                        for a, b in zip(
-                            outvar_degree_0_enclosures_a, outvar_degree_0_enclosures_b
-                        )
+                        for a, b in zip(outvar_degree_0_enclosures_a, outvar_degree_0_enclosures_b)
                     ]
                     for i, (a, b) in enumerate(outvar_trust_regions):
                         # It should always be the case that the actual value of the ith
@@ -369,15 +346,13 @@ def taylor_bounds(
                 )
             else:
                 invar_values = tuple(
-                    intermediate.constant_value()
-                    for intermediate in invar_intermediates
+                    intermediate.constant_value() for intermediate in invar_intermediates
                 )
                 vals = eqn.primitive.bind(*invar_values, **eqn.params)
                 if len(eqn.outvars) == 1:
                     vals = (vals,)
                 outvar_intermediates = [
-                    intermediate_enclosures.constant_intermediate_enclosure(v)
-                    for v in vals
+                    intermediate_enclosures.constant_intermediate_enclosure(v) for v in vals
                 ]
 
             if trace_hook is not None:

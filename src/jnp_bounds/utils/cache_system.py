@@ -1,10 +1,13 @@
-from typing import TypeVar, Generic, Callable, Dict, List
-import jax.numpy as jnp
+from collections.abc import Callable
+from typing import Generic, TypeVar
+
 import jax
+import jax.numpy as jnp
 import numpy as np
 
-Key = TypeVar('Key')
-Value = TypeVar('Value')
+Key = TypeVar("Key")
+Value = TypeVar("Value")
+
 
 class LazyCache(Generic[Key, Value]):
     """A simple lazy cache implementation.
@@ -21,7 +24,7 @@ class LazyCache(Generic[Key, Value]):
             factory: A callable that takes a key and returns the corresponding value.
         """
         self._factory = factory
-        self._cache: Dict[Key, Value] = {}
+        self._cache: dict[Key, Value] = {}
         self.name = name
         self.debug = debug
 
@@ -46,7 +49,7 @@ class LazyCache(Generic[Key, Value]):
             if self.debug:
                 print(f"[{self.name}] Computed and cached value for key: {key}")
         return self._cache[key]
-    
+
     def __getitem__(self, key: Key) -> Value:
         """Enables dictionary-like access to the cache."""
         return self.get(key)
@@ -57,8 +60,8 @@ class LazyCache(Generic[Key, Value]):
 
     def __repr__(self) -> str:
         return f"LazyCache(name={self.name}, size={len(self._cache)})"
-    
-    def warmup(self, keys: List[Key]) -> None:
+
+    def warmup(self, keys: list[Key]) -> None:
         """
         Pre-computes and caches values for a list of keys.
 
@@ -69,36 +72,30 @@ class LazyCache(Generic[Key, Value]):
             self.get(key)
 
 
-ValueNP = TypeVar('ValueNP')  # NumPy Value Type
-ValueJAX = TypeVar('ValueJAX')  # JAX Value Type
-ValueStatic = TypeVar('ValueStatic')  # Static Python Object Type
+ValueNP = TypeVar("ValueNP")  # NumPy Value Type
+ValueJAX = TypeVar("ValueJAX")  # JAX Value Type
+ValueStatic = TypeVar("ValueStatic")  # Static Python Object Type
+
 
 class CacheSystem(Generic[Key, ValueNP, ValueJAX, ValueStatic]):
     """
     Manages the three cache tiers (CPU, Accelerator, Static).
-    Ensures that data is only computed once (on CPU) and then 
+    Ensures that data is only computed once (on CPU) and then
     automatically converted/derived for the other tiers.
     """
+
     def __init__(self, master_factory: Callable[[Key], ValueNP], debug: bool = False) -> None:
         # (NumPy/CPU) Primary Cache
-        self.np = LazyCache[Key, ValueNP](
-            name="CPU_Cache",
-            factory=master_factory,
-            debug=debug
-        )
+        self.np = LazyCache[Key, ValueNP](name="CPU_Cache", factory=master_factory, debug=debug)
 
         # Accelerator Cache (JAX)
         self.jnp = LazyCache[Key, ValueJAX](
-            name="GPU_Cache",
-            factory=self._derive_gpu_data,
-            debug=debug
+            name="GPU_Cache", factory=self._derive_gpu_data, debug=debug
         )
 
         # Static Injection Cache (Python Objects)
         self.static = LazyCache[Key, ValueStatic](
-            name="Static_Cache",
-            factory=self._derive_static_data,
-            debug=debug
+            name="Static_Cache", factory=self._derive_static_data, debug=debug
         )
 
     # --- Derived Factories (Automatic Linking) ---
@@ -106,30 +103,32 @@ class CacheSystem(Generic[Key, ValueNP, ValueJAX, ValueStatic]):
         """
         Doesn't compute math. Just takes existing CPU data and moves to device.
         """
+
         def convert_recursive(data: ValueNP) -> ValueJAX:
             if isinstance(data, np.ndarray):
-                return jnp.asarray(data) # type: ignore
+                return jnp.asarray(data)  # type: ignore
             elif type(data) is tuple:
                 # keep tuples as tuples
-                return tuple(convert_recursive(item) for item in data) # type: ignore
+                return tuple(convert_recursive(item) for item in data)  # type: ignore
             elif type(data) is list:
                 # keep lists as lists
-                return [convert_recursive(item) for item in data] # type: ignore
+                return [convert_recursive(item) for item in data]  # type: ignore
             else:
                 raise TypeError(f"Unsupported data type for conversion: {type(data)}")
-        np_data = self.np[key] 
-        
-        return convert_recursive(np_data)
 
+        np_data = self.np[key]
+
+        return convert_recursive(np_data)
 
     def _derive_static_data(self, key: Key) -> ValueStatic:
         """
         Extracts purely static python objects for XLA injection.
         """
+
         def extract_static(data: ValueNP) -> ValueStatic:
             if isinstance(data, np.ndarray):
                 if data.ndim == 0:
-                    return (data.item())  # type: ignore Return scalar value
+                    return data.item()  # type: ignore Return scalar value
                 else:
                     return tuple(data.tolist())  # type: ignore Convert NumPy arrays to tuples
             elif type(data) is tuple:
@@ -138,7 +137,7 @@ class CacheSystem(Generic[Key, ValueNP, ValueJAX, ValueStatic]):
                 return [extract_static(item) for item in data]  # type: ignore
             else:
                 raise TypeError(f"Unsupported data type for static extraction: {type(data)}")
+
         np_data = self.np[key]
 
-            
         return extract_static(np_data)

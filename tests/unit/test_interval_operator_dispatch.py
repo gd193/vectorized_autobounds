@@ -79,9 +79,7 @@ def test_binary_interval_operator_dispatches_two_arrays_to_raw_binary_op() -> No
     assert calls == {"raw": 1, "interval": 0}
 
 
-def test_binary_interval_operator_promotes_mixed_inputs_and_preserves_keywords() -> (
-    None
-):
+def test_binary_interval_operator_promotes_mixed_inputs_and_preserves_keywords() -> None:
     """Mixed array/interval calls promote arrays with to_interval before dispatch."""
     seen: dict[str, Any] = {}
 

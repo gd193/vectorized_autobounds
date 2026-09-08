@@ -59,12 +59,8 @@ def test_taylor_bounds_call_preserves_interval_output(dtype: Any) -> None:
 
     assert isinstance(result, Interval)
     expected_dtype = np.float64 if dtype == jnp.float64 else np.float32
-    np.testing.assert_array_equal(
-        np.asarray(result.lower), np.asarray([5.0], dtype=expected_dtype)
-    )
-    np.testing.assert_array_equal(
-        np.asarray(result.upper), np.asarray([7.0], dtype=expected_dtype)
-    )
+    np.testing.assert_array_equal(np.asarray(result.lower), np.asarray([5.0], dtype=expected_dtype))
+    np.testing.assert_array_equal(np.asarray(result.upper), np.asarray([7.0], dtype=expected_dtype))
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
@@ -74,9 +70,7 @@ def test_taylor_bounds_pytree_roundtrip(dtype: Any) -> None:
         jax.config.update("jax_enable_x64", True)
     poly = MixedIntervalPolynomial.create(
         real_coeffs=jnp.asarray([1.0, 2.0], dtype=dtype),
-        interval_coeffs=Interval(
-            jnp.asarray([], dtype=dtype), jnp.asarray([], dtype=dtype)
-        ),
+        interval_coeffs=Interval(jnp.asarray([], dtype=dtype), jnp.asarray([], dtype=dtype)),
         dim=1,
     )
     bounds = TaylorBounds(x0=jnp.asarray(0.25, dtype=dtype), polynomial_enclosure=poly)

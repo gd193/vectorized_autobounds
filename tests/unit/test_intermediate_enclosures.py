@@ -16,6 +16,7 @@ The module's main contributions:
 Coverage scope: intermediate dispatch surface only. End-to-end taylor-
 bound tests live in ``tests/integration/test_taylor_bounds_mlp.py``.
 """
+
 from __future__ import annotations
 
 import os
@@ -28,13 +29,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import jax
+
 jax.config.update("jax_enable_x64", True)
-import jax.numpy as jnp  # noqa: E402
+import jax.numpy as jnp
 
-from jnp_bounds import enclosure_arithmetic as ea  # noqa: E402
-from jnp_bounds import intermediate_enclosures as ie  # noqa: E402
-from jnp_bounds.types import Interval, MixedIntervalPolynomial  # noqa: E402
-
+from jnp_bounds import enclosure_arithmetic as ea
+from jnp_bounds import intermediate_enclosures as ie
+from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
 _DTYPES = [jnp.float32, jnp.float64]
 
@@ -63,21 +64,19 @@ def test_constant_intermediate_enclosure_structural(dtype):
     inter = ie.constant_intermediate_enclosure(val)
 
     # Trust region is the degenerate point [val, val].
-    assert np.array_equal(np.asarray(inter.trust_region.lower),
-                          np.asarray(val))
-    assert np.array_equal(np.asarray(inter.trust_region.upper),
-                          np.asarray(val))
+    assert np.array_equal(np.asarray(inter.trust_region.lower), np.asarray(val))
+    assert np.array_equal(np.asarray(inter.trust_region.upper), np.asarray(val))
     assert inter.trust_region.lower.dtype == dtype
 
     # Enclosure has 1 real coeff (the constant), 0 interval coeffs.
     enc = inter.enclosure
     assert isinstance(enc, MixedIntervalPolynomial)
     assert enc.real_coeffs.shape == (1, *val.shape)
-    assert np.array_equal(np.asarray(enc.real_coeffs[0]),
-                          np.asarray(val))
+    assert np.array_equal(np.asarray(enc.real_coeffs[0]), np.asarray(val))
     assert enc.interval_coeffs.lower.shape == (0,)
     assert enc.interval_coeffs.lower.dtype == dtype, (
-        f"interval lower dtype {enc.interval_coeffs.lower.dtype} != {dtype}")
+        f"interval lower dtype {enc.interval_coeffs.lower.dtype} != {dtype}"
+    )
     assert enc.interval_coeffs.upper.dtype == dtype
 
 
@@ -119,6 +118,7 @@ def test_register_elementwise_primitive_adds_entry():
     """Adding a fresh primitive should appear in the registry. Use a
     throwaway primitive name to avoid leaking state into other tests."""
     import jax.extend as jex
+
     name = "_test_only_throwaway_prim"
     p = jex.core.Primitive(name)
     p.def_abstract_eval(lambda x: jax.core.ShapedArray(x.shape, x.dtype))
@@ -126,6 +126,7 @@ def test_register_elementwise_primitive_adds_entry():
     def fake_enclosure(x0, trust_region, degree):
         # Not actually called, just registered.
         return None
+
     try:
         ie.register_elementwise_primitive(p, fake_enclosure)
         assert ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES[p] is fake_enclosure
@@ -139,22 +140,26 @@ def test_register_elementwise_primitive_adds_entry():
 @pytest.mark.no_required_axes  # dispatch dict membership; dtype-irrelevant
 def test_pushforward_funs_includes_arithmetic_and_elementwise():
     """The returned dict must dispatch:
-      - core arithmetic primitives (add, mul, neg, sub, div, pow,
-        integer_pow)
-      - bilinear primitives (dot_general; broadcast_in_dim)
-      - all registered elementwise primitives
-      - all pass-through primitives (reshape, squeeze, transpose, etc.)
+    - core arithmetic primitives (add, mul, neg, sub, div, pow,
+      integer_pow)
+    - bilinear primitives (dot_general; broadcast_in_dim)
+    - all registered elementwise primitives
+    - all pass-through primitives (reshape, squeeze, transpose, etc.)
     """
     rng = np.random.default_rng(seed=20240507)
     val = jnp.asarray(rng.normal(size=(2,)), dtype=jnp.float32)
-    tr = Interval(jnp.zeros((2,), dtype=jnp.float32),
-                   jnp.ones((2,), dtype=jnp.float32))
+    tr = Interval(jnp.zeros((2,), dtype=jnp.float32), jnp.ones((2,), dtype=jnp.float32))
     arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
     funs = ie.pushforward_funs(arithmetic)
 
     expected_arith = [
-        jax.lax.add_p, jax.lax.div_p, jax.lax.integer_pow_p,
-        jax.lax.mul_p, jax.lax.neg_p, jax.lax.pow_p, jax.lax.sub_p,
+        jax.lax.add_p,
+        jax.lax.div_p,
+        jax.lax.integer_pow_p,
+        jax.lax.mul_p,
+        jax.lax.neg_p,
+        jax.lax.pow_p,
+        jax.lax.sub_p,
     ]
     for prim in expected_arith:
         assert prim in funs, f"missing arithmetic primitive {prim}"
@@ -185,14 +190,12 @@ def test_pass_thru_pushforward_fun_applies_primitive_to_each_coeff(dtype):
     fn = ie._pass_thru_pushforward_fun(jax.lax.reshape_p)
     # Trace reshape to get its params.
     jaxpr = jax.make_jaxpr(lambda v: v.reshape(6))(val).jaxpr
-    eqn = next(e for e in jaxpr.eqns
-               if e.primitive is jax.lax.reshape_p)
+    eqn = next(e for e in jaxpr.eqns if e.primitive is jax.lax.reshape_p)
     out_enc = fn(inter, **eqn.params)
     # The constant's only coeff (val) reshaped to (6,) lives at axis 0.
     assert out_enc.real_coeffs.shape == (1, 6)
     expected = val.reshape(6)
-    assert np.array_equal(np.asarray(out_enc.real_coeffs[0]),
-                          np.asarray(expected))
+    assert np.array_equal(np.asarray(out_enc.real_coeffs[0]), np.asarray(expected))
 
 
 # ─── 5. get_intermediate dispatch ─────────────────────────────────────
@@ -203,9 +206,11 @@ def test_get_intermediate_returns_constant_for_literal():
     """``get_intermediate`` falls back to ``constant_intermediate_enclosure``
     for jaxpr Literals. Construct one via jax.make_jaxpr."""
     import jax.extend as jex
+
     # Build a jaxpr that involves a literal so we can extract one.
     def f(x):
         return x + 3.5
+
     jaxpr = jax.make_jaxpr(f)(jnp.asarray(0.0)).jaxpr
     # Find a Literal in the eqns.
     literal = None
@@ -231,7 +236,6 @@ def test_get_intermediate_returns_constant_for_literal():
 def test_get_intermediate_returns_mapped_intermediate_for_var():
     """When invar is a jex.core.Var, ``get_intermediate`` must return the
     mapped IntermediateEnclosure verbatim — by identity, not a copy."""
-    import jax.extend as jex
     jaxpr = jax.make_jaxpr(lambda x: x + 1.0)(jnp.asarray(0.0)).jaxpr
     var = jaxpr.invars[0]
     sentinel = ie.constant_intermediate_enclosure(jnp.asarray(7.0))
@@ -291,6 +295,7 @@ def test_register_elementwise_function_adds_rewrite_rules_per_dtype():
         rule = ie._JAXPR_REWRITE_RULES[-1]
         pattern_jaxpr, replacement_jaxpr = rule()
         import jax.extend as jex
+
         assert isinstance(pattern_jaxpr, jex.core.Jaxpr)
         assert isinstance(replacement_jaxpr, jex.core.Jaxpr)
     finally:
@@ -326,8 +331,7 @@ def test_pass_thru_pushforward_fun_squeeze_structural(dtype):
     with both real + interval coeffs so the interval-branch vmap also
     executes."""
     enc = _enclosure_with_intervals((1, 3), dtype)
-    tr = Interval(jnp.zeros((1,), dtype=dtype),
-                  jnp.ones((1,), dtype=dtype))
+    tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
     inter = ie.IntermediateEnclosure(enclosure=enc, trust_region=tr)
     fn = ie._pass_thru_pushforward_fun(jax.lax.squeeze_p)
     out = fn(inter, dimensions=(0,))
@@ -348,8 +352,7 @@ def test_pass_thru_pushforward_fun_squeeze_structural(dtype):
 def test_pass_thru_pushforward_fun_transpose_structural(dtype):
     """Transpose permutes axes on each coeff (real + interval branches)."""
     enc = _enclosure_with_intervals((2, 3), dtype)
-    tr = Interval(jnp.zeros((1,), dtype=dtype),
-                  jnp.ones((1,), dtype=dtype))
+    tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
     inter = ie.IntermediateEnclosure(enclosure=enc, trust_region=tr)
     fn = ie._pass_thru_pushforward_fun(jax.lax.transpose_p)
     out = fn(inter, permutation=(1, 0))
@@ -389,21 +392,18 @@ def test_broadcast_in_dim_pushforward_applies_to_each_coeff(dtype):
     real = jnp.asarray([[1.0], [3.0]], dtype=dtype)  # shape (2, 1)
     empty = jnp.asarray([], dtype=dtype).reshape(0, 1)
     enc = MixedIntervalPolynomial.create(
-        real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=1)
-    tr = Interval(jnp.asarray([0.0], dtype=dtype),
-                  jnp.asarray([1.0], dtype=dtype))
+        real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=1
+    )
+    tr = Interval(jnp.asarray([0.0], dtype=dtype), jnp.asarray([1.0], dtype=dtype))
     inter = ie.IntermediateEnclosure(enclosure=enc, trust_region=tr)
     # Broadcast (1,) → (1, 4): broadcast_dimensions=(1,)
-    out_enc = ie._broadcast_in_dim_pushforward_fun(
-        inter, shape=(2, 4), broadcast_dimensions=(1,))
+    out_enc = ie._broadcast_in_dim_pushforward_fun(inter, shape=(2, 4), broadcast_dimensions=(1,))
     # Each coeff (shape (1,)) gets broadcast to shape (2, 4).
     assert out_enc.real_coeffs.shape == (2, 2, 4)
     expected_c0 = jax.lax.broadcast_in_dim(real[0], (2, 4), (1,))
     expected_c1 = jax.lax.broadcast_in_dim(real[1], (2, 4), (1,))
-    assert np.array_equal(np.asarray(out_enc.real_coeffs[0]),
-                          np.asarray(expected_c0))
-    assert np.array_equal(np.asarray(out_enc.real_coeffs[1]),
-                          np.asarray(expected_c1))
+    assert np.array_equal(np.asarray(out_enc.real_coeffs[0]), np.asarray(expected_c0))
+    assert np.array_equal(np.asarray(out_enc.real_coeffs[1]), np.asarray(expected_c1))
 
 
 # ─── 11. pushforward_funs: numeric exercise of arithmetic ops ─────────
@@ -413,8 +413,7 @@ def test_broadcast_in_dim_pushforward_applies_to_each_coeff(dtype):
 def test_pushforward_funs_add_two_constants_numeric(dtype):
     """The dispatch entry for add_p, applied to two constant IntermediateEnclosures,
     must produce the elementwise sum (real-only, exact)."""
-    tr = Interval(jnp.zeros((1,), dtype=dtype),
-                  jnp.ones((1,), dtype=dtype))
+    tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
     arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
     funs = ie.pushforward_funs(arithmetic)
     a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, -1.0], dtype=dtype))
@@ -422,45 +421,45 @@ def test_pushforward_funs_add_two_constants_numeric(dtype):
     out_enc = funs[jax.lax.add_p](a, b)
     # Constants only have a degree-0 (single real) coefficient.
     assert out_enc.real_coeffs.shape[0] == 1
-    assert np.allclose(np.asarray(out_enc.real_coeffs[0]),
-                       np.asarray([2.5, 3.0]),
-                       atol=4 * np.finfo(np.asarray(out_enc.real_coeffs).dtype).eps)
+    assert np.allclose(
+        np.asarray(out_enc.real_coeffs[0]),
+        np.asarray([2.5, 3.0]),
+        atol=4 * np.finfo(np.asarray(out_enc.real_coeffs).dtype).eps,
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_pushforward_funs_integer_pow_on_constant_numeric(dtype):
     """integer_pow on a constant intermediate must yield value**y."""
-    tr = Interval(jnp.zeros((1,), dtype=dtype),
-                  jnp.ones((1,), dtype=dtype))
+    tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
     arithmetic = ea.TaylorEnclosureArithmetic(max_degree=3, trust_region=tr)
     funs = ie.pushforward_funs(arithmetic)
     a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, 3.0], dtype=dtype))
     out_enc = funs[jax.lax.integer_pow_p](a, y=3)
     assert out_enc.real_coeffs.shape[0] == 1
-    assert np.allclose(np.asarray(out_enc.real_coeffs[0]),
-                       np.asarray([8.0, 27.0]),
-                       atol=4 * np.finfo(np.asarray(out_enc.real_coeffs).dtype).eps)
+    assert np.allclose(
+        np.asarray(out_enc.real_coeffs[0]),
+        np.asarray([8.0, 27.0]),
+        atol=4 * np.finfo(np.asarray(out_enc.real_coeffs).dtype).eps,
+    )
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_pushforward_funs_neg_numeric(dtype):
     """Negation must flip sign on each coefficient."""
-    tr = Interval(jnp.zeros((1,), dtype=dtype),
-                  jnp.ones((1,), dtype=dtype))
+    tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
     arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
     funs = ie.pushforward_funs(arithmetic)
     a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, -0.5], dtype=dtype))
     out_enc = funs[jax.lax.neg_p](a)
-    assert np.array_equal(np.asarray(out_enc.real_coeffs[0]),
-                          np.asarray([-2.0, 0.5]))
+    assert np.array_equal(np.asarray(out_enc.real_coeffs[0]), np.asarray([-2.0, 0.5]))
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_pushforward_pow_rejects_nonconstant_exponent(dtype):
     """``pushforward_pow`` must raise NotImplementedError when the
     exponent is not a constant intermediate."""
-    tr = Interval(jnp.zeros((1,), dtype=dtype),
-                  jnp.ones((1,), dtype=dtype))
+    tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
     arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
     funs = ie.pushforward_funs(arithmetic)
     base = ie.constant_intermediate_enclosure(jnp.asarray([2.0], dtype=dtype))
@@ -468,9 +467,9 @@ def test_pushforward_pow_rejects_nonconstant_exponent(dtype):
     real = jnp.asarray([[1.0], [0.5]], dtype=dtype)
     empty = jnp.asarray([], dtype=dtype).reshape(0, 1)
     enc_exp = MixedIntervalPolynomial.create(
-        real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=1)
-    exp_intermediate = ie.IntermediateEnclosure(
-        enclosure=enc_exp, trust_region=tr)
+        real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=1
+    )
+    exp_intermediate = ie.IntermediateEnclosure(enclosure=enc_exp, trust_region=tr)
     with pytest.raises(NotImplementedError):
         funs[jax.lax.pow_p](base, exp_intermediate)
 
@@ -487,18 +486,17 @@ def test_conv_general_dilated_pushforward_is_non_functional():
     ``output_data_shape`` kwarg, so the call raises TypeError before ever
     reaching the bilinear. Lock either failure in: any attempt to use
     this path must fail loudly, not silently return a bad enclosure."""
-    tr = Interval(jnp.zeros((2,), dtype=jnp.float32),
-                  jnp.ones((2,), dtype=jnp.float32))
+    tr = Interval(jnp.zeros((2,), dtype=jnp.float32), jnp.ones((2,), dtype=jnp.float32))
     arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
     fn = ie._conv_general_dilated_pushforward_fun(arithmetic)
     real = jnp.asarray([[1.0, 2.0]], dtype=jnp.float32)
     empty = jnp.asarray([], dtype=jnp.float32).reshape(0, 2)
     enc = MixedIntervalPolynomial.create(
-        real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=2)
+        real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=2
+    )
     inter = ie.IntermediateEnclosure(enclosure=enc, trust_region=tr)
     with pytest.raises((NotImplementedError, TypeError)):
-        fn(inter, inter, outvars=[], dimension_numbers=(((0,), (0,)), ((), ())),
-           precision=None)
+        fn(inter, inter, outvars=[], dimension_numbers=(((0,), (0,)), ((), ())), precision=None)
 
 
 # ─── 13. _elementwise_pushforward_fun numeric on constant input ───────
@@ -512,19 +510,17 @@ def test_elementwise_pushforward_fun_exp_bracket_holds_on_trust_region(dtype):
     the resulting MIP must bracket the true exp(x) at sampled points."""
     rng = np.random.default_rng(seed=20260513)
     radius = 0.25
-    tr = Interval(jnp.asarray([-radius], dtype=dtype),
-                  jnp.asarray([radius], dtype=dtype))
+    tr = Interval(jnp.asarray([-radius], dtype=dtype), jnp.asarray([radius], dtype=dtype))
     arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
     # Build an identity enclosure: P(x) = x, dim=1, degree=1.
     # Real coeffs at degrees [0, ..., N-1] = [const, lin]; here const=0, lin=1.
     # For dim=1 degree=1, num_real_coeffs=1 (degree<1), num_interval_coeffs=1.
     # We use degenerate intervals at the leading degree.
     real_coeffs = jnp.asarray([[0.0]], dtype=dtype)  # constant term = 0
-    intv = jnp.asarray([[1.0]], dtype=dtype)         # linear term = 1 (degenerate)
+    intv = jnp.asarray([[1.0]], dtype=dtype)  # linear term = 1 (degenerate)
     enc_x = MixedIntervalPolynomial.create(
-        real_coeffs=real_coeffs,
-        interval_coeffs=Interval(intv, intv),
-        dim=1)
+        real_coeffs=real_coeffs, interval_coeffs=Interval(intv, intv), dim=1
+    )
     inter = ie.IntermediateEnclosure(enclosure=enc_x, trust_region=tr)
 
     get_exp = ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES[jax.lax.exp_p]
@@ -537,13 +533,16 @@ def test_elementwise_pushforward_fun_exp_bracket_holds_on_trust_region(dtype):
     # exponents are [(0,), (1,), (2,)] — first num_real are real, rest are intervals.
     n_samples = 256
     xs = jnp.asarray(rng.uniform(-radius, radius, size=(n_samples,)), dtype=dtype)
-    real = np.asarray(out_enc.real_coeffs)        # (n_real, 1)
+    real = np.asarray(out_enc.real_coeffs)  # (n_real, 1)
     n_real = out_enc.num_real_coeffs
     lo_ic = np.asarray(out_enc.interval_coeffs.lower)  # (n_intv, 1)
     hi_ic = np.asarray(out_enc.interval_coeffs.upper)  # (n_intv, 1)
     # Exponents for dim=1 degree=2: (0,), (1,), (2,).
     from jnp_bounds.utils.dim_degree_coefficients import (
-        dim_coeff_len_to_degree_cache, dim_degree_to_exponents_cache)
+        dim_coeff_len_to_degree_cache,
+        dim_degree_to_exponents_cache,
+    )
+
     deg = dim_coeff_len_to_degree_cache[(1, out_enc.num_coeffs)]
     exps = np.asarray(dim_degree_to_exponents_cache.np[(1, deg)][0])
     xs_np = np.asarray(xs)
@@ -564,7 +563,9 @@ def test_elementwise_pushforward_fun_exp_bracket_holds_on_trust_region(dtype):
         upper += np.maximum(a, b)
     eps = np.finfo(np.asarray(real).dtype).eps
     slack = 32 * eps * np.maximum(np.abs(truth), 1.0)
-    assert np.all(lower <= truth + slack), \
+    assert np.all(lower <= truth + slack), (
         f"lower bound violated: max gap {np.max(lower - truth - slack)}"
-    assert np.all(truth <= upper + slack), \
+    )
+    assert np.all(truth <= upper + slack), (
         f"upper bound violated: max gap {np.max(truth - upper - slack)}"
+    )

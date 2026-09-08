@@ -9,20 +9,16 @@ Enclosure: p0, [p1_l, p1_u]
 Result: p0 + [p1_l, p1_u] * [c1_i_l, c1_i_u] for each i
 """
 
-import numpy as np
 import warp as wp
-from typing import Tuple
 
-from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map
-from jnp_bounds.warp_kernels.utils.misc import ndim_array_from_shape_dtype, wrap_ffi
-from jnp_bounds.warp_kernels.utils.coeff_io import create_mixed_coeff_io
 from jnp_bounds.warp_kernels.interval_arithmetic import IntervalArithmetic
-from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
-from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
+from jnp_bounds.warp_kernels.utils.coeff_io import create_mixed_coeff_io
+from jnp_bounds.warp_kernels.utils.misc import ndim_array_from_shape_dtype, wrap_ffi
+from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map
 
 
 def kernel_fused_elementwise_compose_degree1(
-    data_shape: Tuple[int, ...],
+    data_shape: tuple[int, ...],
     jnp_dtype,
     dim: int,
     function_index: int,
@@ -39,15 +35,24 @@ def kernel_fused_elementwise_compose_degree1(
     wp_ndarray_t = ndim_array_from_shape_dtype(ndim_jaxarrays, storage_wp_dtype)
     interval_t = dtype_to_vec2_map[compute_wp_dtype]
 
-    num_real = 1       # constant only
-    num_intv = dim     # one interval per dimension
+    num_real = 1  # constant only
+    num_intv = dim  # one interval per dimension
 
     # --- IO + Register types ---
-    inner_io = create_mixed_coeff_io(ndim_jaxarrays, 1, dim, storage_wp_dtype,
-                                      data_shape, compute_dtype=compute_wp_dtype)
+    inner_io = create_mixed_coeff_io(
+        ndim_jaxarrays, 1, dim, storage_wp_dtype, data_shape, compute_dtype=compute_wp_dtype
+    )
 
-    read_real, read_intv_l, read_intv_u = inner_io.read_real, inner_io.read_intv_l, inner_io.read_intv_u
-    write_real, write_intv_l, write_intv_u = inner_io.write_real, inner_io.write_intv_l, inner_io.write_intv_u
+    read_real, read_intv_l, read_intv_u = (
+        inner_io.read_real,
+        inner_io.read_intv_l,
+        inner_io.read_intv_u,
+    )
+    write_real, write_intv_l, write_intv_u = (
+        inner_io.write_real,
+        inner_io.write_intv_l,
+        inner_io.write_intv_u,
+    )
     inner_real_t, inner_intv_t = inner_io.real_t, inner_io.intv_t
     result_real_t, result_intv_t = inner_io.real_t, inner_io.intv_t
     tr_vector_t = wp.types.vector(length=2 * dim, dtype=compute_wp_dtype)
@@ -56,6 +61,7 @@ def kernel_fused_elementwise_compose_degree1(
     interval_mul_ii = ia.mul_ii
 
     from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import get_elementwise_enclosures
+
     enclosure_registry = get_elementwise_enclosures(compute_wp_dtype, degree=1)
 
     if function_index not in enclosure_registry:
@@ -75,7 +81,7 @@ def kernel_fused_elementwise_compose_degree1(
         # Load trust region (storage dtype) into a compute-dtype packed vector.
         tr_bases = tr_vector_t()
         for d in range(wp.static(dim)):
-            tr_bases[wp.static(2 * d)]     = compute_wp_dtype(tr_lower[wp.static(d)])
+            tr_bases[wp.static(2 * d)] = compute_wp_dtype(tr_lower[wp.static(d)])
             tr_bases[wp.static(2 * d + 1)] = compute_wp_dtype(tr_upper[wp.static(d)])
 
         # Load inner polynomial
@@ -120,6 +126,9 @@ def kernel_fused_elementwise_compose_degree1(
         write_intv_l(inner_intv_l_io, result_intv, tid)
         write_intv_u(inner_intv_u_io, result_intv, tid)
 
-    return wrap_ffi(fused_compose_kernel, data_shape,
-                    ['inner_real_io', 'inner_intv_l_io', 'inner_intv_u_io'],
-                    return_jax_ffi_flag)
+    return wrap_ffi(
+        fused_compose_kernel,
+        data_shape,
+        ["inner_real_io", "inner_intv_l_io", "inner_intv_u_io"],
+        return_jax_ffi_flag,
+    )
