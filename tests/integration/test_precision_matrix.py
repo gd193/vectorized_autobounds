@@ -82,7 +82,7 @@ if WORKER_FLAG in sys.argv:
         result["real_dtype"] = str(real.dtype)
         result["real_shape"] = list(real.shape)
         result["real_finite"] = bool(np.all(np.isfinite(real)))
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - worker records type(e).__name__ into JSON for the orchestrator
         result["ok"] = False
         result["err_type"] = type(e).__name__
         result["err"] = str(e)[:300]

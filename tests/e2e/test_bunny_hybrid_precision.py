@@ -160,7 +160,7 @@ if _WORKER_MODE is not None:
 
             mesh = trimesh.load(MESH_PATH, process=False)
             verts = np.asarray(mesh.vertices)
-        except Exception:
+        except (ImportError, OSError, ValueError):
             rng = np.random.default_rng(0)
             verts = rng.uniform(
                 low=[-0.095, 0.033, -0.062], high=[0.061, 0.187, 0.059], size=(10000, 3)

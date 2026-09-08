@@ -115,8 +115,8 @@ def load_x0_batch(n_pts, dtype):
 
         mesh = trimesh.load(MESH_PATH, process=False)
         verts = np.asarray(mesh.vertices)
-    except Exception as e:
-        print(f"WARN: mesh not found ({e}); falling back to AABB-uniform x0")
+    except (ImportError, OSError, ValueError) as e:
+        print(f"WARN: mesh unavailable ({e}); falling back to AABB-uniform x0")
         rng = np.random.default_rng(0)
         verts = rng.uniform(
             low=[-0.095, 0.033, -0.062],
