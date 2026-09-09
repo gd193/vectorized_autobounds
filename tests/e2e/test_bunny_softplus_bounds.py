@@ -646,7 +646,7 @@ def run_orchestrator(args):
             cmd.append("--skip-warp")
         cmd += ["--n-uniform", str(args.n_uniform), "--n-x0", str(args.n_x0)]
         print(f"\n>>> Spawning worker: {' '.join(cmd)}")
-        rc = subprocess.run(cmd, env=os.environ.copy()).returncode
+        rc = subprocess.run(cmd, env=os.environ.copy(), check=False).returncode
         if rc != 0:
             print(f"WORKER {dt} FAILED with exit code {rc}")
             fail += 1
@@ -739,7 +739,7 @@ def test_bunny_softplus_bounds_orchestrated():
     if not os.path.exists(EQX_PATH):
         pytest.skip(f"bunny weights not at {EQX_PATH}")
     cmd = [sys.executable, __file__, "--quick"]
-    rc = subprocess.run(cmd, env=os.environ.copy()).returncode
+    rc = subprocess.run(cmd, env=os.environ.copy(), check=False).returncode
     assert rc == 0, (
         f"bunny_softplus orchestrator returned exit {rc}: at least one "
         "self-consistency / validity / parity / cross-precision check failed"

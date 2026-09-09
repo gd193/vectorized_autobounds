@@ -139,6 +139,7 @@ def _run_cell(precision_mode: str | None, x64: bool, use_warp: bool) -> dict[str
                 argv,
                 capture_output=True,
                 timeout=120,
+                check=False,
             )
         except WorkerTimeoutExpired:
             return _worker_error(

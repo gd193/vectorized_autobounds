@@ -3,7 +3,6 @@ import math
 import warp as wp
 
 from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
-from jnp_bounds.warp_kernels.interval_arithmetic import IntervalArithmetic
 from jnp_bounds.warp_kernels.utils.types import get_enclosure_types
 
 
@@ -12,8 +11,6 @@ def get_elementwise_enclosures(wp_dtype, degree):
     Returns a dictionary of Warp enclosure functions for various elementwise functions.
     The functions are specialized for the given wp_dtype and Taylor degree.
     """
-
-    ia = IntervalArithmetic(wp_dtype)
 
     # --- Mathematical Constants (Precomputed at Python Level) ---
     INV_SQRT_2PI = wp_dtype(1.0 / math.sqrt(2.0 * math.pi))

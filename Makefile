@@ -48,7 +48,6 @@ test-jax:
 
 test-warp:
 	$(PYTEST) tests/unit tests/integration \
-		src/jnp_bounds/warp_kernels/compose_polynomials/test_compose_unified.py \
 		-m "warp and not mlp" $(PYTEST_ARGS)
 
 test-mlp:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from typing import Any
 
 import jax
@@ -168,7 +169,7 @@ def test_softplus_p2_intervals_are_nested(dtype: Any):
             2,
         )
         intervals.append((_scalar(enc.interval_coeffs.lower), _scalar(enc.interval_coeffs.upper)))
-    for inner, outer in zip(intervals[:-1], intervals[1:], strict=True):
+    for inner, outer in itertools.pairwise(intervals):
         assert outer[0] <= inner[0]
         assert outer[1] >= inner[1]
 

@@ -390,7 +390,7 @@ def run_orchestrator(args):
         if args.quick:
             cmd.append("--quick")
         print(f"\n>>> Spawning worker: mode={mode}")
-        rc = subprocess.run(cmd, env=os.environ.copy()).returncode
+        rc = subprocess.run(cmd, env=os.environ.copy(), check=False).returncode
         if rc != 0:
             print(f"  WORKER {mode} FAILED (exit {rc})")
             sys.exit(1)
@@ -499,7 +499,7 @@ def test_bunny_hybrid_precision_orchestrated():
     if not os.path.exists(EQX_PATH):
         pytest.skip(f"bunny weights not at {EQX_PATH}")
     cmd = [sys.executable, __file__, "--quick"]
-    rc = subprocess.run(cmd, env=os.environ.copy()).returncode
+    rc = subprocess.run(cmd, env=os.environ.copy(), check=False).returncode
     assert rc == 0, (
         f"bunny_hybrid_precision orchestrator returned exit {rc}: "
         "the mixed-precision path failed the validity-tightening gate"

@@ -82,9 +82,9 @@ def binary_interval_operator(
             name_b = param_names[interval_args[1]]
             a = bound_args.arguments[name_a]
             b = bound_args.arguments[name_b]
-            if isinstance(a, float) or isinstance(a, int):
+            if isinstance(a, float | int):
                 a = jnp.asarray(a)
-            if isinstance(b, float) or isinstance(b, int):
+            if isinstance(b, float | int):
                 b = jnp.asarray(b)
 
             if isinstance(a, jnp.ndarray) and isinstance(b, jnp.ndarray):
@@ -252,7 +252,7 @@ def arbitrary_product_bilinear(
         )
         return Interval(jnp.min(endpoint_products, axis=0), jnp.max(endpoint_products, axis=0))
     else:
-        raise ValueError("Invalid types for arbitrary_product_bilinear.")
+        raise TypeError("Invalid types for arbitrary_product_bilinear.")
 
 
 def matrix_multiplication(
@@ -575,7 +575,7 @@ def at_set(a: IntervalInput, indices: IndexInput, values: Interval | Numeric) ->
         upper_set = a.upper.at[indices].set(values)
         return Interval(lower_set, upper_set)
     else:
-        raise ValueError("Invalid types for at_set operation.")
+        raise TypeError("Invalid types for at_set operation.")
 
 
 @overload
@@ -605,4 +605,4 @@ def at_add(a: IntervalInput, indices: IndexInput, values: Numeric | IntervalInpu
         upper_add = a.upper.at[indices].add(values)
         return Interval(lower_add, upper_add)
     else:
-        raise ValueError("Invalid types for at_add operation.")
+        raise TypeError("Invalid types for at_add operation.")

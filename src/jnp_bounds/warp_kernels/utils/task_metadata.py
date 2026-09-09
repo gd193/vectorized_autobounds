@@ -64,7 +64,7 @@ def build_grouped_tasks(
     active = [i for i, k in enumerate(k_vec_all) if k[0] == 0]
     contribs = {
         c: [i for i, v in enumerate([inv_idx[j] for j in active]) if v == c]
-        for c in set(inv_idx[j] for j in active)
+        for c in {inv_idx[j] for j in active}
     }
 
     grouped = {}

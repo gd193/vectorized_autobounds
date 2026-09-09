@@ -1197,7 +1197,7 @@ def test_at_set_invalid_types_raises():
     class NotArrayOrInterval:
         pass
 
-    with pytest.raises(ValueError, match="Invalid types for at_set"):
+    with pytest.raises(TypeError, match="Invalid types for at_set"):
         ia.at_set(NotArrayOrInterval(), 0, 1.0)
 
 
@@ -1245,7 +1245,7 @@ def test_at_add_invalid_types_raises():
     class NotArrayOrInterval:
         pass
 
-    with pytest.raises(ValueError, match="Invalid types for at_add"):
+    with pytest.raises(TypeError, match="Invalid types for at_add"):
         ia.at_add(NotArrayOrInterval(), 0, 1.0)
 
 
@@ -1935,7 +1935,7 @@ def test_arbitrary_bilinear_assume_product_true_scalar_mul_brackets_truth(dtype)
     contract on its actual use case: scalar × scalar."""
     np_dtype = _np_dtype_for(dtype)
     rng = np.random.default_rng(2)
-    for trial in range(8):
+    for _trial in range(8):
         a_lo = float(rng.uniform(-2, 2))
         a_hi = a_lo + float(rng.uniform(0.1, 1.0))
         b_lo = float(rng.uniform(-2, 2))

@@ -552,7 +552,7 @@ def compose_polynomials(
     try:
         dim_coeff_len_to_degree_cache[(1, outer_poly.num_coeffs)]
     except KeyError:
-        raise ValueError("The outer polynomial must be univariate.")
+        raise ValueError("The outer polynomial must be univariate.") from None
     degree_outer = dim_coeff_len_to_degree_cache[(1, outer_poly.num_coeffs)]
 
     ## Adjust inner polynomial to have zero constant term ()

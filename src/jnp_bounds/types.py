@@ -13,11 +13,11 @@ from jnp_bounds.polynomial_layout import layout_from_coeff_len
 jax_NDArray = Num[Array, "*any"]
 jax_IndexArray = UInt[Array, "*any"]
 jax_NDMatrix = Num[Array, "*any"]
-Number = Union[float, int]
-Numeric = Union[Number, jax_NDArray]
+Number = float | int
+Numeric = Number | jax_NDArray
 IntervalInput = Union["Interval", jax_NDArray]
-IndexInput = Union[int, slice, jax_IndexArray]
-Axis = Union[int, Sequence[int], None]
+IndexInput = int | slice | jax_IndexArray
+Axis = int | Sequence[int] | None
 
 
 # ─── Dtype policy ─────────────────────────────────────────────────────

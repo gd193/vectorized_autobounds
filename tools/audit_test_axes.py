@@ -51,10 +51,9 @@ def _const_str(node):
         return node.attr
     if isinstance(node, ast.Name):
         return node.id
-    if isinstance(node, ast.Call):
-        # pytest.param(jnp.float32, id=...) → first arg
-        if node.args:
-            return _const_str(node.args[0])
+    # pytest.param(jnp.float32, id=...) → first arg
+    if isinstance(node, ast.Call) and node.args:
+        return _const_str(node.args[0])
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
         inner = _const_str(node.operand)
         return f"-{inner}" if inner else None
@@ -66,9 +65,7 @@ def _is_parametrize(dec):
     if not isinstance(dec, ast.Call):
         return False
     func = dec.func
-    if isinstance(func, ast.Attribute) and func.attr == "parametrize":
-        return True
-    return False
+    return isinstance(func, ast.Attribute) and func.attr == "parametrize"
 
 
 def _is_no_required_axes(dec):
