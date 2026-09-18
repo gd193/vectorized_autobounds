@@ -44,6 +44,7 @@ import jax.numpy as jnp
 
 from jnp_bounds import elementwise_functions as ef
 from jnp_bounds.types import Interval
+from tests._containment import ContainmentCheck
 from tests._helpers import assert_close
 
 _DTYPES = [jnp.float32, jnp.float64]
@@ -300,7 +301,8 @@ _RANGE_FUNCS = ["exp", "log", "sigmoid", "softplus", "relu", "leaky_relu", "abs"
 
 @pytest.mark.parametrize("name", _RANGE_FUNCS)
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_get_range_brackets_dense_samples(name, dtype):
+@pytest.mark.parametrize("ulp_tolerance", [4.0])
+def test_get_range_brackets_dense_samples(name, dtype, ulp_tolerance):
     """Pattern C — the returned interval must contain f(x) for every x in
     the trust region. Sample 1024 points per region across 8 regions."""
     rng = np.random.default_rng(seed=20240507)
@@ -325,10 +327,14 @@ def test_get_range_brackets_dense_samples(name, dtype):
     f = ef.get_function(fid)
     fv = np.asarray(f(jnp.asarray(xs.astype(np_dt))))
 
-    eps = np.finfo(np_dt).eps
-    slack = 16 * eps * np.maximum(np.abs(fv), 1.0)
-    assert np.all(fv >= rng_lo[:, None] - slack), f"{name} {dtype}: get_range lower violated"
-    assert np.all(fv <= rng_hi[:, None] + slack), f"{name} {dtype}: get_range upper violated"
+    check = ContainmentCheck(dtype=np_dt, ulp_tolerance=ulp_tolerance)
+    check.observe(
+        np.broadcast_to(rng_lo[:, None], fv.shape),
+        np.broadcast_to(rng_hi[:, None], fv.shape),
+        fv,
+        msg=f"{name} {dtype}: get_range",
+    )
+    check.finish()
 
 
 @pytest.mark.no_required_axes  # NotImplementedError raise path; dtype-irrelevant
@@ -634,7 +640,10 @@ def test_maximum_value_uses_interior_extremum(dtype):
     ],
 )
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_get_range_brackets_when_region_excludes_extrema(name, extremum, side, dtype):
+@pytest.mark.parametrize("ulp_tolerance", [4.0])
+def test_get_range_brackets_when_region_excludes_extrema(
+    name, extremum, side, dtype, ulp_tolerance
+):
     """Pattern C — on regions strictly excluding the extremum, get_range
     must bracket f. Avoids the imprecise-extremum-constant slack issue
     documented in the swish/gelu skip-list at lines 274-281."""
@@ -657,10 +666,14 @@ def test_get_range_brackets_when_region_excludes_extrema(name, extremum, side, d
     xs = lo[:, None] + ts[None, :] * (hi - lo)[:, None]
     f = ef.get_function(fid)
     fv = np.asarray(f(jnp.asarray(xs.astype(np_dt))))
-    eps = np.finfo(np_dt).eps
-    slack = 32 * eps * np.maximum(np.abs(fv), 1.0)
-    assert np.all(fv >= rng_lo[:, None] - slack), f"{name} {side} {dtype}: get_range lower violated"
-    assert np.all(fv <= rng_hi[:, None] + slack), f"{name} {side} {dtype}: get_range upper violated"
+    check = ContainmentCheck(dtype=np_dt, ulp_tolerance=ulp_tolerance)
+    check.observe(
+        np.broadcast_to(rng_lo[:, None], fv.shape),
+        np.broadcast_to(rng_hi[:, None], fv.shape),
+        fv,
+        msg=f"{name} {side} {dtype}: get_range",
+    )
+    check.finish()
 
 
 # ─── 12. dtype contract on get_range output ───────────────────────────

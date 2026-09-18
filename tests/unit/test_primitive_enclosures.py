@@ -20,9 +20,9 @@ Covers the public surface:
 Notes:
   - Soundness sampling: ≥256 deterministic samples per region.
   - fp32 + fp64 matrix on numerical tests.
-  - get_range constants for gelu / hard_silu / swish are approximate
-    (3-digit local minima); soundness slack accommodates only the smooth
-    sharp-path functions where the math is exact.
+  - Containment: exact pass; nonzero misses up to ulp_tolerance xfail;
+    misses above the threshold fail. No epsilon or fixed absolute slack.
+  - All sampled regions are checked before reporting a bounded xfail.
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ import jax.numpy as jnp
 from jnp_bounds import elementwise_functions as ef
 from jnp_bounds import primitive_enclosures as pe
 from jnp_bounds.types import Interval, MixedIntervalPolynomial
+from tests._containment import ContainmentCheck
 
 _DTYPES = [jnp.float32, jnp.float64]
 
@@ -172,7 +173,10 @@ _SHARP_MONOTONIC_FUNCS = [
 
 @pytest.mark.parametrize("fid,degree,lo,hi", _SHARP_MONOTONIC_FUNCS)
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_sharp_enclosure_monotonic_derivative_brackets_truth(fid, degree, lo, hi, dtype):
+@pytest.mark.parametrize("ulp_tolerance", [4.0])
+def test_sharp_enclosure_monotonic_derivative_brackets_truth(
+    fid, degree, lo, hi, dtype, ulp_tolerance
+):
     """Pattern C — for FunctionIds with monotone (degree)th derivative,
     the resulting enclosure must satisfy lower(x) ≤ f(x) ≤ upper(x) for
     all x in the trust region."""
@@ -194,7 +198,7 @@ def test_sharp_enclosure_monotonic_derivative_brackets_truth(fid, degree, lo, hi
             "test_get_elementwise_taylor_enclosure_soundness"
         )
 
-    eps = np.finfo(np_dt).eps
+    check = ContainmentCheck(dtype=np_dt, ulp_tolerance=ulp_tolerance)
     n_samples = 256
     for i in range(n_regions):
         rl, rh = region_lo[i], region_hi[i]
@@ -210,15 +214,13 @@ def test_sharp_enclosure_monotonic_derivative_brackets_truth(fid, degree, lo, hi
         xs = _sample_region(rl, rh, n_samples).astype(np_dt)
         lower, upper = _eval_enclosure_at(enc, np.asarray(x0_scalar), xs.astype(np.float64))
         truth = np.asarray(f(jnp.asarray(xs))).astype(np.float64)
-        slack = 32 * eps * np.maximum(np.abs(truth), 1.0)
-        assert np.all(truth >= lower - slack), (
-            f"{fid.name} d{degree} {dtype}: lower violated\n"
-            f"  region [{rl},{rh}], worst diff {np.min(truth - lower):.3e}"
+        check.observe(
+            lower,
+            upper,
+            truth,
+            msg=f"region [{rl}, {rh}], center={float(x0_scalar)}, dtype={dtype}",
         )
-        assert np.all(truth <= upper + slack), (
-            f"{fid.name} d{degree} {dtype}: upper violated\n"
-            f"  region [{rl},{rh}], worst diff {np.max(truth - upper):.3e}"
-        )
+    check.finish()
 
 
 @pytest.mark.no_required_axes  # ValueError raise path; dtype-irrelevant
@@ -248,7 +250,8 @@ def test_sharp_enclosure_monotonic_derivative_negative_degree_raises():
     ],
 )
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_sharp_quadratic_even_hessian_brackets_truth(fid, lo, hi, dtype):
+@pytest.mark.parametrize("ulp_tolerance", [4.0])
+def test_sharp_quadratic_even_hessian_brackets_truth(fid, lo, hi, dtype, ulp_tolerance):
     """Pattern C — soundness on the even-Hessian fast path."""
     np_dt = _np_dtype_for(dtype)
     rng = np.random.default_rng(seed=20240507)
@@ -257,7 +260,7 @@ def test_sharp_quadratic_even_hessian_brackets_truth(fid, lo, hi, dtype):
     half_widths = rng.uniform(0.05, 0.5, n_regions)
     f = ef.get_function(fid)
 
-    eps = np.finfo(np_dt).eps
+    check = ContainmentCheck(dtype=np_dt, ulp_tolerance=ulp_tolerance)
     n_samples = 256
     for i in range(n_regions):
         rl, rh = centers[i] - half_widths[i], centers[i] + half_widths[i]
@@ -269,9 +272,13 @@ def test_sharp_quadratic_even_hessian_brackets_truth(fid, lo, hi, dtype):
         xs = _sample_region(rl, rh, n_samples).astype(np_dt)
         lower, upper = _eval_enclosure_at(enc, np.asarray(x0_scalar), xs.astype(np.float64))
         truth = np.asarray(f(jnp.asarray(xs))).astype(np.float64)
-        slack = 32 * eps * np.maximum(np.abs(truth), 1.0)
-        assert np.all(truth >= lower - slack)
-        assert np.all(truth <= upper + slack)
+        check.observe(
+            lower,
+            upper,
+            truth,
+            msg=f"region [{rl}, {rh}], center={float(x0_scalar)}, dtype={dtype}",
+        )
+    check.finish()
 
 
 # ─── 4. bounded_derivative_enclosure — structural ─────────────────────
@@ -348,7 +355,8 @@ def test_combine_coefficients_rejects_multivariate_real():
 
 @pytest.mark.parametrize("exponent", [0.5, -0.5, 2.0, 1.0 / 3])
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_pow_enclosure_brackets_truth_on_positive_region(exponent, dtype):
+@pytest.mark.parametrize("ulp_tolerance", [4.0])
+def test_pow_enclosure_brackets_truth_on_positive_region(exponent, dtype, ulp_tolerance):
     """Pattern C — pow_enclosure must bracket x**exponent over a strictly
     positive trust region. Negative regions need integer exponent and the
     enc_neg branch; covered separately below."""
@@ -361,7 +369,7 @@ def test_pow_enclosure_brackets_truth_on_positive_region(exponent, dtype):
     region_hi = centers + half_widths
     degree = 2
 
-    eps = np.finfo(np_dt).eps
+    check = ContainmentCheck(dtype=np_dt, ulp_tolerance=ulp_tolerance)
     for i in range(n_regions):
         rl, rh = float(region_lo[i]), float(region_hi[i])
         x0_scalar = jnp.asarray(centers[i], dtype=dtype)
@@ -371,13 +379,13 @@ def test_pow_enclosure_brackets_truth_on_positive_region(exponent, dtype):
         xs = _sample_region(rl, rh, 256).astype(np_dt)
         lower, upper = _eval_enclosure_at(enc, np.asarray(x0_scalar), xs.astype(np.float64))
         truth = (xs.astype(np.float64)) ** exponent
-        slack = 64 * eps * np.maximum(np.abs(truth), 1.0)
-        assert np.all(truth >= lower - slack), (
-            f"exp={exponent} {dtype}: lower violated, worst {np.min(truth - lower):.3e}"
+        check.observe(
+            lower,
+            upper,
+            truth,
+            msg=f"region [{rl}, {rh}], center={float(x0_scalar)}, dtype={dtype}",
         )
-        assert np.all(truth <= upper + slack), (
-            f"exp={exponent} {dtype}: upper violated, worst {np.max(truth - upper):.3e}"
-        )
+    check.finish()
 
 
 # ─── 7. get_elementwise_taylor_enclosure — full dispatch ──────────────
@@ -401,12 +409,11 @@ _DISPATCH_MATRIX = [
 @pytest.mark.parametrize("fid,lo,hi,max_degree", _DISPATCH_MATRIX)
 @pytest.mark.parametrize("degree", [1, 2, 3])
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_get_elementwise_taylor_enclosure_brackets_truth(fid, lo, hi, max_degree, degree, dtype):
-    """Pattern C — full-dispatch soundness across the supported function
-    matrix at degrees 1 and 2 (degree 3 covered separately for smooth
-    funcs only, since the non-monotone fallback at degree 3 plus the
-    approximate _FUNCTION_DATA constants combine to a soundness slack
-    above what a hardened test should permit)."""
+@pytest.mark.parametrize("ulp_tolerance", [4.0])
+def test_get_elementwise_taylor_enclosure_brackets_truth(
+    fid, lo, hi, max_degree, degree, dtype, ulp_tolerance
+):
+    """Full-dispatch containment with a parameterized hard output-ULP limit."""
     if degree > max_degree:
         pytest.skip("degree exceeds max for this fid in matrix")
     np_dt = _np_dtype_for(dtype)
@@ -417,7 +424,7 @@ def test_get_elementwise_taylor_enclosure_brackets_truth(fid, lo, hi, max_degree
     region_lo = np.maximum(centers - half_widths, lo)
     region_hi = np.minimum(centers + half_widths, hi)
 
-    eps = np.finfo(np_dt).eps
+    check = ContainmentCheck(dtype=np_dt, ulp_tolerance=ulp_tolerance)
     f = ef.get_function(fid)
     for i in range(n_regions):
         rl, rh = float(region_lo[i]), float(region_hi[i])
@@ -435,25 +442,13 @@ def test_get_elementwise_taylor_enclosure_brackets_truth(fid, lo, hi, max_degree
                 xs = xs[(np.abs(xs - 3.0) > 1e-3) & (np.abs(xs + 3.0) > 1e-3)]
         lower, upper = _eval_enclosure_at(enc, np.asarray(x0_scalar), xs.astype(np.float64))
         truth = np.asarray(f(jnp.asarray(xs))).astype(np.float64)
-        # Slack: looser for fp32 chains; the get_range fallback for
-        # non-monotone derivatives uses approximate _FUNCTION_DATA
-        # constants for gelu / hard_silu / swish, which pushes the
-        # accepted slack to ~3e-3 for those — still far below any
-        # legitimate enclosure width on intervals of half-width ≥ 0.05.
-        if fid.name in ("gelu", "hard_silu", "swish"):
-            slack = 1e-3
-        else:
-            slack = 64 * eps * np.maximum(np.abs(truth), 1.0)
-        assert np.all(truth >= lower - slack), (
-            f"{fid.name} deg={degree} {dtype}: lower violated\n"
-            f"  region [{rl:.4f},{rh:.4f}] x0={float(x0_scalar):.4f}\n"
-            f"  worst diff {np.min(truth - lower):.3e}"
+        check.observe(
+            lower,
+            upper,
+            truth,
+            msg=f"region [{rl}, {rh}], center={float(x0_scalar)}, dtype={dtype}",
         )
-        assert np.all(truth <= upper + slack), (
-            f"{fid.name} deg={degree} {dtype}: upper violated\n"
-            f"  region [{rl:.4f},{rh:.4f}] x0={float(x0_scalar):.4f}\n"
-            f"  worst diff {np.max(truth - upper):.3e}"
-        )
+    check.finish()
 
 
 # ─── 8. _select_3way_per_index — direct unit test ─────────────────────
@@ -590,7 +585,10 @@ def test_interval_endpoint_negative_exp_zero_crossing_uses_inf_endpoint(dtype):
 
 @pytest.mark.parametrize("exponent", [2.0, 3.0])  # integer exps
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_pow_enclosure_brackets_truth_on_negative_region_integer_exp(exponent, dtype):
+@pytest.mark.parametrize("ulp_tolerance", [4.0])
+def test_pow_enclosure_brackets_truth_on_negative_region_integer_exp(
+    exponent, dtype, ulp_tolerance
+):
     """Pattern C — for integer exponent, pow_enclosure on a strictly
     negative trust region must still bracket x**exponent. Exercises the
     enc_neg branch (interval_endpoint's `endpoint_if_always_negative`)."""
@@ -601,7 +599,7 @@ def test_pow_enclosure_brackets_truth_on_negative_region_integer_exp(exponent, d
     half_widths = rng.uniform(0.05, 0.3, n_regions)
     degree = 2
 
-    eps = np.finfo(np_dt).eps
+    check = ContainmentCheck(dtype=np_dt, ulp_tolerance=ulp_tolerance)
     for i in range(n_regions):
         rl = float(centers[i] - half_widths[i])
         rh = float(centers[i] + half_widths[i])
@@ -614,15 +612,13 @@ def test_pow_enclosure_brackets_truth_on_negative_region_integer_exp(exponent, d
         xs = _sample_region(rl, rh, 256).astype(np_dt)
         lower, upper = _eval_enclosure_at(enc, np.asarray(x0_scalar), xs.astype(np.float64))
         truth = (xs.astype(np.float64)) ** exponent
-        slack = 128 * eps * np.maximum(np.abs(truth), 1.0)
-        assert np.all(truth >= lower - slack), (
-            f"int exp={exponent} {dtype} neg-region: lower violated, "
-            f"worst {np.min(truth - lower):.3e}"
+        check.observe(
+            lower,
+            upper,
+            truth,
+            msg=f"region [{rl}, {rh}], center={float(x0_scalar)}, dtype={dtype}",
         )
-        assert np.all(truth <= upper + slack), (
-            f"int exp={exponent} {dtype} neg-region: upper violated, "
-            f"worst {np.max(truth - upper):.3e}"
-        )
+    check.finish()
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)

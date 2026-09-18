@@ -13,6 +13,7 @@ from mpmath import mp
 
 from jnp_bounds import primitive_enclosures as pe
 from jnp_bounds.types import Interval
+from tests._containment import ContainmentCheck
 
 jax.config.update("jax_enable_x64", True)
 mp.dps = 80
@@ -128,7 +129,10 @@ def test_softplus_degenerate_region_reaches_ratio_limit(dtype: Any):
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_softplus_enclosure_contains_high_precision_function_values(dtype: Any):
+@pytest.mark.parametrize("ulp_tolerance", [4.0])
+def test_softplus_enclosure_contains_high_precision_function_values(
+    dtype: Any, ulp_tolerance: float
+):
     np_dtype = np.float32 if dtype == jnp.float32 else np.float64
     x0_value = 0.37
     radius = 0.8
@@ -138,21 +142,22 @@ def test_softplus_enclosure_contains_high_precision_function_values(dtype: Any):
     enc = pe.get_elementwise_taylor_enclosure(
         pe.elementwise_functions.SOFTPLUS, x0, Interval(a, b), 2
     )
-    c0 = _scalar(enc.real_coeffs[0])
-    c1 = _scalar(enc.real_coeffs[1])
-    p2_lo = _scalar(enc.interval_coeffs.lower)
-    p2_hi = _scalar(enc.interval_coeffs.upper)
+    c0 = mp.mpf(_scalar(enc.real_coeffs[0]))
+    c1 = mp.mpf(_scalar(enc.real_coeffs[1]))
+    p2_lo = mp.mpf(_scalar(enc.interval_coeffs.lower))
+    p2_hi = mp.mpf(_scalar(enc.interval_coeffs.upper))
     x0_fp = _scalar(x0)
-    for x_value in np.linspace(_scalar(a), _scalar(b), 257):
-        t = x_value - x0_fp
-        truth = _scalar(mp.log(1 + mp.exp(mp.mpf(x_value))))
+    check = ContainmentCheck(dtype=np_dtype, ulp_tolerance=ulp_tolerance)
+    # Isolate coefficient construction: evaluate stored coefficients and the
+    # mathematical function at high precision, including the exact center.
+    for x_value in np.r_[x0_fp, np.linspace(_scalar(a), _scalar(b), 257)]:
+        t = mp.mpf(x_value) - mp.mpf(x0_fp)
+        truth = mp.log1p(mp.exp(mp.mpf(x_value)))
         p = c0 + c1 * t
         lower = p + min(p2_lo * t * t, p2_hi * t * t)
         upper = p + max(p2_lo * t * t, p2_hi * t * t)
-        coefficient_slack = 2 * _scalar(np.spacing(np.asarray(c0, dtype=np_dtype)))
-        coefficient_slack += 2 * _scalar(np.spacing(np.asarray(c1, dtype=np_dtype))) * abs(t)
-        assert truth >= lower - coefficient_slack
-        assert truth <= upper + coefficient_slack
+        check.observe(lower, upper, truth, msg=f"{dtype} x={x_value} center={x0_fp}")
+    check.finish()
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
