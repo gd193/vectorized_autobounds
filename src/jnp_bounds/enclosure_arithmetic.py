@@ -143,7 +143,7 @@ class TaylorEnclosureArithmetic:
         trust_region: Interval,
         precision_mode: str | None = None,
         policy: DtypePolicy | None = None,
-        composition_algorithm: CompositionAlgorithm | None = None,
+        composition_algorithm: CompositionAlgorithm | Literal["softplus_cheap"] | None = None,
         composition_implementation: CompositionImplementation | None = None,
     ):
         """Initializer.
@@ -153,7 +153,8 @@ class TaylorEnclosureArithmetic:
             in this class
           trust_region: an interval that contains x-x0 (not x!).
           composition_algorithm: mathematical composition strategy. Defaults to
-            the existing polynomial-composition algorithm.
+            the standard algorithm. ``"softplus_cheap"`` specializes univariate
+            degree-two Softplus (JAX); unsupported cases use the standard path.
           composition_implementation: implementation of the standard algorithm:
             ``"jax"``, ``"warp"``, or ``"warp_fused"``.
           precision_mode: one of "fp32", "mixed", "fp64", or None (default,
@@ -174,6 +175,9 @@ class TaylorEnclosureArithmetic:
                 f"unknown composition_implementation {composition_implementation!r}; "
                 f"expected one of {_COMPOSITION_IMPLEMENTATIONS}"
             )
+        self.softplus_cheap = composition_algorithm == "softplus_cheap"
+        if self.softplus_cheap:
+            composition_algorithm = None
         if composition_algorithm is not None and not callable(composition_algorithm):
             raise TypeError("composition_algorithm must be callable")
         self.composition_algorithm = (
@@ -434,6 +438,37 @@ class TaylorEnclosureArithmetic:
             arg_enclosure: TaylorEnclosure, arg_trust_region: Interval | None = None
         ) -> TaylorEnclosure:
             self._validate_taylor_enclosure(arg_enclosure)
+
+            from jnp_bounds.primitive_enclosures import softplus_enclosure
+
+            use_softplus_cheap = (
+                self.softplus_cheap
+                and self.composition_implementation == "jax"
+                and get_elementwise_enclosure is softplus_enclosure
+                and self.dim == 1
+                and self.max_degree == 2
+                and arg_enclosure.num_real_coeffs == 2
+                and arg_enclosure.num_interval_coeffs == 1
+                and arg_enclosure.basis == "monomial"
+            )
+            if use_softplus_cheap:
+                from jnp_bounds._softplus_composition import (
+                    compose_softplus_cheap,
+                    softplus_cheap_argument_range,
+                )
+
+                elemental_region = softplus_cheap_argument_range(
+                    arg_enclosure, self.trust_region, arg_trust_region
+                )
+                x0 = arg_enclosure.real_coeffs[0]
+                elementwise_enclosure = jax.vmap(
+                    get_elementwise_enclosure, in_axes=(0, 0, None), out_axes=1
+                )(x0, elemental_region, self.max_degree)
+                return compose_softplus_cheap(
+                    cast(ElementwiseTaylorEnclosure, elementwise_enclosure),
+                    arg_enclosure,
+                    self.trust_region,
+                )
 
             # ── Fused Warp fast path ─────────────────────────────────────────
             # The fused kernel computes arg_range, primitive enclosure, compose,

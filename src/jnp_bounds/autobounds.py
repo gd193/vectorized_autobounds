@@ -17,7 +17,7 @@
 import dataclasses
 import inspect
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import jax.extend as jex
@@ -84,7 +84,9 @@ def taylor_bounds(
     max_degree: int,
     precision_mode: str | None = None,
     trace_hook: Callable[..., None] | None = None,
-    composition_algorithm: enclosure_arithmetic.CompositionAlgorithm | None = None,
+    composition_algorithm: enclosure_arithmetic.CompositionAlgorithm
+    | Literal["softplus_cheap"]
+    | None = None,
     composition_implementation: enclosure_arithmetic.CompositionImplementation | None = None,
 ) -> Callable[..., TaylorBounds]:
     """Returns version of f that returns a TaylorBounds object.
@@ -121,7 +123,8 @@ def taylor_bounds(
         Fires at trace time, so values are concrete only under an eager call.
         ``None`` (default) adds no work to the walk.
       composition_algorithm: mathematical composition strategy. Defaults to
-        the existing polynomial-composition algorithm.
+        the standard algorithm. ``"softplus_cheap"`` selects the JAX univariate
+        quadratic Softplus specialization, with standard fallback elsewhere.
       composition_implementation: implementation of the standard algorithm:
         ``"jax"``, ``"warp"``, or ``"warp_fused"``.
 

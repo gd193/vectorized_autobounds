@@ -33,6 +33,41 @@ from tests._helpers import assert_brackets, assert_close, assert_dtype
 _DTYPES = [jnp.float32, jnp.float64]
 
 
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("compiled", [False, True])
+def test_specialized_product_helpers_exact_reference(dtype, compiled):
+    a = jnp.array([-17.0, -0.1, 0.0, 0.1, 17.0], dtype=dtype)
+    b = jnp.array([3.0, -7.0, 2.0, 7.0, -3.0], dtype=dtype)
+    points = jax.jit(ia.multiply_points) if compiled else ia.multiply_points
+    point_result = points(a, b)
+    for av, bv, lo, hi in zip(
+        np.asarray(a),
+        np.asarray(b),
+        np.asarray(point_result.lower),
+        np.asarray(point_result.upper),
+        strict=True,
+    ):
+        exact = F(float(av)) * F(float(bv))
+        assert F(float(lo)) <= exact <= F(float(hi))
+
+    interval = Interval(jnp.minimum(a, b), jnp.maximum(a, b))
+    scale = jnp.array([-2.0, 3.0, -1.0, 0.5, 2.0], dtype=dtype)
+    scale_interval = (
+        jax.jit(ia.multiply_interval_by_point) if compiled else ia.multiply_interval_by_point
+    )
+    interval_result = scale_interval(interval, scale)
+    for alo, ahi, bv, lo, hi in zip(
+        np.asarray(interval.lower),
+        np.asarray(interval.upper),
+        np.asarray(scale),
+        np.asarray(interval_result.lower),
+        np.asarray(interval_result.upper),
+        strict=True,
+    ):
+        exact = sorted((F(float(alo)) * F(float(bv)), F(float(ahi)) * F(float(bv))))
+        assert F(float(lo)) <= exact[0] <= exact[1] <= F(float(hi))
+
+
 # Coverage-matrix gate: every test in this file must collectively cover
 # dtype ∈ {fp32, fp64} via parametrize, OR opt out with
 # @pytest.mark.no_required_axes. The file is large (~1500 lines) and

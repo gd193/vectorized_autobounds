@@ -35,7 +35,8 @@ def test_fp64_softplus_nested_jit_is_handled_by_public_bound_api() -> None:
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("depth", [1, 2, 4, 8])
 @pytest.mark.parametrize("ulp_tolerance", [4.0])
-def test_public_softplus_chain_evaluation(dtype, depth, ulp_tolerance):
+@pytest.mark.parametrize("algorithm", [None, "softplus_cheap"])
+def test_public_softplus_chain_evaluation(dtype, depth, ulp_tolerance, algorithm):
     """Compare the public point evaluator to a separately compiled JAX chain."""
 
     def forward(x):
@@ -43,7 +44,9 @@ def test_public_softplus_chain_evaluation(dtype, depth, ulp_tolerance):
             x = jax.nn.softplus(x)
         return x
 
-    bound_fn = ab.taylor_bounds(forward, 2, composition_implementation="jax")
+    bound_fn = ab.taylor_bounds(
+        forward, 2, composition_implementation="jax", composition_algorithm=algorithm
+    )
     build = jax.jit(jax.vmap(lambda x0, radius: bound_fn(x0, trust_region_size=2 * radius)))
 
     @jax.jit

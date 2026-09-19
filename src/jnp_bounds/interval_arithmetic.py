@@ -62,6 +62,21 @@ def _multiply_bounds(a, b):
     return Interval(_step_endpoint(h, ~exact, False), _step_endpoint(h, ~exact, True))
 
 
+def multiply_points(a: jax_NDArray, b: jax_NDArray) -> Interval:
+    """Outward interval for one product of stored floating-point values."""
+    return _multiply_bounds(a, b)
+
+
+def multiply_interval_by_point(a: Interval, b: jax_NDArray) -> Interval:
+    """Outward product of an interval and a stored floating-point value."""
+    lower_product = _multiply_bounds(a.lower, b)
+    upper_product = _multiply_bounds(a.upper, b)
+    return Interval(
+        jnp.minimum(lower_product.lower, upper_product.lower),
+        jnp.maximum(lower_product.upper, upper_product.upper),
+    )
+
+
 class ConservativeBilinearWarning(UserWarning):
     """Emitted when ``arbitrary_bilinear(assume_product=False)`` is called
     with two interval operands.
