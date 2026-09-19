@@ -10,6 +10,7 @@ Tolerance discipline (see tests/_helpers.py):
 
 import os
 import sys
+from fractions import Fraction as F
 
 import numpy as np
 import pytest
@@ -2401,3 +2402,103 @@ def test_subtract_array_minus_interval():
     assert isinstance(r, Interval)
     assert_close(np.asarray(r.lower), np.float32([3.0, 6.0]), n_ulp=1)
     assert_close(np.asarray(r.upper), np.float32([4.0, 8.0]), n_ulp=1)
+
+
+# Exact stored-input regressions for endpoint rounding (no ULP tolerance).
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("operation", ["add", "subtract", "multiply", "sum", "at_add"])
+def test_exact_stored_inputs(dtype, compiled, operation):
+    dtype = _np_dtype_for(dtype)
+    rng = np.random.default_rng(217)
+    a, b = np.ldexp(rng.uniform(-1, 1, (2, 128)), rng.integers(-10, 11, (2, 128))).astype(dtype)
+    # Product with an inward-rounded upper endpoint, plus exact identities.
+    a[:4] = [1 + 2 ** (-13 if dtype == np.float32 else -27), 1, 0, 2]
+    b[:4] = [a[0], 0, 1, 3]
+
+    def evaluate(a, b):
+        x, y = Interval(a, a), Interval(b, b)
+        if operation == "sum":
+            values = jnp.stack([a, b])
+            return ia.sum(Interval(values, values), axis=0)
+        if operation == "at_add":
+            values = a[None, :]
+            return ia.at_add(Interval(values, values), 0, y)[0]
+        return getattr(ia, operation)(x, y)
+
+    out = (jax.jit(evaluate) if compiled else evaluate)(jnp.asarray(a), jnp.asarray(b))
+    for x, y, lo, hi in zip(a, b, np.asarray(out.lower), np.asarray(out.upper), strict=True):
+        x, y = F(float(x)), F(float(y))
+        truth = x * y if operation == "multiply" else x - y if operation == "subtract" else x + y
+        assert F(float(lo)) <= truth <= F(float(hi))
+        if operation == "multiply":
+            # The budgeted product path uses at most one step from RN, not a
+            # software product residual. Addition still has minimal endpoints.
+            rounded = dtype(float(truth))
+            assert lo >= np.nextafter(rounded, dtype(-np.inf))
+            assert hi <= np.nextafter(rounded, dtype(np.inf))
+        else:
+            assert F(float(np.nextafter(lo, dtype(np.inf)))) > truth
+            assert F(float(np.nextafter(hi, dtype(-np.inf)))) < truth
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("operation", ["add", "multiply"])
+def test_finite_input_overflow(dtype, operation):
+    dtype = _np_dtype_for(dtype)
+    limit = np.finfo(dtype).max
+    a = jnp.asarray([limit, -limit], dtype)
+    b = a if operation == "add" else jnp.full_like(a, 2)
+    out = jax.jit(getattr(ia, operation))(Interval(a, a), Interval(b, b))
+    np.testing.assert_array_equal(out.lower, [limit, -np.inf])
+    np.testing.assert_array_equal(out.upper, [np.inf, -limit])
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_duplicate_index_accumulation(dtype):
+    dtype = _np_dtype_for(dtype)
+    a = jnp.ones((1,), dtype)
+    small = dtype(2 ** (-25 if dtype == np.float32 else -54))
+    values = jnp.full((2,), small, dtype)
+    out = jax.jit(ia.at_add)(Interval(a, a), jnp.asarray([0, 0]), values)
+    truth = F(1) + 2 * F(float(small))
+    assert F(float(out.lower[0])) <= truth <= F(float(out.upper[0]))
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("exponent", [0, 1, 2, 3, 4, 7, 8, 16])
+def test_static_integer_power_exact_range(dtype, compiled, exponent):
+    dtype = _np_dtype_for(dtype)
+    s = dtype(1 + 2 ** (-13 if dtype == np.float32 else -27))
+    rng = np.random.default_rng(941)
+    endpoints = np.sort(rng.uniform(-2, 2, (2, 32)).astype(dtype), axis=0)
+    lo = np.concatenate([np.array([-s, -s, 0, s, -1, 0, 1], dtype), endpoints[0]])
+    hi = np.concatenate([np.array([-s, s, s, s, 1, 0, 1], dtype), endpoints[1]])
+    evaluate = jax.vmap(lambda l, u: ia.power(Interval(l, u), exponent))
+    out = (jax.jit(evaluate) if compiled else evaluate)(jnp.asarray(lo), jnp.asarray(hi))
+    for l, u, lower, upper in zip(lo, hi, out.lower, out.upper, strict=True):
+        ends = [F(float(l)) ** exponent, F(float(u)) ** exponent]
+        if exponent > 0 and exponent % 2 == 0 and l <= 0 <= u:
+            ends.append(F(0))
+            assert float(lower) == 0
+        assert F(float(lower)) <= min(ends) <= max(ends) <= F(float(upper))
+    if exponent < 2:
+        np.testing.assert_array_equal(out.lower, np.ones_like(lo) if exponent == 0 else lo)
+        np.testing.assert_array_equal(out.upper, np.ones_like(hi) if exponent == 0 else hi)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("exponent", [0, 1, 2, 3, 4])
+def test_static_integer_power_derivative(dtype, exponent):
+    dtype = _np_dtype_for(dtype)
+    xs = jnp.asarray([-2, 0, 2], dtype)
+
+    def upper(x):
+        return ia.power(Interval(x, x), exponent).upper
+
+    derivative = jax.jit(jax.vmap(jax.grad(upper)))(xs)
+    expected = jnp.zeros_like(xs) if exponent == 0 else exponent * xs ** (exponent - 1)
+    assert_close(derivative, expected, n_ulp=8)

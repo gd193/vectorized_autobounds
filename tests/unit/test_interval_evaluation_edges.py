@@ -1,5 +1,7 @@
 """Structural regressions plus explicit ULP classification of subnormal roundoff."""
 
+from fractions import Fraction as F
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -16,14 +18,18 @@ jax.config.update("jax_enable_x64", True)
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize(
     "exponent,expected", [(0, (1, 1)), (2, (0, np.inf)), (3, (-np.inf, 1)), (-1, (-np.inf, np.inf))]
 )
-def test_power_zero_crossing_overflow(dtype, compiled, exponent, expected):
+def test_power_zero_crossing_overflow(dtype, compiled, static, exponent, expected):
     huge = 1e20 if dtype == jnp.float32 else 1e200
     region = Interval(jnp.asarray([-huge], dtype), jnp.asarray([1.0], dtype))
-    evaluate = jax.jit(ia.power) if compiled else ia.power
-    out = evaluate(region, jnp.asarray(exponent, jnp.int32))
+
+    def evaluate(a):
+        return ia.power(a, exponent if static else jnp.asarray(exponent, jnp.int32))
+
+    out = (jax.jit(evaluate) if compiled else evaluate)(region)
     assert isinstance(out, Interval)
     np.testing.assert_array_equal(np.asarray(out.lower), [expected[0]])
     np.testing.assert_array_equal(np.asarray(out.upper), [expected[1]])
@@ -135,13 +141,63 @@ def test_subnormal_times_unbounded_interval_is_not_zero(dtype, sign, compiled):
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_finite_interval_product_keeps_derivatives(dtype):
-    factor = Interval(jnp.asarray([2.0], dtype), jnp.asarray([3.0], dtype))
+@pytest.mark.parametrize("x,factor_lower", [(0.0, 3.0), (2.0, 2.0)])
+def test_finite_interval_product_keeps_derivatives(dtype, x, factor_lower):
+    # At zero use a point interval, avoiding a kink in the exact upper bound.
+    factor = Interval(jnp.asarray([factor_lower], dtype), jnp.asarray([3.0], dtype))
 
     def upper(x):
         result = ia.multiply(x, factor)
         assert isinstance(result, Interval)
         return result.upper.sum()
 
-    derivative = jax.jit(jax.grad(upper))(jnp.asarray([2.0], dtype))
+    derivative = jax.jit(jax.grad(upper))(jnp.asarray([x], dtype))
     np.testing.assert_array_equal(np.asarray(derivative), [3.0])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_composition_interval_product_without_real_coefficient_error(dtype):
+    s = dtype(1 + 2 ** (-13 if dtype == np.float32 else -27))
+
+    def compose(s):
+        point = jnp.reshape(s, (1, 1))
+        zeros = jnp.zeros_like(point)
+        p = MixedIntervalPolynomial(jnp.zeros((2, 1), dtype), Interval(point, point))
+        q = MixedIntervalPolynomial(jnp.concatenate([zeros, point]), Interval(zeros, zeros))
+        return ipoly.enclose_in_trust_region(
+            ipoly.compose_polynomials(q, p, 1),
+            Interval(jnp.asarray([-1.0], dtype), jnp.asarray([1.0], dtype)),
+            2,
+        )
+
+    result = jax.jit(compose)(jnp.asarray(s))
+    truth = F(float(s)) ** 2
+    assert (
+        F(float(result.interval_coeffs.lower[0, 0]))
+        <= truth
+        <= F(float(result.interval_coeffs.upper[0, 0]))
+    )
+    np.testing.assert_array_equal(result.real_coeffs, np.zeros((2, 1)))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("exponent", [2, 3])
+def test_reduction_static_power_exact_range(dtype, exponent):
+    # Reduce z**(2+n) to I*z**2 on each displacement interval. This isolates
+    # reduction from coefficient construction and activation enclosures.
+    s = dtype(1 + 2 ** (-13 if dtype == np.float32 else -27))
+    real = jnp.zeros((exponent + 3, 1), dtype).at[-1, 0].set(1)
+    empty = jnp.empty((0, 1), dtype)
+    poly = MixedIntervalPolynomial(real, Interval(empty, empty))
+    regions = Interval(
+        jnp.asarray([[-s], [-s], [0], [s]], dtype), jnp.asarray([[-s], [s], [s], [s]], dtype)
+    )
+    out = jax.jit(jax.vmap(lambda region: ipoly.enclose_in_trust_region(poly, region, 2)))(regions)
+    np.testing.assert_array_equal(out.real_coeffs, np.zeros((4, 2, 1)))
+    for i in range(4):
+        lo, hi = float(regions.lower[i, 0]), float(regions.upper[i, 0])
+        ends = [F(lo) ** exponent, F(hi) ** exponent]
+        if exponent % 2 == 0 and lo <= 0 <= hi:
+            ends.append(F(0))
+        assert F(float(out.interval_coeffs.lower[i, 0, 0])) <= min(ends)
+        assert F(float(out.interval_coeffs.upper[i, 0, 0])) >= max(ends)

@@ -1,8 +1,19 @@
+"""Interval operations with practical f32/f64 endpoint corrections.
+
+Add/subtract use residual-directed rounding; multiplication uses one outward
+step per elementary product, except cheap exact identities (zero and +/-one).
+This does not certify the full module: general powers, arbitrary bilinear
+contractions and transcendental functions have separate error behavior, and
+backend flush-to-zero behavior is not emulated or repaired.
+"""
+
 import functools
 import inspect
+import math
 import os
 import warnings
 from collections.abc import Callable, Sequence
+from numbers import Integral
 from typing import Any, cast, overload
 
 import jax
@@ -11,6 +22,44 @@ import jax.numpy as jnp
 from jnp_bounds.types import *
 
 WIDEN_MATMUL = True  # Whether to use the mean-radius method for matmul
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(2,))
+def _step_endpoint(h, adjust, upper):
+    """One representable step, with the derivative of the underlying arithmetic.
+
+    No fusion barriers or subnormal emulation. The caller justifies each step
+    from an elementary operation; this is not padding of a final enclosure.
+    """
+    if not jnp.issubdtype(h.dtype, jnp.floating):
+        return h
+    return jnp.where(adjust, jnp.nextafter(h, jnp.full_like(h, jnp.inf if upper else -jnp.inf)), h)
+
+
+@_step_endpoint.defjvp
+def _step_endpoint_jvp(upper, primals, tangents):
+    h, adjust = primals
+    # Differentiate the underlying arithmetic, not discrete representable steps.
+    return _step_endpoint(h, adjust, upper), tangents[0]
+
+
+def _add_endpoint(a, b, upper):
+    h = a + b
+    v = h - a
+    error = (a - (h - v)) + (b - v)
+    inward = error > 0 if upper else error < 0
+    overflow = jnp.isneginf(h) if upper else jnp.isposinf(h)
+    adjust = inward | (jnp.isfinite(a) & jnp.isfinite(b) & (overflow | jnp.isnan(error)))
+    return _step_endpoint(h, adjust, upper)
+
+
+def _multiply_bounds(a, b):
+    h = a * b
+    zero = (a == 0) | (b == 0)
+    zero_infinity = zero & (jnp.isinf(a) | jnp.isinf(b))
+    h = jnp.where(zero_infinity & ~jnp.isnan(a) & ~jnp.isnan(b), jnp.zeros_like(h), h)
+    exact = zero | (jnp.abs(a) == 1) | (jnp.abs(b) == 1) | ~(jnp.isfinite(a) & jnp.isfinite(b))
+    return Interval(_step_endpoint(h, ~exact, False), _step_endpoint(h, ~exact, True))
 
 
 class ConservativeBilinearWarning(UserWarning):
@@ -113,11 +162,13 @@ def add(a: IntervalInput, b: IntervalInput) -> IntervalInput:
     a = cast(Interval, a)
     b = cast(Interval, b)
 
-    if a.shape[0] != 0 and b.shape[0] != 0:
-        return Interval(jnp.add(a.lower, b.lower), jnp.add(a.upper, b.upper))
-    elif a.shape[0] == 0 and b.shape[0] != 0:
+    if a.lower.size != 0 and b.lower.size != 0:
+        return Interval(
+            _add_endpoint(a.lower, b.lower, False), _add_endpoint(a.upper, b.upper, True)
+        )
+    elif a.lower.size == 0 and b.lower.size != 0:
         return b
-    elif a.shape[0] != 0 and b.shape[0] == 0:
+    elif a.lower.size != 0 and b.lower.size == 0:
         return a
     else:
         return a  # both are empty intervals
@@ -147,7 +198,7 @@ def subtract(a: IntervalInput, b: IntervalInput) -> IntervalInput:
     """Interval subtraction."""
     a = cast(Interval, a)
     b = cast(Interval, b)
-    return Interval(jnp.subtract(a.lower, b.upper), jnp.subtract(a.upper, b.lower))
+    return add(a, negative(b))
 
 
 def apply_elementwise_fn(
@@ -380,8 +431,12 @@ def multiply(a: jax_NDArray, b: Interval) -> Interval: ...
 def multiply(a: Interval, b: Interval) -> Interval: ...
 @binary_interval_operator(binary_op=jnp.multiply)
 def multiply(a: IntervalInput, b: Number | IntervalInput) -> IntervalInput:
-    """Interval multiplication."""
-    return arbitrary_bilinear(a, b, jnp.multiply, assume_product=True)
+    """Endpoint-corrected multiplication; see the module docstring for FP limits."""
+    corners = [_multiply_bounds(x, y) for x in (a.lower, a.upper) for y in (b.lower, b.upper)]
+    return Interval(
+        jnp.min(jnp.stack([p.lower for p in corners]), axis=0),
+        jnp.max(jnp.stack([p.upper for p in corners]), axis=0),
+    )
 
 
 @overload
@@ -392,10 +447,40 @@ def sum(a: Interval, axis: Axis = None, keepdims: bool = False) -> Interval: ...
 def sum(a: IntervalInput, axis: Axis = None, keepdims: bool = False) -> IntervalInput:
     """Interval sum."""
     a = cast(Interval, a)
-    return Interval(
-        jnp.sum(a.lower, axis=axis, keepdims=keepdims),
-        jnp.sum(a.upper, axis=axis, keepdims=keepdims),
+    axes = (
+        tuple(range(a.lower.ndim))
+        if axis is None
+        else ((axis,) if isinstance(axis, int) else tuple(axis))
     )
+    if not a.lower.ndim and axes in ((0,), (-1,)):
+        axes = ()
+    if any(not -a.lower.ndim <= i < a.lower.ndim for i in axes):
+        raise ValueError("reduction axis out of range")
+    axes = tuple(i % a.lower.ndim for i in axes)
+    if len(set(axes)) != len(axes):
+        raise ValueError("duplicate reduction axes")
+    remaining = tuple(i for i in range(a.lower.ndim) if i not in axes)
+    shape = tuple(a.shape[i] for i in remaining)
+    n = math.prod(a.shape[i] for i in axes)
+    values = Interval(
+        jnp.transpose(a.lower, axes + remaining).reshape((n, *shape)),
+        jnp.transpose(a.upper, axes + remaining).reshape((n, *shape)),
+    )
+    while n > 1:
+        paired = add(values[: n - n % 2 : 2], values[1 : n - n % 2 : 2])
+        values = (
+            Interval(
+                jnp.concatenate([paired.lower, values.lower[-1:]]),
+                jnp.concatenate([paired.upper, values.upper[-1:]]),
+            )
+            if n % 2
+            else paired
+        )
+        n = values.shape[0]
+    result = values[0] if n else zeros(shape, dtype=a.lower.dtype)
+    if keepdims:
+        result = result.reshape(*(1 if i in axes else a.shape[i] for i in range(a.lower.ndim)))
+    return result
 
 
 @unary_interval_operator(unary_op=jnp.ones_like)
@@ -490,8 +575,12 @@ def prod(a: IntervalInput, axis: int = 0, unroll: bool = True) -> IntervalInput:
 
 
 @unary_interval_operator(unary_op=jnp.power)
-def power(a: IntervalInput, exponent: jax_NDArray) -> IntervalInput:
+def power(a: IntervalInput, exponent: int | jax_NDArray) -> IntervalInput:
     """Interval exponentiation.
+
+    Python nonnegative integer exponents use corrected products, specialized
+    at tracing time. Array/traced and negative exponents retain the endpoint
+    pow path below; its floating-point rounding is not corrected here.
 
     Soundness on zero-crossing intervals:
       - Non-negative exponent: standard endpoint enumeration; even
@@ -505,6 +594,39 @@ def power(a: IntervalInput, exponent: jax_NDArray) -> IntervalInput:
         is the right answer for `1/[-1, 1]`.
     """
     a = cast(Interval, a)
+    if isinstance(exponent, Integral) and exponent >= 0:
+        # Static integer powers use corrected elementary products. Work with
+        # nonnegative magnitudes so squaring is monotone, not independent A*A.
+        # The dynamic/negative-exponent path below retains its existing API.
+        if exponent == 0:
+            return Interval(jnp.ones_like(a.lower), jnp.ones_like(a.upper))
+        if exponent == 1:
+            return a
+        if exponent % 2 == 0:
+            lo = jnp.minimum(jnp.abs(a.lower), jnp.abs(a.upper))
+            lo = jnp.where((a.lower <= 0) & (a.upper >= 0), 0, lo)
+            base = Interval(lo, jnp.maximum(jnp.abs(a.lower), jnp.abs(a.upper)))
+        else:
+            magnitudes = jnp.stack([jnp.abs(a.lower), jnp.abs(a.upper)])
+            base = Interval(magnitudes, magnitudes)
+        result = base
+        # Left-to-right binary powering: O(log n) statically unrolled products.
+        for bit in bin(exponent)[3:]:
+            result = Interval(
+                jnp.maximum(_multiply_bounds(result.lower, result.lower).lower, 0),
+                _multiply_bounds(result.upper, result.upper).upper,
+            )
+            if bit == "1":
+                result = Interval(
+                    jnp.maximum(_multiply_bounds(result.lower, base.lower).lower, 0),
+                    _multiply_bounds(result.upper, base.upper).upper,
+                )
+        if exponent % 2:
+            return Interval(
+                jnp.where(a.lower < 0, -result.upper[0], result.lower[0]),
+                jnp.where(a.upper < 0, -result.lower[1], result.upper[1]),
+            )
+        return result
 
     def case0(a: Interval, exp: jax_NDArray):
         return Interval(jnp.ones_like(a.lower), jnp.ones_like(a.upper))
@@ -514,8 +636,8 @@ def power(a: IntervalInput, exponent: jax_NDArray) -> IntervalInput:
         contains_zero_loose = jnp.logical_and(a.lower <= 0.0, a.upper >= 0.0)
         pow_lower = jnp.pow(a.lower, exp)
         pow_upper = jnp.pow(a.upper, exp)
-        min_vals = jnp.minimum(
-            jnp.minimum(pow_lower, pow_upper), (1 - contains_zero_strict) * pow_lower
+        min_vals = jnp.where(
+            contains_zero_strict & (exp % 2 == 0), 0, jnp.minimum(pow_lower, pow_upper)
         )
         max_vals = jnp.maximum(pow_lower, pow_upper)
         # Negative exponent over zero-touching interval is genuinely
@@ -589,20 +711,22 @@ def at_add(a: Interval, indices: IndexInput, values: Numeric) -> Interval: ...
 
 
 def at_add(a: IntervalInput, indices: IndexInput, values: Numeric | IntervalInput) -> IntervalInput:
-
     if isinstance(a, jnp.ndarray) and not isinstance(values, Interval):
         return a.at[indices].add(values)
-    elif isinstance(a, jnp.ndarray) and isinstance(values, Interval):
-        lower_add = a.at[indices].add(values.lower)
-        upper_add = a.at[indices].add(values.upper)
-        return Interval(lower_add, upper_add)
-    elif isinstance(a, Interval) and isinstance(values, Interval):
-        lower_add = a.lower.at[indices].add(values.lower)
-        upper_add = a.upper.at[indices].add(values.upper)
-        return Interval(lower_add, upper_add)
-    elif isinstance(a, Interval) and not isinstance(values, Interval):
-        lower_add = a.lower.at[indices].add(values)
-        upper_add = a.upper.at[indices].add(values)
-        return Interval(lower_add, upper_add)
-    else:
+    if not isinstance(a, (jnp.ndarray, Interval)):
         raise TypeError("Invalid types for at_add operation.")
+    a = to_interval(a)
+    if isinstance(indices, jnp.ndarray) and indices.ndim:
+        # Preserve repeated-index semantics; the composition caller uses scalars.
+        values = to_interval(values)
+        shape = a.lower[indices].shape
+        lo = jnp.broadcast_to(values.lower, shape).reshape((-1, *a.shape[1:]))
+        hi = jnp.broadcast_to(values.upper, shape).reshape((-1, *a.shape[1:]))
+
+        def update(carry, item):
+            index, lower, upper = item
+            return at_add(carry, index, Interval(lower, upper)), None
+
+        return jax.lax.scan(update, a, (indices.ravel(), lo, hi))[0]
+    updated = add(a[indices], values)
+    return at_set(a, indices, updated)

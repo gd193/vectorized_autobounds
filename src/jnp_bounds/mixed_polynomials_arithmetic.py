@@ -29,15 +29,28 @@ def eval(poly: MixedIntervalPolynomial, x: IntervalInput) -> IntervalInput:
     dim = x.shape[0] if x.shape != () else 1
     degree = dim_coeff_len_to_degree_cache[(dim, poly.num_coeffs)]
     exponents = jnp.asarray(dim_degree_to_exponents_cache.static[(dim, degree)][0])
+    if isinstance(x, Interval):
+        powers = jax.tree.map(
+            lambda *xs: jnp.stack(xs),
+            *[interval_arithmetic.power(x, e) for e in range(degree + 1)],
+        )
     for i in range(poly.num_real_coeffs):
-        x_to_the_exp = jax.vmap(interval_arithmetic.power)(x, exponents[i])
+        x_to_the_exp = (
+            powers[exponents[i], jnp.arange(dim)]
+            if isinstance(x, Interval)
+            else jax.vmap(interval_arithmetic.power)(x, exponents[i])
+        )
         x_to_the_exp = interval_arithmetic.prod(x_to_the_exp, axis=0)
         result = interval_arithmetic.add(
             result,
             interval_arithmetic.multiply(poly.real_coeffs[i], x_to_the_exp),
         )
     for i in range(poly.num_interval_coeffs):
-        x_to_the_exp = jax.vmap(interval_arithmetic.power)(x, exponents[poly.num_real_coeffs + i])
+        x_to_the_exp = (
+            powers[exponents[poly.num_real_coeffs + i], jnp.arange(dim)]
+            if isinstance(x, Interval)
+            else jax.vmap(interval_arithmetic.power)(x, exponents[poly.num_real_coeffs + i])
+        )
         x_to_the_exp = interval_arithmetic.prod(x_to_the_exp, axis=0)
         result = interval_arithmetic.add(
             result,
@@ -259,10 +272,7 @@ def integer_power(
     n_real_coeffs = get_n_real_coeffs(mixed_intv_poly.num_real_coeffs, (dim, degree_a, power))
     _ip_dtype = mixed_intv_poly.dtype
     new_poly_real_coeffs = jnp.zeros((n_real_coeffs, *mixed_intv_poly.data_shape), dtype=_ip_dtype)
-    new_poly_intv_coeffs_lower = jnp.zeros(
-        (len(unique_exponents) - n_real_coeffs, *mixed_intv_poly.data_shape), dtype=_ip_dtype
-    )
-    new_poly_intv_coeffs_upper = jnp.zeros(
+    new_poly_intv_coeffs = interval_arithmetic.zeros(
         (len(unique_exponents) - n_real_coeffs, *mixed_intv_poly.data_shape), dtype=_ip_dtype
     )
 
@@ -285,16 +295,13 @@ def integer_power(
                 )
             new_coeff = interval_arithmetic.multiply(new_coeff, multi_coeff[i])
             new_coeff = cast(Interval, new_coeff)
-            new_poly_intv_coeffs_lower = new_poly_intv_coeffs_lower.at[
-                index_to_add_at - n_real_coeffs
-            ].add(new_coeff.lower)
-            new_poly_intv_coeffs_upper = new_poly_intv_coeffs_upper.at[
-                index_to_add_at - n_real_coeffs
-            ].add(new_coeff.upper)
+            new_poly_intv_coeffs = interval_arithmetic.at_add(
+                new_poly_intv_coeffs, index_to_add_at - n_real_coeffs, new_coeff
+            )
 
     new_intv_poly = MixedIntervalPolynomial.create(
         real_coeffs=new_poly_real_coeffs,
-        interval_coeffs=Interval(new_poly_intv_coeffs_lower, new_poly_intv_coeffs_upper),
+        interval_coeffs=new_poly_intv_coeffs,
         dim=dim,
     )
 
@@ -509,14 +516,18 @@ def enclose_in_trust_region(
     # Now compute the new coefficients using (2.15) from the autobound paper.
     # We factor out the max_deg terms and evalute the remaining terms over the trust region.
     num_new_real = enclosed_real_coeffs.shape[0]
+    # Exponents are cached metadata: specialize once per possible power, then
+    # gather the monomials without a runtime exponent loop.
+    powers = jax.tree.map(
+        lambda *xs: jnp.stack(xs),
+        *[interval_arithmetic.power(trust_region, e) for e in range(orig_degree - max_degree + 1)],
+    )
     for i in range(len(ind_and_exp_list)):
         location_of_coeff, indices, exps = ind_and_exp_list[i]
         location_of_coeff = jnp.array(location_of_coeff)
         indices = jnp.array(indices)
         exps = jnp.array(exps)
-        z_to_the_i = jax.vmap(
-            jax.vmap(interval_arithmetic.power, in_axes=(0, 0)), in_axes=(None, 0)
-        )(trust_region, exps)  # to the i where i multiindex
+        z_to_the_i = powers[exps, jnp.arange(dim)]
         z_to_the_i = jax.vmap(interval_arithmetic.prod)(z_to_the_i)  # product over the multiindex
         terms = jax.vmap(interval_arithmetic.multiply)(
             coeffs_to_enclose[indices - reduction_start_index], z_to_the_i
@@ -577,6 +588,8 @@ def compose_polynomials(
         ),
         dim=dim_inner,
     )
+    # TODO: prune terms containing the centered zero constant in the cached
+    # expansion plan; skip exponent-zero factors and unit multipliers at tracing time.
     for i in range(degree_outer + 1):
         term = integer_power(inner_poly, i, dim_inner)
         ## Because we set the constant term of inner_poly to zero, the terms with degree less than i are zero.
