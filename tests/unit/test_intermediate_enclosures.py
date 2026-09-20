@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import sys
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -38,6 +39,69 @@ from jnp_bounds import intermediate_enclosures as ie
 from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
 _DTYPES = [jnp.float32, jnp.float64]
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("case", ["fixed", "variable_lhs", "matrix_rhs", "batched", "algorithm"])
+def test_affine_dot_orientation_and_precision(dtype, case, monkeypatch):
+    """Swap only fixed matrix-vector terms; preserve interval/fallback routes."""
+    w = jnp.ones((2, 4, 3) if case == "batched" else (4, 3), dtype)
+    x = jnp.ones((2, 3) if case == "batched" else (3, 2) if case == "matrix_rhs" else (3,), dtype)
+    dims = (((2,), (1,)), ((0,), (0,))) if case == "batched" else (((1,), (0,)), ((), ()))
+    precision = (jax.lax.Precision.HIGH, jax.lax.Precision.HIGHEST)
+    if case == "algorithm":
+        precision = (
+            jax.lax.DotAlgorithmPreset.F32_F32_F32
+            if dtype == jnp.float32
+            else jax.lax.DotAlgorithmPreset.F64_F64_F64
+        )
+    params = {"dimension_numbers": dims, "precision": precision, "preferred_element_type": dtype}
+    eqn = jax.make_jaxpr(lambda w, x: jax.lax.dot_general(w, x, **params))(w, x).jaxpr.eqns[0]
+    lhs, rhs = map(ie.constant_intermediate_enclosure, (w, x))
+    rhs = ie.IntermediateEnclosure(
+        MixedIntervalPolynomial.create(jnp.stack((x, x)), Interval(-x[None], x[None]), dim=1)
+    )
+    if case == "variable_lhs":
+        lhs = ie.IntermediateEnclosure(
+            MixedIntervalPolynomial.create(jnp.stack((w, w)), lhs.enclosure.interval_coeffs, dim=1)
+        )
+    arithmetic = Mock()
+    ie._dot_general_pushforward_fun(arithmetic)(lhs, rhs, eqn.outvars, **eqn.params)
+    bilinear = arithmetic.arbitrary_bilinear.call_args.args[2]
+    traced = jax.make_jaxpr(bilinear)(w, x).jaxpr
+    if case == "fixed":
+        dot = traced.eqns[0]
+        assert dot.primitive is jax.lax.dot_general_p
+        assert dot.invars == traced.invars[::-1]
+        assert dot.params["dimension_numbers"] == (((0,), (1,)), ((), ()))
+        assert dot.params["precision"] == precision[::-1]
+        assert dot.params["preferred_element_type"] == np.dtype(dtype)
+    else:
+        # Nested jits are part of the existing fallback; inspect their dot.
+        def dots(jaxpr):
+            for e in jaxpr.eqns:
+                if e.primitive is jax.lax.dot_general_p:
+                    yield e
+                elif "jaxpr" in e.params:
+                    yield from dots(e.params["jaxpr"].jaxpr)
+
+        (dot,) = dots(traced)
+        assert dot.params == eqn.params
+
+    if case != "variable_lhs":
+        from jnp_bounds import interval_arithmetic as ia
+
+        # Constant matrices must never use generic interval bilinear arithmetic,
+        # including matrix RHS, batched contractions and explicit algorithms.
+        def forbidden(*args, **kwargs):
+            raise AssertionError("constant matrix routed through arbitrary_bilinear")
+
+        monkeypatch.setattr(ia, "arbitrary_bilinear", forbidden)
+        interval = Interval(-x, x)
+        actual = bilinear(w, interval)
+        expected = ia.matrix_multiplication(w, interval, **params)
+        np.testing.assert_array_equal(actual.lower, expected.lower)
+        np.testing.assert_array_equal(actual.upper, expected.upper)
 
 
 # Coverage-matrix gate: every test in this file must collectively cover

@@ -20,6 +20,44 @@ from tests._containment import ContainmentCheck
 jax.config.update("jax_enable_x64", True)
 
 
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("lifted", [False, True])
+@pytest.mark.skipif(jax.default_backend() != "cpu", reason="CPU reduction-layout regression")
+def test_batched_affine_coefficients_use_native_jvp_layout(dtype, lifted):
+    """Fixed coefficients retain native batched contraction orientation."""
+    rng = np.random.default_rng(4721)
+    weights = jnp.asarray(rng.normal(size=(32, 32)), dtype)
+    centers = jnp.asarray(rng.normal(size=(40, 32)), dtype)
+    slopes = jnp.asarray(rng.normal(size=(40, 32)), dtype)
+    zeros = jnp.zeros((40, 1), dtype)
+
+    def forward(w, center, slope, t):
+        return w @ (center + slope * t)
+
+    def captured(center, slope, t):
+        return forward(weights, center, slope, t)
+
+    bound = ab.taylor_bounds(forward if lifted else captured, 2, composition_implementation="jax")
+
+    def build(w, center, slope, t):
+        args = (w, center, slope, t) if lifted else (center, slope, t)
+        return bound(*args, trust_region_size=jnp.asarray(0.02, dtype))
+
+    bounds = jax.jit(jax.vmap(build, in_axes=(None, 0, 0, 0)))(weights, centers, slopes, zeros)
+
+    def reference(w, center, slope, t):
+        f = lambda t: forward(w, center, slope, t) if lifted else captured(center, slope, t)
+        return jax.jvp(f, (t,), (jnp.ones_like(t),))
+
+    value, tangent = jax.jit(jax.vmap(reference, in_axes=(None, 0, 0, 0)))(
+        weights, centers, slopes, zeros
+    )
+    coeffs = bounds.polynomial_enclosure.real_coeffs
+    assert coeffs.dtype == dtype
+    np.testing.assert_array_equal(coeffs[:, 0], value)
+    np.testing.assert_array_equal(coeffs[:, 1], tangent)
+
+
 def test_fp64_softplus_nested_jit_is_handled_by_public_bound_api() -> None:
     """The registered fp64 rewrite must eliminate softplus's jit wrapper."""
     x0 = jnp.asarray([0.2], dtype=jnp.float64)
