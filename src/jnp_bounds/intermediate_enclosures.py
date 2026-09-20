@@ -195,29 +195,49 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
             bilinear = functools.partial(jax.lax.dot_general, **params)
             return interval_arithmetic.arbitrary_bilinear(a, b, bilinear, assume_product=False)
 
-        # dot prduct case
-        if rhs_intermediate.enclosure.data_shape in (
+        lhs, rhs = lhs_intermediate.enclosure, rhs_intermediate.enclosure
+        # A constant factor needs point/interval matmul, in either orientation.
+        if any(e.num_coeffs == e.num_real_coeffs == 1 for e in (lhs, rhs)):
+            pushforward_fn = jax.jit(
+                functools.partial(interval_arithmetic.matrix_multiplication, **params)
+            )
+        elif rhs_intermediate.enclosure.data_shape in (
             (1, outvars[0].aval.shape[-1]),
             (outvars[0].aval.shape[-1], 1),
         ):
             pushforward_fn = dot_product
-        # matrix multiplication with constant rhs matrix case
-        elif (
-            params.get("dimension_numbers")
-            in (
-                (((0,), (0,)), ((), ())),
-                (((1,), (0,)), ((), ())),
-                (((0,), (1,)), ((), ())),
-                (((1,), (1,)), ((), ())),
-            )
-            and rhs_intermediate.enclosure.num_coeffs == 1
-            and rhs_intermediate.enclosure.num_real_coeffs == 1
-        ):
-            pushforward_fn = jax.jit(
-                functools.partial(interval_arithmetic.matrix_multiplication, **params)
-            )
         else:
             pushforward_fn = pairwise_batched_bilinear
+
+        precision = params.get("precision")
+        standard_precision = (
+            precision is None
+            or isinstance(precision, jax.lax.Precision)
+            or (
+                isinstance(precision, tuple)
+                and all(isinstance(p, jax.lax.Precision) for p in precision)
+            )
+        )
+        if (
+            lhs.num_coeffs == lhs.num_real_coeffs == 1
+            and len(lhs.data_shape) == 2
+            and len(rhs.data_shape) == 1
+            and params.get("dimension_numbers") == (((1,), (0,)), ((), ()))
+            and standard_precision
+        ):
+            # W @ c_k == c_k @ W.T. Swapping the contraction operands lets
+            # vmap keep fixed coefficients batch-major, avoiding an observed
+            # CPU reduction-layout mismatch with the network's forward path.
+            # Preserve storage and interval operand order; XLA may reorder.
+            interval_pushforward = pushforward_fn
+            swapped = dict(params, dimension_numbers=(((0,), (1,)), ((), ())))
+            if isinstance(precision, tuple):
+                swapped["precision"] = precision[::-1]
+
+            def pushforward_fn(a: IntervalInput, b: IntervalInput) -> IntervalInput:
+                if isinstance(a, Interval) or isinstance(b, Interval):
+                    return interval_pushforward(a, b)
+                return jax.lax.dot_general(b, a, **swapped)
 
         return arithmetic.arbitrary_bilinear(
             lhs_intermediate.enclosure,

@@ -322,9 +322,9 @@ def arbitrary_product_bilinear(
 
 
 def matrix_multiplication(
-    a: IntervalInput, b: jax_NDMatrix, **params: dict[Any, Any]
+    a: IntervalInput, b: IntervalInput, **params: dict[Any, Any]
 ) -> IntervalInput:
-    """Midpoint-radius interval @ point matrix using three optimized dots.
+    """Point/interval contraction in either order using three optimized dots.
 
     Uses |fl(AB)-AB| <= gamma_n |A||B| (Rump, Fast Interval Matrix
     Multiplication, section 2). Assumes full-precision round-to-nearest
@@ -339,9 +339,19 @@ def matrix_multiplication(
     absorb all these factors into upward-rounded tracing-time constants.
     FMA contraction only removes roundings. No runtime endpoint stepping.
     """
-    if not isinstance(a, Interval):
+    if not isinstance(a, Interval) and not isinstance(b, Interval):
         return jax.lax.dot_general(a, b, **params)  # type: ignore
-    n = math.prod(a.lower.shape[d] for d in params["dimension_numbers"][0][0])
+    if isinstance(a, Interval) and isinstance(b, Interval):
+        raise TypeError("matrix_multiplication requires at least one point operand")
+    interval_on_left = isinstance(a, Interval)
+    contract_axes = params["dimension_numbers"][0][0 if interval_on_left else 1]
+    # Normalize only the Python variables; preserve dot operand order, axes,
+    # precision and result layout. Both orientations share the error accounting.
+    dot = functools.partial(jax.lax.dot_general, **params)
+    if not interval_on_left:
+        a, b = b, a
+        dot = lambda x, y: jax.lax.dot_general(y, x, **params)
+    n = math.prod(a.lower.shape[d] for d in contract_axes)
     dtype = np.dtype(a.lower.dtype)
     u = Fraction(float(np.finfo(dtype).eps)) / 2
     if 2 * n * u >= 1:
@@ -359,7 +369,6 @@ def matrix_multiplication(
     eta = upper_constant(u / h**4)
     m = a.lower * 0.5 + a.upper * 0.5
     r = jnp.maximum(m - a.lower, a.upper - m)
-    dot = functools.partial(jax.lax.dot_general, **params)
     c = dot(m, b)
     s = dot(jnp.abs(m), jnp.abs(b))
     t = dot(r, jnp.abs(b))

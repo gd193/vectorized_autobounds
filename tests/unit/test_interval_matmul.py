@@ -1,4 +1,4 @@
-"""Strict interval @ point-matrix tests for finite normal f32/f64 inputs.
+"""Strict point/interval matrix tests for finite normal f32/f64 inputs.
 
 Exact stored-input extrema use rational arithmetic, never rounded NumPy
 products or containment tolerances. Native JAX witnesses are a separate sampled
@@ -39,6 +39,7 @@ def _assert_exact(out, lo, hi, b, axes=(1, 0)):
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
     "n,radius,kind",
     [
@@ -54,7 +55,7 @@ def _assert_exact(out, lo, hi, b, axes=(1, 0)):
         (8, 1.0, "zero"),
     ],
 )
-def test_matmul_containment(dtype, compiled, n, radius, kind):
+def test_matmul_containment(dtype, compiled, reverse, n, radius, kind):
     rng = np.random.default_rng(6501)
     m = rng.normal(size=(2, n)).astype(dtype)
     b = rng.normal(size=(n, 4)).astype(dtype)
@@ -70,7 +71,15 @@ def test_matmul_containment(dtype, compiled, n, radius, kind):
     elif kind == "zero":
         b[:] = 0
     lo, hi = (m - dtype(radius)).astype(dtype), (m + dtype(radius)).astype(dtype)
-    fn = lambda a, b: ia.matrix_multiplication(a, b, dimension_numbers=_DIMS)
+
+    def fn(a, b):
+        if reverse:
+            result = ia.matrix_multiplication(
+                b.T, Interval(a.lower.T, a.upper.T), dimension_numbers=_DIMS
+            )
+            return Interval(result.lower.T, result.upper.T)
+        return ia.matrix_multiplication(a, b, dimension_numbers=_DIMS)
+
     out = (jax.jit(fn) if compiled else fn)(
         Interval(jnp.asarray(lo), jnp.asarray(hi)), jnp.asarray(b)
     )
