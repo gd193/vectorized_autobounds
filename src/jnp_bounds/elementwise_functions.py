@@ -234,11 +234,9 @@ def get_function(function_id: FunctionId) -> Callable[[jnp.ndarray], jnp.ndarray
     ]
 
     def return_fn(x: jax_NDArray) -> jax_NDArray:
-        # Evaluate branches in fp64, then restore the input dtype.
-        x_dtype = x.dtype
-        x64 = x.astype(jnp.float64)
-        result = jax.lax.switch(function_index, switch_branches, x64)
-        return result.astype(x_dtype)
+        # Function identity is static. Evaluate in the input arithmetic, not
+        # fp64 followed by a cast: those are different rounded computations.
+        return switch_branches[function_index](x).astype(x.dtype)
 
     return return_fn
 
@@ -412,15 +410,17 @@ def _sigmoid_derivative(order: int, x: jnp.ndarray) -> jnp.ndarray:
 
 
 def _softplus(x: jnp.ndarray) -> jnp.ndarray:
-    # Avoid overflow for large positive x using:
-    # log(1+exp(x)) == log(1+exp(-|x|)) + max(x, 0).
-    return jnp.log1p(jnp.exp(-jnp.abs(x))) + jnp.maximum(x, 0)
+    return jax.nn.softplus(x)
 
 
 @partial(jax.jit, static_argnames=("order",))
 def _softplus_derivative(order: int, x: jnp.ndarray) -> jnp.ndarray:
     if order == 0:
         return _softplus(x)
+    elif order == 1:
+        # Match JAX's AD rule, not an algebraically equivalent sigmoid with
+        # different rounding. JVP is expanded at tracing time and remains fusible.
+        return jax.jvp(_softplus, (x,), (jnp.ones_like(x),))[1]
     else:
         return _sigmoid_derivative(order - 1, x)
 

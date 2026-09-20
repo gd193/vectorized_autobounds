@@ -64,6 +64,31 @@ def _np_dtype_for(jnp_dtype):
     return np.float64 if jnp_dtype == jnp.float64 else np.float32
 
 
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("scalar", [False, True])
+def test_softplus_fixed_coefficients_match_jax(dtype, compiled, scalar):
+    """Degree-two fixed coefficients use native forward/AD arithmetic."""
+    x = jnp.asarray(
+        1.0 if scalar else [-120, -20, -2, -1, -0.37, 0, 0.37, 1, 2, 20, 120], dtype=dtype
+    )
+
+    def coefficients(x):
+        return ef.get_taylor_polynomial_coefficients(ef.SOFTPLUS, 1, x)
+
+    def reference(x):
+        value, derivative = jax.jvp(jax.nn.softplus, (x,), (jnp.ones_like(x),))
+        return jnp.stack((value, derivative))
+
+    if compiled:
+        coefficients, reference = jax.jit(coefficients), jax.jit(reference)
+    actual = coefficients(x)
+    assert actual.dtype == dtype
+    np.testing.assert_array_equal(actual, reference(x))
+    if dtype == jnp.float32:
+        assert "f64" not in str(jax.make_jaxpr(coefficients)(x))
+
+
 # ─── sympy ground-truth derivatives ───────────────────────────────────
 
 _x = sp.Symbol("x", real=True)
