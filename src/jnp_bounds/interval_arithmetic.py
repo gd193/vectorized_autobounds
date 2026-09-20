@@ -13,15 +13,15 @@ import math
 import os
 import warnings
 from collections.abc import Callable, Sequence
+from fractions import Fraction
 from numbers import Integral
 from typing import Any, cast, overload
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from jnp_bounds.types import *
-
-WIDEN_MATMUL = True  # Whether to use the mean-radius method for matmul
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(2,))
@@ -324,34 +324,47 @@ def arbitrary_product_bilinear(
 def matrix_multiplication(
     a: IntervalInput, b: jax_NDMatrix, **params: dict[Any, Any]
 ) -> IntervalInput:
-    """Interval @ matrix via LU-form (split rhs into positive/negative parts).
+    """Midpoint-radius interval @ point matrix using three optimized dots.
 
-    Mathematically identical to the (mean, radius)-form
-    ``mean@b ± radius@|b|`` and to a 4-corner enumeration. fp32 ordering
-    differs by ~1 ulp. At small D (the MLP-hidden regime) LU avoids the
-    activation recast that the (mid, rad) form pays every layer; XLA
-    fuses ``lo @ W±`` to read ``lo`` once.
+    Uses |fl(AB)-AB| <= gamma_n |A||B| (Rump, Fast Interval Matrix
+    Multiplication, section 2). Assumes full-precision round-to-nearest
+    products/accumulation and no underflow/overflow; reduced precision and
+    backend FTZ are not covered. Encloses the real product of stored inputs,
+    not every rounded implementation of that product.
+
+    With h=1-u, g=gamma_n, the raw radius r=max(fl(m-L),fl(U-m))
+    can underestimate by h. Thus R0 <= g*S/(1-g)+T/((1-g)*h).
+    Final endpoint rounding needs R >= (R0+u*abs(C))/h. Three positive
+    products and two additions lose at most h**3 on each expression path;
+    absorb all these factors into upward-rounded tracing-time constants.
+    FMA contraction only removes roundings. No runtime endpoint stepping.
     """
     if not isinstance(a, Interval):
         return jax.lax.dot_general(a, b, **params)  # type: ignore
-    if WIDEN_MATMUL:
-        eps = jnp.finfo(a.lower.dtype).eps
-        # max(|lo|, |hi|) == |mean| + radius identically — match the prior
-        # (|mean| + radius) * 2eps widening on the radius, expressed as a
-        # symmetric pre-widen of [lo, hi].
-        pad = jnp.maximum(jnp.abs(a.lower), jnp.abs(a.upper)) * eps * 2
-        a = Interval(a.lower - pad, a.upper + pad)
-    b_pos = jnp.where(b > 0, b, jnp.zeros_like(b))
-    b_neg = jnp.where(b < 0, b, jnp.zeros_like(b))
-    out_lo = (
-        jax.lax.dot_general(a.lower, b_pos, **params)  # type: ignore
-        + jax.lax.dot_general(a.upper, b_neg, **params)
-    )  # type: ignore
-    out_hi = (
-        jax.lax.dot_general(a.upper, b_pos, **params)  # type: ignore
-        + jax.lax.dot_general(a.lower, b_neg, **params)
-    )  # type: ignore
-    return Interval(out_lo, out_hi)
+    n = math.prod(a.lower.shape[d] for d in params["dimension_numbers"][0][0])
+    dtype = np.dtype(a.lower.dtype)
+    u = Fraction(float(np.finfo(dtype).eps)) / 2
+    if 2 * n * u >= 1:
+        raise ValueError("Contraction too long for the rounding-error bound")
+    g, h = n * u / (1 - n * u), 1 - u
+
+    def upper_constant(value):
+        rounded = dtype.type(float(value))
+        if Fraction(float(rounded)) < value:
+            rounded = np.nextafter(rounded, dtype.type(np.inf))
+        return jnp.asarray(rounded)
+
+    alpha = upper_constant(g / ((1 - g) * h**4))
+    beta = upper_constant(1 / ((1 - g) * h**5))
+    eta = upper_constant(u / h**4)
+    m = a.lower * 0.5 + a.upper * 0.5
+    r = jnp.maximum(m - a.lower, a.upper - m)
+    dot = functools.partial(jax.lax.dot_general, **params)
+    c = dot(m, b)
+    s = dot(jnp.abs(m), jnp.abs(b))
+    t = dot(r, jnp.abs(b))
+    radius = (alpha * s + beta * t) + eta * jnp.abs(c)
+    return Interval(c - radius, c + radius)
 
 
 @functools.partial(jax.jit, static_argnames=("bilinear", "assume_product"))

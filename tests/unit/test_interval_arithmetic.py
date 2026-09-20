@@ -3,7 +3,7 @@
 Tolerance discipline (see tests/_helpers.py):
   - Single fused ops (add, sub, mul, neg) → n_ulp=1, bit-precise.
   - Mul of intervals (4 corners + min/max) → n_ulp=4.
-  - Matmul/dot product over D elements → n_ulp = D + WIDEN_MATMUL slack.
+  - Matmul: strict stored-input containment tests live in test_interval_matmul.py.
   - Bracket validity (lower ≤ value ≤ upper) → n_ulp=1 unless explicit
     widening is documented.
 """
@@ -26,7 +26,7 @@ import jax.numpy as jnp
 jax.config.update("jax_enable_x64", True)
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.types import Interval
-from tests._helpers import assert_brackets, assert_close, assert_dtype
+from tests._helpers import assert_close, assert_dtype
 
 # Dtype matrix for parametrize widening. Both fp32 and fp64 must hit the
 # same code paths; fp64 is just a wider dtype, not a different algorithm.
@@ -200,102 +200,6 @@ def test_multiply_negative_scalar_swaps():
     r = ia.multiply(a, -2.0)
     assert_close(r.lower, np.float32([-6.0]), n_ulp=2)
     assert_close(r.upper, np.float32([-2.0]), n_ulp=2)
-
-
-# ─── matrix_multiplication: validity vs 4-corner ground truth ────────
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_matrix_multiplication_dtype_preserved(dtype):
-    if dtype == jnp.float64:
-        import jax
-
-        jax.config.update("jax_enable_x64", True)
-    rng = np.random.default_rng(0)
-    a_lo = _arr(rng.normal(size=(4, 8)), dtype)
-    a_hi = a_lo + _arr(rng.uniform(0, 0.1, (4, 8)), dtype)
-    b = _arr(rng.normal(size=(8, 6)), dtype)
-    r = ia.matrix_multiplication(
-        Interval(a_lo, a_hi), b, dimension_numbers=(((1,), (0,)), ((), ()))
-    )
-    assert_dtype(r.lower, dtype)
-    assert_dtype(r.upper, dtype)
-
-
-@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
-def test_matrix_multiplication_brackets_4corner_truth():
-    """LU-form matmul must enclose the 4-corner truth.
-
-    Accumulation depth K=8 (contracting dim) → expected ~K ulps from
-    dot-product rounding. WIDEN_MATMUL adds 2*eps*max(|lo|,|hi|) slack
-    per element → another ~2 ulps. Budget: K + 4 = 12. The widening
-    means the LU output should be a SUPERSET of the 4-corner truth, so
-    we test enclosure (not equality) using assert_brackets.
-    """
-    K = 8
-    rng = np.random.default_rng(1)
-    a_lo_n = rng.normal(size=(4, K)).astype(np.float32)
-    a_hi_n = a_lo_n + rng.uniform(0, 0.05, (4, K)).astype(np.float32)
-    b_n = rng.normal(size=(K, 6)).astype(np.float32)
-
-    r = ia.matrix_multiplication(
-        Interval(_arr(a_lo_n), _arr(a_hi_n)),
-        _arr(b_n),
-        dimension_numbers=(((1,), (0,)), ((), ())),
-    )
-
-    b_pos = np.where(b_n > 0, b_n, 0.0).astype(np.float32)
-    b_neg = np.where(b_n < 0, b_n, 0.0).astype(np.float32)
-    truth_lo = a_lo_n @ b_pos + a_hi_n @ b_neg
-    truth_hi = a_hi_n @ b_pos + a_lo_n @ b_neg
-
-    # LU result must enclose the truth: lower ≤ truth_lo ≤ truth_hi ≤ upper
-    # Enclosure with K-ulp + widening slack.
-    out_lo = np.asarray(r.lower)
-    out_hi = np.asarray(r.upper)
-    # Per-element ulp tolerance against truth magnitude.
-    # K ulps from accumulation + 2 ulps from WIDEN_MATMUL.
-    eps32 = np.finfo(np.float32).eps
-    slop_lo = (K + 4) * eps32 * np.maximum(np.abs(truth_lo), eps32)
-    slop_hi = (K + 4) * eps32 * np.maximum(np.abs(truth_hi), eps32)
-    assert np.all(out_lo <= truth_lo + slop_lo), (
-        f"LU lower not valid: max excess = {np.max(out_lo - truth_lo)}"
-    )
-    assert np.all(out_hi >= truth_hi - slop_hi), (
-        f"LU upper not valid: max shortfall = {np.max(truth_hi - out_hi)}"
-    )
-
-
-@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
-def test_matrix_multiplication_array_input_passes_through():
-    """If `a` is not Interval, dot_general directly. K=2 dot product →
-    n_ulp=2."""
-    a = _arr(np.array([[1.0, 2.0], [3.0, 4.0]]))
-    b = _arr(np.array([[5.0, 6.0], [7.0, 8.0]]))
-    r = ia.matrix_multiplication(a, b, dimension_numbers=(((1,), (0,)), ((), ())))
-    assert_close(r, np.float32(a @ b), n_ulp=2)
-
-
-@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
-def test_matrix_multiplication_widen_includes_eps_padding():
-    """WIDEN_MATMUL pads by max(|lo|,|hi|) * 2*eps. Verify width grows
-    monotonically with input magnitude. This is a structural sanity
-    check on the widening — exact pad value is dtype-dependent so we
-    don't compute it; we test the relative ordering."""
-    a_iv_small = _iv([[0.001]], [[0.002]])
-    a_iv_large = _iv([[1.0]], [[2.0]])
-    b = _arr([[1.0]])
-    r_small = ia.matrix_multiplication(a_iv_small, b, dimension_numbers=(((1,), (0,)), ((), ())))
-    r_large = ia.matrix_multiplication(a_iv_large, b, dimension_numbers=(((1,), (0,)), ((), ())))
-    width_small = float(np.asarray(r_small.upper - r_small.lower).flatten()[0])
-    width_large = float(np.asarray(r_large.upper - r_large.lower).flatten()[0])
-    pad_small = width_small - 0.001  # raw width 0.001
-    pad_large = width_large - 1.0  # raw width 1.0
-    # Pad on large input must exceed pad on small input.
-    assert pad_large > pad_small >= 0, (
-        f"widening should scale with magnitude: "
-        f"pad_small={pad_small:.3e}, pad_large={pad_large:.3e}"
-    )
 
 
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
@@ -2216,47 +2120,6 @@ def test_at_add_interval_base_scalar_value():
     assert isinstance(r, Interval)
     assert_close(np.asarray(r.lower), np.float32([0.0, 1.5, 0.0]), n_ulp=1)
     assert_close(np.asarray(r.upper), np.float32([2.0, 3.5, 4.0]), n_ulp=1)
-
-
-# ─── matrix_multiplication: b strictly positive (b_neg empty) ────────
-
-
-@pytest.mark.no_required_axes  # branch-coverage on b sign-mask, fp32 fixture
-def test_matrix_multiplication_b_strictly_positive_branch():
-    """Production lines 248-254: when all of `b > 0`, `b_neg = 0` so
-    the second `dot_general` contributes nothing. The LU form then
-    collapses to `(a.lower @ b, a.upper @ b)`. Exact branch: every
-    sign-mask of b being uniformly positive."""
-    a_lo = _arr(np.array([[1.0, 2.0], [3.0, 4.0]]))
-    a_hi = _arr(np.array([[1.5, 2.5], [3.5, 4.5]]))
-    b = _arr(np.array([[1.0, 2.0], [3.0, 4.0]]))  # strictly positive
-    r = ia.matrix_multiplication(
-        Interval(a_lo, a_hi), b, dimension_numbers=(((1,), (0,)), ((), ()))
-    )
-    # Truth: positive b → out = (a_lo @ b, a_hi @ b)
-    truth_lo = np.asarray(a_lo) @ np.asarray(b)
-    truth_hi = np.asarray(a_hi) @ np.asarray(b)
-    # WIDEN_MATMUL adds 2*eps slack on each side; K=2 contraction.
-    assert_brackets(r, truth_lo, n_ulp=8)
-    assert_brackets(r, truth_hi, n_ulp=8)
-
-
-@pytest.mark.no_required_axes  # branch-coverage on b sign-mask, fp32 fixture
-def test_matrix_multiplication_b_strictly_negative_branch():
-    """Production lines 248-254: when all of `b < 0`, `b_pos = 0` so
-    the first `dot_general` contributes nothing. LU collapses to
-    `(a.upper @ b, a.lower @ b)` — bounds swap from sign flip."""
-    a_lo = _arr(np.array([[1.0, 2.0], [3.0, 4.0]]))
-    a_hi = _arr(np.array([[1.5, 2.5], [3.5, 4.5]]))
-    b = _arr(np.array([[-1.0, -2.0], [-3.0, -4.0]]))  # strictly negative
-    r = ia.matrix_multiplication(
-        Interval(a_lo, a_hi), b, dimension_numbers=(((1,), (0,)), ((), ()))
-    )
-    # Truth: negative b → out = (a_hi @ b, a_lo @ b)
-    truth_lo = np.asarray(a_hi) @ np.asarray(b)
-    truth_hi = np.asarray(a_lo) @ np.asarray(b)
-    assert_brackets(r, truth_lo, n_ulp=8)
-    assert_brackets(r, truth_hi, n_ulp=8)
 
 
 # ─── multiply: bracket-soundness via random sampling (Pattern C) ─────
