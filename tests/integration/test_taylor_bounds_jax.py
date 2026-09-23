@@ -74,7 +74,8 @@ def test_fp64_softplus_nested_jit_is_handled_by_public_bound_api() -> None:
 @pytest.mark.parametrize("depth", [1, 2, 4, 8])
 @pytest.mark.parametrize("ulp_tolerance", [4.0])
 @pytest.mark.parametrize("algorithm", [None, "softplus_cheap"])
-def test_public_softplus_chain_evaluation(dtype, depth, ulp_tolerance, algorithm):
+@pytest.mark.parametrize("dim", [1, 2, 3])
+def test_public_softplus_chain_evaluation(dtype, depth, ulp_tolerance, algorithm, dim):
     """Compare the public point evaluator to a separately compiled JAX chain."""
 
     def forward(x):
@@ -120,7 +121,11 @@ def test_public_softplus_chain_evaluation(dtype, depth, ulp_tolerance, algorithm
         axis=1,
     )[..., None]
     assert np.all(np.abs(points[..., 0].astype(np.float64) - centers[:, None]) < radii[:, None])
-    bounds = build(jnp.asarray(centers[:, None]), jnp.asarray(radii))
+    # Independent coordinates exercise multidimensional dispatch and batching;
+    # signed mixed terms are audited in the composition quotient test.
+    points = np.repeat(points, dim, axis=-1)
+    center_vectors = np.repeat(centers[:, None], dim, axis=-1)
+    bounds = build(jnp.asarray(center_vectors), jnp.asarray(radii))
     result = evaluate(bounds, jnp.asarray(points))
     assert isinstance(result, Interval)
     lower, upper, truth = map(np.asarray, (result.lower, result.upper, target(jnp.asarray(points))))
@@ -133,7 +138,7 @@ def test_public_softplus_chain_evaluation(dtype, depth, ulp_tolerance, algorithm
                 lower[i],
                 upper[i],
                 truth[i],
-                msg=f"public Softplus depth={depth} center={center} radius={radius}",
+                msg=f"public Softplus dim={dim} depth={depth} center={center} radius={radius}",
             )
         except AssertionError as exc:
             failures.append(str(exc))

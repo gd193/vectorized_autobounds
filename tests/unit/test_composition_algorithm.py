@@ -28,13 +28,19 @@ from jnp_bounds.types import (
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("algorithm", [None, "softplus_cheap"])
-def test_softplus_cheap_quotient(dtype, compiled, algorithm):
+@pytest.mark.parametrize("dim", [1, 2, 3])
+def test_softplus_cheap_quotient(dtype, compiled, algorithm, dim):
     """Exact mathematical quotient of stored inputs, not rounded JAX softplus."""
     from mpmath import mp
 
     from jnp_bounds.primitive_enclosures import softplus_enclosure
+    from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
     from tests._containment import ContainmentCheck
 
+    exponents = np.asarray(dim_degree_to_exponents_cache.static[dim, 2][0])
+    directions = [np.ones(dim)]
+    if dim > 1:
+        directions.append((-1.0) ** np.arange(dim))
     states = np.array(
         [
             [c, g, a, a + width]
@@ -49,41 +55,74 @@ def test_softplus_cheap_quotient(dtype, compiled, algorithm):
             )
         ]
     )
+
+    def compose(inner, region):
+        arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm=algorithm)
+        return arithmetic.get_elementwise_fun(softplus_enclosure)(inner)
+
+    # Box endpoints are runtime inputs: compile once, not once per box.
+    f = jax.jit(compose) if compiled else compose
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
     failures = []
     for zl, zh in ((-1.0, 1.0), (-0.02, 0.5), (0.0, 0.0), (0.2, 1.0), (-1.0, -0.2)):
-        region = Interval(jnp.array([zl], dtype), jnp.array([zh], dtype))
-        arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm=algorithm)
-        f = arithmetic.get_elementwise_fun(softplus_enclosure)
-        if compiled:
-            f = jax.jit(f)
+        region = Interval(jnp.full((dim,), zl, dtype), jnp.full((dim,), zh, dtype))
         data = jnp.asarray(states, dtype)
+        linear = data[:, 1][None] * jnp.arange(1, dim + 1, dtype=dtype)[:, None] / dim
+        factors = ((-1.0) ** np.arange(dim * (dim + 1) // 2))[:, None]
+        endpoints = jnp.asarray(factors, dtype) * data[:, 2:4].T[:, None, :]
         inner = MixedIntervalPolynomial.create(
-            data[:, :2].T, Interval(data[:, 2][None], data[:, 3][None]), dim=1
+            jnp.concatenate((data[:, 0][None], linear)),
+            Interval(jnp.min(endpoints, axis=0), jnp.max(endpoints, axis=0)),
+            dim=dim,
         )
-        out = f(inner, None)
+        out = f(inner, region)
         assert out.dtype == dtype
         out_lo, out_hi = map(np.asarray, (out.interval_coeffs.lower, out.interval_coeffs.upper))
-        assert out.num_real_coeffs == 2 and out.num_interval_coeffs == 1
+        assert out.num_real_coeffs == dim + 1 and out.num_interval_coeffs == dim * (dim + 1) // 2
         assert np.all(np.isfinite(out.interval_coeffs.lower))
         lows, highs, truths = [], [], []
         with mp.workdps(140):
-            for i, (c, g, al, ah) in enumerate(np.asarray(data).tolist()):
-                c, g = mp.mpf(c), mp.mpf(g)
-                s = 1 / (1 + mp.exp(-c))
-                for a in (mp.mpf(al), mp.mpf(ah)):
-                    for z in np.linspace(float(region.lower[0]), float(region.upper[0]), 25):
-                        z = mp.mpf(float(z))
-                        v = z * (g + a * z)
-                        psi = (
-                            (mp.log1p(mp.exp(c + v)) - mp.log1p(mp.exp(c)) - s * v) / z**2
-                            if z
-                            else s * (1 - s) * g * g / 2
+            for direction in directions:
+                # Signed rays only fit the symmetric box; shifted boxes retain
+                # the positive ray. All terms (including mixed ones) participate.
+                if np.any(direction < 0) and zl != -zh:
+                    continue
+                linear_weights = np.prod(direction ** exponents[1 : dim + 1], axis=1)
+                weights = np.prod(direction ** exponents[dim + 1 :], axis=1)
+                for i, row in enumerate(np.asarray(data).tolist()):
+                    c = mp.mpf(row[0])
+                    g = sum(
+                        mp.mpf(float(v)) * int(w)
+                        for v, w in zip(np.asarray(inner.real_coeffs[1:, i]), linear_weights)
+                    )
+                    s = 1 / (1 + mp.exp(-c))
+
+                    def project(lo, hi, upper):
+                        return sum(
+                            mp.mpf(float(h if (w > 0) == upper else l)) * int(w)
+                            for l, h, w in zip(lo, hi, weights)
                         )
-                        truth = s * a + psi
-                        lows.append(float(out_lo[0, i]))
-                        highs.append(float(out_hi[0, i]))
-                        truths.append(truth)
+
+                    al = project(
+                        inner.interval_coeffs.lower[:, i], inner.interval_coeffs.upper[:, i], False
+                    )
+                    ah = project(
+                        inner.interval_coeffs.lower[:, i], inner.interval_coeffs.upper[:, i], True
+                    )
+                    low = project(out_lo[:, i], out_hi[:, i], False)
+                    high = project(out_lo[:, i], out_hi[:, i], True)
+                    for a in (al, ah):
+                        for z in np.linspace(float(region.lower[0]), float(region.upper[0]), 25):
+                            z = mp.mpf(float(z))
+                            v = z * (g + a * z)
+                            psi = (
+                                (mp.log1p(mp.exp(c + v)) - mp.log1p(mp.exp(c)) - s * v) / z**2
+                                if z
+                                else s * (1 - s) * g * g / 2
+                            )
+                            lows.append(low)
+                            highs.append(high)
+                            truths.append(s * a + psi)
             try:
                 # Check the whole region before raising: one earlier <=4-ULP
                 # miss cannot hide a larger miss later in the batch.
@@ -91,8 +130,8 @@ def test_softplus_cheap_quotient(dtype, compiled, algorithm):
                     lows,
                     highs,
                     truths,
-                    msg=f"{algorithm or 'standard'} quotient {dtype} Z=({zl},{zh}); "
-                    "index=state*50+a_endpoint*25+z_index",
+                    msg=f"{algorithm or 'standard'} quotient dim={dim} {dtype} Z=({zl},{zh}); "
+                    "index=(ray*states+state)*50+a_endpoint*25+z_index",
                 )
             except AssertionError as exc:
                 failures.append(str(exc))
@@ -184,6 +223,32 @@ def test_softplus_cheap_formula_and_upper_cap(dtype):
     assert out.dtype == dtype
 
 
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_softplus_secant_limits(dtype):
+    """Audit the new scalar operation against real Softplus, using shared ULP policy."""
+    from mpmath import mp
+
+    from jnp_bounds._softplus_composition import softplus_secant
+    from tests._containment import ContainmentCheck
+
+    maximum = np.finfo(np.dtype(dtype)).max
+    x = jnp.asarray([-110, 0, 0, -40, 40, -maximum, -2, 2], dtype)
+    y = jnp.asarray([-10, 100, 0, -40, 40, maximum, -2, 2], dtype)
+    y = y.at[-2:].set(jnp.nextafter(y[-2:], jnp.full((2,), jnp.inf, dtype)))
+    value = jax.jit(softplus_secant)(x, y)
+    np.testing.assert_array_equal(value, jax.jit(softplus_secant)(y, x))
+    assert np.all((np.asarray(value) >= 0) & (np.asarray(value) <= 1))
+    with mp.workdps(400):
+        truth = []
+        for a, b in zip(np.asarray(x).tolist(), np.asarray(y).tolist(), strict=True):
+            a, b = mp.mpf(a), mp.mpf(b)
+            sp = lambda t: max(t, 0) + mp.log1p(mp.exp(-abs(t)))
+            truth.append((sp(b) - sp(a)) / (b - a) if a != b else 1 / (1 + mp.exp(-a)))
+        check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+        check.observe(value, value, truth, msg="Softplus secant point accuracy")
+    check.finish()
+
+
 def test_softplus_cheap_cap_avoids_square_first_overflow():
     from jnp_bounds._softplus_composition import compose_softplus_cheap
 
@@ -206,14 +271,18 @@ def test_softplus_cheap_cap_avoids_square_first_overflow():
     assert float(out.interval_coeffs.upper[0, 0]) >= expected
 
 
-def test_softplus_cheap_dispatch_and_growth(monkeypatch):
+@pytest.mark.parametrize("dim", [1, 2, 3])
+def test_softplus_cheap_dispatch_and_growth(dim):
     from jnp_bounds.primitive_enclosures import exp_enclosure, softplus_enclosure
 
-    region = Interval(jnp.array([-1.0]), jnp.array([1.0]))
+    region = Interval(-jnp.ones(dim), jnp.ones(dim))
     standard = TaylorEnclosureArithmetic(2, region)
     cheap = TaylorEnclosureArithmetic(2, region, composition_algorithm="softplus_cheap")
+    n = dim * (dim + 1) // 2
     inner = MixedIntervalPolynomial.create(
-        jnp.array([[0.3], [1.0]]), Interval(jnp.array([[512.0]]), jnp.array([[513.0]])), dim=1
+        jnp.concatenate((jnp.array([[0.3]]), jnp.ones((dim, 1)))),
+        Interval(jnp.full((n, 1), 512.0), jnp.full((n, 1), 513.0)),
+        dim=dim,
     )
     a = cheap.get_elementwise_fun(softplus_enclosure)(inner, None)
     b = standard.get_elementwise_fun(softplus_enclosure)(inner, None)
@@ -226,7 +295,9 @@ def test_softplus_cheap_dispatch_and_growth(monkeypatch):
         ar.compose_standard_enclosures.assert_called_once()
 
 
-def test_softplus_cheap_evaluates_one_elemental_enclosure(monkeypatch):
+@pytest.mark.parametrize("dim", [1, 2, 3])
+@pytest.mark.parametrize("affine", [False, True])
+def test_softplus_cheap_evaluates_one_elemental_enclosure(monkeypatch, dim, affine):
     from jnp_bounds import primitive_enclosures
 
     original = primitive_enclosures.softplus_enclosure
@@ -238,58 +309,68 @@ def test_softplus_cheap_evaluates_one_elemental_enclosure(monkeypatch):
         return original(*args, **kwargs)
 
     monkeypatch.setattr(primitive_enclosures, "softplus_enclosure", counted)
-    region = Interval(jnp.array([0.5]), jnp.array([1.0]))
+    region = Interval(jnp.full((dim,), 0.5), jnp.ones(dim))
+    n = 0 if affine else dim * (dim + 1) // 2
+    batch = (1,) if dim == 1 else (2, 3)
+    if dim > 1:
+        region = Interval(jnp.full((dim, 3), 0.5), jnp.ones((dim, 3)))
     arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm="softplus_cheap")
     inner = MixedIntervalPolynomial.create(
-        jnp.array([[0.0], [1.0]]),
-        Interval(jnp.array([[-2.0]]), jnp.array([[-2.0]])),
-        dim=1,
+        jnp.concatenate((jnp.zeros((1, *batch)), jnp.ones((dim, *batch)))),
+        Interval(jnp.full((n, *batch), -2.0), jnp.full((n, *batch), -2.0)),
+        dim=dim,
     )
-    supplied = Interval(jnp.array([-0.25]), jnp.array([0.25]))
-    arithmetic.get_elementwise_fun(counted)(inner, supplied)
+    # An optional full-path range must not replace the linear-path domain.
+    supplied = Interval(jnp.array([-100.0]), jnp.array([100.0]))
+    result = arithmetic.get_elementwise_fun(counted)(inner, supplied)
     assert calls == 1
+    if dim > 1:
+        without_hint = arithmetic.get_elementwise_fun(counted)(inner)
+        jax.tree.map(np.testing.assert_array_equal, result, without_hint)
+        assert result.num_real_coeffs == dim + 1
+        assert result.num_interval_coeffs == dim * (dim + 1) // 2
 
 
-@pytest.mark.parametrize("unsupported", ["degree", "dimension", "backend"])
+@pytest.mark.parametrize("unsupported", ["degree", "backend"])
 def test_softplus_cheap_uses_standard_fallback(unsupported):
     from jnp_bounds.primitive_enclosures import softplus_enclosure
 
-    if unsupported == "dimension":
-        region = Interval(jnp.array([-1.0, -1.0]), jnp.array([1.0, 1.0]))
-        arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm="softplus_cheap")
-        inner = MixedIntervalPolynomial.create(
-            jnp.array([[0.0], [1.0], [0.0]]),
-            Interval(jnp.zeros((3, 1)), jnp.zeros((3, 1))),
-            dim=2,
-        )
-    else:
-        region = Interval(jnp.array([-1.0]), jnp.array([1.0]))
-        arithmetic = TaylorEnclosureArithmetic(
-            3 if unsupported == "degree" else 2,
-            region,
-            composition_algorithm="softplus_cheap",
-            composition_implementation="warp" if unsupported == "backend" else "jax",
-        )
-        inner = MixedIntervalPolynomial.create(
-            jnp.array([[0.0], [1.0]]),
-            Interval(jnp.zeros((1, 1)), jnp.zeros((1, 1))),
-            dim=1,
-        )
+    region = Interval(jnp.array([-1.0]), jnp.array([1.0]))
+    arithmetic = TaylorEnclosureArithmetic(
+        3 if unsupported == "degree" else 2,
+        region,
+        composition_algorithm="softplus_cheap",
+        composition_implementation="warp" if unsupported == "backend" else "jax",
+    )
+    inner = MixedIntervalPolynomial.create(
+        jnp.array([[0.0], [1.0]]),
+        Interval(jnp.zeros((1, 1)), jnp.zeros((1, 1))),
+        dim=1,
+    )
     fallback = Mock(return_value=inner)
     arithmetic.compose_standard_enclosures = fallback
     arithmetic.get_elementwise_fun(softplus_enclosure)(inner, None)
     fallback.assert_called_once()
 
 
-def test_public_api_reaches_softplus_cheap(monkeypatch):
+@pytest.mark.parametrize("dim", [1, 2, 3])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_public_api_reaches_softplus_cheap(monkeypatch, dim, dtype):
     from jnp_bounds import _softplus_composition as sc
 
-    implementation = Mock(wraps=sc.compose_softplus_cheap)
-    monkeypatch.setattr(sc, "compose_softplus_cheap", implementation)
+    name = "compose_softplus_cheap" if dim == 1 else "compose_softplus_secant"
+    implementation = Mock(wraps=getattr(sc, name))
+    monkeypatch.setattr(sc, name, implementation)
     forward = lambda x: jax.nn.softplus(jax.nn.softplus(x))
     bound = autobounds.taylor_bounds(forward, 2, composition_algorithm="softplus_cheap")
-    jax.jit(lambda x: bound(x, trust_region_size=jnp.array(1.0)))(jnp.array([0.3]))
+    x0 = jnp.full((dim,), 0.3, dtype=dtype)
+    result = jax.jit(lambda x: bound(x, trust_region_size=jnp.array(1.0)))(x0)
     assert implementation.call_count >= 1
+    np.testing.assert_array_equal(result.polynomial_enclosure.real_coeffs[0], jax.jit(forward)(x0))
+    # Degree-one monomials are in reverse coordinate order (grlex).
+    np.testing.assert_array_equal(
+        result.polynomial_enclosure.real_coeffs[1:], jax.jit(jax.jacfwd(forward))(x0).T[::-1]
+    )
 
 
 def _arithmetic(**kwargs: Any) -> TaylorEnclosureArithmetic:

@@ -153,8 +153,9 @@ class TaylorEnclosureArithmetic:
             in this class
           trust_region: an interval that contains x-x0 (not x!).
           composition_algorithm: mathematical composition strategy. Defaults to
-            the standard algorithm. ``"softplus_cheap"`` specializes univariate
-            degree-two Softplus (JAX); unsupported cases use the standard path.
+            the standard algorithm. ``"softplus_cheap"`` specializes degree-two
+            Softplus (JAX): cheap in 1D, secant transfer in higher dimensions.
+            Unsupported cases use the standard path.
           composition_implementation: implementation of the standard algorithm:
             ``"jax"``, ``"warp"``, or ``"warp_fused"``.
           precision_mode: one of "fp32", "mixed", "fp64", or None (default,
@@ -445,17 +446,27 @@ class TaylorEnclosureArithmetic:
                 self.softplus_cheap
                 and self.composition_implementation == "jax"
                 and get_elementwise_enclosure is softplus_enclosure
-                and self.dim == 1
                 and self.max_degree == 2
-                and arg_enclosure.num_real_coeffs == 2
-                and arg_enclosure.num_interval_coeffs == 1
+                and arg_enclosure.num_real_coeffs == self.dim + 1
+                and (
+                    arg_enclosure.num_interval_coeffs == self.dim * (self.dim + 1) // 2
+                    or (self.dim > 1 and arg_enclosure.num_interval_coeffs == 0)
+                )
                 and arg_enclosure.basis == "monomial"
             )
             if use_softplus_cheap:
                 from jnp_bounds._softplus_composition import (
                     compose_softplus_cheap,
+                    compose_softplus_secant,
                     softplus_cheap_argument_range,
                 )
+
+                if self.dim > 1:
+                    # A supplied full-value range cannot replace the linear-path
+                    # domain needed by the secant decomposition. Recompute both.
+                    return compose_softplus_secant(
+                        arg_enclosure, self.trust_region, get_elementwise_enclosure
+                    )
 
                 elemental_region = softplus_cheap_argument_range(
                     arg_enclosure, self.trust_region, arg_trust_region

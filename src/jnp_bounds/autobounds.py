@@ -123,8 +123,9 @@ def taylor_bounds(
         Fires at trace time, so values are concrete only under an eager call.
         ``None`` (default) adds no work to the walk.
       composition_algorithm: mathematical composition strategy. Defaults to
-        the standard algorithm. ``"softplus_cheap"`` selects the JAX univariate
-        quadratic Softplus specialization, with standard fallback elsewhere.
+        the standard algorithm. ``"softplus_cheap"`` selects JAX quadratic
+        Softplus composition: cheap in 1D, secant transfer in higher dimensions,
+        with standard fallback elsewhere.
       composition_implementation: implementation of the standard algorithm:
         ``"jax"``, ``"warp"``, or ``"warp_fused"``.
 
