@@ -506,12 +506,15 @@ def test_scalar_multiply_real_only_structural(dim, degree, scalar, dtype):
         (3, 1, 2),
     ],
 )
-def test_integer_power_real_only_structural(dim, degree, power, dtype):
+@pytest.mark.parametrize("centered", [False, True])
+def test_integer_power_real_only_structural(dim, degree, power, dtype, centered):
     """integer_power(p, k) must produce coefficients matching sympy's
     `expand(p**k)` per monomial slot of the result polynomial."""
     rng = np.random.default_rng(dim * 17 + degree * 100 + power)
     p = _random_real_poly(dim, degree, rng, scale=0.3, dtype=dtype)
-    pr = ipoly.integer_power(p, power=power, dim=dim)
+    if centered:
+        p = MixedIntervalPolynomial.create(p.real_coeffs.at[0].set(0), p.interval_coeffs, dim=dim)
+    pr = ipoly.integer_power(p, power=power, dim=dim, centered=centered)
     expr, _ = _real_mip_to_sympy(p, dim)
     expected = sp.expand(expr**power)
     result_degree = degree * power
@@ -1507,18 +1510,22 @@ def test_scalar_multiply_with_degenerate_interval_scalar_structural(
         (3, 1, 2),
     ],
 )
+@pytest.mark.parametrize("centered", [False, True])
 def test_integer_power_with_degenerate_interval_coeffs_structural(
     dim,
     degree,
     power,
     dtype,
+    centered,
 ):
     """integer_power(p, k) with p having degenerate interval coeffs.
     Routes through the interval-poly branches inside `integer_power`
     (and its bilinear chain). Result must equal `p**k` structurally."""
     rng = np.random.default_rng(dim * 97 + degree * 41 + power)
     p = _degenerate_mixed_poly(dim, degree, rng, scale=0.3, dtype=dtype)
-    pr = ipoly.integer_power(p, power=power, dim=dim)
+    if centered:
+        p = MixedIntervalPolynomial.create(p.real_coeffs.at[0].set(0), p.interval_coeffs, dim=dim)
+    pr = ipoly.integer_power(p, power=power, dim=dim, centered=centered)
     expr, _ = _full_mip_to_sympy(p, dim)
     expected = sp.expand(expr**power)
     result_degree = degree * power

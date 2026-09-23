@@ -6,7 +6,7 @@ import scipy
 from numba import njit
 from numpy.typing import NDArray as np_NDArray
 
-from jnp_bounds.utils.cache_system import CacheSystem
+from jnp_bounds.utils.cache_system import CacheSystem, LazyCache
 from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_to_coeff_len_cache,
     dim_degree_to_exponents,
@@ -245,3 +245,22 @@ integer_power_helper_cache = CacheSystem[
     PowerHelperCacheValueJNP,
     PowerHelperCacheValueStatic,
 ](master_factory=precompute_integer_power_helpers, debug=False)
+
+
+def _power_plan(key):
+    """Sparse contributions in original factor and per-output accumulation order."""
+    dim, degree, power, num_real, centered = key
+    helper_key = (dim, degree, power)
+    vectors, exponents, destinations, multipliers = integer_power_helper_cache.np[helper_key]
+    groups = [[] for _ in exponents]
+    for vector, destination, multiplier in zip(vectors, destinations, multipliers, strict=True):
+        if centered and vector[0]:
+            continue
+        factors = tuple((j, int(e)) for j, e in enumerate(vector) if e)
+        groups[int(destination)].append((float(multiplier), factors))
+    # Preserve the general layout, including identically zero centered slots.
+    return get_n_real_coeffs(num_real, helper_key), tuple(tuple(group) for group in groups)
+
+
+# Python-only metadata: no device arrays or input values belong here.
+integer_power_plan_cache = LazyCache(_power_plan, name="IntegerPowerPlan")

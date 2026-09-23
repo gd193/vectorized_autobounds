@@ -149,3 +149,27 @@ def test_compute_dim_degree_to_reduction_degree_matches_direct_reduction():
         assert int(got[0]) == int(expected[0])
         np.testing.assert_array_equal(got[1], expected[1])
         np.testing.assert_array_equal(got[2], expected[2])
+
+
+@pytest.mark.parametrize("dim", [1, 2, 3])
+@pytest.mark.parametrize("power", [0, 1, 2, 3])
+@pytest.mark.parametrize("centered", [False, True])
+def test_sparse_power_plan_preserves_order_and_layout(dim, power, centered):
+    from jnp_bounds.utils.integer_power import integer_power_plan_cache
+
+    key = (dim, 2, power)
+    vectors, exponents, destinations, multipliers = integer_power_helper_cache.np[key]
+    for num_real in (0, dim + 1, (dim + 1) * (dim + 2) // 2):
+        plan_key = (*key, num_real, centered)
+        plan = integer_power_plan_cache[plan_key]
+        assert integer_power_plan_cache[plan_key] is plan
+        n_real, groups = plan
+        assert n_real == get_n_real_coeffs(num_real, key)
+        assert len(groups) == len(exponents)
+        for destination, group in enumerate(groups):
+            expected = [
+                (float(m), tuple((j, int(e)) for j, e in enumerate(v) if e))
+                for v, d, m in zip(vectors, destinations, multipliers, strict=True)
+                if d == destination and not (centered and v[0])
+            ]
+            assert group == tuple(expected)

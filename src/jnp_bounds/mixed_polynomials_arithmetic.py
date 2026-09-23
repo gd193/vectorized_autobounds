@@ -13,7 +13,7 @@ from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_leq_degree_cache,
     dim_degree_to_exponents_cache,
 )
-from jnp_bounds.utils.integer_power import get_n_real_coeffs, integer_power_helper_cache
+from jnp_bounds.utils.integer_power import integer_power_plan_cache
 
 
 def eval(poly: MixedIntervalPolynomial, x: IntervalInput) -> IntervalInput:
@@ -252,60 +252,48 @@ def scalar_multiply_nonzero_coeffs(
     )
 
 
-@functools.partial(jax.jit, static_argnames=("dim", "power"))
+@functools.partial(jax.jit, static_argnames=("dim", "power", "centered"))
 def integer_power(
-    mixed_intv_poly: MixedIntervalPolynomial, power: int, dim: int
+    mixed_intv_poly: MixedIntervalPolynomial, power: int, dim: int, *, centered: bool = False
 ) -> MixedIntervalPolynomial:
-    """
-    Compute the integer power of a polynomial with mixed real and interval coefficients.
-    Args:
-        mixed_intv_poly: The mixed interval polynomial p(x) to be raised to a power.
-        power: The integer power to which the polynomial is raised.
-        dim: The dimension of the polynomial.
-    Returns:
-        A new MixedIntervalPolynomial p(x)^power.
-    """
-    degree_a = dim_coeff_len_to_degree_cache[(dim, mixed_intv_poly.num_coeffs)]
-    k_vecs, unique_exponents, inverse_indices, multi_coeff = integer_power_helper_cache.static[
-        (dim, degree_a, power)
+    """Polynomial power; centered=True requires an exactly zero constant."""
+    degree = dim_coeff_len_to_degree_cache[(dim, mixed_intv_poly.num_coeffs)]
+    num_real, groups = integer_power_plan_cache[
+        (dim, degree, power, mixed_intv_poly.num_real_coeffs, centered)
     ]
-    n_real_coeffs = get_n_real_coeffs(mixed_intv_poly.num_real_coeffs, (dim, degree_a, power))
-    _ip_dtype = mixed_intv_poly.dtype
-    new_poly_real_coeffs = jnp.zeros((n_real_coeffs, *mixed_intv_poly.data_shape), dtype=_ip_dtype)
-    new_poly_intv_coeffs = interval_arithmetic.zeros(
-        (len(unique_exponents) - n_real_coeffs, *mixed_intv_poly.data_shape), dtype=_ip_dtype
-    )
-
-    for i in range(len(k_vecs)):
-        # Pin to poly dtype: bare jnp.array(1.0) is fp64 under x64=True
-        # and silently widens the mul chain, leaking back into output.
-        new_coeff = jnp.array(1.0, dtype=_ip_dtype)
-        index_to_add_at = inverse_indices[i]
-        if index_to_add_at < n_real_coeffs:
-            for j in range(min(n_real_coeffs, len(k_vecs[i]))):
-                new_coeff = interval_arithmetic.multiply(
-                    new_coeff, interval_arithmetic.power(mixed_intv_poly[j], k_vecs[i][j])
+    dtype = mixed_intv_poly.dtype
+    zero = jnp.zeros(mixed_intv_poly.data_shape, dtype=dtype)
+    real, lower, upper = [], [], []
+    for index, contributions in enumerate(groups):
+        is_interval = index >= num_real
+        total = Interval(zero, zero) if is_interval else zero
+        for multiplier, factors in contributions:
+            term = jnp.ones_like(zero)
+            for j, exponent in factors:
+                term = interval_arithmetic.multiply(
+                    term, interval_arithmetic.power(mixed_intv_poly[j], exponent)
                 )
-            new_coeff = interval_arithmetic.multiply(new_coeff, multi_coeff[i])
-            new_poly_real_coeffs = new_poly_real_coeffs.at[index_to_add_at].add(new_coeff)
+            # Zero-exponent interval factors previously promoted all-real
+            # contributions to interval outputs before the multiplier.
+            if is_interval:
+                term = interval_arithmetic.to_interval(term)
+            if multiplier != 1.0:
+                term = interval_arithmetic.multiply(term, jnp.asarray(multiplier, dtype=dtype))
+            total = interval_arithmetic.add(total, term)
+        if is_interval:
+            lower.append(total.lower)
+            upper.append(total.upper)
         else:
-            for j in range(len(k_vecs[i])):
-                new_coeff = interval_arithmetic.multiply(
-                    new_coeff, interval_arithmetic.power(mixed_intv_poly[j], k_vecs[i][j])
-                )
-            new_coeff = interval_arithmetic.multiply(new_coeff, multi_coeff[i])
-            new_coeff = cast(Interval, new_coeff)
-            new_poly_intv_coeffs = interval_arithmetic.at_add(
-                new_poly_intv_coeffs, index_to_add_at - n_real_coeffs, new_coeff
-            )
+            real.append(total)
 
-    new_intv_poly = MixedIntervalPolynomial.create(
-        real_coeffs=new_poly_real_coeffs,
-        interval_coeffs=new_poly_intv_coeffs,
+    def stack(values):
+        return jnp.stack(values) if values else jnp.empty((0, *zero.shape), dtype=dtype)
+
+    return MixedIntervalPolynomial.create(
+        real_coeffs=stack(real),
+        interval_coeffs=Interval(stack(lower), stack(upper)),
         dim=dim,
     )
-
-    return new_intv_poly
 
 
 @functools.partial(jax.jit, static_argnames=("bilinear_form", "output_data_shape", "dim"))
@@ -588,10 +576,8 @@ def compose_polynomials(
         ),
         dim=dim_inner,
     )
-    # TODO: prune terms containing the centered zero constant in the cached
-    # expansion plan; skip exponent-zero factors and unit multipliers at tracing time.
     for i in range(degree_outer + 1):
-        term = integer_power(inner_poly, i, dim_inner)
+        term = integer_power(inner_poly, i, dim_inner, centered=True)
         ## Because we set the constant term of inner_poly to zero, the terms with degree less than i are zero.
         term = scalar_multiply_nonzero_coeffs(
             term, outer_poly[i], non_zero_degree=i - 1, dim=dim_inner
