@@ -563,6 +563,9 @@ class TaylorEnclosureArithmetic:
 
             # ── Fallback: original pure-JAX + non-fused-Warp-compose path ──
             if arg_trust_region is None:
+                # TODO: CPU fusion of this range into Softplus can trigger LLVM
+                # onlyFirstLaneUsed compile blowups; static monomials/point products
+                # did not fix it. See scratch_space/static_range_probe.md.
                 degree_0_enclosure = ipoly.enclose_in_trust_region(
                     arg_enclosure, self.trust_region, 0
                 )
