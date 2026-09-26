@@ -201,6 +201,11 @@ class MixedIntervalPolynomial:
     by not waisting memory on zero-width intervals. It is registered as a pytree node class to
     integrate seamlessly with JAX's functional programming model (jit, vmap, grad, etc.).
 
+    The coefficient axis is always zero. For explicit query batches, each
+    coefficient has shape ``(B, *output_shape)``: arrays are ``[C, B, ...]``.
+    Single-query arithmetic operates on ``[C, *output_shape]`` by mapping B
+    with ordinary ``vmap(in_axes=1, out_axes=1)``.
+
     Assume a single coeff has a shape t = (n1, ..., nk)
     Attributes:
         real_coeffs: jnp.ndarray of shape (m, *t) where m is the number of fixed coefficients.

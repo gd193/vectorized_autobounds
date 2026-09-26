@@ -1,8 +1,9 @@
 import functools
-from typing import cast
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
+from jax.sharding import NamedSharding
 
 from jnp_bounds import interval_arithmetic
 from jnp_bounds.types import *
@@ -294,6 +295,101 @@ def integer_power(
         interval_coeffs=Interval(stack(lower), stack(upper)),
         dim=dim,
     )
+
+
+def matmul_by_point(
+    poly: MixedIntervalPolynomial,
+    point: jax_NDArray,
+    *,
+    polynomial_on_left: bool,
+    output_shape: tuple[int, ...],
+    output_dtype: Any,
+    **params: Any,
+) -> MixedIntervalPolynomial:
+    """Apply a point-operand dot to whole coefficient blocks, keeping C first.
+
+    The point operand has degree zero and no interval coefficients; it may be
+    a runtime input, not an IR constant. Axis/sharding changes are trace-time metadata. Both fixed and interval
+    blocks use the same contraction; interval arithmetic owns endpoint rounding.
+    """
+    (lc, rc), (lb, rb) = params["dimension_numbers"]
+    if polynomial_on_left:
+        dims = ((tuple(d + 1 for d in lc), rc), (tuple(d + 1 for d in lb), rb))
+        coefficient_axis = len(lb)
+    else:
+        dims = ((lc, tuple(d + 1 for d in rc)), (lb, tuple(d + 1 for d in rb)))
+        coefficient_axis = point.ndim - len(lc)
+
+    out_sharding = params.get("out_sharding")
+    if out_sharding is not None and not isinstance(out_sharding, NamedSharding):
+        raise NotImplementedError(
+            "Coefficient-block dot_general requires NamedSharding or None "
+            f"for out_sharding; got {type(out_sharding).__name__}"
+        )
+
+    def block_sharding(axis: int) -> NamedSharding | None:
+        if out_sharding is None:
+            return None
+        spec = out_sharding.spec
+        partitions = spec.partitions + (None,) * (len(output_shape) - len(spec))
+        return out_sharding.update(
+            spec=spec.update(partitions=(*partitions[:axis], None, *partitions[axis:]))
+        )
+
+    output_sharding = block_sharding(0)
+    block_params = dict(
+        params, dimension_numbers=dims, out_sharding=block_sharding(coefficient_axis)
+    )
+
+    def contract(
+        block: IntervalInput,
+        *,
+        left: bool = polynomial_on_left,
+        dot_params: dict[str, Any] = block_params,
+        axis: int = coefficient_axis,
+    ) -> IntervalInput:
+        lhs, rhs = (block, point) if left else (point, block)
+        result = interval_arithmetic.matrix_multiplication(lhs, rhs, **dot_params)
+
+        def coefficient_first(x: jax_NDArray) -> jax_NDArray:
+            return jnp.moveaxis(x, axis, 0)
+
+        return jax.tree.map(coefficient_first, result)
+
+    # Fixed W @ vector coefficients use vector @ W.T to retain the tested
+    # native-JVP rounding layout. Algorithm-specific precision is not swapped.
+    precision = params.get("precision")
+    standard_precision = (
+        precision is None
+        or isinstance(precision, jax.lax.Precision)
+        or (
+            isinstance(precision, tuple)
+            and all(isinstance(p, jax.lax.Precision) for p in precision)
+        )
+    )
+    real_contract = contract
+    if (
+        not polynomial_on_left
+        and point.ndim == 2
+        and len(poly.data_shape) == 1
+        and params["dimension_numbers"] == (((1,), (0,)), ((), ()))
+        and standard_precision
+    ):
+        real_params = dict(
+            params, dimension_numbers=(((1,), (1,)), ((), ())), out_sharding=output_sharding
+        )
+        if isinstance(precision, tuple):
+            real_params["precision"] = precision[::-1]
+        real_contract = functools.partial(contract, left=True, dot_params=real_params, axis=0)
+
+    empty = jnp.empty((0, *output_shape), dtype=output_dtype, out_sharding=output_sharding)
+    real = cast(jax_NDArray, real_contract(poly.real_coeffs)) if poly.num_real_coeffs else empty
+    interval = (
+        cast(Interval, contract(poly.interval_coeffs))
+        if poly.num_interval_coeffs
+        else Interval(empty, empty)
+    )
+    return MixedIntervalPolynomial.create(real, interval, basis=poly.basis)
 
 
 @functools.partial(jax.jit, static_argnames=("bilinear_form", "output_data_shape", "dim"))

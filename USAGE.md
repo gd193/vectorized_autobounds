@@ -1,64 +1,73 @@
 # Usage
 
-The public `taylor_bounds` entry point supports any traced JAX function,
-including MLPs that use JAX GEMMs and registered Warp enclosure kernels.
+## Coefficient-major JAX queries
 
----
-
-## `taylor_bounds` — general purpose
-
-Returns a per-sample bound closure over any JAX-traceable function. Wrap with
-`vmap` / `jit` yourself.
+Use `batched=True` for independent queries. The network is traced for one input
+`[D]`; the interpreter maps its operations over queries while preserving
+coefficient-first arrays between operations.
 
 ```python
+import jax
+import jax.numpy as jnp
 from jnp_bounds import autobounds as ab
-from jnp_bounds.interval_arithmetic import Interval
-import jax, jax.numpy as jnp
 
+jax.config.update("jax_default_matmul_precision", "highest")
 
-def f(x):
-    return some_jax_expression(x)
+def f(params, x):
+    return jax.nn.softplus(x @ params["weight"] + params["bias"])
 
-
-per_sample = ab.taylor_bounds(
-    f,
-    max_degree=2,
-    use_warp=True,  # warp-FFI compose (fast); see below
-    precision_mode=None,  # None / "fp32" / "mixed" / "fp64"; see below
+build = jax.jit(ab.taylor_bounds(
+    f, max_degree=2, batched=True,
+    composition_algorithm="softplus_cheap",
+    composition_implementation="jax",
+))
+# params are shared runtime inputs; centers has shape [B, D].
+bounds = build(params, centers, trust_region_size=jnp.asarray(0.04, centers.dtype))
+values = jax.jit(lambda b, x: b(x))(bounds, points)  # points: [B, D]
+# For samples [B, S, D]:
+sample_values = jax.jit(lambda b, xs: jax.vmap(b, in_axes=1, out_axes=1)(xs))(
+    bounds, samples
 )
-batched = jax.jit(jax.vmap(per_sample, in_axes=(0, None, None)))
-
-trust_region = Interval(
-    lower=jnp.array([-0.05, -0.05, -0.05], jnp.float32),
-    upper=jnp.array([0.05, 0.05, 0.05], jnp.float32),
-)
-result = batched(x_batch, trust_region, None)
-# result.x0                                          : (batch, dim)
-# result.polynomial_enclosure.real_coeffs            : (batch, n_coef, d_out)
-# result.polynomial_enclosure.interval_coeffs.lower  : ditto
-# result.polynomial_enclosure.interval_coeffs.upper  : ditto
 ```
 
-Trust region: pass either `x_trust_region` (an `Interval` over absolute coords) or
-`trust_region_size` (scalar/array → centered `±size/2` interval around `x0`).
-Exactly one.
-
-Output axis order under `vmap` is `(batch, n_coef, d_out)`.
-
-### Compose backends — `use_warp`
-
-| value | description |
+| Array | Shape |
 | --- | --- |
-| `True` *(default for production)* | Routes elementwise enclose+compose through fused warp FFI kernels. ~10× faster than the pure-JAX path on GPU. Requires `warp` + a CUDA device. |
-| `False` | Pure-JAX SIMT compose. Slower but no GPU/warp dependency; useful for CPU CI, JAX-only environments, and bit-equal regression baselines. |
+| `bounds.x0` | `[B,D]` |
+| fixed coefficients | `[C_real,B,*output_shape]` |
+| interval lower / upper coefficients | `[C_interval,B,*output_shape]` |
+| evaluated lower / upper values | `[B,*output_shape]` |
 
-Both backends produce the same `MixedIntervalPolynomial` shape: a real-coefficient
-polynomial of degree `< max_degree` plus an `Interval` coefficient at degree
-`max_degree` that bounds the truncated remainder over the trust region.
+The coefficient counts may differ, but all coefficient arrays use the same axis
+order, including empty blocks. Shared weights have no query axis. Constant-factor
+affine operations contract full coefficient blocks using optimized JAX dots and
+the existing interval matrix arithmetic; they do not stack individual matmuls.
+JAX/XLA chooses physical layouts; logical axis order alone does not guarantee
+copy-free code on every backend.
+
+Pass exactly one of:
+
+- `trust_region_size`: full centered width, scalar, `[B,1]`, or `[B,D]`.
+- `x_trust_region=Interval(lower, upper)`: absolute endpoints, both `[B,D]`.
+
+Without `batched=True`, centers are `[D]` and coefficients are
+`[C,*output_shape]`. A batched bound evaluates one point per query; use ordinary
+`vmap` over a sample axis for multiple points.
+
+## Composition backends
+
+`composition_implementation` selects `"jax"` (default), `"warp"`, or
+`"warp_fused"`. `composition_algorithm="softplus_cheap"` opts into specialized
+quadratic Softplus composition: cheap in 1D and secant transfer in higher
+dimensions; other cases use standard composition.
+
+The explicit coefficient-major query API currently supports JAX only. Until the
+Warp I/O port, Warp uses the single-query API with an outer ordinary `vmap`;
+that path returns `[B,C,*output_shape]`. Combining `batched=True` with Warp
+raises an error rather than silently transposing at each call.
 
 ### Mixed precision — `precision_mode`
 
-Only meaningful when `use_warp=True`. Selects the storage-vs-compute precision split
+Only meaningful for Warp implementations. Selects the storage-vs-compute precision split
 inside the warp compose kernels:
 
 | `precision_mode` | storage (in JAX arrays) | compute (per-thread inside the kernel) |
@@ -93,9 +102,9 @@ in your process.
 
 ### Design choices
 
-- **Polynomial format.** A `MixedIntervalPolynomial` separates exact (real) and
+- **Polynomial format.** A `MixedIntervalPolynomial` separates fixed floating-point (real) and
   remainder (interval) coefficients. The first `coeff_len(dim, N-1)` slots hold
-  exact Taylor coefficients of degree `< N`; the remaining slots hold an
+  computed Taylor coefficients of degree `< N`; the remaining slots hold an
   Interval over the degree-`N` monomials, valid on `trust_region`. Compose
   preserves this shape.
 - **Trust-region propagation.** Each elementwise compose computes the arg range

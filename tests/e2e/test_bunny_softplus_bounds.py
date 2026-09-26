@@ -168,14 +168,18 @@ def make_eval_at_delta(dim, max_degree, dtype):
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# Bound builder (vmapped over x0 batch)
+# Bound builder (JAX coefficient-major; Warp query-major)
 # ─────────────────────────────────────────────────────────────────────────
 
 
 def build_batched_bound_fn(f, max_degree, use_warp):
     """Returns jit'd batched bound: (x0_b, tr_size_scalar) -> TaylorBounds."""
     implementation = "warp_fused" if use_warp else "jax"
-    per_sample = ab.taylor_bounds(f, max_degree, composition_implementation=implementation)
+    per_sample = ab.taylor_bounds(
+        f, max_degree, composition_implementation=implementation, batched=not use_warp
+    )
+    if not use_warp:
+        return jax.jit(lambda x0, ts: per_sample(x0, trust_region_size=ts))
     # vmap over x0 only; trust_region_size scalar shared across batch
     batched = jax.jit(
         jax.vmap(
@@ -234,6 +238,7 @@ def adversarial_pgd(
     n_restarts=64,
     n_steps=32,
     seed=0,
+    coefficient_query_axis=0,
 ):
     """PGD that maximises violation. side='upper' -> max(f - hi); 'lower' -> max(lo - f)."""
     n_x0 = x0_b.shape[0]
@@ -255,7 +260,7 @@ def adversarial_pgd(
     # vmap over restart axis (inner), then x0 axis (outer)
     grad_fn = jax.grad(loss_for_one, argnums=4)
     grad_v_restarts = jax.vmap(grad_fn, in_axes=(None, None, None, None, 0))
-    grad_v_x0 = jax.jit(jax.vmap(grad_v_restarts, in_axes=(0, 0, 0, 0, 0)))
+    grad_v_x0 = jax.jit(jax.vmap(grad_v_restarts, in_axes=(coefficient_query_axis,) * 3 + (0, 0)))
 
     lr = jnp.asarray(radius / 8.0, dtype=dtype)
     for _ in range(n_steps):
@@ -293,17 +298,18 @@ def violation_stats(f_v, eval_v, real_b, lo_b, hi_b, x0_b, delta_b, tol):
 
 
 def run_validity(label, f, max_degree, use_warp, dtype, x0_b, radius, n_uniform=10_000, seed=0):
+    coefficient_query_axis = 0 if use_warp else 1
     eval_at_delta = make_eval_at_delta(3, max_degree, dtype)
     eval_v_samples = jax.vmap(eval_at_delta, in_axes=(None, None, None, 0))
-    eval_v_x0 = jax.jit(jax.vmap(eval_v_samples, in_axes=(0, 0, 0, 0)))
+    eval_v_x0 = jax.jit(jax.vmap(eval_v_samples, in_axes=(coefficient_query_axis,) * 3 + (0,)))
 
     # build bound
     bound_b = build_batched_bound_fn(f, max_degree, use_warp)
     ts = jnp.asarray(2 * radius, dtype=dtype)
     bounds = bound_b(x0_b, ts)
     enc = bounds.polynomial_enclosure
-    real_b = enc.real_coeffs  # (n_x0, n_real, 1)
-    lo_b = enc.interval_coeffs.lower  # (n_x0, n_intv, 1)
+    real_b = enc.real_coeffs  # JAX: (C, B, 1); Warp: (B, C, 1).
+    lo_b = enc.interval_coeffs.lower
     hi_b = enc.interval_coeffs.upper
 
     # Tolerance: the polynomial enclosure for a 3-layer softplus MLP has
@@ -352,6 +358,7 @@ def run_validity(label, f, max_degree, use_warp, dtype, x0_b, radius, n_uniform=
             dtype,
             side,
             seed=seed + (1 if side == "upper" else 2),
+            coefficient_query_axis=coefficient_query_axis,
         )
         mb, ma, nv, rb, ra = violation_stats(f_v, eval_v_x0, real_b, lo_b, hi_b, x0_b, d_adv, tol)
         mb_a = max(mb_a, mb)
@@ -382,7 +389,8 @@ def run_self_consistency(label, f, max_degree, use_warp, dtype, x0_b, radii):
     """Per-(dtype, deg) cell, looped over radii to check monotonicity."""
     bound_b = build_batched_bound_fn(f, max_degree, use_warp)
     eval_at_delta = make_eval_at_delta(3, max_degree, dtype)
-    eval_v = jax.vmap(eval_at_delta, in_axes=(0, 0, 0, None))
+    coefficient_query_axis = 0 if use_warp else 1
+    eval_v = jax.vmap(eval_at_delta, in_axes=(coefficient_query_axis,) * 3 + (None,))
 
     ok = True
     width_at_corner = []
@@ -455,7 +463,8 @@ def run_path_parity(label, f, max_degree, dtype, x0_b, radius):
     b_pure = build_batched_bound_fn(f, max_degree, use_warp=False)(x0_b, ts)
 
     def diffs(a, b):
-        return float(jnp.max(jnp.abs(a - b)))
+        # Align legacy Warp coefficients to JAX only for this comparison.
+        return float(jnp.max(jnp.abs(jnp.moveaxis(a, 0, 1) - b)))
 
     d_real = diffs(b_warp.polynomial_enclosure.real_coeffs, b_pure.polynomial_enclosure.real_coeffs)
     d_lo = diffs(

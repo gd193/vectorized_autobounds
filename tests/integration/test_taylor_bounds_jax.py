@@ -105,12 +105,21 @@ def test_public_softplus_chain_evaluation(
         return x
 
     bound_fn = ab.taylor_bounds(
-        forward, 2, composition_implementation=implementation, composition_algorithm=algorithm
+        forward,
+        2,
+        composition_implementation=implementation,
+        composition_algorithm=algorithm,
+        batched=implementation == "jax",
     )
-    build = jax.jit(jax.vmap(lambda x0, radius: bound_fn(x0, trust_region_size=2 * radius)))
+    if implementation == "jax":
+        build = jax.jit(lambda x0, radius: bound_fn(x0, trust_region_size=2 * radius[:, None]))
+    else:
+        build = jax.jit(jax.vmap(lambda x0, radius: bound_fn(x0, trust_region_size=2 * radius)))
 
     @jax.jit
     def evaluate(bounds, points):
+        if bounds.batched:
+            return jax.vmap(bounds, in_axes=1, out_axes=1)(points)
         return jax.vmap(lambda bound, xs: jax.vmap(bound)(xs))(bounds, points)
 
     target = jax.jit(jax.vmap(jax.vmap(forward)))
@@ -165,3 +174,43 @@ def test_public_softplus_chain_evaluation(
             failures.append(str(exc))
     assert not failures, "\n".join(failures)
     check.finish()
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("dim", [1, 2, 3])
+@pytest.mark.parametrize("width", [1, 7])
+def test_coefficient_major_batched_affine_matches_forward_ad(dtype, dim, width):
+    """Exact dyadic affine graph isolates layout from reduction-rounding changes."""
+    weights = (jnp.arange(dim * width, dtype=dtype).reshape(dim, width) - 3) / 8
+    centers = jnp.arange(5 * dim, dtype=dtype).reshape(5, dim) / 16
+    bias = jnp.arange(width, dtype=dtype) / 4
+
+    def forward(w, b, x):
+        return x @ w + b
+
+    seen = []
+
+    def trace(eqn, inputs, outputs, region):
+        for output in outputs:
+            if not output.is_constant():
+                seen.append(output.enclosure.real_coeffs.shape)
+                assert output.enclosure.real_coeffs.shape[1] == centers.shape[0]
+
+    build = ab.taylor_bounds(forward, 2, batched=True, trace_hook=trace)
+    bounds = jax.jit(build)(weights, bias, centers, trust_region_size=jnp.asarray(0.125, dtype))
+    value = jax.jit(jax.vmap(forward, in_axes=(None, None, 0)))(weights, bias, centers)
+    derivative = jax.jit(jax.vmap(jax.jacfwd(forward, argnums=2), in_axes=(None, None, 0)))(
+        weights, bias, centers
+    )
+    coeffs = bounds.polynomial_enclosure.real_coeffs
+    assert seen
+    assert coeffs.shape == (dim + 1, 5, width)
+    np.testing.assert_array_equal(coeffs[0], value)
+    # Monomial linear coefficient order follows the existing exponent table.
+    exponents = np.asarray(bounds.polynomial_enclosure.exponents(dim))[1:]
+    np.testing.assert_array_equal(coeffs[1:], np.einsum("bhd,cd->cbh", derivative, exponents))
+    points = centers + jnp.asarray(0.03125, dtype)
+    np.testing.assert_array_equal(
+        jax.jit(lambda b, x: b(x))(bounds, points),
+        jax.vmap(forward, in_axes=(None, None, 0))(weights, bias, points),
+    )

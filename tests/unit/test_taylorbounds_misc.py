@@ -9,7 +9,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jnp_bounds.autobounds import TaylorBounds
+from jnp_bounds import interval_arithmetic
+from jnp_bounds.autobounds import TaylorBounds, taylor_bounds
 from jnp_bounds.enclosure_arithmetic import map_over_enclosure
 from jnp_bounds.types import Interval, MixedIntervalPolynomial
 from jnp_bounds.utils.numeric import pow_kth_deriv_sign
@@ -58,9 +59,18 @@ def test_taylor_bounds_call_preserves_interval_output(dtype: Any) -> None:
     result = bounds(jnp.asarray([5.0], dtype=dtype))
 
     assert isinstance(result, Interval)
-    expected_dtype = np.float64 if dtype == jnp.float64 else np.float32
-    np.testing.assert_array_equal(np.asarray(result.lower), np.asarray([5.0], dtype=expected_dtype))
-    np.testing.assert_array_equal(np.asarray(result.upper), np.asarray([7.0], dtype=expected_dtype))
+    # Match the rounded interval operations for 1 + [2, 3] * 2 exactly.
+    expected = interval_arithmetic.add(
+        jnp.asarray([1.0], dtype=dtype),
+        interval_arithmetic.multiply(
+            Interval(jnp.asarray([2.0], dtype=dtype), jnp.asarray([3.0], dtype=dtype)),
+            jnp.asarray(2.0, dtype=dtype),
+        ),
+    )
+    np.testing.assert_array_equal(result.lower, expected.lower)
+    np.testing.assert_array_equal(result.upper, expected.upper)
+    assert np.all(np.asarray(result.lower) <= 5.0)
+    assert np.all(np.asarray(result.upper) >= 7.0)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
@@ -86,6 +96,179 @@ def test_taylor_bounds_pytree_roundtrip(dtype: Any) -> None:
         n_ulp=0,
         abs_floor=np.finfo(np.float32).tiny,
     )
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize(
+    "case", ["identity", "constant_scalar", "constant_vector", "constant_literal", "collapse"]
+)
+def test_batched_bounds_returns_and_static_pytree(dtype: Any, case: str) -> None:
+    """Exact dyadic examples cover empty blocks, shared params and degree collapse."""
+    if dtype == jnp.float64:
+        jax.config.update("jax_enable_x64", True)
+    centers = jnp.asarray([[0.25, -0.5], [1.0, 0.5], [-0.5, 1.5]], dtype=dtype)
+    points = centers + jnp.asarray([[0.125, -0.125], [-0.125, 0.0], [0.0, 0.125]], dtype)
+    params = jnp.asarray(2.0 if case == "constant_scalar" else [2.0, -1.0, 0.5, 4.0], dtype)
+
+    def forward(params, x):
+        if case == "identity":
+            return x
+        if case == "constant_literal":
+            return jnp.asarray(2.0, dtype)
+        if case.startswith("constant"):
+            return params
+        # Degree-zero intermediates still need single-query reduction/reshape axes.
+        return jnp.reshape(jnp.sum(x**0), (1,)) + params
+
+    build = taylor_bounds(forward, 2, batched=True, composition_implementation="jax")
+    for run in (build, jax.jit(build)):
+        bounds = run(params, centers, trust_region_size=jnp.asarray(0.5, dtype))
+        assert bounds.batched is True
+        leaves, treedef = jax.tree_util.tree_flatten(bounds)
+        assert len(leaves) == 4  # x0, real, lower, upper; the flag is static.
+        rebuilt = jax.tree_util.tree_unflatten(treedef, leaves)
+        assert rebuilt.batched is True
+        unbatched = TaylorBounds(bounds.x0, bounds.polynomial_enclosure, batched=False)
+        assert jax.tree_util.tree_structure(unbatched) != treedef
+        np.testing.assert_array_equal(rebuilt.x0, centers)
+        expected = jax.vmap(forward, in_axes=(None, 0))(params, points)
+        poly = rebuilt.polynomial_enclosure
+        assert poly.real_coeffs.shape == (3 if case == "identity" else 1, *expected.shape)
+        assert poly.interval_coeffs.lower.shape == (0, *expected.shape)
+        assert poly.interval_coeffs.upper.shape == (0, *expected.shape)
+        assert all(leaf.dtype == dtype for leaf in leaves)
+        for evaluate in (lambda b, x: b(x), jax.jit(lambda b, x: b(x))):
+            result = evaluate(rebuilt, points)
+            assert not isinstance(result, Interval)
+            assert result.shape == expected.shape
+            np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("region_kind", ["scalar_width", "query_width", "full_width", "region"])
+def test_batched_bounds_regions_match_single_queries(dtype: Any, region_kind: str) -> None:
+    """Nonempty remainder blocks use each query's own domain and signed offset."""
+    if dtype == jnp.float64:
+        jax.config.update("jax_enable_x64", True)
+    centers = jnp.asarray([[0.25, -0.5], [1.0, 0.5], [-0.5, 1.5]], dtype)
+    if region_kind == "scalar_width":
+        width = jnp.asarray(0.5, dtype)
+    elif region_kind == "query_width":
+        width = jnp.asarray([[0.25], [0.5], [1.0]], dtype)
+    else:
+        width = jnp.asarray([[0.25, 0.5], [1.0, 0.25], [0.5, 1.0]], dtype)
+    lower = centers - width / (4 if region_kind == "region" else 2)
+    upper = centers + width / 2
+    kwargs = (
+        {"x_trust_region": Interval(lower, upper)}
+        if region_kind == "region"
+        else {"trust_region_size": width}
+    )
+
+    def forward(x):
+        return x**2
+
+    build = taylor_bounds(forward, 1, batched=True)
+    bounds = jax.jit(build)(centers, **kwargs)
+    reference_build = taylor_bounds(forward, 1)
+    references = [
+        reference_build(centers[i], x_trust_region=Interval(lower[i], upper[i]))
+        for i in range(len(centers))
+    ]
+    for name in ("real_coeffs", "interval_coeffs"):
+        actual = getattr(bounds.polynomial_enclosure, name)
+        expected = jax.tree.map(
+            lambda *xs: jnp.stack(xs, axis=1),
+            *(getattr(b.polynomial_enclosure, name) for b in references),
+        )
+        for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+            np.testing.assert_array_equal(a, e)
+    assert bounds.polynomial_enclosure.num_interval_coeffs > 0
+    points = jnp.where(jnp.asarray([[True, False], [False, True], [True, False]]), lower, upper)
+    for x in (centers, points):
+        result = jax.jit(lambda b, x: b(x))(bounds, x)
+        assert isinstance(result, Interval)
+        truth = jax.vmap(forward)(x)
+        assert result.shape == centers.shape
+        assert result.lower.dtype == result.upper.dtype == dtype
+        assert np.all(np.asarray(result.lower) <= np.asarray(truth))
+        assert np.all(np.asarray(truth) <= np.asarray(result.upper))
+        if x is centers:
+            np.testing.assert_array_equal(result.lower, truth)
+            np.testing.assert_array_equal(result.upper, truth)
+
+
+@pytest.mark.parametrize(
+    "argument,shape",
+    [("centers", s) for s in [(), (2,), (0, 2), (3, 0), (3, 1, 2)]]
+    + [("width", s) for s in [(3,), (2,), (1, 2), (3, 2, 1)]]
+    + [(endpoint, (3, 1)) for endpoint in ("lower", "upper")]
+    + [("points", s) for s in [(2,), (1, 2), (3, 1), (3, 2, 2)]],
+)
+def test_batched_bounds_rejects_invalid_shapes(argument: str, shape: tuple[int, ...]) -> None:
+    build = taylor_bounds(lambda x: x, 2, batched=True)
+    centers = jnp.zeros((3, 2), dtype=jnp.float32)
+    invalid = jnp.zeros(shape, dtype=jnp.float32)
+    width = jnp.asarray(0.5, dtype=jnp.float32)
+    with pytest.raises(ValueError):
+        if argument == "centers":
+            build(invalid, trust_region_size=width)
+        elif argument == "width":
+            build(centers, trust_region_size=invalid)
+        elif argument in ("lower", "upper"):
+            region = Interval(
+                invalid if argument == "lower" else centers - width,
+                invalid if argument == "upper" else centers + width,
+            )
+            build(centers, x_trust_region=region)
+        else:
+            bounds = build(centers, trust_region_size=width)
+            bounds(invalid)
+
+
+@pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
+def test_batched_bounds_rejects_warp_at_factory(implementation: str) -> None:
+    # A constant function must reject too, before any Warp code is needed.
+    with pytest.raises(ValueError, match="JAX"):
+        taylor_bounds(lambda x: 1.0, 2, batched=True, composition_implementation=implementation)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_bounds_preserves_weak_input_type_when_tracing(batched: bool) -> None:
+    """Abstract tracing must preserve the native dtype-dependent constant."""
+    with jax.enable_x64(True):
+        centers = jnp.full((3, 2) if batched else (2,), 1.0)
+        assert centers.dtype == jnp.float64
+        assert jax.typeof(centers).weak_type
+
+        def forward(x):
+            promoted = x + jnp.asarray(0.0, dtype=jnp.float32)
+            return jnp.asarray(jnp.finfo(promoted.dtype).eps, dtype=promoted.dtype)
+
+        native = jax.vmap(forward)(centers) if batched else forward(centers)
+        np.testing.assert_array_equal(native, jnp.full(native.shape, jnp.finfo(jnp.float32).eps))
+        build = taylor_bounds(forward, 2, batched=batched)
+        for run in (build, jax.jit(build)):
+            bounds = run(centers, trust_region_size=jnp.asarray(0.5))
+            assert bounds.polynomial_enclosure.real_coeffs.dtype == native.dtype
+            np.testing.assert_array_equal(bounds.polynomial_enclosure.real_coeffs[0], native)
+            np.testing.assert_array_equal(bounds(centers), native)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize(
+    "settings,error",
+    [
+        ({"composition_implementation": "invalid"}, ValueError),
+        ({"composition_algorithm": 123}, TypeError),
+    ],
+)
+def test_bounds_rejects_invalid_settings_for_identity(batched, settings, error) -> None:
+    """Validation must not depend on whether a graph has enclosure operations."""
+    centers = jnp.ones((3, 2) if batched else (2,))
+    with pytest.raises(error):
+        build = taylor_bounds(lambda x: x, 2, batched=batched, **settings)
+        build(centers, trust_region_size=jnp.asarray(0.5))
 
 
 def test_map_over_enclosure_maps_real_and_interval_coefficients() -> None:

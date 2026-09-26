@@ -1,11 +1,14 @@
 import functools
 from collections.abc import Callable, Mapping
+from typing import cast
 
 import jax
 import jax.extend as jex
 import jax.numpy as jnp
+from jax.core import ShapedArray
 
 from jnp_bounds import enclosure_arithmetic, interval_arithmetic, primitive_enclosures
+from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.types import *
 
 _PRIMITIVE_NAMES: set[str] = set()
@@ -115,12 +118,13 @@ def _broadcast_in_dim_pushforward_fun(
 
 
 def constant_intermediate_enclosure(val: jax_NDArray) -> IntermediateEnclosure:
+    val = jnp.asarray(val)
     # Pin empty interval-coeff arrays to val's dtype: under x64=True with
     # fp32 input, jnp.array([]) defaults to fp64 and the dtype mismatch
     # propagates through downstream concatenations (e.g. Group A inner_real
     # construction in enclosure_arithmetic), breaking mixed-precision
     # dispatch.
-    empty = jnp.array([], dtype=val.dtype)
+    empty = jnp.empty((0, *val.shape), dtype=val.dtype)
     return IntermediateEnclosure(
         enclosure=MixedIntervalPolynomial.create(
             jnp.expand_dims(val, axis=0), Interval(empty, empty)
@@ -174,7 +178,7 @@ def _conv_general_dilated_pushforward_fun(
 
 
 def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic):
-    """Returns function that implements dot_general on enclosures."""
+    """Dispatch point-operand contractions separately from polynomial products."""
 
     def fun(
         lhs_intermediate: IntermediateEnclosure,
@@ -184,67 +188,33 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
     ):
         if len(outvars) != 1:
             raise NotImplementedError("dot_general with multiple outputs not supported")
-
-        # if rhs_intermediate is a simply a vector, i.e. data_shape is (1, N) or (N, 1)
-        # then we can use assume_product=True for better performance (tighter enclosures)
-        def dot_product(a: IntervalInput, b: IntervalInput) -> IntervalInput:
-            bilinear = functools.partial(jax.lax.dot_general, **params)
-            return interval_arithmetic.arbitrary_bilinear(a, b, bilinear, assume_product=True)
-
-        def pairwise_batched_bilinear(a: IntervalInput, b: IntervalInput) -> IntervalInput:
-            bilinear = functools.partial(jax.lax.dot_general, **params)
-            return interval_arithmetic.arbitrary_bilinear(a, b, bilinear, assume_product=False)
-
         lhs, rhs = lhs_intermediate.enclosure, rhs_intermediate.enclosure
-        # A constant factor needs point/interval matmul, in either orientation.
-        if any(e.num_coeffs == e.num_real_coeffs == 1 for e in (lhs, rhs)):
-            pushforward_fn = jax.jit(
-                functools.partial(interval_arithmetic.matrix_multiplication, **params)
+        output = cast(ShapedArray, outvars[0].aval)
+        lhs_is_point = lhs.num_coeffs == lhs.num_real_coeffs == 1
+        if lhs_is_point or rhs.num_coeffs == rhs.num_real_coeffs == 1:
+            arithmetic._validate_taylor_enclosure(lhs)  # pyright: ignore[reportPrivateUsage]
+            arithmetic._validate_taylor_enclosure(rhs)  # pyright: ignore[reportPrivateUsage]
+            point, poly = (lhs, rhs) if lhs_is_point else (rhs, lhs)
+            result = ipoly.matmul_by_point(
+                poly,
+                point.real_coeffs[0],
+                polynomial_on_left=not lhs_is_point,
+                output_shape=output.shape,
+                output_dtype=output.dtype,
+                **params,
             )
-        elif rhs_intermediate.enclosure.data_shape in (
-            (1, outvars[0].aval.shape[-1]),
-            (outvars[0].aval.shape[-1], 1),
-        ):
-            pushforward_fn = dot_product
-        else:
-            pushforward_fn = pairwise_batched_bilinear
+            return arithmetic._truncate_if_necessary(result)  # pyright: ignore[reportPrivateUsage]
 
-        precision = params.get("precision")
-        standard_precision = (
-            precision is None
-            or isinstance(precision, jax.lax.Precision)
-            or (
-                isinstance(precision, tuple)
-                and all(isinstance(p, jax.lax.Precision) for p in precision)
-            )
+        assume_product = bool(output.shape) and rhs.data_shape in (
+            (1, output.shape[-1]),
+            (output.shape[-1], 1),
         )
-        if (
-            lhs.num_coeffs == lhs.num_real_coeffs == 1
-            and len(lhs.data_shape) == 2
-            and len(rhs.data_shape) == 1
-            and params.get("dimension_numbers") == (((1,), (0,)), ((), ()))
-            and standard_precision
-        ):
-            # W @ c_k == c_k @ W.T. Swapping the contraction operands lets
-            # vmap keep fixed coefficients batch-major, avoiding an observed
-            # CPU reduction-layout mismatch with the network's forward path.
-            # Preserve storage and interval operand order; XLA may reorder.
-            interval_pushforward = pushforward_fn
-            swapped = dict(params, dimension_numbers=(((0,), (1,)), ((), ())))
-            if isinstance(precision, tuple):
-                swapped["precision"] = precision[::-1]
-
-            def pushforward_fn(a: IntervalInput, b: IntervalInput) -> IntervalInput:
-                if isinstance(a, Interval) or isinstance(b, Interval):
-                    return interval_pushforward(a, b)
-                return jax.lax.dot_general(b, a, **swapped)
-
-        return arithmetic.arbitrary_bilinear(
-            lhs_intermediate.enclosure,
-            rhs_intermediate.enclosure,
-            pushforward_fn,
-            output_data_shape=outvars[0].aval.shape,
+        bilinear = functools.partial(
+            interval_arithmetic.arbitrary_bilinear,
+            bilinear=functools.partial(jax.lax.dot_general, **params),
+            assume_product=assume_product,
         )
+        return arithmetic.arbitrary_bilinear(lhs, rhs, bilinear, output_data_shape=output.shape)
 
     return fun
 
@@ -259,7 +229,7 @@ def _elementwise_pushforward_fun(arithmetic, get_enclosure):
 
 
 def _pass_thru_pushforward_fun(primitive):
-    def fun(intermediate, **params):
+    def fun(intermediate, *, outvars: list[jex.core.Var] | None = None, **params):
         return enclosure_arithmetic.map_over_enclosure(
             intermediate.enclosure, functools.partial(primitive.bind, **params)
         )

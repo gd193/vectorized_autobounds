@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import os
 import sys
-from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -42,66 +41,269 @@ _DTYPES = [jnp.float32, jnp.float64]
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("case", ["fixed", "variable_lhs", "matrix_rhs", "batched", "algorithm"])
-def test_affine_dot_orientation_and_precision(dtype, case, monkeypatch):
-    """Swap only fixed matrix-vector terms; preserve interval/fallback routes."""
-    w = jnp.ones((2, 4, 3) if case == "batched" else (4, 3), dtype)
-    x = jnp.ones((2, 3) if case == "batched" else (3, 2) if case == "matrix_rhs" else (3,), dtype)
-    dims = (((2,), (1,)), ((0,), (0,))) if case == "batched" else (((1,), (0,)), ((), ()))
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("counts", [(3, 2), (3, 0), (0, 1), (1, 0)])
+@pytest.mark.parametrize(
+    "a_shape,b_shape,dims",
+    [
+        ((4, 3), (3,), (((1,), (0,)), ((), ()))),
+        ((2, 3), (3, 4), (((1,), (0,)), ((), ()))),
+        ((2, 4, 3), (2, 3, 5), (((2,), (1,)), ((0,), (0,)))),
+        ((3, 2, 4, 2), (2, 4, 2, 3), (((0, 2), (3, 1)), ((3, 1), (0, 2)))),
+        ((3,), (3,), (((0,), (0,)), ((), ()))),
+        ((2,), (3,), (((), ()), ((), ()))),
+    ],
+)
+def test_affine_dot_coefficient_blocks(
+    dtype, compiled, reverse, counts, a_shape, b_shape, dims, monkeypatch
+):
+    """Compare whole blocks to per-coefficient JAX dots and interval matmuls."""
+    from jnp_bounds import interval_arithmetic as ia
+
+    # Small dyadic values keep reference contractions exactly representable.
+    a = (jnp.arange(np.prod(a_shape), dtype=dtype).reshape(a_shape) % 7 - 3) / 8
+    b = (jnp.arange(np.prod(b_shape), dtype=dtype).reshape(b_shape) % 5 - 2) / 4
+    if reverse:
+        a, b = b, a
+        dims = ((dims[0][1], dims[0][0]), (dims[1][1], dims[1][0]))
+    params = {
+        "dimension_numbers": dims,
+        "precision": (jax.lax.Precision.HIGH, jax.lax.Precision.HIGHEST),
+        "preferred_element_type": dtype,
+    }
+    eqn = jax.make_jaxpr(lambda a, b: jax.lax.dot_general(a, b, **params))(a, b).jaxpr.eqns[0]
+    variable = a if reverse else b
+    nr, ni = counts
+    real = (
+        jnp.stack([variable + i / 8 for i in range(nr)])
+        if nr
+        else jnp.empty((0, *variable.shape), dtype)
+    )
+    lo = (
+        jnp.stack([variable - (i + 1) / 8 for i in range(ni)])
+        if ni
+        else jnp.empty((0, *variable.shape), dtype)
+    )
+    hi = lo + dtype(0.5)
+    polynomial = MixedIntervalPolynomial.create(real, Interval(lo, hi), dim=1)
+    arithmetic = ea.TaylorEnclosureArithmetic(
+        max(1, nr + ni - 1), Interval(jnp.array([-1], dtype), jnp.array([1], dtype))
+    )
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("constant operand routed through arbitrary_bilinear")
+
+    monkeypatch.setattr(arithmetic, "arbitrary_bilinear", forbidden)
+    monkeypatch.setattr(ia, "arbitrary_bilinear", forbidden)
+    push = ie._dot_general_pushforward_fun(arithmetic)
+
+    def run(poly, point):
+        const = ie.constant_intermediate_enclosure(point)
+        varying = ie.IntermediateEnclosure(poly)
+        lhs, rhs = (varying, const) if reverse else (const, varying)
+        return push(lhs, rhs, eqn.outvars, **eqn.params)
+
+    point = b if reverse else a
+    out = (jax.jit(run) if compiled else run)(polynomial, point)
+    out_shape = eqn.outvars[0].aval.shape
+    assert out.real_coeffs.shape == (nr, *out_shape)
+    assert out.interval_coeffs.shape == (ni, *out_shape)
+    assert out.real_coeffs.dtype == out.interval_coeffs.lower.dtype == np.dtype(dtype)
+    for i in range(nr):
+        expected = (
+            jax.lax.dot_general(real[i], point, **params)
+            if reverse
+            else jax.lax.dot_general(point, real[i], **params)
+        )
+        np.testing.assert_array_equal(out.real_coeffs[i], expected)
+    for i in range(ni):
+        interval = Interval(lo[i], hi[i])
+        expected = (
+            ia.matrix_multiplication(interval, point, **params)
+            if reverse
+            else ia.matrix_multiplication(point, interval, **params)
+        )
+        np.testing.assert_array_equal(out.interval_coeffs.lower[i], expected.lower)
+        np.testing.assert_array_equal(out.interval_coeffs.upper[i], expected.upper)
+
+    # A constant number of full-block dots, independent of coefficient count.
+    traced = jax.make_jaxpr(run)(polynomial, point).jaxpr
+    dots = [e for e in traced.eqns if e.primitive is jax.lax.dot_general_p]
+    assert len(dots) == bool(nr) + 3 * bool(ni)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("algorithm", [False, True])
+def test_affine_dot_outer_vmap_and_precision(dtype, algorithm):
+    """Ordinary vmap preserves [C,B,H] with constant weights unmapped."""
     precision = (jax.lax.Precision.HIGH, jax.lax.Precision.HIGHEST)
-    if case == "algorithm":
+    if algorithm:
         precision = (
             jax.lax.DotAlgorithmPreset.F32_F32_F32
             if dtype == jnp.float32
             else jax.lax.DotAlgorithmPreset.F64_F64_F64
         )
-    params = {"dimension_numbers": dims, "precision": precision, "preferred_element_type": dtype}
-    eqn = jax.make_jaxpr(lambda w, x: jax.lax.dot_general(w, x, **params))(w, x).jaxpr.eqns[0]
-    lhs, rhs = map(ie.constant_intermediate_enclosure, (w, x))
-    rhs = ie.IntermediateEnclosure(
-        MixedIntervalPolynomial.create(jnp.stack((x, x)), Interval(-x[None], x[None]), dim=1)
+    w = jnp.arange(12, dtype=dtype).reshape(4, 3) / 8
+    real = jnp.arange(18, dtype=dtype).reshape(2, 3, 3) / 16
+    lo = real[:1] - dtype(0.25)
+    poly = MixedIntervalPolynomial.create(real, Interval(lo, lo + dtype(0.5)))
+    params = {
+        "dimension_numbers": (((1,), (0,)), ((), ())),
+        "precision": precision,
+        "preferred_element_type": dtype,
+    }
+    eqn = jax.make_jaxpr(lambda w, x: jax.lax.dot_general(w, x, **params))(
+        w, real[0, 0]
+    ).jaxpr.eqns[0]
+    arithmetic = ea.TaylorEnclosureArithmetic(
+        2, Interval(jnp.array([-1], dtype), jnp.array([1], dtype))
     )
-    if case == "variable_lhs":
-        lhs = ie.IntermediateEnclosure(
-            MixedIntervalPolynomial.create(jnp.stack((w, w)), lhs.enclosure.interval_coeffs, dim=1)
+    push = ie._dot_general_pushforward_fun(arithmetic)
+
+    def run(poly, w):
+        return push(
+            ie.constant_intermediate_enclosure(w),
+            ie.IntermediateEnclosure(poly),
+            eqn.outvars,
+            **eqn.params,
         )
-    arithmetic = Mock()
-    ie._dot_general_pushforward_fun(arithmetic)(lhs, rhs, eqn.outvars, **eqn.params)
-    bilinear = arithmetic.arbitrary_bilinear.call_args.args[2]
-    traced = jax.make_jaxpr(bilinear)(w, x).jaxpr
-    if case == "fixed":
-        dot = traced.eqns[0]
-        assert dot.primitive is jax.lax.dot_general_p
-        assert dot.invars == traced.invars[::-1]
-        assert dot.params["dimension_numbers"] == (((0,), (1,)), ((), ()))
-        assert dot.params["precision"] == precision[::-1]
+
+    out = jax.jit(jax.vmap(run, in_axes=(1, None), out_axes=1))(poly, w)
+    assert out.real_coeffs.shape == (2, 3, 4)
+    assert out.interval_coeffs.shape == (1, 3, 4)
+    for batch in range(3):
+        expected = run(jax.tree.map(lambda x: x[:, batch], poly), w)
+        np.testing.assert_array_equal(out.real_coeffs[:, batch], expected.real_coeffs)
+        np.testing.assert_array_equal(
+            out.interval_coeffs.lower[:, batch], expected.interval_coeffs.lower
+        )
+        np.testing.assert_array_equal(
+            out.interval_coeffs.upper[:, batch], expected.interval_coeffs.upper
+        )
+    traced = jax.make_jaxpr(run)(jax.tree.map(lambda x: x[:, 0], poly), w).jaxpr
+    dots = [e for e in traced.eqns if e.primitive is jax.lax.dot_general_p]
+    assert len(dots) == 4
+    assert dots[0].params["precision"] == (
+        eqn.params["precision"] if algorithm else precision[::-1]
+    )
+    assert dots[0].params["dimension_numbers"] == (((1,), (1,)), ((), ()))
+    assert dots[0].invars[0].aval.shape == ((4, 3) if algorithm else (2, 3))
+    for dot in dots[1:]:
+        assert dot.params["precision"] == eqn.params["precision"]
         assert dot.params["preferred_element_type"] == np.dtype(dtype)
-    else:
-        # Nested jits are part of the existing fallback; inspect their dot.
-        def dots(jaxpr):
-            for e in jaxpr.eqns:
-                if e.primitive is jax.lax.dot_general_p:
-                    yield e
-                elif "jaxpr" in e.params:
-                    yield from dots(e.params["jaxpr"].jaxpr)
 
-        (dot,) = dots(traced)
-        assert dot.params == eqn.params
 
-    if case != "variable_lhs":
-        from jnp_bounds import interval_arithmetic as ia
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("case", ["matrix_vector", "matrix_matrix", "batched"])
+def test_affine_dot_explicit_sharding(dtype, compiled, reverse, case):
+    """Feature/batch sharding stays off the coefficient axis, including empty blocks."""
+    from jax.sharding import AxisType, Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
 
-        # Constant matrices must never use generic interval bilinear arithmetic,
-        # including matrix RHS, batched contractions and explicit algorithms.
-        def forbidden(*args, **kwargs):
-            raise AssertionError("constant matrix routed through arbitrary_bilinear")
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("s",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh):
+        a_shape, b_shape, dims, spec = {
+            "matrix_vector": ((4, 3), (3,), (((1,), (0,)), ((), ())), P("s")),
+            "matrix_matrix": ((2, 3), (3, 4), (((1,), (0,)), ((), ())), P("s")),
+            "batched": ((2, 4, 3), (2, 3, 5), (((2,), (1,)), ((0,), (0,))), P(None, "s")),
+        }[case]
+        a = jax.device_put(jnp.ones(a_shape, dtype), NamedSharding(mesh, P()))
+        b = jax.device_put(jnp.ones(b_shape, dtype), NamedSharding(mesh, P()))
+        if reverse:
+            a, b = b, a
+            dims = ((dims[0][1], dims[0][0]), (dims[1][1], dims[1][0]))
+        sharding = NamedSharding(mesh, spec)
+        eqn = jax.make_jaxpr(lambda a, b: jax.lax.dot_general(a, b, dims, out_sharding=sharding))(
+            a, b
+        ).jaxpr.eqns[0]
+        arithmetic = ea.TaylorEnclosureArithmetic(
+            2, Interval(jnp.array([-1], dtype), jnp.array([1], dtype))
+        )
+        push = ie._dot_general_pushforward_fun(arithmetic)  # pyright: ignore[reportPrivateUsage]
+        variable, point = (a, b) if reverse else (b, a)
 
-        monkeypatch.setattr(ia, "arbitrary_bilinear", forbidden)
-        interval = Interval(-x, x)
-        actual = bilinear(w, interval)
-        expected = ia.matrix_multiplication(w, interval, **params)
-        np.testing.assert_array_equal(actual.lower, expected.lower)
-        np.testing.assert_array_equal(actual.upper, expected.upper)
+        def run(poly, point, *, explicit):
+            varying, constant = (
+                ie.IntermediateEnclosure(poly),
+                ie.constant_intermediate_enclosure(point),
+            )
+            lhs, rhs = (varying, constant) if reverse else (constant, varying)
+            params = dict(eqn.params, out_sharding=eqn.params["out_sharding"] if explicit else None)
+            return push(lhs, rhs, eqn.outvars, **params)
+
+        for interval_count in (0, 1):
+            lo = jnp.full((interval_count, *variable.shape), 0.5, dtype)
+            poly = MixedIntervalPolynomial.create(
+                jnp.stack((variable, variable * 2)), Interval(lo, lo + 1)
+            )
+            build = lambda p, w: run(p, w, explicit=True)
+            actual = (jax.jit(build) if compiled else build)(poly, point)
+            reference = run(poly, point, explicit=False)
+            partitions = spec.partitions + (None,) * (actual.real_coeffs.ndim - 1 - len(spec))
+            expected_spec = P(None, *partitions)
+            for leaf, expected in zip(
+                jax.tree.leaves(actual), jax.tree.leaves(reference), strict=True
+            ):
+                assert leaf.sharding.spec == expected_spec
+                assert leaf.sharding.memory_kind == sharding.memory_kind
+                np.testing.assert_array_equal(leaf, expected)
+            if compiled:
+                queries = jax.tree.map(lambda x: jnp.stack((x, x), axis=1), poly)
+                mapped = jax.jit(jax.vmap(build, in_axes=(1, None), out_axes=1))(queries, point)
+                for leaf, expected in zip(
+                    jax.tree.leaves(mapped), jax.tree.leaves(actual), strict=True
+                ):
+                    assert leaf.sharding.spec == P(None, None, *partitions)
+                    np.testing.assert_array_equal(leaf, jnp.stack((expected, expected), axis=1))
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_affine_dot_rejects_unsupported_sharding(dtype):
+    from jax.sharding import SingleDeviceSharding
+
+    a, b = jnp.ones((2, 3), dtype), jnp.ones(3, dtype)
+    eqn = jax.make_jaxpr(lambda a, b: a @ b)(a, b).jaxpr.eqns[0]
+    arithmetic = ea.TaylorEnclosureArithmetic(
+        2, Interval(jnp.array([-1], dtype), jnp.array([1], dtype))
+    )
+    with pytest.raises(NotImplementedError, match=r"NamedSharding or None.*SingleDeviceSharding"):
+        ie._dot_general_pushforward_fun(arithmetic)(  # pyright: ignore[reportPrivateUsage]
+            ie.constant_intermediate_enclosure(a),
+            ie.constant_intermediate_enclosure(b),
+            eqn.outvars,
+            **dict(eqn.params, out_sharding=SingleDeviceSharding(jax.devices()[0])),
+        )
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("reduction", ["sum", "dot"])
+def test_public_sum_squares(dtype, batched, compiled, reduction):
+    """Exercise both pass-through reduction and polynomial dot dispatch."""
+    from jnp_bounds.autobounds import taylor_bounds
+
+    def forward(x):
+        return jnp.sum(x**2) if reduction == "sum" else jnp.dot(x, x)
+
+    centers = jnp.asarray([[0.25, -0.5], [1.0, 0.5]], dtype)
+    if not batched:
+        centers = centers[0]
+    build = taylor_bounds(forward, 2, batched=batched)
+    bounds = (jax.jit(build) if compiled else build)(
+        centers, trust_region_size=jnp.asarray(0.5, dtype)
+    )
+    for points in (centers, centers + dtype(0.125)):
+        actual = bounds(points)
+        expected = jax.vmap(forward)(points) if batched else forward(points)
+        if isinstance(actual, Interval):
+            assert np.all(np.asarray(actual.lower) <= np.asarray(expected))
+            assert np.all(np.asarray(expected) <= np.asarray(actual.upper))
+        else:
+            np.testing.assert_array_equal(actual, expected)
 
 
 # Coverage-matrix gate: every test in this file must collectively cover
@@ -137,7 +339,8 @@ def test_constant_intermediate_enclosure_structural(dtype):
     assert isinstance(enc, MixedIntervalPolynomial)
     assert enc.real_coeffs.shape == (1, *val.shape)
     assert np.array_equal(np.asarray(enc.real_coeffs[0]), np.asarray(val))
-    assert enc.interval_coeffs.lower.shape == (0,)
+    assert enc.interval_coeffs.lower.shape == (0, *val.shape)
+    assert enc.interval_coeffs.upper.shape == (0, *val.shape)
     assert enc.interval_coeffs.lower.dtype == dtype, (
         f"interval lower dtype {enc.interval_coeffs.lower.dtype} != {dtype}"
     )

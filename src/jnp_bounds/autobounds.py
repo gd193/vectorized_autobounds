@@ -17,7 +17,7 @@
 import dataclasses
 import inspect
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import jax
 import jax.extend as jex
@@ -50,29 +50,29 @@ class TaylorBounds:
     """Upper and lower bounds on a function, valid over a trust region."""
 
     x0: jnp.ndarray
-    # x_trust_region: Interval
     polynomial_enclosure: TaylorEnclosure
+    batched: bool = False
 
     def __call__(self, x: jnp.ndarray) -> IntervalInput:
-        # Your call to the function, which is now part of the object
+        if self.batched:
+            if x.shape != self.x0.shape:
+                raise ValueError("Batched bounds expect one point per query, matching x0.shape")
+            return jax.vmap(ipoly.eval, in_axes=(1, 0))(self.polynomial_enclosure, x - self.x0)
         return ipoly.eval(self.polynomial_enclosure, x - self.x0)
 
     # --- PyTree Protocol Implementation ---
     def tree_flatten(self):
         """Flattens the object into a list of children and auxiliary data."""
-        # Children are the dynamic parts (JAX arrays)
-        # children = (self.x0, self.x_trust_region, self.polynomial_enclosure)
         children = (self.x0, self.polynomial_enclosure)
-        aux_data = None
+        aux_data = self.batched
         return children, aux_data
 
     @classmethod
-    def tree_unflatten(cls, aux_data: None, children: tuple[jax_NDArray, TaylorEnclosure]):
+    def tree_unflatten(cls, aux_data: bool, children: tuple[jax_NDArray, TaylorEnclosure]):
         """Reconstructs the object from auxiliary data and children."""
         x0, polynomial_enclosure = children
 
-        # return cls(x0, x_trust_region, polynomial_enclosure)
-        return cls(x0, polynomial_enclosure)
+        return cls(x0, polynomial_enclosure, batched=aux_data)
 
 
 # Register the class with JAX's PyTree utility
@@ -88,6 +88,7 @@ def taylor_bounds(
     | Literal["softplus_cheap"]
     | None = None,
     composition_implementation: enclosure_arithmetic.CompositionImplementation | None = None,
+    batched: bool = False,
 ) -> Callable[..., TaylorBounds]:
     """Returns version of f that returns a TaylorBounds object.
 
@@ -120,7 +121,9 @@ def taylor_bounds(
         demotion.
       trace_hook: optional diagnostic callback invoked once per jaxpr eqn as
         ``hook(eqn, invar_intermediates, outvar_intermediates, trust_region)``.
-        Fires at trace time, so values are concrete only under an eager call.
+        Batched walks expose coefficients as ``[C,B,...]`` and regions as
+        ``[B,D]``; shared intermediates remain unbatched. Values are tracers
+        under JIT.
         ``None`` (default) adds no work to the walk.
       composition_algorithm: mathematical composition strategy. Defaults to
         the standard algorithm. ``"softplus_cheap"`` selects quadratic
@@ -128,12 +131,17 @@ def taylor_bounds(
         with standard fallback elsewhere.
       composition_implementation: backend for the selected algorithm:
         ``"jax"``, ``"warp"``, or ``"warp_fused"``.
+      batched: interpret independent queries with centers shaped ``[B, D]``.
+        Coefficients stay ``[C, B, *output_shape]`` throughout the walk; parameters
+        are shared. Regions match centers; widths may be scalar, ``[B, 1]``,
+        or ``[B, D]``. The returned bound evaluates one point per query.
+        Currently supported by the JAX backend only.
 
     Returns:
       A function ``bound_fn`` whose positional args mirror those of ``f``
       (last is ``x0``), plus ``x_trust_region`` / ``trust_region_size``
       keywords. Returns a ``TaylorBounds`` such that
-      ``f(*params, x) in bound(x - x0)`` for all ``x`` in the trust region.
+      ``f(*params, x) in bound(x)`` for all ``x`` in the trust region.
 
     Note on numerical equivalence:
       With params closed-over (``f(x)``), JAX const-folds matmuls against
@@ -146,6 +154,9 @@ def taylor_bounds(
     """
     if max_degree < 0:
         raise ValueError(max_degree)
+
+    if batched and composition_implementation not in (None, "jax"):
+        raise ValueError("Coefficient-major query batching currently requires the JAX backend")
 
     # Count how many positional params ``f`` declares; all but the last are
     # runtime constants (``params``) of the bound walk. ``n_f_param_args=0``
@@ -182,6 +193,8 @@ def taylor_bounds(
             )
         f_param_args = pos_args[:n_f_param_args]
         x0 = pos_args[n_f_param_args]
+        if batched and (x0.ndim != 2 or 0 in x0.shape):
+            raise ValueError("Batched x0 must have nonempty shape [B, D]")
         # Allow trust_region kwargs to also be passed positionally for
         # backwards compat (legacy `bound_fn(x0, x_tr, ts)` calls).
         extras = pos_args[n_f_param_args + 1 :]
@@ -195,13 +208,16 @@ def taylor_bounds(
         if trust_region_size is not None and x_trust_region is not None:
             raise ValueError("Only one of x_trust_region or trust_region_size should be provided")
         elif trust_region_size is not None:
-            assert trust_region_size.ndim == 0 or trust_region_size.shape == x0.shape
+            allowed_shapes = ((), x0.shape, (x0.shape[0], 1)) if batched else ((), x0.shape)
+            if trust_region_size.shape not in allowed_shapes:
+                raise ValueError(f"trust_region_size must have shape in {allowed_shapes}")
             trust_region = Interval(
                 -jnp.ones_like(x0) * trust_region_size / 2.0,
                 jnp.ones_like(x0) * trust_region_size / 2.0,
             )
         elif x_trust_region is not None:
-            assert x_trust_region.lower.shape == x0.shape
+            if x_trust_region.shape != x0.shape or x_trust_region.upper.shape != x0.shape:
+                raise ValueError("x_trust_region endpoints must match x0.shape")
             trust_region = interval_arithmetic.subtract(x_trust_region, x0)
         else:
             raise ValueError("Either x_trust_region or trust_region_size must be provided")
@@ -211,17 +227,27 @@ def taylor_bounds(
         # instead of bare `jnp.array([])` / `jnp.zeros(...)` calls. Closes
         # the dtype-leak class (fp64 leak under x64=True with fp32 input).
         policy = DtypePolicy.from_x0(x0, precision_mode=precision_mode)
-        arithmetic = enclosure_arithmetic.TaylorEnclosureArithmetic(
-            max_degree,
-            trust_region,
-            precision_mode=precision_mode,
-            policy=policy,
-            composition_algorithm=composition_algorithm,
-            composition_implementation=composition_implementation,
-        )
-        primitive_to_enclosure_fun = intermediate_enclosures.pushforward_funs(arithmetic)
 
-        closed_jaxpr = jax.make_jaxpr(f)(*f_param_args, x0)
+        def make_arithmetic(region: Interval) -> enclosure_arithmetic.TaylorEnclosureArithmetic:
+            return enclosure_arithmetic.TaylorEnclosureArithmetic(
+                max_degree,
+                region,
+                precision_mode=precision_mode,
+                policy=policy,
+                composition_algorithm=composition_algorithm,
+                composition_implementation=composition_implementation,
+            )
+
+        # Validate configuration even when the graph returns an input or constant.
+        base_arithmetic = make_arithmetic(trust_region[0] if batched else trust_region)
+        base_rules = intermediate_enclosures.pushforward_funs(base_arithmetic)
+        # Trace the original single-query function, preserving JAX promotion semantics.
+        query_spec = jax.ShapeDtypeStruct(
+            x0.shape[1:] if batched else x0.shape,
+            x0.dtype,
+            weak_type=getattr(x0, "weak_type", False),
+        )
+        closed_jaxpr = jax.make_jaxpr(f)(*f_param_args, query_spec)
         jaxpr = _rewrite_jaxpr(closed_jaxpr.jaxpr)
 
         # Constvars: anything ``f`` still closes over (rare once params are
@@ -249,30 +275,25 @@ def taylor_bounds(
                 jnp.asarray(val)
             )
 
-        # Pin all created arrays to x0's dtype. Otherwise under x64=True with
-        # fp32 input, jnp.array([]) defaults to fp64 and silently widens
-        # downstream concatenations — broke mixed-precision dispatch since
-        # the warp kernel expected fp32 storage but received fp64.
-        if x0.ndim == 0:
-            identity = jnp.asarray(1.0, dtype=x0.dtype)
-        elif x0.ndim == 1:
+        def identity_enclosure(center: jax_NDArray) -> MixedIntervalPolynomial:
+            if center.ndim != 1:
+                raise NotImplementedError("The bounded input must be a vector [D]")
+            dim = center.shape[0]
             identity = jnp.asarray(
-                dim_degree_to_exponents_cache.static[(x0.shape[0], 1)][0][1:],
-                dtype=x0.dtype,
+                dim_degree_to_exponents_cache.static[(dim, 1)][0][1:], dtype=center.dtype
             )
-        else:
-            raise NotImplementedError(x0.ndim)
-        if max_degree > 0:
-            x0_enclosure = MixedIntervalPolynomial.create(
-                real_coeffs=jnp.vstack((x0, identity)),
-                interval_coeffs=Interval(
-                    jnp.array([], dtype=x0.dtype), jnp.array([], dtype=x0.dtype)
-                ),
-                dim=x0.shape[0] if x0.ndim > 0 else 1,
+            empty = jnp.empty((0, *center.shape), dtype=center.dtype)
+            return MixedIntervalPolynomial.create(
+                real_coeffs=jnp.concatenate((center[None], identity), axis=0),
+                interval_coeffs=Interval(empty, empty),
+                dim=dim,
             )
-        else:
+
+        if max_degree == 0:
             raise NotImplementedError("max_degree=0 not implemented yet")
-            # x0_enclosure = MixedIntervalPolynomial.create(trust_region.reshape(1, *trust_region.shape), trust_region.shape[-1])
+        x0_enclosure = (
+            jax.vmap(identity_enclosure, out_axes=1)(x0) if batched else identity_enclosure(x0)
+        )
 
         assert len(closed_jaxpr.consts) == len(jaxpr.constvars)
         # x0 is the LAST invar (param invars precede it); bind its enclosure here.
@@ -280,34 +301,56 @@ def taylor_bounds(
             enclosure=x0_enclosure
         )
 
+        query_vars = {jaxpr.invars[-1]} if batched else set()
+        # JAX axis specifications are integer pytree prefixes, not array values.
+        query_axes = IntermediateEnclosure(cast(Any, 1), cast(Any, 0))
         for eqn in jaxpr.eqns:
             invar_intermediates = [
                 intermediate_enclosures.get_intermediate(invar, var_to_intermediate)
                 for invar in eqn.invars
             ]
-            has_non_constant_invars = any(
-                not intermediate.is_constant() for intermediate in invar_intermediates
-            )
-            if has_non_constant_invars:
-                fun = primitive_to_enclosure_fun.get(eqn.primitive)
-                if fun is None:
-                    raise NotImplementedError(eqn.primitive)
-                outvar_enclosures = fun(*invar_intermediates, outvars=eqn.outvars, **eqn.params)
-                if len(eqn.outvars) == 1:
-                    outvar_enclosures = (outvar_enclosures,)
-                outvar_intermediates = tuple(
-                    IntermediateEnclosure(enclosure=e) for e in outvar_enclosures
-                )
-            else:
-                invar_values = tuple(
-                    intermediate.constant_value() for intermediate in invar_intermediates
-                )
-                vals = eqn.primitive.bind(*invar_values, **eqn.params)
+            mapped = any(isinstance(var, jex.core.Var) and var in query_vars for var in eqn.invars)
+
+            def propagate(
+                region: Interval, *inputs: IntermediateEnclosure, eqn: jex.core.JaxprEqn = eqn
+            ) -> tuple[IntermediateEnclosure, ...]:
+                if any(not i.is_constant() for i in inputs):
+                    arithmetic = make_arithmetic(region) if batched else base_arithmetic
+                    rules = (
+                        intermediate_enclosures.pushforward_funs(arithmetic)
+                        if batched
+                        else base_rules
+                    )
+                    fun = rules.get(eqn.primitive)
+                    if fun is None:
+                        raise NotImplementedError(eqn.primitive)
+                    enclosures = fun(*inputs, outvars=eqn.outvars, **eqn.params)
+                    if isinstance(enclosures, MixedIntervalPolynomial):
+                        enclosures = (enclosures,)
+                    for enclosure in enclosures:
+                        arithmetic._validate_taylor_enclosure(enclosure)  # pyright: ignore[reportPrivateUsage]
+                    return tuple(IntermediateEnclosure(enclosure=e) for e in enclosures)
+                vals = eqn.primitive.bind(*(i.constant_value() for i in inputs), **eqn.params)
                 if len(eqn.outvars) == 1:
                     vals = (vals,)
-                outvar_intermediates = [
+                return tuple(
                     intermediate_enclosures.constant_intermediate_enclosure(v) for v in vals
-                ]
+                )
+
+            if mapped:
+                # Query dependence is independent of polynomial degree: x**0
+                # remains mapped even though its enclosure has one coefficient.
+                input_axes = tuple(
+                    query_axes if isinstance(var, jex.core.Var) and var in query_vars else None
+                    for var in eqn.invars
+                )
+                outvar_intermediates = jax.vmap(
+                    propagate,
+                    in_axes=(0, *input_axes),
+                    out_axes=tuple(query_axes for _ in eqn.outvars),
+                )(trust_region, *invar_intermediates)
+            else:
+                outvar_intermediates = propagate(trust_region, *invar_intermediates)
 
             if trace_hook is not None:
                 trace_hook(eqn, invar_intermediates, outvar_intermediates, trust_region)
@@ -316,15 +359,25 @@ def taylor_bounds(
                 if isinstance(var, jex.core.DropVar):
                     continue  # skip unused output variables
                 assert var not in var_to_intermediate
-                arithmetic._validate_taylor_enclosure(intermediate.enclosure)  # type: ignore
 
                 var_to_intermediate[var] = intermediate
+                if mapped:
+                    query_vars.add(var)
 
         assert len(jaxpr.outvars) == 1
         output_intermediate = intermediate_enclosures.get_intermediate(
             jaxpr.outvars[0], var_to_intermediate
         )
-        return TaylorBounds(x0=x0, polynomial_enclosure=output_intermediate.enclosure)
+        enclosure = output_intermediate.enclosure
+        if batched and not (
+            isinstance(jaxpr.outvars[0], jex.core.Var) and jaxpr.outvars[0] in query_vars
+        ):
+
+            def broadcast_queries(a: jax_NDArray) -> jax_NDArray:
+                return jnp.broadcast_to(a[:, None], (a.shape[0], x0.shape[0], *a.shape[1:]))
+
+            enclosure = jax.tree.map(broadcast_queries, enclosure)
+        return TaylorBounds(x0=x0, polynomial_enclosure=enclosure, batched=batched)
 
     return bound_fun
 
