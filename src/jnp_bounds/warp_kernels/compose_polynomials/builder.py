@@ -35,6 +35,7 @@ def build_compose_kernel(
     function_index: int | None = None,
     return_jax_ffi_flag: bool = True,
     compute_dtype=None,
+    composition_algorithm=None,
     **kwargs,
 ):
     """
@@ -61,11 +62,35 @@ def build_compose_kernel(
             ``jnp_dtype`` (no-op refactor). Set to ``jnp.float64`` while
             ``jnp_dtype == jnp.float32`` to enable mixed precision: storage
             stays fp32, all per-thread arithmetic happens in fp64.
-        **kwargs: Passed to the underlying kernel factory (debug flags, etc.).
+        composition_algorithm: None for standard composition; "softplus_cheap"
+            for the opt-in quadratic path. Its buffers are (coefficients,
+            prod(data_shape)), including per-query region buffers. The standalone
+            signature is (region_lo, region_hi, outer_r, outer_lo, outer_hi,
+            inner_r, inner_lo, inner_hi); fused omits the outer buffers.
+        **kwargs: Passed to the standard kernel factory (debug flags, etc.).
 
     Returns:
         Kernel or JAX FFI wrapper.
     """
+    if composition_algorithm is not None:
+        from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
+        from jnp_bounds.warp_kernels.compose_polynomials.softplus import build_softplus_kernel
+
+        if composition_algorithm != "softplus_cheap":
+            raise ValueError(f"Unknown Warp composition algorithm {composition_algorithm!r}")
+        if inner_degree != 2 or outer_degree != 2:
+            raise ValueError("Warp softplus_cheap builder requires quadratic buffers")
+        if function_index not in (None, FUNCTION_NAME_MAP["softplus"]):
+            raise ValueError("softplus_cheap is specific to Softplus")
+        return build_softplus_kernel(
+            data_shape,
+            jnp_dtype,
+            dim,
+            mode="compose" if function_index is None else "fused",
+            return_jax_ffi_flag=return_jax_ffi_flag,
+            compute_dtype=compute_dtype,
+        )
+
     fused = function_index is not None
 
     # Group A: inner=1, outer>1

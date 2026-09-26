@@ -2400,3 +2400,101 @@ def test_static_integer_power_derivative(dtype, exponent):
     derivative = jax.jit(jax.vmap(jax.grad(upper)))(xs)
     expected = jnp.zeros_like(xs) if exponent == 0 else exponent * xs ** (exponent - 1)
     assert_close(derivative, expected, n_ulp=8)
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize(
+    "dtype,predicate_products",
+    [(jnp.float32, False), (jnp.float64, False), (jnp.float32, True)],
+)
+def test_warp_corrected_endpoints_exact_reference(dtype, predicate_products):
+    """Stored-input arithmetic, including cancellation and overflow endpoints."""
+    import warp as wp
+
+    from jnp_bounds.warp_kernels.interval_arithmetic import corrected_interval_arithmetic
+
+    wd = wp.float32 if dtype == jnp.float32 else wp.float64
+    vec = wp.vec2f if dtype == jnp.float32 else wp.vec2d
+    add, points, point, mul, square, mul_nonneg, nonneg_mul, point_nonneg = (
+        corrected_interval_arithmetic(wd, predicate_products=predicate_products)
+    )
+    arr = wp.array(dtype=wd)
+    out_arr = wp.array2d(dtype=wd)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def evaluate(a: arr, b: arr, out: out_arr):
+        i = wp.tid()
+        summed = add(vec(a[i], a[i]), vec(b[i], b[i]))
+        multiplied = points(a[i], b[i])
+        region = vec(wp.min(a[i], b[i]), wp.max(a[i], b[i]))
+        scaled = point(region, b[i])
+        squared = square(region)
+        product = mul(region, vec(wp.min(wd(-1), b[i]), wp.max(wd(-1), b[i])))
+        nonneg = vec(wp.abs(b[i]) * wd(0.5), wp.abs(b[i]))
+        right = mul_nonneg(region, nonneg)
+        left = nonneg_mul(nonneg, region)
+        by_abs = point_nonneg(region, wp.abs(b[i]))
+        out[i, 0] = summed[0]
+        out[i, 1] = summed[1]
+        out[i, 2] = multiplied[0]
+        out[i, 3] = multiplied[1]
+        out[i, 4] = scaled[0]
+        out[i, 5] = scaled[1]
+        out[i, 6] = squared[0]
+        out[i, 7] = squared[1]
+        out[i, 8] = product[0]
+        out[i, 9] = product[1]
+        out[i, 10] = right[0]
+        out[i, 11] = right[1]
+        out[i, 12] = left[0]
+        out[i, 13] = left[1]
+        out[i, 14] = by_abs[0]
+        out[i, 15] = by_abs[1]
+
+    dt = np.dtype(dtype)
+    info = np.finfo(dt)
+    rng = np.random.default_rng(119)
+    a = np.r_[rng.uniform(-10, 10, 256), 0, 1, -1, info.max, -info.max, 1, -1].astype(dt)
+    b = np.r_[rng.uniform(-10, 10, 256), 3, -7, 11, 2, 2, info.eps / 4, -info.eps / 4].astype(dt)
+    # Include gradual underflow and the half-minimum-subnormal tie, not just
+    # normal products. The CPU fallback and CUDA directed operations must both
+    # enclose the exact real result of the stored inputs.
+    sub = info.smallest_subnormal
+    a = np.r_[a, info.tiny, -info.tiny, sub, -sub, 1.5].astype(dt)
+    b = np.r_[b, 0.5, 0.5, 0.5, 0.5, 2].astype(dt)
+    # Deterministic signs, zero crossings, signed zeros and degenerate intervals.
+    a = np.r_[a, -3, -3, 1, 1, -1, -1, -0.0, 0.0, 2].astype(dt)
+    b = np.r_[b, -2, 2, 2, -2, -0.0, 0.0, 0.0, -0.0, 2].astype(dt)
+    for device in wp.get_devices():
+        out = wp.empty((len(a), 16), dtype=wd, device=device)
+        wp.launch(
+            evaluate,
+            dim=len(a),
+            inputs=[wp.array(a, device=device), wp.array(b, device=device), out],
+            device=device,
+        )
+        result = out.numpy()
+        for av, bv, row in zip(a, b, result):
+            fa, fb = F(float(av)), F(float(bv))
+            lo, hi = min(fa, fb), max(fa, fb)
+            scaled = (lo * fb, hi * fb)
+            squared = (lo * lo, hi * hi)
+            product = (-lo, lo * fb, -hi, hi * fb)
+            # abs(b)*0.5 is exact except below the smallest subnormal.
+            m = (F(float(abs(bv) * dt.type(0.5))), abs(fb))
+            nonneg = tuple(x * y for x in (lo, hi) for y in m)
+            by_abs = (lo * abs(fb), hi * abs(fb))
+            exact_bounds = (
+                (fa + fb, fa + fb),
+                (fa * fb, fa * fb),
+                (min(scaled), max(scaled)),
+                (0 if lo <= 0 <= hi else min(squared), max(squared)),
+                (min(product), max(product)),
+                (min(nonneg), max(nonneg)),
+                (min(nonneg), max(nonneg)),
+                (min(by_abs), max(by_abs)),
+            )
+            for k, (lower, upper) in enumerate(exact_bounds):
+                context = (device, dt, av, bv, k)
+                assert row[2 * k] == -np.inf or F(float(row[2 * k])) <= lower, context
+                assert row[2 * k + 1] == np.inf or upper <= F(float(row[2 * k + 1])), context

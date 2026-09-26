@@ -866,3 +866,213 @@ def test_warp_taylor_coeffs_match_jax_deg2(name, dt_str, jnp_dt, wp_dt, np_dt):
         assert np.all(diff <= slack), (
             f"warp {name} d2 {dt_str} coeff {k}: max diff {float(np.max(diff)):.3e} > 64 ulp slack"
         )
+
+
+@pytest.mark.parametrize(
+    "dtype,dim,features",
+    [(dtype, dim, 16) for dtype in (jnp.float32, jnp.float64) for dim in (1, 2, 3)]
+    + [(jnp.float32, 3, 7)],
+)
+@pytest.mark.parametrize("affine", [False, True])
+def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine):
+    """Production dispatch, separate/fused identity, native AD and query layout."""
+    from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
+    from jnp_bounds.primitive_enclosures import softplus_enclosure
+    from jnp_bounds.types import MixedIntervalPolynomial
+    from tests._helpers import assert_close
+
+    if jax.default_backend() != "gpu":
+        pytest.skip("Warp JAX FFI requires CUDA")
+    rng = np.random.default_rng(819)
+    queries = 4
+    n = 0 if affine else dim * (dim + 1) // 2
+    real = jnp.asarray(rng.uniform(-2, 2, (queries, dim + 1, features)), dtype)
+    lower = jnp.asarray(rng.uniform(-2, 0, (queries, n, features)), dtype)
+    upper = jnp.asarray(rng.uniform(0, 2, (queries, n, features)), dtype)
+    zl = jnp.asarray(rng.uniform(-1, 0, (queries, dim)), dtype)
+    zu = jnp.asarray(rng.uniform(0, 1, (queries, dim)), dtype)
+
+    def one(r, l, h, lo, hi, implementation):
+        inner = MixedIntervalPolynomial.create(r, Interval(l, h), dim=dim)
+        arithmetic = TaylorEnclosureArithmetic(
+            2,
+            Interval(lo, hi),
+            composition_algorithm="softplus_cheap",
+            composition_implementation=implementation,
+        )
+        return arithmetic.get_elementwise_fun(softplus_enclosure)(inner)
+
+    results = []
+    for implementation in ("warp", "warp_fused"):
+        call = lambda r, l, h, lo, hi: one(r, l, h, lo, hi, implementation)
+        batched = jax.jit(jax.vmap(call))(real, lower, upper, zl, zu)
+        for q in range(queries):
+            single = call(real[q], lower[q], upper[q], zl[q], zu[q])
+            jax.tree.map(
+                np.testing.assert_array_equal,
+                jax.tree.map(lambda x: x[q], batched),
+                single,
+            )
+        # The adapter also accepts scalar polynomials and multi-axis batches.
+        for shape in ((), (2, features // 2) if features % 2 == 0 else (1, features)):
+            take = 1 if not shape else features
+            reshaped = call(
+                real[0, :, :take].reshape(dim + 1, *shape),
+                lower[0, :, :take].reshape(n, *shape),
+                upper[0, :, :take].reshape(n, *shape),
+                zl[0],
+                zu[0],
+            )
+            np.testing.assert_array_equal(
+                reshaped.real_coeffs.reshape(dim + 1, take),
+                np.asarray(batched.real_coeffs[0, :, :take]),
+            )
+            np.testing.assert_array_equal(
+                reshaped.interval_coeffs.lower.reshape(dim * (dim + 1) // 2, take),
+                np.asarray(batched.interval_coeffs.lower[0, :, :take]),
+            )
+            np.testing.assert_array_equal(
+                reshaped.interval_coeffs.upper.reshape(dim * (dim + 1) // 2, take),
+                np.asarray(batched.interval_coeffs.upper[0, :, :take]),
+            )
+        results.append(batched)
+    jax.tree.map(np.testing.assert_array_equal, *results)
+    from jnp_bounds.warp_kernels.compose_polynomials.softplus import compose_softplus_warp
+
+    # A shared (dim,) region is read once per query; per-output regions keep the
+    # general (dim, features) layout. Identical values must give identical bits.
+    inner = MixedIntervalPolynomial.create(real[0], Interval(lower[0], upper[0]), dim=dim)
+    wide = Interval(*(jnp.broadcast_to(z[0][:, None], (dim, features)) for z in (zl, zu)))
+    for fused in (False, True):
+        jax.tree.map(
+            np.testing.assert_array_equal,
+            compose_softplus_warp(inner, Interval(zl[0], zu[0]), fused=fused),
+            compose_softplus_warp(inner, wide, fused=fused),
+        )
+    result = results[0]
+    if dtype == jnp.float32 and dim == 3 and not affine:
+        from jnp_bounds.warp_kernels.compose_polynomials.softplus import build_softplus_kernel
+
+        # Native Warp callers may use strided views; only the JAX FFI path
+        # specializes to packed buffers. Compare both paths on identical data.
+        host = [
+            np.broadcast_to(np.asarray(x)[..., None], (queries, dim, features)) for x in (zl, zu)
+        ] + [np.asarray(x) for x in (real, lower, upper)]
+        buffers = [
+            wp.array(np.ascontiguousarray(x.reshape(-1, features).T), device="cuda:0").transpose()
+            for x in host
+        ]
+        native = build_softplus_kernel((features,), dtype, dim, return_jax_ffi_flag=False)
+        wp.launch(native, dim=queries * features, inputs=buffers, device="cuda:0")
+        expected = (result.real_coeffs, result.interval_coeffs.lower, result.interval_coeffs.upper)
+        for actual, wanted in zip(buffers[2:], expected):
+            np.testing.assert_array_equal(actual.numpy(), np.asarray(wanted).reshape(-1, features))
+    assert np.all(result.interval_coeffs.lower <= result.interval_coeffs.upper)
+    # Fixed-coefficient comparison is against native JAX forward/JVP, not an
+    # independently evaluated mathematical sigmoid. Transcendental backends
+    # need not agree bitwise; this is an implementation comparison, not validity.
+    c = real[:, 0]
+    p0, p1 = jax.jvp(jax.nn.softplus, (c,), (jnp.ones_like(c),))
+    assert_close(result.real_coeffs[:, 0], p0, n_ulp=4, dtype=dtype)
+    assert_close(result.real_coeffs[:, 1:], p1[:, None] * real[:, 1:], n_ulp=4, dtype=dtype)
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("dim", [2, 3])
+@pytest.mark.parametrize("fuse_fp", [False, True], ids=["no-fma", "production-fma"])
+def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
+    """Unchecked pass plus per-thread exact redo equals checked composition bitwise.
+
+    Ordinary data never reaches the redo, so inject infinities, NaN, signed
+    zeros, extremes and subnormals. Reference: one kernel of checked functions.
+    Keep both algorithm-isolation (no FMA) and production compilation. The
+    latter documents known one-ULP f64 differences from contraction choices;
+    this is implementation agreement, not a containment test.
+    """
+    from jnp_bounds.warp_kernels.compose_polynomials.softplus import (
+        build_softplus_kernel,
+        softplus_composition_functions,
+    )
+
+    if not wp.is_cuda_available():
+        pytest.skip("CUDA required")
+    wd = wp.dtype_from_jax(dtype)
+    prepare, enclose, compose = softplus_composition_functions(wd, dim)
+    n, features, queries = dim * (dim + 1) // 2, 32, 64
+    r_t, a_t, z_t = (wp.types.vector(length=k, dtype=wd) for k in (dim + 1, 2 * n, dim))
+    arr = wp.array2d(dtype=wd)
+
+    def reference(zl, zu, r, al, au):
+        tid = wp.tid()
+        b, h = tid // features, tid % features
+        real, top, lo, hi = r_t(), a_t(), z_t(), z_t()
+        for i in range(wp.static(dim + 1)):
+            real[i] = r[b * (dim + 1) + i, h]
+        for i in range(wp.static(n)):
+            top[2 * i] = al[b * n + i, h]
+            top[2 * i + 1] = au[b * n + i, h]
+        for i in range(wp.static(dim)):
+            lo[i] = zl[b * dim + i, h]
+            hi[i] = zu[b * dim + i, h]
+        ctx = prepare(real, top, lo, hi)
+        outer = enclose(real[0], ctx.domain[0], ctx.domain[1])
+        res, out, _ = compose(real, top, lo, hi, outer, ctx)
+        for i in range(wp.static(dim + 1)):
+            r[b * (dim + 1) + i, h] = res[i]
+        for i in range(wp.static(n)):
+            al[b * n + i, h] = out[2 * i]
+            au[b * n + i, h] = out[2 * i + 1]
+
+    # This module uses string annotations; give Warp the dtype-specific types.
+    reference.__annotations__ = dict.fromkeys(("zl", "zu", "r", "al", "au"), arr)
+    options = {"fuse_fp": fuse_fp}
+    reference = wp.kernel(enable_backward=False, module="unique", module_options=options)(reference)
+    build = build_softplus_kernel.__wrapped__  # fresh kernels; cached ones keep defaults
+
+    dt = np.dtype(dtype)
+    info = np.finfo(dt)
+    rng = np.random.default_rng(311 + dim)
+    size = queries * features
+    r = rng.uniform(-2, 2, (dim + 1, size)).astype(dt)
+    r[0] = rng.choice([-40, -1e-8, 0, 0.37, 40], size)
+    lo, hi = (s * rng.uniform(0, 2, (dim, size)).astype(dt) for s in (-1, 1))
+    al = rng.uniform(-8, 0, (n, size)).astype(dt)
+    au = (al + rng.uniform(0, 8, (n, size))).astype(dt)
+    special = np.array(
+        [np.inf, -np.inf, np.nan, 0.0, -0.0, info.max, -info.max, info.smallest_subnormal], dt
+    )
+    for x in (lo, hi, r, al, au):
+        mask = rng.random(x.shape) < 0.3 / x.shape[0]
+        x[mask] = rng.choice(special, int(mask.sum()))
+    lo, hi = np.minimum(lo, hi), np.maximum(lo, hi)
+    al, au = np.minimum(al, au), np.maximum(al, au)
+    host = [
+        np.moveaxis(x.reshape(len(x), queries, features), 0, 1).reshape(-1, features).copy()
+        for x in (lo, hi, r, al, au)
+    ]
+    outputs = []
+    for kernel in (
+        reference,
+        build((features,), dtype, dim, return_jax_ffi_flag=False),
+        build((features,), dtype, dim).kernel,
+    ):
+        kernel.module.options.update(options)
+        kernel.module.mark_modified()
+        buffers = [wp.array(x, device="cuda:0") for x in host]
+        wp.launch(kernel, dim=size, inputs=buffers, device="cuda:0")
+        outputs.append([b.numpy() for b in buffers[2:]])
+    for actual in outputs[1:]:
+        for got, want in zip(actual, outputs[0]):
+            np.testing.assert_array_equal(got, want)  # NaN == NaN
+            finite = ~np.isnan(want)
+            np.testing.assert_array_equal(np.signbit(got[finite]), np.signbit(want[finite]))
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_softplus_opt_in_rejects_mixed_precision(dtype):
+    from jnp_bounds.warp_kernels.compose_polynomials.softplus import build_softplus_kernel
+
+    other = jnp.float64 if dtype == jnp.float32 else jnp.float32
+    with pytest.raises(ValueError, match="mixed precision"):
+        build_softplus_kernel((1,), dtype, 2, compute_dtype=other)

@@ -30,7 +30,15 @@ MixedCoeffIO = namedtuple(
 
 
 def create_real_coeff_io(
-    ndim, num_coeffs, wp_dtype, data_shape, print_debug=False, compute_dtype=None
+    ndim,
+    num_coeffs,
+    wp_dtype,
+    data_shape,
+    print_debug=False,
+    compute_dtype=None,
+    *,
+    contiguous=False,
+    volatile=False,
 ):
     """Create I/O for a real-only coefficient set.
 
@@ -40,6 +48,9 @@ def create_real_coeff_io(
             Defaults to ``wp_dtype``. When different, the reader emits
             a storage→compute cast on load and the writer emits a
             compute→storage cast on store. Identity when equal.
+
+    contiguous requires row-major 2D buffers (as guaranteed by JAX FFI).
+    volatile makes the reader re-read memory (see _volatile_2d_load).
 
     Returns RealCoeffIO(reader, writer, vec_t).
     """
@@ -53,6 +64,8 @@ def create_real_coeff_io(
         data_shape,
         print_debug=print_debug,
         compute_dtype=compute_dtype,
+        contiguous=contiguous,
+        volatile=volatile,
     )
     return RealCoeffIO(
         reader=acc.reader(1, 0, 1, 0),
@@ -62,7 +75,16 @@ def create_real_coeff_io(
 
 
 def create_mixed_coeff_io(
-    ndim, num_real, num_intv, wp_dtype, data_shape, print_debug=False, compute_dtype=None
+    ndim,
+    num_real,
+    num_intv,
+    wp_dtype,
+    data_shape,
+    print_debug=False,
+    compute_dtype=None,
+    *,
+    contiguous=False,
+    volatile=False,
 ):
     """Create I/O for a mixed-interval coefficient set (real + interval).
 
@@ -70,6 +92,9 @@ def create_mixed_coeff_io(
         wp_dtype: storage dtype (the JAX FFI array element type).
         compute_dtype: optional in-register / arithmetic dtype.
             Defaults to ``wp_dtype``. See :func:`create_real_coeff_io`.
+
+    contiguous requires row-major 2D buffers (as guaranteed by JAX FFI).
+    volatile makes the readers re-read memory (see _volatile_2d_load).
 
     Returns MixedCoeffIO with readers, writers, and Warp vector types for
     both the real and interval parts. The vector types use ``compute_dtype``
@@ -85,6 +110,8 @@ def create_mixed_coeff_io(
         data_shape,
         print_debug=print_debug,
         compute_dtype=compute_dtype,
+        contiguous=contiguous,
+        volatile=volatile,
     )
     acc_intv = ArrayAccessor(
         ndim,
@@ -94,6 +121,8 @@ def create_mixed_coeff_io(
         data_shape,
         print_debug=print_debug,
         compute_dtype=compute_dtype,
+        contiguous=contiguous,
+        volatile=volatile,
     )
     return MixedCoeffIO(
         read_real=acc_real.reader(1, 0, 1, 0),

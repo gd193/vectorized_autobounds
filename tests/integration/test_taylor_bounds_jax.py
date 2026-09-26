@@ -70,13 +70,34 @@ def test_fp64_softplus_nested_jit_is_handled_by_public_bound_api() -> None:
     assert np.all(np.asarray(truth) <= np.asarray(evaluated.upper))
 
 
+def _softplus_chain_cases():
+    # The generic JAX composition compiles 40k+ StableHLO lines once dim >= 2
+    # and depth >= 2 (about 100-425s of XLA compile at dim 3); the softplus_cheap
+    # JAX path stays under ~20s and Warp under 2s at depth 8.
+    for dim in (1, 2, 3):
+        for algorithm, implementation in (
+            (None, "jax"),
+            ("softplus_cheap", "jax"),
+            ("softplus_cheap", "warp"),
+            ("softplus_cheap", "warp_fused"),
+        ):
+            for depth in (1, 2, 4, 8):
+                marks = [pytest.mark.warp] if implementation != "jax" else []
+                if algorithm is None and dim >= 2 and depth >= 2:
+                    marks.append(pytest.mark.slow)
+                yield pytest.param(dim, algorithm, implementation, depth, marks=marks)
+
+
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-@pytest.mark.parametrize("depth", [1, 2, 4, 8])
 @pytest.mark.parametrize("ulp_tolerance", [4.0])
-@pytest.mark.parametrize("algorithm", [None, "softplus_cheap"])
-@pytest.mark.parametrize("dim", [1, 2, 3])
-def test_public_softplus_chain_evaluation(dtype, depth, ulp_tolerance, algorithm, dim):
+@pytest.mark.parametrize("dim,algorithm,implementation,depth", list(_softplus_chain_cases()))
+def test_public_softplus_chain_evaluation(
+    dtype, depth, ulp_tolerance, algorithm, implementation, dim
+):
     """Compare the public point evaluator to a separately compiled JAX chain."""
+
+    if implementation != "jax" and jax.default_backend() != "gpu":
+        pytest.skip("Warp JAX FFI requires CUDA")
 
     def forward(x):
         for _ in range(depth):
@@ -84,7 +105,7 @@ def test_public_softplus_chain_evaluation(dtype, depth, ulp_tolerance, algorithm
         return x
 
     bound_fn = ab.taylor_bounds(
-        forward, 2, composition_implementation="jax", composition_algorithm=algorithm
+        forward, 2, composition_implementation=implementation, composition_algorithm=algorithm
     )
     build = jax.jit(jax.vmap(lambda x0, radius: bound_fn(x0, trust_region_size=2 * radius)))
 

@@ -1,9 +1,55 @@
 from collections.abc import Callable
+from functools import cache
 from typing import Any
 
 import warp as wp
 
 from jnp_bounds.warp_kernels.utils.types import *
+
+
+@cache
+def _contiguous_2d_io(dtype):
+    """Unchecked scalar I/O for the contiguous buffers required by JAX FFI.
+
+    Compile-time coefficient strides let CUDA use base+constant addressing
+    instead of retaining one 64-bit address per coefficient through the math.
+    Factor the 64-bit query base separately from the constant coefficient offset.
+    """
+
+    @wp.func_native("return a.data[index];")
+    def load(a: wp.array2d(dtype=dtype), index: wp.int64) -> dtype: ...
+
+    @wp.func_native("a.data[index] = value;")
+    def store(a: wp.array2d(dtype=dtype), index: wp.int64, value: dtype): ...
+
+    return load, store
+
+
+@cache
+def _volatile_2d_load(dtype):
+    """Ordered re-read of a 2D element, for inputs needed again on a rare path.
+
+    The compiler may neither reuse an earlier load of the same element nor move
+    this across stores, so no input has to stay live in registers for the path.
+    """
+    ctype, ptx, reg = ("float", "f32", "f") if dtype == wp.float32 else ("double", "f64", "d")
+
+    @wp.func_native(
+        f"""
+        {ctype}* p = ({ctype}*)((char*)a.data + (long long)row * a.strides[0]
+                                + (long long)col * a.strides[1]);
+        #ifdef __CUDA_ARCH__
+        {ctype} v;
+        asm volatile("ld.global.{ptx} %0, [%1];" : "={reg}"(v) : "l"(p) : "memory");
+        return v;
+        #else
+        return *(volatile {ctype}*)p;
+        #endif
+        """
+    )
+    def load(a: wp.array2d(dtype=dtype), row: wp.int32, col: wp.int32) -> dtype: ...
+
+    return load
 
 
 class Array1dReaderWriter:
@@ -95,7 +141,15 @@ class ArrayAccessor:
         batch_shape: tuple[int, ...] = (),
         print_debug: bool = False,
         compute_dtype: wp_dtype = None,
+        contiguous: bool = False,
+        volatile: bool = False,
     ):
+        if contiguous and ndim != 2:
+            raise ValueError("Contiguous coefficient I/O requires ndim=2")
+        if volatile and (ndim != 2 or dtype not in (wp.float32, wp.float64)):
+            raise ValueError("Volatile coefficient reads require ndim=2 float buffers")
+        self.contiguous = contiguous
+        self.volatile = volatile
         self.io_len = io_len
         self.dtype = dtype  # storage dtype
         self.compute_dtype = compute_dtype if compute_dtype is not None else dtype
@@ -167,6 +221,10 @@ class ArrayAccessor:
             return read_fn
 
         elif NDIM == 2:
+            CONTIGUOUS = self.contiguous
+            VOLATILE = self.volatile
+            load, _ = _contiguous_2d_io(self.dtype)
+            reload = _volatile_2d_load(self.dtype) if VOLATILE else None
 
             @wp.func
             def read_fn(
@@ -180,9 +238,21 @@ class ArrayAccessor:
                 for i in range(wp.static(LENGTH)):
                     coeff_idx = wp.int32(wp.static(i * input_stride + input_start_index))
                     buffer_index = wp.static(i * buffer_stride + buffer_offset)
-                    local_buffer[buffer_index] = COMPUTE_DTYPE(
-                        input[row_offset + coeff_idx, feature_idx]
-                    )
+                    if wp.static(VOLATILE):
+                        local_buffer[buffer_index] = COMPUTE_DTYPE(
+                            reload(input, row_offset + coeff_idx, feature_idx)
+                        )
+                    elif wp.static(CONTIGUOUS):
+                        index = (
+                            wp.int64(vmap_batch) * wp.int64(wp.static(LENGTH * FEATURES))
+                            + wp.int64(feature_idx)
+                            + wp.int64(wp.static((i * input_stride + input_start_index) * FEATURES))
+                        )
+                        local_buffer[buffer_index] = COMPUTE_DTYPE(load(input, index))
+                    else:
+                        local_buffer[buffer_index] = COMPUTE_DTYPE(
+                            input[row_offset + coeff_idx, feature_idx]
+                        )
                     if wp.static(DEBUG):
                         if wp.static(is_int):
                             wp.printf(
@@ -295,6 +365,8 @@ class ArrayAccessor:
             return write_fn
 
         elif NDIM == 2:
+            CONTIGUOUS = self.contiguous
+            _, store = _contiguous_2d_io(self.dtype)
 
             @wp.func
             def write_fn(
@@ -306,9 +378,19 @@ class ArrayAccessor:
                 for i in range(wp.static(LENGTH)):
                     coeff_idx = wp.int32(wp.static(i * output_stride + output_start_index))
                     buffer_index = wp.static(i * buffer_stride + buffer_offset)
-                    output[row_offset + coeff_idx, feature_idx] = STORAGE_DTYPE(
-                        local_buffer[buffer_index]
-                    )
+                    if wp.static(CONTIGUOUS):
+                        index = (
+                            wp.int64(vmap_batch) * wp.int64(wp.static(LENGTH * FEATURES))
+                            + wp.int64(feature_idx)
+                            + wp.int64(
+                                wp.static((i * output_stride + output_start_index) * FEATURES)
+                            )
+                        )
+                        store(output, index, STORAGE_DTYPE(local_buffer[buffer_index]))
+                    else:
+                        output[row_offset + coeff_idx, feature_idx] = STORAGE_DTYPE(
+                            local_buffer[buffer_index]
+                        )
                     if wp.static(DEBUG):
                         if wp.static(is_int):
                             wp.printf(

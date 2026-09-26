@@ -154,9 +154,10 @@ class TaylorEnclosureArithmetic:
           trust_region: an interval that contains x-x0 (not x!).
           composition_algorithm: mathematical composition strategy. Defaults to
             the standard algorithm. ``"softplus_cheap"`` specializes degree-two
-            Softplus (JAX): cheap in 1D, secant transfer in higher dimensions.
+            Softplus: cheap in 1D, secant transfer in higher dimensions.
+            Warp supports dimensions 1–3 in native f32/f64 precision.
             Unsupported cases use the standard path.
-          composition_implementation: implementation of the standard algorithm:
+          composition_implementation: backend for the selected algorithm:
             ``"jax"``, ``"warp"``, or ``"warp_fused"``.
           precision_mode: one of "fp32", "mixed", "fp64", or None (default,
             compute_dtype = storage_dtype — no behavioural change). "mixed"
@@ -444,17 +445,32 @@ class TaylorEnclosureArithmetic:
 
             use_softplus_cheap = (
                 self.softplus_cheap
-                and self.composition_implementation == "jax"
                 and get_elementwise_enclosure is softplus_enclosure
                 and self.max_degree == 2
                 and arg_enclosure.num_real_coeffs == self.dim + 1
                 and (
                     arg_enclosure.num_interval_coeffs == self.dim * (self.dim + 1) // 2
-                    or (self.dim > 1 and arg_enclosure.num_interval_coeffs == 0)
+                    or (
+                        arg_enclosure.num_interval_coeffs == 0
+                        and (self.dim > 1 or self.composition_implementation != "jax")
+                    )
                 )
                 and arg_enclosure.basis == "monomial"
             )
             if use_softplus_cheap:
+                if self.composition_implementation != "jax":
+                    from jnp_bounds.warp_kernels.compose_polynomials.softplus import (
+                        compose_softplus_warp,
+                    )
+
+                    return compose_softplus_warp(
+                        arg_enclosure,
+                        self.trust_region,
+                        fused=self.composition_implementation == "warp_fused",
+                        compute_dtype=_resolve_compute_dtype(
+                            self.precision_mode, arg_enclosure.dtype
+                        ),
+                    )
                 from jnp_bounds._softplus_composition import (
                     compose_softplus_cheap,
                     compose_softplus_secant,

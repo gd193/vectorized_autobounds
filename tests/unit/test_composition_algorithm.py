@@ -27,9 +27,17 @@ from jnp_bounds.types import (
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("compiled", [False, True])
-@pytest.mark.parametrize("algorithm", [None, "softplus_cheap"])
+@pytest.mark.parametrize(
+    "algorithm,implementation",
+    [
+        (None, "jax"),
+        ("softplus_cheap", "jax"),
+        pytest.param("softplus_cheap", "warp", marks=pytest.mark.warp),
+        pytest.param("softplus_cheap", "warp_fused", marks=pytest.mark.warp),
+    ],
+)
 @pytest.mark.parametrize("dim", [1, 2, 3])
-def test_softplus_cheap_quotient(dtype, compiled, algorithm, dim):
+def test_softplus_cheap_quotient(dtype, compiled, algorithm, implementation, dim):
     """Exact mathematical quotient of stored inputs, not rounded JAX softplus."""
     from mpmath import mp
 
@@ -37,6 +45,8 @@ def test_softplus_cheap_quotient(dtype, compiled, algorithm, dim):
     from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
     from tests._containment import ContainmentCheck
 
+    if implementation != "jax" and jax.default_backend() != "gpu":
+        pytest.skip("Warp JAX FFI requires CUDA")
     exponents = np.asarray(dim_degree_to_exponents_cache.static[dim, 2][0])
     directions = [np.ones(dim)]
     if dim > 1:
@@ -57,7 +67,9 @@ def test_softplus_cheap_quotient(dtype, compiled, algorithm, dim):
     )
 
     def compose(inner, region):
-        arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm=algorithm)
+        arithmetic = TaylorEnclosureArithmetic(
+            2, region, composition_algorithm=algorithm, composition_implementation=implementation
+        )
         return arithmetic.get_elementwise_fun(softplus_enclosure)(inner)
 
     # Box endpoints are runtime inputs: compile once, not once per box.
@@ -130,7 +142,7 @@ def test_softplus_cheap_quotient(dtype, compiled, algorithm, dim):
                     lows,
                     highs,
                     truths,
-                    msg=f"{algorithm or 'standard'} quotient dim={dim} {dtype} Z=({zl},{zh}); "
+                    msg=f"{implementation} {algorithm or 'standard'} quotient dim={dim} {dtype} Z=({zl},{zh}); "
                     "index=(ray*states+state)*50+a_endpoint*25+z_index",
                 )
             except AssertionError as exc:
@@ -331,16 +343,16 @@ def test_softplus_cheap_evaluates_one_elemental_enclosure(monkeypatch, dim, affi
         assert result.num_interval_coeffs == dim * (dim + 1) // 2
 
 
-@pytest.mark.parametrize("unsupported", ["degree", "backend"])
-def test_softplus_cheap_uses_standard_fallback(unsupported):
+@pytest.mark.parametrize("implementation", ["jax", "warp"])
+def test_softplus_cheap_uses_standard_fallback(implementation):
     from jnp_bounds.primitive_enclosures import softplus_enclosure
 
     region = Interval(jnp.array([-1.0]), jnp.array([1.0]))
     arithmetic = TaylorEnclosureArithmetic(
-        3 if unsupported == "degree" else 2,
+        3,
         region,
         composition_algorithm="softplus_cheap",
-        composition_implementation="warp" if unsupported == "backend" else "jax",
+        composition_implementation=implementation,
     )
     inner = MixedIntervalPolynomial.create(
         jnp.array([[0.0], [1.0]]),

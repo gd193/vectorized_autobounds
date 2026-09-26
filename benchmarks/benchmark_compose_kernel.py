@@ -16,6 +16,8 @@ Usage:
     python benchmark_compose_kernel.py --d-hidden 128
     python benchmark_compose_kernel.py --precision-mode mixed   # fp32 storage, fp64 compute
     python benchmark_compose_kernel.py --precision-mode fp64    # fp64 everywhere
+    python benchmark_compose_kernel.py --softplus --dim 3 --batch-sizes 4096 --d-hidden 256
+    # Above: 4096 queries x 256 outputs, packed buffers and shared query regions.
 
 Note: ``--precision-mode`` is process-wide (sets ``jax_enable_x64`` for
 mixed/fp64). To compare modes side-by-side, run three separate
@@ -117,6 +119,83 @@ def _bytes_accessed(fn, *args) -> int:
         return 0
 
 
+def _bench_softplus(args):
+    """Device-only throughput; copies reset in-place inputs outside timing.
+
+    Nsight Compute can target regex:softplus_fused with --launch-skip=WARMUP
+    --launch-count=1. Block-size experiments here use raw Warp; the installed
+    JAX FFI adapter fixes its block size at 256. Use its packed kernel here,
+    with the same (queries * coefficients, hidden features) layout as vmap.
+    Cache state and clocks are not controlled: use Nsight for bottleneck data.
+    """
+    import numpy as np
+    import warp as wp
+
+    from jnp_bounds.warp_kernels.compose_polynomials.softplus import build_softplus_kernel
+
+    if args.precision_mode == "mixed":
+        raise ValueError("Opt-in Softplus currently supports native precision only")
+    dtype = np.float64 if args.precision_mode == "fp64" else np.float32
+    wp.init()
+    device = wp.get_device("cuda:0")
+    rng = np.random.default_rng(174)
+    dim = args.dim
+    n = dim * (dim + 1) // 2
+    features = args.d_hidden
+    shared = args.region_layout == "shared"
+    if features < 1 or args.iters < 1 or args.warmup < 0:
+        raise ValueError("Require positive hidden size/iterations and nonnegative warmup")
+    print(
+        f"{device.name}: Softplus dim={dim}, {dtype.__name__}, "
+        f"block={args.block_dim}, region={args.region_layout}, FMA=on"
+    )
+    print(
+        "queries,outputs,compile_load_ms,kernel_median_ms,kernel_p10_ms,kernel_p90_ms,outputs_per_s"
+    )
+    for queries in map(int, args.batch_sizes.split(",")):
+        if queries < 1:
+            raise ValueError("Batch sizes must be positive")
+        batch = queries * features
+        radius = rng.choice([0.005, 0.02, 0.5, 2.0], (queries, 1, 1)).astype(dtype)
+        columns = 1 if shared else features
+        region = np.broadcast_to(radius, (queries, dim, columns)).reshape(-1, columns).copy()
+        real = rng.uniform(-2, 2, (queries, dim + 1, features)).astype(dtype)
+        real[:, 0] = rng.uniform(-40, 40, (queries, features)).astype(dtype)
+        arrays = [
+            -region,
+            region,
+            real.reshape(-1, features),
+            rng.uniform(-0.2, 0, (queries * n, features)).astype(dtype),
+            rng.uniform(0, 0.2, (queries * n, features)).astype(dtype),
+        ]
+        buffers = [wp.array(x, device=device) for x in arrays]
+        originals = [wp.clone(x) for x in buffers[2:]]
+        start = time.perf_counter()
+        kernel = build_softplus_kernel(
+            (features,), np.dtype(dtype), dim, shared_region=shared
+        ).kernel
+        kernel.module.load(device, block_dim=args.block_dim)
+        compile_ms = (time.perf_counter() - start) * 1000
+        samples = []
+        with wp.ScopedDevice(device):
+            begin, end = wp.Event(enable_timing=True), wp.Event(enable_timing=True)
+            for i in range(args.warmup + args.iters):
+                for dest, source in zip(buffers[2:], originals):
+                    wp.copy(dest, source)
+                wp.record_event(begin)
+                wp.launch(kernel, dim=batch, inputs=buffers, block_dim=args.block_dim)
+                wp.record_event(end)
+                elapsed = wp.get_event_elapsed_time(begin, end)
+                if i >= args.warmup:
+                    samples.append(elapsed)
+        med = float(np.median(samples))
+        print(
+            f"{queries},{batch},{compile_ms:.3f},{med:.6f},{np.quantile(samples, 0.1):.6f},"
+            f"{np.quantile(samples, 0.9):.6f},{batch / (med * 0.001):.0f}",
+            flush=True,
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--batch-sizes", type=str, default="1,10,100,1000,5000,10000")
@@ -131,7 +210,21 @@ def main():
         help="storage/compute dtypes for the warp kernel: fp32=storage+compute fp32, "
         "mixed=fp32 storage with fp64 compute, fp64=both fp64",
     )
+    parser.add_argument(
+        "--softplus", action="store_true", help="Profile opt-in fused Softplus only"
+    )
+    parser.add_argument("--dim", type=int, choices=(1, 2, 3), default=3, help="Softplus dimension")
+    parser.add_argument("--block-dim", type=int, default=256, help="Raw Softplus Warp launch size")
+    parser.add_argument(
+        "--region-layout",
+        choices=("shared", "per-output"),
+        default="shared",
+        help="Softplus region storage: one region per query, or expanded per output",
+    )
     args = parser.parse_args()
+    if args.softplus:
+        _bench_softplus(args)
+        return
 
     storage_dt = jnp.float64 if args.precision_mode == "fp64" else jnp.float32
     compute_dt = jnp.float64 if args.precision_mode in ("mixed", "fp64") else jnp.float32
