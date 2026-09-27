@@ -178,3 +178,11 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         if slow:
             items[:] = [item for item in items if item.get_closest_marker("slow") is None]
             config.hook.pytest_deselected(items=slow)
+
+
+@pytest.fixture(params=["endpoints", "midpoint_radius"])
+def representation(request):
+    """Shared interval-protocol cases run against every production storage type."""
+    from jnp_bounds.types import Interval, MidpointRadius
+
+    return {"endpoints": Interval, "midpoint_radius": MidpointRadius}[request.param]

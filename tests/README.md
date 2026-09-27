@@ -39,6 +39,21 @@ Tests must:
 3. Run independently (no inter-test dependencies).
 4. Complete within the tier's wall-clock budget.
 
+## Interval protocol coverage
+
+Use the shared `representation` fixture for interval-operation tests. It runs
+the same case against `Interval` and `MidpointRadius`. Construct inputs with
+`ia.from_endpoints(..., like=representation)` or `ia.from_point`; inspect
+results through `ia.endpoints`, metadata and pytree operations, not stored fields.
+The arithmetic, matrix and dispatch suites share this fixture; the reflected
+test backend additionally checks that endpoint fields are not required.
+
+Keep storage-specific assertions explicit (conversion, minimal directed endpoint
+rounding). Exact-reference oracles may inspect storage to avoid masking misses
+with rounded endpoint extraction. Algebraic identity checks compare with the
+stored input, not its pre-conversion endpoints. Do not loosen existing accuracy
+checks or hide newly exposed representation failures to make this matrix green.
+
 ## Tier budgets
 
 | tier | budget per file | total wall clock |

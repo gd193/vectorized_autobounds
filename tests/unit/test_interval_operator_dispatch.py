@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.types import Interval, IntervalRep, MixedIntervalPolynomial
+from jnp_bounds.types import Interval, IntervalRep, MidpointRadius, MixedIntervalPolynomial
 from tests._helpers import assert_close
 
 
@@ -18,8 +18,8 @@ def _arr(x: Any) -> jnp.ndarray:
     return jnp.asarray(x, dtype=jnp.float32)
 
 
-def _iv(lo: Any, hi: Any) -> Interval:
-    return Interval(_arr(lo), _arr(hi))
+def _iv(lo: Any, hi: Any, representation=Interval) -> IntervalRep:
+    return ia.from_endpoints(_arr(lo), _arr(hi), like=representation)
 
 
 def test_unary_interval_operator_dispatches_arrays_to_raw_unary_op() -> None:
@@ -41,7 +41,7 @@ def test_unary_interval_operator_dispatches_arrays_to_raw_unary_op() -> None:
     assert calls == {"raw": 1, "interval": 0}
 
 
-def test_unary_interval_operator_dispatches_intervals_to_wrapped_function() -> None:
+def test_unary_interval_operator_dispatches_intervals_to_wrapped_function(representation) -> None:
     """Interval inputs route to the wrapped interval implementation."""
     calls = {"raw": 0, "interval": 0}
 
@@ -52,13 +52,13 @@ def test_unary_interval_operator_dispatches_intervals_to_wrapped_function() -> N
     @ia.unary_interval_operator(raw_op)  # type: ignore[untyped-decorator]
     def interval_op(x: Any) -> Any:
         calls["interval"] += 1
-        return Interval(x.lower + 1.0, x.upper + 2.0)
+        return ia.from_endpoints(ia.lower(x) + 1.0, ia.upper(x) + 2.0, like=x)
 
-    result: Any = interval_op(_iv([1.0], [3.0]))
+    result: Any = interval_op(_iv([1.0], [3.0], representation))
 
-    assert isinstance(result, Interval)
-    assert_close(result.lower, np.asarray([2.0], dtype=np.float32), n_ulp=1)
-    assert_close(result.upper, np.asarray([5.0], dtype=np.float32), n_ulp=1)
+    assert isinstance(result, representation)
+    assert_close(ia.lower(result), np.asarray([2.0], dtype=np.float32), n_ulp=1)
+    assert_close(ia.upper(result), np.asarray([5.0], dtype=np.float32), n_ulp=1)
     assert calls == {"raw": 0, "interval": 1}
 
 
@@ -81,7 +81,9 @@ def test_binary_interval_operator_dispatches_two_arrays_to_raw_binary_op() -> No
     assert calls == {"raw": 1, "interval": 0}
 
 
-def test_binary_interval_operator_promotes_mixed_inputs_and_preserves_keywords() -> None:
+def test_binary_interval_operator_promotes_mixed_inputs_and_preserves_keywords(
+    representation,
+) -> None:
     """Mixed array/interval calls promote arrays with from_point before dispatch."""
     seen: dict[str, Any] = {}
 
@@ -90,38 +92,40 @@ def test_binary_interval_operator_promotes_mixed_inputs_and_preserves_keywords()
 
     @ia.binary_interval_operator(raw_op)  # type: ignore[untyped-decorator]
     def interval_op(a: Any, b: Any, *, offset: float = 0.0) -> Any:
-        seen["a_is_interval"] = isinstance(a, Interval)
-        seen["b_is_interval"] = isinstance(b, Interval)
+        seen["a_is_interval"] = isinstance(a, representation)
+        seen["b_is_interval"] = isinstance(b, representation)
         seen["offset"] = offset
-        return Interval(a.lower + b.lower + offset, a.upper + b.upper + offset)
+        return ia.from_endpoints(
+            ia.lower(a) + ia.lower(b) + offset, ia.upper(a) + ia.upper(b) + offset, like=a
+        )
 
     result: Any = interval_op(
         _arr([1.0, 2.0]),
-        _iv([10.0, 20.0], [30.0, 40.0]),
+        _iv([10.0, 20.0], [30.0, 40.0], representation),
         offset=5.0,
     )
 
     assert seen == {"a_is_interval": True, "b_is_interval": True, "offset": 5.0}
-    assert isinstance(result, Interval)
-    assert_close(result.lower, np.asarray([16.0, 27.0], dtype=np.float32), n_ulp=1)
-    assert_close(result.upper, np.asarray([36.0, 47.0], dtype=np.float32), n_ulp=1)
+    assert isinstance(result, representation)
+    assert_close(ia.lower(result), np.asarray([16.0, 27.0], dtype=np.float32), n_ulp=1)
+    assert_close(ia.upper(result), np.asarray([36.0, 47.0], dtype=np.float32), n_ulp=1)
 
 
-def test_from_point_is_identity_for_intervals_and_point_interval_for_arrays() -> None:
-    interval = _iv([1.0], [2.0])
-    assert ia.validate(ia.from_point(2.0)).shape == ()
-    promoted = ia.from_point(_arr([3.0, 4.0]))
+def test_from_point_is_identity_for_intervals_and_point_interval_for_arrays(representation) -> None:
+    interval = _iv([1.0], [2.0], representation)
+    assert ia.validate(ia.from_point(2.0, like=representation)).shape == ()
+    promoted = ia.from_point(_arr([3.0, 4.0]), like=representation)
 
     assert ia.from_point(interval) is interval
-    assert isinstance(promoted, Interval)
+    assert isinstance(promoted, representation)
     assert_close(
-        promoted.lower,
+        ia.lower(promoted),
         np.asarray([3.0, 4.0], dtype=np.float32),
         n_ulp=0,
         abs_floor=np.finfo(np.float32).tiny,
     )
     assert_close(
-        promoted.upper,
+        ia.upper(promoted),
         np.asarray([3.0, 4.0], dtype=np.float32),
         n_ulp=0,
         abs_floor=np.finfo(np.float32).tiny,
@@ -193,19 +197,18 @@ class _ReflectedBackend:
 ia.register_interval_backend(_ReflectedInterval, _ReflectedBackend())
 
 
-def test_storage_independent_protocol_and_structural_operations():
+@pytest.mark.parametrize("representation", [Interval, MidpointRadius, _ReflectedInterval])
+def test_storage_independent_protocol_and_structural_operations(representation):
     lower = jnp.arange(24, dtype=jnp.float32).reshape(2, 3, 4)
-    reference = _ReflectedBackend.from_endpoints(lower, lower + 1)
+    reference = ia.from_endpoints(lower, lower + 1, like=representation)
     assert isinstance(reference, IntervalRep)
-    assert not hasattr(reference, "lower")
     assert reference.shape == (2, 3, 4)  # Every leaf follows [C, B, H].
     assert reference.dtype == jnp.float32
     point = ia.from_point(lower, like=reference)
-    assert isinstance(point, _ReflectedInterval)
+    assert isinstance(point, representation)
     assert ia.from_point(point, like=reference) is point
     joined = jax.jit(lambda x: ia.concatenate((x[:1], x[1:])))(reference)
-    np.testing.assert_array_equal(joined.left, reference.left)
-    np.testing.assert_array_equal(joined.right, reference.right)
+    jax.tree.map(np.testing.assert_array_equal, joined, reference)
     stacked = ia.stack((reference, point), axis=1)
     assert stacked.shape == (2, 2, 3, 4)
     np.testing.assert_array_equal(ia.lower(stacked)[:, 0], lower)
@@ -215,7 +218,7 @@ def test_storage_independent_protocol_and_structural_operations():
 
     poly = MixedIntervalPolynomial.create(lower[:1], reference, dim=1)
     mapped = jax.jit(lambda p: map_over_enclosure(p, jnp.transpose))(poly)
-    assert isinstance(mapped.interval_coeffs, _ReflectedInterval)
+    assert isinstance(mapped.interval_coeffs, representation)
     np.testing.assert_array_equal(ia.lower(mapped.interval_coeffs), lower.transpose(0, 2, 1))
     negated = map_over_enclosure(poly, jnp.negative, interval_fun=ia.negative)
     np.testing.assert_array_equal(ia.lower(negated.interval_coeffs), -(lower + 1))
@@ -255,11 +258,12 @@ def test_missing_backend_operations_and_mixed_storage_are_explicit_errors():
     np.testing.assert_array_equal(converted.lower, _arr([1]))
 
 
+@pytest.mark.parametrize("representation", [Interval, MidpointRadius, _ReflectedInterval])
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize(
     "case", ["left_literal", "right_literal", "parameter", "captured", "constant"]
 )
-def test_bound_walk_constants_preserve_active_representation(batched, case):
+def test_bound_walk_constants_preserve_active_representation(batched, case, representation):
     from jnp_bounds.autobounds import taylor_bounds
 
     captured = _arr([2])
@@ -271,9 +275,9 @@ def test_bound_walk_constants_preserve_active_representation(batched, case):
         "constant": lambda p, x: jnp.asarray([2], dtype=x.dtype),
     }
     center = jnp.zeros((3, 1) if batched else (1,), dtype=jnp.float32)
-    region = _ReflectedBackend.from_endpoints(center - 1, center + 1)
+    region = ia.from_endpoints(center - 1, center + 1, like=representation)
     run = jax.jit(taylor_bounds(functions[case], 1, batched=batched))
     result = run(captured, center, x_trust_region=region)
     poly = result.polynomial_enclosure
-    assert isinstance(poly.interval_coeffs, _ReflectedInterval)
+    assert isinstance(poly.interval_coeffs, representation)
     np.testing.assert_array_equal(poly.real_coeffs[0], 2 if case == "constant" else 0)

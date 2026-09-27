@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.types import Interval, MidpointRadius
+from jnp_bounds.types import MidpointRadius
 
 jax.config.update("jax_enable_x64", True)
 pytestmark = pytest.mark.required_axes(dtype={"float32", "float64"})
@@ -54,9 +54,6 @@ def _assert_exact(out, lo, hi, b, axes=(1, 0), source=None):
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize(
-    "representation", [Interval, MidpointRadius], ids=["endpoints", "midpoint_radius"]
-)
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
@@ -127,27 +124,28 @@ def test_matmul_containment(dtype, compiled, reverse, representation, n, radius,
         ((2, 3, 8), (8, 4), (2, 0)),
     ],
 )
-def test_matmul_layouts(dtype, a_shape, b_shape, axes):
+def test_matmul_layouts(dtype, a_shape, b_shape, axes, representation):
     rng = np.random.default_rng(11)
     lo = rng.normal(size=a_shape).astype(dtype)
     hi = (lo + dtype(0.01)).astype(dtype)
     b = rng.normal(size=b_shape).astype(dtype)
     dims = (((axes[0],), (axes[1],)), ((), ()))
     fn = jax.jit(lambda a, b: ia.matrix_multiplication(a, b, dimension_numbers=dims))
-    out = fn(Interval(jnp.asarray(lo), jnp.asarray(hi)), jnp.asarray(b))
-    _assert_exact(out, lo, hi, b, axes)
+    source = ia.from_endpoints(jnp.asarray(lo), jnp.asarray(hi), like=representation)
+    out = fn(source, jnp.asarray(b))
+    _assert_exact(out, lo, hi, b, axes, source=source)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_matmul_accumulation_regression(dtype):
+def test_matmul_accumulation_regression(dtype, representation):
     """Old sign-split + 2eps padding misses this exact sum on CPU f32."""
     a = jnp.full((1, 512), 0.37, dtype)
     b = jnp.full((512, 1), 0.37, dtype)
     out = jax.jit(lambda a, b: ia.matrix_multiplication(a, b, dimension_numbers=_DIMS))(
-        Interval(a, a), b
+        ia.from_point(a, like=representation), b
     )
     exact = 512 * F(float(a[0, 0])) ** 2
-    assert F(float(out.lower[0, 0])) <= exact <= F(float(out.upper[0, 0]))
+    assert F(float(ia.lower(out)[0, 0])) <= exact <= F(float(ia.upper(out)[0, 0]))
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -157,14 +155,16 @@ def test_matmul_plain_array_passthrough(dtype):
     fn = jax.jit(lambda a, b: ia.matrix_multiplication(a, b, dimension_numbers=_DIMS))
     expected = jax.jit(lambda a, b: jax.lax.dot_general(a, b, _DIMS))(a, b)
     out = fn(a, b)
-    assert not isinstance(out, Interval)
+    assert not ia.is_interval(out)
     np.testing.assert_array_equal(out, expected)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_matmul_three_dots_without_endpoint_stepping(dtype):
+def test_matmul_three_dots_without_endpoint_stepping(dtype, representation):
     """Structural performance guard, not a validity test."""
-    a = Interval(jnp.ones((2, 32), dtype), jnp.full((2, 32), 2, dtype))
+    a = ia.from_endpoints(
+        jnp.ones((2, 32), dtype), jnp.full((2, 32), 2, dtype), like=representation
+    )
     b = jnp.ones((32, 4), dtype)
     fn = lambda a, b: ia.matrix_multiplication(a, b, dimension_numbers=_DIMS)
     names = [eq.primitive.name for eq in jax.make_jaxpr(fn)(a, b).jaxpr.eqns]
