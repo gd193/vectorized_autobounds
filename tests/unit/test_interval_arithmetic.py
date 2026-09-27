@@ -32,6 +32,16 @@ from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.types import Interval, MidpointRadius
 from tests._helpers import assert_close, assert_dtype
 
+
+def _exact_interval_endpoints(value):
+    """Exact represented set, not outward-rounded endpoint extraction."""
+    rational = np.vectorize(lambda x: F(float(x)), otypes=[object])
+    if isinstance(value, MidpointRadius):
+        m, r = rational(np.asarray(value.midpoint)), rational(np.asarray(value.radius))
+        return m - r, m + r
+    return tuple(rational(np.asarray(v)) for v in ia.endpoints(value))
+
+
 # Dtype matrix for parametrize widening. Both fp32 and fp64 must hit the
 # same code paths; fp64 is just a wider dtype, not a different algorithm.
 _DTYPES = [jnp.float32, jnp.float64]
@@ -48,6 +58,10 @@ def test_specialized_product_helpers_exact_reference(dtype, compiled, representa
 
     points = jax.jit(points) if compiled else points
     point_result = points(a, b)
+    # Discrete endpoint stepping must retain the underlying product's JVP.
+    _, tangent = jax.jvp(lambda x: points(x, b), (a,), (jnp.ones_like(a),))
+    np.testing.assert_allclose(ia.lower(tangent), b, rtol=4 * np.finfo(dtype).eps, atol=0)
+    np.testing.assert_allclose(ia.upper(tangent), b, rtol=4 * np.finfo(dtype).eps, atol=0)
     assert isinstance(point_result, representation)
     for av, bv, lo, hi in zip(
         np.asarray(a),
@@ -1924,8 +1938,10 @@ def test_arbitrary_bilinear_assume_product_true_scalar_mul_brackets_truth(dtype,
         a = ia.from_endpoints(_arr(a_lo, dtype), _arr(a_hi, dtype), like=representation)
         b = ia.from_endpoints(_arr(b_lo, dtype), _arr(b_hi, dtype), like=representation)
         r = ia.arbitrary_bilinear(a, b, lambda x, y: x * y, assume_product=True)
-        # Truth via 4 corners — exact for scalar mul.
-        corners = [a_lo * b_lo, a_lo * b_hi, a_hi * b_lo, a_hi * b_hi]
+        # Reference the actual stored inputs, not pre-conversion Python floats.
+        al, au = _exact_interval_endpoints(a)
+        bl, bu = _exact_interval_endpoints(b)
+        corners = [al * bl, al * bu, au * bl, au * bu]
         truth_lo, truth_hi = min(corners), max(corners)
         assert_close(ia.lower(r), np.asarray(truth_lo, np_dtype), n_ulp=4, dtype=dtype)
         assert_close(ia.upper(r), np.asarray(truth_hi, np_dtype), n_ulp=4, dtype=dtype)
@@ -2311,17 +2327,20 @@ def test_negative_involution_returns_input_bitwise(representation):
 # ─── intersect: idempotence (a ∩ a = a) on random intervals ──────────
 
 
-@pytest.mark.no_required_axes  # algebraic-law check on fp32 fixture
-def test_intersect_idempotence_random(representation):
-    """`a ∩ a = a` bit-exactly: `max(a_lo, a_lo) = a_lo`, `min(a_hi,
-    a_hi) = a_hi`, and `a_lo > a_hi` is false → no NaN saturation."""
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("compiled", [False, True])
+def test_intersect_idempotence_random(dtype, compiled, representation):
+    """Intersection preserves stored coefficients for equal or nested operands."""
     rng = np.random.default_rng(seed=20260518)
-    K = 10
-    a_lo = rng.uniform(-2.0, 2.0, (K,)).astype(np.float32)
-    a_hi = a_lo + rng.uniform(0.01, 1.0, (K,)).astype(np.float32)
-    a = ia.from_endpoints(_arr(a_lo), _arr(a_hi), like=representation)
-    r = ia.intersect(a, a)
-    jax.tree.map(np.testing.assert_array_equal, r, a)
+    a_lo = jnp.asarray(rng.uniform(-2.0, 2.0, (10,)), dtype)
+    a_hi = a_lo + jnp.asarray(rng.uniform(0.01, 1.0, (10,)), dtype)
+    a = ia.from_endpoints(a_lo, a_hi, like=representation)
+    equal = jax.tree.map(jnp.copy, a)
+    wider = ia.from_endpoints(a_lo - 1, a_hi + 1, like=representation)
+    intersect = jax.jit(ia.intersect) if compiled else ia.intersect
+    for other in (equal, wider):
+        jax.tree.map(np.testing.assert_array_equal, intersect(a, other), a)
+        jax.tree.map(np.testing.assert_array_equal, intersect(other, a), a)
 
 
 # ─── subtract: cross-product Interval × array ─────────────────────────
@@ -2402,15 +2421,17 @@ def test_exact_stored_inputs(dtype, compiled, operation, representation):
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("operation", ["add", "multiply"])
-def test_finite_input_overflow(dtype, operation, representation):
+@pytest.mark.parametrize("compiled", [False, True])
+def test_endpoint_finite_input_overflow(dtype, operation, compiled):
+    """Endpoint recovery only; native midpoint/radius arithmetic excludes overflow."""
     dtype = _np_dtype_for(dtype)
     limit = np.finfo(dtype).max
     a = jnp.asarray([limit, -limit], dtype)
     b = a if operation == "add" else jnp.full_like(a, 2)
-    out = jax.jit(getattr(ia, operation))(
-        ia.from_endpoints(a, a, like=representation), ia.from_endpoints(b, b, like=representation)
+    evaluate = getattr(ia, operation)
+    out = (jax.jit(evaluate) if compiled else evaluate)(
+        ia.from_endpoints(a, a, like=Interval), ia.from_endpoints(b, b, like=Interval)
     )
-    # A symmetric representation may return the whole line; NaNs are not bounds.
     assert np.all(np.asarray(ia.lower(out)) <= [limit, -np.inf])
     assert np.all(np.asarray(ia.upper(out)) >= [np.inf, -limit])
 
@@ -2569,6 +2590,49 @@ def test_warp_corrected_endpoints_exact_reference(dtype, predicate_products):
                 assert row[2 * k + 1] == np.inf or upper <= F(float(row[2 * k + 1])), context
 
 
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("case", ["half_subnormal", "subnormal_product", "subnormal_radius"])
+def test_product_gradual_underflow(dtype, compiled, case, representation):
+    """Expose FTZ failures; a half-subnormal error bound must not round to zero."""
+    from mpmath import mp
+
+    from tests._containment import ContainmentCheck
+
+    dt = np.dtype(dtype).type
+    info = np.finfo(dt)
+    if case == "subnormal_radius":
+        # Dropping a subnormal radius can matter at normal output magnitudes.
+        m = np.ldexp(dt(1), info.minexp + 4)
+        n = -np.ldexp(dt(1), -info.minexp - 4)
+        a = ia.convert(
+            MidpointRadius(jnp.asarray([m]), jnp.asarray([m * info.eps])), representation
+        )
+        b = ia.convert(
+            MidpointRadius(jnp.asarray([n]), jnp.asarray([-n * info.eps])), representation
+        )
+    else:
+        value = (
+            info.smallest_subnormal
+            if case == "half_subnormal"
+            else np.nextafter(dt(info.tiny), dt(np.inf))
+        )
+        values = jnp.asarray([value, -value], dtype)
+        a = ia.from_point(values, like=representation)
+        b = ia.from_point(jnp.full_like(values, 0.5), like=representation)
+    out = (jax.jit(ia.multiply) if compiled else ia.multiply)(a, b)
+    lo, hi = _exact_interval_endpoints(out)
+    al, au = _exact_interval_endpoints(a)
+    bl, bu = _exact_interval_endpoints(b)
+    corners = np.stack([al * bl, al * bu, au * bl, au * bu])
+    with mp.workprec(200):
+        convert = np.vectorize(lambda x: mp.mpf(x.numerator) / x.denominator, otypes=[object])
+        check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+        for truth in (corners.min(axis=0), corners.max(axis=0)):
+            check.observe(convert(lo), convert(hi), convert(truth), msg=case)
+        check.finish()
+
+
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("operation", ["add", "multiply", "sum"])
@@ -2593,19 +2657,29 @@ def test_native_arithmetic_exact_stored_reference(dtype, compiled, operation, re
         grid = np.asarray(list(product([-2, -1, 0, 1, 2], [0, 0.5, 1, 2], repeat=2)))
         random = np.ldexp(rng.uniform(0.5, 2, (256, 4)), rng.integers(-30, 31, (256, 4)))
         random[:, (0, 2)] *= rng.choice([-1, 1], (256, 2))
-        data = jnp.asarray(np.concatenate((grid, random)), dtype)
+        # Binade neighbors with reciprocal exponent scales stress recentering
+        # and cancellation without relying on underflow behavior.
+        dt = np.dtype(dtype).type
+        edges = np.array([np.nextafter(dt(1), dt(0)), 1, np.nextafter(dt(1), dt(2))], dt)
+        extent = 30 if dtype == jnp.float32 else 400
+        boundary = np.asarray(
+            [
+                [
+                    np.ldexp(x, e),
+                    np.ldexp(dt(0.25), e),
+                    np.ldexp(sign * y, -e),
+                    np.ldexp(dt(0.25), -e),
+                ]
+                for e in (-extent, 0, extent)
+                for x in edges
+                for y in edges
+                for sign in (-1, 1)
+            ]
+        )
+        data = jnp.asarray(np.concatenate((grid, random, boundary)), dtype)
         a, b = make(data[:, 0], data[:, 1]), make(data[:, 2], data[:, 3])
-    rational = np.vectorize(lambda x: Fraction(float(x)), otypes=[object])
-
-    def exact(x):
-        # Only the independent reference oracle inspects physical storage.
-        if isinstance(x, MidpointRadius):
-            m, r = rational(np.asarray(x.midpoint)), rational(np.asarray(x.radius))
-            return m - r, m + r
-        return tuple(rational(np.asarray(v)) for v in ia.endpoints(x))
-
-    al, au = exact(a)
-    bl, bu = exact(b)
+    al, au = _exact_interval_endpoints(a)
+    bl, bu = _exact_interval_endpoints(b)
     if operation == "sum":
         fn = lambda x, y: ia.sum(x, axis=0)
         lower, upper = al.sum(axis=0), au.sum(axis=0)
@@ -2619,7 +2693,7 @@ def test_native_arithmetic_exact_stored_reference(dtype, compiled, operation, re
     out = (jax.jit(fn) if compiled else fn)(a, b)
     assert isinstance(out, representation)
     assert out.shape == lower.shape and out.dtype == dtype
-    ol, ou = exact(out)
+    ol, ou = _exact_interval_endpoints(out)
     assert np.all(ol <= lower)
     assert np.all(ou >= upper)
     if operation == "multiply":

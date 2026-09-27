@@ -319,8 +319,9 @@ def binary_interval_operator(
             if isinstance(a, jnp.ndarray) and isinstance(b, jnp.ndarray):
                 return binary_op(a, b, **kwargs)
             else:
-                bound_args.arguments[name_a] = from_point(a)
-                bound_args.arguments[name_b] = from_point(b)
+                like = a if is_interval(a) else b
+                bound_args.arguments[name_a] = from_point(a, like=like)
+                bound_args.arguments[name_b] = from_point(b, like=like)
                 return func(**bound_args.arguments)  # type: ignore
 
         return wrapper
@@ -1024,6 +1025,7 @@ def _midrad_endpoints(a):
 
 
 def _midrad_add(a, b):
+    """Corrected addition for finite inputs and intermediates; no overflow recovery."""
     a, b = _midrad_point(a), _midrad_point(b)
     if not a.midpoint.size:
         return b
@@ -1043,25 +1045,42 @@ def _midrad_multiply(a, b):
     r=R-k, where p=|ma|*rb, q=|mb|*ra, t=ra*rb. Any 0<=k0<=k
     still encloses the hull with radius R-k0. Use downward k0 and upward
     R-k0, then cover rounding of the shifted midpoint independently.
-    Uses the same normal-arithmetic/flush-to-zero limitations as the helpers.
+    Requires finite inputs and intermediates (including rounding corrections).
+    No infinity/overflow recovery. The helpers' flush-to-zero limitations remain.
     """
     a, b = _midrad_point(a), _midrad_point(b)
     p = _multiply_bounds(jnp.abs(a.midpoint), b.radius)
     q = _multiply_bounds(jnp.abs(b.midpoint), a.radius)
     t = _multiply_bounds(a.radius, b.radius)
     k = jnp.maximum(0, jnp.minimum(jnp.minimum(p.lower, q.lower), t.lower))
-    k = jnp.where(jnp.isinf(k), 0, k)
     shift = jnp.where(jnp.signbit(a.midpoint) == jnp.signbit(b.midpoint), k, -k)
-    product = _multiply_bounds(a.midpoint, b.midpoint)
-    m = a.midpoint * b.midpoint
-    # Match the endpoint backend's exact zero-times-unbounded convention.
-    m = jnp.where(((a.midpoint == 0) | (b.midpoint == 0)) & ~jnp.isnan(product.lower), 0, m)
-    m = m + shift
-    lower = _add_endpoint(product.lower, shift, False)
-    upper = _add_endpoint(product.upper, shift, True)
-    error = jnp.maximum(_add_endpoint(m, -lower, True), _add_endpoint(upper, -m, True))
-    r = _add_endpoint(_add_endpoint(p.upper, q.upper, True), t.upper, True)
-    r = _add_endpoint(_add_endpoint(r, -k, True), error, True)
+    h = a.midpoint * b.midpoint
+    zero = (a.midpoint == 0) | (b.midpoint == 0)
+    # For a normal RN product, half the upward spacing bounds its error.
+    # Keep that error as a radius: endpoint storage would round it to a full
+    # step. If halving loses the bound, retain the full spacing instead;
+    # this does not emulate subnormals on flush-to-zero backends.
+    # The custom-JVP step also avoids differentiating nextafter.
+    magnitude = jnp.abs(h)
+    spacing = _step_endpoint(magnitude, True, True) - magnitude
+    half_spacing = spacing * 0.5
+    product_error = jnp.where(half_spacing == 0, spacing, half_spacing)
+    exact = zero | (jnp.abs(a.midpoint) == 1) | (jnp.abs(b.midpoint) == 1)
+    product_error = jnp.where(exact, 0, product_error)
+    m = h + shift
+    v = m - h
+    addition_error = (h - (m - v)) + (shift - v)
+    error = _add_endpoint(product_error, jnp.abs(addition_error), True)
+    # R-k: subtract k from its selected term before summing, so rounding
+    # the full R cannot erase the subtraction's benefit.
+    p_min = (p.lower <= q.lower) & (p.lower <= t.lower)
+    q_min = q.lower <= t.lower
+    first = jnp.where(p_min, q.upper, p.upper)
+    second = jnp.where(p_min | q_min, t.upper, q.upper)
+    removed = jnp.where(p_min, p.upper, jnp.where(q_min, q.upper, t.upper))
+    tail = _add_endpoint(removed, -k, True)
+    r = _add_endpoint(_add_endpoint(first, second, True), tail, True)
+    r = _add_endpoint(r, error, True)
     return MidpointRadius(m, r)
 
 
@@ -1189,9 +1208,31 @@ class _MidpointRadiusBackend:
             return initial
         return jax.lax.scan(lambda acc, x: (_midrad_multiply(acc, x), None), initial, values)[0]
 
+    @staticmethod
+    def power(a, exponent):
+        if isinstance(exponent, Integral):
+            if exponent == 0:
+                return _midrad_point(jnp.ones_like(a.midpoint))
+            if exponent == 1:
+                return a
+        return _midrad_endpoint_operation(power, a, exponent)
+
+    @staticmethod
+    def intersect(a, b):
+        a, b = _midrad_point(a), _midrad_point(b)
+        # Preserve an already-contained operand without a lossy storage round trip.
+        distance = jnp.maximum(
+            _add_endpoint(a.midpoint, -b.midpoint, True),
+            _add_endpoint(b.midpoint, -a.midpoint, True),
+        )
+        a_inside = _add_endpoint(distance, a.radius, True) <= b.radius
+        b_inside = _add_endpoint(distance, b.radius, True) <= a.radius
+        result = _midrad_endpoint_operation(intersect, a, b)
+        return map_structure(
+            lambda x, y, z: jnp.where(a_inside, x, jnp.where(b_inside, y, z)), a, b, result
+        )
+
     # These algorithms inherently use endpoints or an opaque caller function.
-    power = staticmethod(functools.partial(_midrad_endpoint_operation, power))
-    intersect = staticmethod(functools.partial(_midrad_endpoint_operation, intersect))
     pad = staticmethod(functools.partial(_midrad_endpoint_operation, pad))
     segment_sum = staticmethod(functools.partial(_midrad_endpoint_operation, segment_sum))
     apply_elementwise_fn = staticmethod(

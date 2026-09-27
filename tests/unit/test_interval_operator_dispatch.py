@@ -81,8 +81,10 @@ def test_binary_interval_operator_dispatches_two_arrays_to_raw_binary_op() -> No
     assert calls == {"raw": 1, "interval": 0}
 
 
+@pytest.mark.parametrize("reverse", [False, True])
 def test_binary_interval_operator_promotes_mixed_inputs_and_preserves_keywords(
     representation,
+    reverse,
 ) -> None:
     """Mixed array/interval calls promote arrays with from_point before dispatch."""
     seen: dict[str, Any] = {}
@@ -99,11 +101,8 @@ def test_binary_interval_operator_promotes_mixed_inputs_and_preserves_keywords(
             ia.lower(a) + ia.lower(b) + offset, ia.upper(a) + ia.upper(b) + offset, like=a
         )
 
-    result: Any = interval_op(
-        _arr([1.0, 2.0]),
-        _iv([10.0, 20.0], [30.0, 40.0], representation),
-        offset=5.0,
-    )
+    operands = (_arr([1.0, 2.0]), _iv([10.0, 20.0], [30.0, 40.0], representation))
+    result: Any = interval_op(*(operands[::-1] if reverse else operands), offset=5.0)
 
     assert seen == {"a_is_interval": True, "b_is_interval": True, "offset": 5.0}
     assert isinstance(result, representation)

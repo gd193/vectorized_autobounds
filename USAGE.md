@@ -97,6 +97,10 @@ rounding and conversion, rather than the earlier unshifted-product widening.
 This is an opt-in representation, not an accuracy upgrade.
 
 Conversions account for rounding using the existing interval corrections.
+Native midpoint/radius addition and multiplication require finite inputs and
+intermediates, including rounding corrections. Infinity and overflow recovery
+are outside their contract; these hot paths do not repair unusable bounds.
+
 The affine error bound assumes full-precision, finite normal arithmetic without
 underflow/overflow; backend flush-to-zero and existing nonlinear numerical
 limitations remain. An unbounded one-sided interval widens to the whole real
