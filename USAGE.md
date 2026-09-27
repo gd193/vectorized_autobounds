@@ -60,10 +60,8 @@ Without `batched=True`, centers are `[D]` and coefficients are
 quadratic Softplus composition: cheap in 1D and secant transfer in higher
 dimensions; other cases use standard composition.
 
-The explicit coefficient-major query API currently supports JAX only. Until the
-Warp I/O port, Warp uses the single-query API with an outer ordinary `vmap`;
-that path returns `[B,C,*output_shape]`. Combining `batched=True` with Warp
-raises an error rather than silently transposing at each call.
+The opt-in degree-2 Warp Softplus path supports `batched=True` with the same
+coefficient-major layout. Ordinary outer `vmap` remains supported.
 
 ## Interval representation
 
@@ -72,7 +70,7 @@ Select storage at construction/trace time:
 ```python
 build = ab.taylor_bounds(
     f, 2, batched=True, interval_representation="midpoint_radius",
-    composition_algorithm="softplus_cheap", composition_implementation="jax",
+    composition_algorithm="softplus_cheap", composition_implementation="warp_fused",
 )
 # bounds = build(params, centers, trust_region_size=...)
 from jnp_bounds import interval_arithmetic as ia
@@ -87,7 +85,9 @@ Use `ia.convert(interval, RepresentationClass)` for explicit conversion.
 
 Midpoint/radius has native addition, multiplication, reductions and
 interval–point matrix multiplication. The affine path uses three optimized
-JAX contractions directly on m/r.
+JAX contractions directly on m/r. Opt-in Warp Softplus loads/stores m/r
+and converts to endpoint formulas only in thread-local registers; it does not
+materialize endpoint arrays between affine and Softplus layers.
 
 Power, intersection and opaque bilinear algorithms explicitly use the existing
 endpoint implementations. Native m/r multiplication recenters to the exact
@@ -100,8 +100,9 @@ Conversions account for rounding using the existing interval corrections.
 The affine error bound assumes full-precision, finite normal arithmetic without
 underflow/overflow; backend flush-to-zero and existing nonlinear numerical
 limitations remain. An unbounded one-sided interval widens to the whole real
-line in symmetric storage. Fixed lower-degree coefficients are unchanged by the
-representation.
+line in symmetric storage. Separate Warp enclosure/composition calls store an
+intermediate interval, so their interval coefficient bits need not match fused
+execution. Fixed lower-degree coefficients are unchanged by the representation.
 
 ### Mixed precision — `precision_mode`
 
@@ -115,7 +116,9 @@ inside the warp compose kernels:
 | `"mixed"` | fp32 | fp64 (errors on fp64 input) |
 | `"fp64"` | fp64 | fp64 (errors on fp32 input) |
 
-Mode/dtype mismatches raise `ValueError` — no silent demotion.
+Mode/dtype mismatches raise `ValueError` — no silent demotion. The opt-in
+Softplus Warp kernels require matching storage/compute dtypes; `mixed` is
+not supported on that path.
 
 **When to pick `"mixed"`**: shallow models (depth ≤ 5) where fp32 storage
 preserves bandwidth but fp32 round-to-nearest in the per-thread interval

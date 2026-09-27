@@ -341,3 +341,30 @@ def corrected_interval_arithmetic(dtype, *, predicate_products=False, unchecked=
         return interval(lo, mul_raw(far, far, True))
 
     return add, points, point, mul, square, mul_nonneg, nonneg_mul, point_nonneg
+
+
+@cache
+def midpoint_radius_functions(dtype):
+    """Register-local endpoint conversion, sharing CUDA directed additions."""
+    interval = dtype_to_vec2_map[dtype]
+    add = corrected_interval_arithmetic(dtype)[0]
+
+    @wp.func
+    def unpack(value: interval) -> interval:
+        return add(interval(value[0], value[0]), interval(-value[1], value[1]))
+
+    @wp.func
+    def pack(value: interval) -> interval:
+        lo, hi = value[0], value[1]
+        if wp.isnan(lo) or wp.isnan(hi) or lo > hi:
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        if lo == hi:
+            return interval(lo, dtype(0))
+        if wp.isinf(lo) or wp.isinf(hi):
+            return interval(dtype(0), dtype(wp.inf))
+        m = lo * dtype(0.5) + hi * dtype(0.5)
+        dl = add(interval(m, m), interval(-lo, -lo))
+        du = add(interval(hi, hi), interval(-m, -m))
+        return interval(m, wp.max(dl[1], du[1]))
+
+    return pack, unpack

@@ -15,7 +15,10 @@ import warp as wp
 
 from jnp_bounds._softplus_composition import _quadratic_layout
 from jnp_bounds.warp_kernels.enclosures.softplus import softplus_functions
-from jnp_bounds.warp_kernels.interval_arithmetic import corrected_interval_arithmetic
+from jnp_bounds.warp_kernels.interval_arithmetic import (
+    corrected_interval_arithmetic,
+    midpoint_radius_functions,
+)
 from jnp_bounds.warp_kernels.utils.coeff_io import create_mixed_coeff_io, create_real_coeff_io
 from jnp_bounds.warp_kernels.utils.misc import wrap_ffi
 from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map, get_enclosure_types
@@ -168,6 +171,7 @@ def build_softplus_kernel(
     compute_dtype=None,
     region_features: int = 1,
     affine: bool = False,
+    interval_representation: str = "endpoints",
 ):
     """Coefficient-axis-first wrappers: enclose, compose, or fused.
 
@@ -176,13 +180,21 @@ def build_softplus_kernel(
     with each region column shared by region_features consecutive outputs.
     Affine inputs have no quadratic buffer to read: zero coefficients are
     constructed in registers, and the quadratic outputs are allocated by FFI.
-    Native precision only: mixed-precision endpoint stores need a separate audit.
+    Native precision only: mixed-precision stores need a separate audit.
+    midpoint_radius specializes input/output storage; endpoint formulas stay
+    register-local. Separate enclose/compose rounds its elemental interval once
+    through storage, unlike fused, so coefficient bits can differ.
     """
     if compute_dtype is not None and jnp.dtype(compute_dtype) != jnp.dtype(jnp_dtype):
         raise ValueError("Opt-in Warp Softplus has not been audited for mixed precision")
     if mode not in ("enclose", "compose", "fused"):
         raise ValueError(f"Unknown Softplus kernel mode {mode!r}")
+    if interval_representation not in ("endpoints", "midpoint_radius"):
+        raise ValueError(f"Unknown interval representation {interval_representation!r}")
+    midrad = interval_representation == "midpoint_radius"
     dtype = wp.dtype_from_jax(jnp_dtype)
+    pack, unpack = midpoint_radius_functions(dtype)
+    interval = dtype_to_vec2_map[dtype]
     prepare, enclose, compose = softplus_composition_functions(dtype, dim)
     prepare_fast, _, compose_fast = softplus_composition_functions(dtype, dim, unchecked=True)
     batch = (prod(data_shape),)
@@ -227,7 +239,17 @@ def build_softplus_kernel(
             top = a_t()
             if wp.static(not affine):
                 top = rb(au, ra(al, top, tid), tid)
-            return rr(r, r_t(), tid), top, rz(zl, z_t(), q), rz(zu, z_t(), q)
+            lo, hi = rz(zl, z_t(), q), rz(zu, z_t(), q)
+            if wp.static(midrad):
+                for k in range(wp.static(n)):
+                    value = unpack(interval(top[2 * k], top[2 * k + 1]))
+                    top[2 * k] = value[0]
+                    top[2 * k + 1] = value[1]
+                for i in range(wp.static(dim)):
+                    value = unpack(interval(lo[i], hi[i]))
+                    lo[i] = value[0]
+                    hi[i] = value[1]
+            return rr(r, r_t(), tid), top, lo, hi
 
         return load
 
@@ -236,6 +258,11 @@ def build_softplus_kernel(
     @wp.func
     def store(r: arr, al: arr, au: arr, real: r_t, top: a_t, tid: wp.int32):
         wr(r, real, tid)
+        if wp.static(midrad):
+            for k in range(wp.static(n)):
+                value = pack(interval(top[2 * k], top[2 * k + 1]))
+                top[2 * k] = value[0]
+                top[2 * k + 1] = value[1]
         wa(al, top, tid)
         wb(au, top, tid)
 
@@ -256,8 +283,11 @@ def build_softplus_kernel(
             oreal, otop = or_t(), oa_t()
             oreal[0] = outer.p0
             oreal[1] = outer.p1
-            otop[0] = outer.p2_l
-            otop[1] = outer.p2_u
+            bounds = interval(outer.p2_l, outer.p2_u)
+            if wp.static(midrad):
+                bounds = pack(bounds)
+            otop[0] = bounds[0]
+            otop[1] = bounds[1]
             wo(out_r, oreal, tid)
             wol(out_l, otop, tid)
             wou(out_u, otop, tid)
@@ -274,7 +304,10 @@ def build_softplus_kernel(
             real, top, lo, hi = load(zl, zu, r, al, au, tid)
             oreal = ro(outer_r, or_t(), tid)
             otop = rou(outer_u, rol(outer_l, oa_t(), tid), tid)
-            outer = outer_t(oreal[0], oreal[1], otop[0], otop[1])
+            bounds = interval(otop[0], otop[1])
+            if wp.static(midrad):
+                bounds = unpack(bounds)
+            outer = outer_t(oreal[0], oreal[1], bounds[0], bounds[1])
             ctx = prepare_fast(real, top, lo, hi)
             fast_real, fast_top, probe = compose_fast(real, top, lo, hi, outer, ctx)
             if wp.static(not two_pass):
@@ -340,7 +373,7 @@ def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=F
     the small region buffer is transposed, never the coefficient arrays.
     """
     from jnp_bounds import interval_arithmetic as ia
-    from jnp_bounds.types import MixedIntervalPolynomial
+    from jnp_bounds.types import MidpointRadius, MixedIntervalPolynomial
 
     dim = region.shape[1] if batched else region.shape[0]
     shape = inner.data_shape
@@ -348,11 +381,16 @@ def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=F
     batch = prod(shape)
     real = inner.real_coeffs.reshape(dim + 1, batch)
     affine = inner.num_interval_coeffs == 0
-    # This kernel ABI consumes endpoints; storage conversion is explicit here.
-    lower, upper = (
-        x.reshape(inner.num_interval_coeffs, batch) for x in ia.endpoints(inner.interval_coeffs)
-    )
-    region_lower, region_upper = ia.endpoints(region)
+    midrad = isinstance(inner.interval_coeffs, MidpointRadius)
+    # Native storage crosses the FFI boundary; conversions happen in registers.
+    if midrad:
+        region = ia.convert(region, MidpointRadius)
+        components = (inner.interval_coeffs.midpoint, inner.interval_coeffs.radius)
+        region_lower, region_upper = region.midpoint, region.radius
+    else:
+        components = ia.endpoints(inner.interval_coeffs)
+        region_lower, region_upper = ia.endpoints(region)
+    lower, upper = (x.reshape(inner.num_interval_coeffs, batch) for x in components)
     coeff_inputs = (real,) if affine else (real, lower, upper)
     if batched:
         if not shape or region.shape != (shape[0], dim):
@@ -374,6 +412,7 @@ def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=F
         compute_dtype=compute_dtype,
         region_features=region_features,
         affine=affine,
+        interval_representation="midpoint_radius" if midrad else "endpoints",
     )
     if fused:
         result = build(shape, inner.dtype, dim, "fused")(zl, zu, *coeff_inputs)
@@ -383,6 +422,12 @@ def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=F
     r, lo, hi = result
     return MixedIntervalPolynomial.create(
         r.reshape(dim + 1, *shape),
-        ia.from_endpoints(lo.reshape(n, *shape), hi.reshape(n, *shape), like=inner.interval_coeffs),
+        (
+            MidpointRadius(lo.reshape(n, *shape), hi.reshape(n, *shape))
+            if midrad
+            else ia.from_endpoints(
+                lo.reshape(n, *shape), hi.reshape(n, *shape), like=inner.interval_coeffs
+            )
+        ),
         dim=dim,
     )

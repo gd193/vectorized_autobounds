@@ -875,11 +875,15 @@ def test_warp_taylor_coeffs_match_jax_deg2(name, dt_str, jnp_dt, wp_dt, np_dt):
     + [(dtype, dim, 1) for dtype in (jnp.float32, jnp.float64) for dim in (1, 2, 3)],
 )
 @pytest.mark.parametrize("affine", [False, True])
-def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine):
+@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
+def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, representation):
     """Production dispatch, separate/fused identity, native AD and query layout."""
+    from jnp_bounds import interval_arithmetic as ia
     from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
     from jnp_bounds.primitive_enclosures import softplus_enclosure
-    from jnp_bounds.types import MixedIntervalPolynomial
+    from jnp_bounds.types import MidpointRadius, MixedIntervalPolynomial
+
+    iv = Interval if representation == "endpoints" else MidpointRadius
     from tests._helpers import assert_close
 
     if jax.default_backend() != "gpu":
@@ -893,11 +897,17 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine):
     zl = jnp.asarray(rng.uniform(-1, 0, (queries, dim)), dtype)
     zu = jnp.asarray(rng.uniform(0, 1, (queries, dim)), dtype)
 
+    if representation == "midpoint_radius":
+        coeffs = ia.from_endpoints(lower, upper, like=MidpointRadius)
+        region = ia.from_endpoints(zl, zu, like=MidpointRadius)
+        lower, upper = coeffs.midpoint, coeffs.radius
+        zl, zu = region.midpoint, region.radius
+
     def one(r, l, h, lo, hi, implementation):
-        inner = MixedIntervalPolynomial.create(r, Interval(l, h), dim=dim)
+        inner = MixedIntervalPolynomial.create(r, iv(l, h), dim=dim)
         arithmetic = TaylorEnclosureArithmetic(
             2,
-            Interval(lo, hi),
+            iv(lo, hi),
             composition_algorithm="softplus_cheap",
             composition_implementation=implementation,
         )
@@ -920,15 +930,24 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine):
 
         inner_batch = MixedIntervalPolynomial.create(
             jnp.moveaxis(real, 0, 1),
-            Interval(jnp.moveaxis(lower, 0, 1), jnp.moveaxis(upper, 0, 1)),
+            iv(jnp.moveaxis(lower, 0, 1), jnp.moveaxis(upper, 0, 1)),
             dim=dim,
         )
 
         def direct_call(p, z):
             return compose_softplus_warp(p, z, fused=implementation == "warp_fused", batched=True)
 
-        direct = jax.jit(direct_call)(inner_batch, Interval(zl, zu))
-        program = jax.make_jaxpr(direct_call)(inner_batch, Interval(zl, zu)).jaxpr
+        direct = jax.jit(direct_call)(inner_batch, iv(zl, zu))
+        program = jax.make_jaxpr(direct_call)(inner_batch, iv(zl, zu)).jaxpr
+        # Adapter performs layout plumbing only, never endpoint arithmetic.
+        assert {eq.primitive.name for eq in program.eqns} <= {
+            "reshape",
+            "transpose",
+            "ffi_call",
+            "broadcast_in_dim",
+            "slice",
+            "squeeze",
+        }
         calls = [eq for eq in program.eqns if eq.primitive.name == "ffi_call"]
         assert len(calls) == (1 if implementation == "warp_fused" else 2)
         # Output-only buffers must not be passed back as initialized inputs.
@@ -951,12 +970,12 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine):
             # input whose top coefficients are zero; no tolerance change.
             zero = jnp.zeros((dim * (dim + 1) // 2, queries, features), dtype)
             padded = MixedIntervalPolynomial.create(
-                inner_batch.real_coeffs, Interval(zero, zero), dim=dim
+                inner_batch.real_coeffs, iv(zero, zero), dim=dim
             )
             jax.tree.map(
                 np.testing.assert_array_equal,
                 direct,
-                jax.jit(direct_call)(padded, Interval(zl, zu)),
+                jax.jit(direct_call)(padded, iv(zl, zu)),
             )
         # The adapter also accepts scalar polynomials and multi-axis batches.
         for shape in ((), (2, features // 2) if features % 2 == 0 else (1, features)):
@@ -973,24 +992,29 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine):
                 np.asarray(batched.real_coeffs[0, :, :take]),
             )
             np.testing.assert_array_equal(
-                reshaped.interval_coeffs.lower.reshape(dim * (dim + 1) // 2, take),
-                np.asarray(batched.interval_coeffs.lower[0, :, :take]),
+                ia.lower(reshaped.interval_coeffs).reshape(dim * (dim + 1) // 2, take),
+                np.asarray(ia.lower(batched.interval_coeffs)[0, :, :take]),
             )
             np.testing.assert_array_equal(
-                reshaped.interval_coeffs.upper.reshape(dim * (dim + 1) // 2, take),
-                np.asarray(batched.interval_coeffs.upper[0, :, :take]),
+                ia.upper(reshaped.interval_coeffs).reshape(dim * (dim + 1) // 2, take),
+                np.asarray(ia.upper(batched.interval_coeffs)[0, :, :take]),
             )
         results.append(batched)
-    jax.tree.map(np.testing.assert_array_equal, *results)
+    if representation == "endpoints":
+        jax.tree.map(np.testing.assert_array_equal, *results)
+    else:
+        # Separate mode rounds the elemental interval through m/r storage;
+        # fused mode keeps it in registers. Fixed coefficients still agree.
+        np.testing.assert_array_equal(results[0].real_coeffs, results[1].real_coeffs)
 
     # A shared (dim,) region is read once per query; per-output regions keep the
     # general (dim, features) layout. Identical values must give identical bits.
-    inner = MixedIntervalPolynomial.create(real[0], Interval(lower[0], upper[0]), dim=dim)
-    wide = Interval(*(jnp.broadcast_to(z[0][:, None], (dim, features)) for z in (zl, zu)))
+    inner = MixedIntervalPolynomial.create(real[0], iv(lower[0], upper[0]), dim=dim)
+    wide = iv(*(jnp.broadcast_to(z[0][:, None], (dim, features)) for z in (zl, zu)))
     for fused in (False, True):
         jax.tree.map(
             np.testing.assert_array_equal,
-            compose_softplus_warp(inner, Interval(zl[0], zu[0]), fused=fused),
+            compose_softplus_warp(inner, iv(zl[0], zu[0]), fused=fused),
             compose_softplus_warp(inner, wide, fused=fused),
         )
     result = results[0]
@@ -1006,12 +1030,18 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine):
             wp.array(np.ascontiguousarray(x.reshape(-1, features).T), device="cuda:0").transpose()
             for x in host
         ]
-        native = build_softplus_kernel((features,), dtype, dim, return_jax_ffi_flag=False)
+        native = build_softplus_kernel(
+            (features,),
+            dtype,
+            dim,
+            return_jax_ffi_flag=False,
+            interval_representation=representation,
+        )
         wp.launch(native, dim=queries * features, inputs=buffers, device="cuda:0")
-        expected = (result.real_coeffs, result.interval_coeffs.lower, result.interval_coeffs.upper)
+        expected = (results[1].real_coeffs, *jax.tree.leaves(results[1].interval_coeffs))
         for actual, wanted in zip(buffers[2:], expected):
             np.testing.assert_array_equal(actual.numpy(), np.asarray(wanted).reshape(-1, features))
-    assert np.all(result.interval_coeffs.lower <= result.interval_coeffs.upper)
+    assert np.all(ia.lower(result.interval_coeffs) <= ia.upper(result.interval_coeffs))
     # Fixed-coefficient comparison is against native JAX forward/JVP, not an
     # independently evaluated mathematical sigmoid. Transcendental backends
     # need not agree bitwise; this is an implementation comparison, not validity.
