@@ -25,10 +25,11 @@ import jax
 import jax.numpy as jnp
 
 from jnp_bounds import elementwise_functions as elementwise_functions
+from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds._softplus_enclosures import softplus_ratio_bounds
 from jnp_bounds.types import (
     ElementwiseTaylorEnclosure,
-    Interval,
+    IntervalRep,
     MixedIntervalPolynomial,
     jax_NDArray,
 )
@@ -57,30 +58,25 @@ def endpoint(
     fallback_enclosure: ElementwiseTaylorEnclosure,
     decreasing: jax_NDArray,
     increasing: jax_NDArray,
-) -> Interval:
+) -> IntervalRep:
     """Pick per-index between three candidate enclosures' last
     (interval-coeff) slot using monotonicity masks."""
     pick = functools.partial(
         _select_3way_per_index, decreasing_mask=decreasing, increasing_mask=increasing
     )
-    lower = pick(
-        enclosure_if_decreasing.interval_coeffs.lower,
-        enclosure_if_increasing.interval_coeffs.lower,
-        fallback_enclosure.interval_coeffs.lower,
+    return ia.map_structure(
+        pick,
+        enclosure_if_decreasing.interval_coeffs,
+        enclosure_if_increasing.interval_coeffs,
+        fallback_enclosure.interval_coeffs,
     )
-    upper = pick(
-        enclosure_if_decreasing.interval_coeffs.upper,
-        enclosure_if_increasing.interval_coeffs.upper,
-        fallback_enclosure.interval_coeffs.upper,
-    )
-    return Interval(lower, upper)
 
 
 # @functools.partial(jax.jit, static_argnames=('function_id', 'degree'))
 def get_elementwise_taylor_enclosure(
     function_id: elementwise_functions.FunctionId,
     x0: jax_NDArray,
-    trust_region: Interval,
+    trust_region: IntervalRep,
     degree: int,
 ) -> ElementwiseTaylorEnclosure:
     """Returns ElementwiseTaylorEnclosure for function with given ID.
@@ -143,8 +139,9 @@ def get_elementwise_taylor_enclosure(
         )
         return combine_coefficients_and_interval(
             taylor_coefficents=coeffs[:-1],
-            final_interval_coeff_lower=final_interval.lower,
-            final_interval_coeff_upper=final_interval.upper,
+            final_interval_coeff_lower=ia.lower(final_interval),
+            final_interval_coeff_upper=ia.upper(final_interval),
+            like=trust_region,
         )
 
 
@@ -172,7 +169,7 @@ hard_silu_enclosure = functools.partial(
 def _interval_endpoint(
     enc_pos_bound: jax_NDArray,
     enc_neg_bound: jax_NDArray,
-    trust_region: Interval,
+    trust_region: IntervalRep,
     exponent: float,
     inf_bound: float,
     comparison_fn: Callable[[jax_NDArray, jax_NDArray], jax_NDArray],
@@ -193,9 +190,11 @@ def _interval_endpoint(
         )
 
     return jnp.where(
-        trust_region.lower >= 0,
+        ia.lower(trust_region) >= 0,
         endpoint_if_always_positive,
-        jnp.where(trust_region.upper <= 0, endpoint_if_always_negative, endpoint_if_possibly_zero),
+        jnp.where(
+            ia.upper(trust_region) <= 0, endpoint_if_always_negative, endpoint_if_possibly_zero
+        ),
     )
 
 
@@ -203,25 +202,25 @@ def _interval_endpoint(
 def interval_endpoint(
     enc_pos: ElementwiseTaylorEnclosure,
     enc_neg: ElementwiseTaylorEnclosure,
-    trust_region: Interval,
+    trust_region: IntervalRep,
     exponent: float,
     i: int,
 ) -> jax_NDArray:
     """Returns lower (i == 0) or upper (i == 1) endpoint of interval."""
 
-    # For each index i, the interval between trust_region.lower[i] and
-    # trust_region.upper[i] either contains zero,
+    # For each index i, the interval between ia.lower(trust_region)[i] and
+    # ia.upper(trust_region)[i] either contains zero,
     # or contains only positive values, or contains only negative values.
     # Compute the endpoints for all three cases, and combine the results using
     # jnp.where().
     def cond0(
         enc_pos: ElementwiseTaylorEnclosure,
         enc_neg: ElementwiseTaylorEnclosure,
-        trust_region: Interval,
+        trust_region: IntervalRep,
     ) -> jax_NDArray:
         return _interval_endpoint(
-            enc_pos.interval_coeffs.lower,
-            enc_neg.interval_coeffs.lower,
+            ia.lower(enc_pos.interval_coeffs),
+            ia.lower(enc_neg.interval_coeffs),
             trust_region,
             exponent,
             -jnp.inf,
@@ -231,11 +230,11 @@ def interval_endpoint(
     def cond1(
         enc_pos: ElementwiseTaylorEnclosure,
         enc_neg: ElementwiseTaylorEnclosure,
-        trust_region: Interval,
+        trust_region: IntervalRep,
     ) -> jax_NDArray:
         return _interval_endpoint(
-            enc_pos.interval_coeffs.upper,
-            enc_neg.interval_coeffs.upper,
+            ia.upper(enc_pos.interval_coeffs),
+            ia.upper(enc_neg.interval_coeffs),
             trust_region,
             exponent,
             jnp.inf,
@@ -254,7 +253,7 @@ def interval_endpoint(
 # get_elementwise_taylor_enclosure if we allowed FunctionIds to have parameters
 # (in this case, the exponent).
 def pow_enclosure(
-    exponent: float, x0: jax_NDArray, trust_region: Interval, degree: int
+    exponent: float, x0: jax_NDArray, trust_region: IntervalRep, degree: int
 ) -> ElementwiseTaylorEnclosure:
     """Returns an ElementwiseTaylorEnclosure for x**exponent in terms of x-x0."""
     i_s = jnp.arange(0, degree + 1)
@@ -287,8 +286,10 @@ def pow_enclosure(
     if exponent % 1 != 0:
         enc_neg = MixedIntervalPolynomial.create(
             real_coeffs=jnp.array([]),
-            interval_coeffs=Interval(
-                jnp.full((degree + 1,), -jnp.inf), jnp.full((degree + 1,), jnp.inf)
+            interval_coeffs=ia.from_endpoints(
+                jnp.full((degree + 1,), -jnp.inf),
+                jnp.full((degree + 1,), jnp.inf),
+                like=trust_region,
             ),
             dim=1,
         )
@@ -307,13 +308,14 @@ def pow_enclosure(
         taylor_coefficents=taylor_coefficients_at_x0[:-1],
         final_interval_coeff_lower=final_interval_coeff_lower,
         final_interval_coeff_upper=final_interval_coeff_upper,
+        like=trust_region,
     )
 
 
 def bounded_derivative_enclosure(
     degree: int,
     taylor_coefficients_at_x0: jax_NDArray,
-    derivative_bound: Interval,
+    derivative_bound: IntervalRep,
 ) -> ElementwiseTaylorEnclosure:
     if len(taylor_coefficients_at_x0) != degree:
         raise ValueError()
@@ -322,8 +324,9 @@ def bounded_derivative_enclosure(
 
     return combine_coefficients_and_interval(
         taylor_coefficents=taylor_coefficients_at_x0,
-        final_interval_coeff_lower=derivative_bound.lower / degree_factorial,
-        final_interval_coeff_upper=derivative_bound.upper / degree_factorial,
+        final_interval_coeff_lower=ia.lower(derivative_bound) / degree_factorial,
+        final_interval_coeff_upper=ia.upper(derivative_bound) / degree_factorial,
+        like=derivative_bound,
     )
 
 
@@ -331,6 +334,8 @@ def combine_coefficients_and_interval(
     taylor_coefficents: jax_NDArray,
     final_interval_coeff_lower: jax_NDArray,
     final_interval_coeff_upper: jax_NDArray,
+    *,
+    like: IntervalRep | None = None,
 ) -> ElementwiseTaylorEnclosure:
     """Combines polynomial coefficients and an interval into an enclosure."""
     if taylor_coefficents.ndim > 1 and taylor_coefficents.shape[1] != 1:
@@ -342,7 +347,9 @@ def combine_coefficients_and_interval(
 
     return MixedIntervalPolynomial.create(
         real_coeffs=taylor_coefficents,
-        interval_coeffs=Interval(final_interval_coeff_lower, final_interval_coeff_upper),
+        interval_coeffs=ia.from_endpoints(
+            final_interval_coeff_lower, final_interval_coeff_upper, like=like
+        ),
         dim=1,
     )
 
@@ -350,7 +357,7 @@ def combine_coefficients_and_interval(
 def sharp_enclosure_monotonic_derivative(
     x0: jax_NDArray,
     degree: int,
-    trust_region: Interval,
+    trust_region: IntervalRep,
     fun: Callable[[jax_NDArray], jax_NDArray],
     taylor_coefficients_at_x0: jax_NDArray,
     increasing: bool,
@@ -373,7 +380,7 @@ def sharp_enclosure_monotonic_derivative(
     if degree < 0:
         raise ValueError(degree)
     ratio = functools.partial(taylor_remainder_ratio, x0, degree, fun, taylor_coefficients_at_x0)
-    a, b = trust_region.lower, trust_region.upper
+    a, b = ia.lower(trust_region), ia.upper(trust_region)
     if increasing:
         final_interval_coeff_lower, final_interval_coeff_upper = ratio(a), ratio(b)
     elif not increasing:
@@ -385,15 +392,16 @@ def sharp_enclosure_monotonic_derivative(
         taylor_coefficents=taylor_coefficients_at_x0[:degree],
         final_interval_coeff_lower=final_interval_coeff_lower,
         final_interval_coeff_upper=final_interval_coeff_upper,
+        like=trust_region,
     )
 
 
 def sharp_quadratic_enclosure_even_symmetric_hessian(
     x0: jax_NDArray,
-    trust_region: Interval,
+    trust_region: IntervalRep,
     fun: Callable[[jax_NDArray], jax_NDArray],
     taylor_coefficients_at_x0: jax_NDArray,
-    ratio_bounds_fn: Callable[[jax_NDArray], Interval] | None = None,
+    ratio_bounds_fn: Callable[[jax_NDArray], IntervalRep] | None = None,
 ) -> ElementwiseTaylorEnclosure:
     """Returns sharp quadratic enclosure for function with even-symmetric Hessian.
 
@@ -412,21 +420,22 @@ def sharp_quadratic_enclosure_even_symmetric_hessian(
             taylor_remainder_ratio, x0, 2, fun, taylor_coefficients_at_x0
         )
 
-        def scalar_ratio_bounds(x: jax_NDArray) -> Interval:
+        def scalar_ratio_bounds(x: jax_NDArray) -> IntervalRep:
             value = scalar_ratio(x)
-            return Interval(value, value)
+            return ia.from_point(value, like=trust_region)
 
         ratio_bounds_fn = scalar_ratio_bounds
 
-    max_ratio = ratio_bounds_fn(jnp.clip(-x0, trust_region.lower, trust_region.upper))
+    max_ratio = ratio_bounds_fn(jnp.clip(-x0, ia.lower(trust_region), ia.upper(trust_region)))
     min_ratio_lower = jnp.minimum(
-        ratio_bounds_fn(trust_region.lower).lower,
-        ratio_bounds_fn(trust_region.upper).lower,
+        ia.lower(ratio_bounds_fn(ia.lower(trust_region))),
+        ia.lower(ratio_bounds_fn(ia.upper(trust_region))),
     )
     return combine_coefficients_and_interval(
         taylor_coefficents=taylor_coefficients_at_x0[:2],
         final_interval_coeff_lower=min_ratio_lower,
-        final_interval_coeff_upper=max_ratio.upper,
+        final_interval_coeff_upper=ia.upper(max_ratio),
+        like=trust_region,
     )
 
 

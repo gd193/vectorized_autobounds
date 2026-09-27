@@ -20,30 +20,32 @@ import jax
 import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.types import Interval, MixedIntervalPolynomial
+from jnp_bounds.types import IntervalRep, MixedIntervalPolynomial
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
 
 
-def _point(x):
-    return Interval(x, x)
+def _point(x, *, like=None):
+    return ia.from_point(x, like=like)
 
 
-def _hull(a: Interval, b: Interval) -> Interval:
-    return Interval(jnp.minimum(a.lower, b.lower), jnp.maximum(a.upper, b.upper))
+def _hull(a: IntervalRep, b: IntervalRep) -> IntervalRep:
+    return ia.from_endpoints(
+        jnp.minimum(ia.lower(a), ia.lower(b)), jnp.maximum(ia.upper(a), ia.upper(b)), like=a
+    )
 
 
 def softplus_cheap_argument_range(
     inner: MixedIntervalPolynomial,
-    region: Interval,
-    supplied_range: Interval | None = None,
-) -> Interval:
+    region: IntervalRep,
+    supplied_range: IntervalRep | None = None,
+) -> IntervalRep:
     """Absolute elemental domain containing center, linear, and full paths."""
     c, g = inner.real_coeffs[:2]
-    z = Interval(region.lower[0], region.upper[0])
-    linear = ia.add(_point(c), ia.multiply_interval_by_point(z, g))
+    z = region[0]
+    linear = ia.add(_point(c, like=inner.interval_coeffs), ia.multiply_interval_by_point(z, g))
     quadratic = ia.multiply(inner.interval_coeffs[0], ia.power(z, 2))
     full = ia.add(linear, quadratic)
-    domain = _hull(_hull(_point(c), linear), full)
+    domain = _hull(_hull(_point(c, like=inner.interval_coeffs), linear), full)
     return domain if supplied_range is None else _hull(domain, supplied_range)
 
 
@@ -54,39 +56,40 @@ def compose_softplus_cheap(outer, inner, region):
     returned by :func:`softplus_cheap_argument_range`.
     """
     _, g = inner.real_coeffs[:2]
-    a_lower = inner.interval_coeffs.lower[0]
-    a_upper = inner.interval_coeffs.upper[0]
+    a_lower = ia.lower(inner.interval_coeffs)[0]
+    a_upper = ia.upper(inner.interval_coeffs)[0]
     s = outer.real_coeffs[1]
     p = outer.interval_coeffs[0]
     p = ia.intersect(
         p,
-        Interval(jnp.zeros_like(p.lower), jnp.full_like(p.upper, 0.125)),
+        ia.from_endpoints(jnp.zeros(p.shape, p.dtype), jnp.full(p.shape, 0.125, p.dtype), like=p),
     )
-    m, M = p.lower, p.upper
-    z = Interval(region.lower[0], region.upper[0])
+    m, M = ia.lower(p), ia.upper(p)
+    z = region[0]
 
     # Batch independent endpoint operations so JAX traces one fixed scalar
     # program rather than duplicating identical correction graphs.
     a = jnp.stack((a_lower, a_upper))
-    z_pair = Interval(jnp.broadcast_to(z.lower, a.shape), jnp.broadcast_to(z.upper, a.shape))
-    affine = ia.add(_point(jnp.stack((g, g))), ia.multiply_interval_by_point(z_pair, a))
+    z_pair = ia.map_structure(lambda x: jnp.broadcast_to(x, a.shape), z)
+    affine = ia.add(_point(jnp.stack((g, g)), like=z), ia.multiply_interval_by_point(z_pair, a))
     affine_squares = ia.power(affine, 2)
     point_products = ia.multiply_points(
         jnp.stack((s, m, s, M, M)),
-        jnp.stack((a_lower, affine_squares.lower[0], a_upper, affine_squares.upper[1], g)),
+        jnp.stack((a_lower, ia.lower(affine_squares)[0], a_upper, ia.upper(affine_squares)[1], g)),
+        like=p,
     )
-    lower = ia.add(point_products[0], point_products[1]).lower
-    taylor_upper = ia.add(point_products[2], point_products[3]).upper
+    lower = ia.lower(ia.add(point_products[0], point_products[1]))
+    taylor_upper = ia.upper(ia.add(point_products[2], point_products[3]))
 
     # Apply M before the second factor of g. This avoids a needless g**2
     # intermediate overflow when the final M*g**2 is representable.
     cap_quadratic = ia.multiply_interval_by_point(point_products[4], g)
-    cap_upper = ia.add(cap_quadratic, _point(jnp.maximum(a_upper, 0))).upper
+    cap_upper = ia.upper(ia.add(cap_quadratic, _point(jnp.maximum(a_upper, 0), like=p)))
     upper = jnp.minimum(taylor_upper, cap_upper)
 
     return MixedIntervalPolynomial.create(
         real_coeffs=jnp.stack((outer.real_coeffs[0], s * g)),
-        interval_coeffs=Interval(lower[None], upper[None]),
+        interval_coeffs=ia.from_endpoints(lower[None], upper[None], like=inner.interval_coeffs),
         dim=1,
     )
 
@@ -108,18 +111,20 @@ def _quadratic_parts(inner, region):
     c = inner.real_coeffs[0]
     # Shared box or per-output boxes, broadcast only across trailing batch axes.
     shape = (dim,) + (1,) * (c.ndim + 1 - region.ndim) + region.shape[1:]
-    z = region.reshape(*shape)
+    z = ia.map_structure(lambda x: x.reshape(shape), region)
     g = jnp.stack([inner.real_coeffs[1 + axes.index(i)] for i in range(dim)])
     a = (
         inner.interval_coeffs
         if inner.num_interval_coeffs
-        else ia.zeros((len(pairs), *c.shape), dtype=c.dtype)
+        else ia.zeros((len(pairs), *c.shape), dtype=c.dtype, like=inner.interval_coeffs)
     )
-    linear = ia.add(_point(c), ia.sum(ia.multiply_interval_by_point(z, g), axis=0))
+    linear = ia.add(
+        _point(c, like=inner.interval_coeffs), ia.sum(ia.multiply_interval_by_point(z, g), axis=0)
+    )
     i, j = (jnp.asarray(x) for x in zip(*pairs, strict=False))
     cross, squares = ia.multiply(z[i], z[j]), ia.power(z[i], 2)
     diagonal = (i == j).reshape((-1,) + (1,) * c.ndim)
-    monomial = jax.tree.map(lambda sq, cr: jnp.where(diagonal, sq, cr), squares, cross)
+    monomial = ia.map_structure(lambda sq, cr: jnp.where(diagonal, sq, cr), squares, cross)
     full = ia.add(linear, ia.sum(ia.multiply(a, monomial), axis=0))
     return c, g, a, linear, full, pairs
 
@@ -127,13 +132,15 @@ def _quadratic_parts(inner, region):
 def _elemental(c, domain, softplus_enclosure):
     # Reuse production scalar primitive over arbitrary trailing batch shapes.
     def one(x, lo, hi):
-        return softplus_enclosure(x, Interval(lo, hi), 2)
+        return softplus_enclosure(x, ia.from_endpoints(lo, hi, like=domain), 2)
 
     out = jax.vmap(one, out_axes=1)(
-        c.reshape(-1), domain.lower.reshape(-1), domain.upper.reshape(-1)
+        c.reshape(-1), ia.lower(domain).reshape(-1), ia.upper(domain).reshape(-1)
     )
     return MixedIntervalPolynomial.create(
-        out.real_coeffs.reshape(2, *c.shape), out.interval_coeffs.reshape(1, *c.shape), dim=1
+        out.real_coeffs.reshape(2, *c.shape),
+        ia.map_structure(lambda x: x.reshape(1, *c.shape), out.interval_coeffs),
+        dim=1,
     )
 
 
@@ -174,10 +181,15 @@ def compose_softplus_secant(inner, region, softplus_enclosure):
     elemental/underflow limitations remain, with no extra ULP padding.
     """
     c, g, a, linear, full, pairs = _quadratic_parts(inner, region)
-    outer = _elemental(c, _hull(_point(c), linear), softplus_enclosure)
-    p = ia.intersect(outer.interval_coeffs[0], Interval(jnp.zeros_like(c), jnp.full_like(c, 0.125)))
-    d = Interval(
-        softplus_secant(linear.lower, full.lower), softplus_secant(linear.upper, full.upper)
+    outer = _elemental(c, _hull(_point(c, like=inner.interval_coeffs), linear), softplus_enclosure)
+    p = ia.intersect(
+        outer.interval_coeffs[0],
+        ia.from_endpoints(jnp.zeros_like(c), jnp.full_like(c, 0.125), like=outer.interval_coeffs),
+    )
+    d = ia.from_endpoints(
+        softplus_secant(ia.lower(linear), ia.lower(full)),
+        softplus_secant(ia.upper(linear), ia.upper(full)),
+        like=a,
     )
     i, j = (jnp.asarray(x) for x in zip(*pairs, strict=False))
     curve = ia.multiply_interval_by_point(ia.multiply_interval_by_point(p, g[i]), g[j])
@@ -188,21 +200,26 @@ def compose_softplus_secant(inner, region, softplus_enclosure):
     # not coefficientwise intersections of unrelated representations.
     base = ia.multiply_interval_by_point(a, outer.real_coeffs[1])
     diag = (i == j).reshape((-1,) + (1,) * c.ndim)
-    alternative = Interval(
-        jnp.where(diag, jnp.minimum(base.lower, top.upper), jnp.minimum(base.lower, top.lower)),
-        jnp.where(diag, top.upper, jnp.maximum(base.upper, top.upper)),
+    alternative = ia.from_endpoints(
+        jnp.where(
+            diag,
+            jnp.minimum(ia.lower(base), ia.upper(top)),
+            jnp.minimum(ia.lower(base), ia.lower(top)),
+        ),
+        jnp.where(diag, ia.upper(top), jnp.maximum(ia.upper(base), ia.upper(top))),
+        like=top,
     )
     # One decision per scalar output, never independent coefficient clipping.
-    extent = jnp.maximum(jnp.abs(region.lower), jnp.abs(region.upper))
+    extent = jnp.maximum(jnp.abs(ia.lower(region)), jnp.abs(ia.upper(region)))
     extent = extent.reshape(
         (region.shape[0],) + (1,) * (c.ndim + 1 - region.ndim) + region.shape[1:]
     )
     scale = jnp.max(extent, axis=0)
     extent = extent / jnp.where(scale == 0, 1, scale)
     weight = extent[i] * extent[j]
-    choose = jnp.sum((alternative.upper - alternative.lower) * weight, axis=0) < jnp.sum(
-        (top.upper - top.lower) * weight, axis=0
+    choose = jnp.sum((ia.upper(alternative) - ia.lower(alternative)) * weight, axis=0) < jnp.sum(
+        (ia.upper(top) - ia.lower(top)) * weight, axis=0
     )
-    top = jax.tree.map(lambda new, old: jnp.where(choose, new, old), alternative, top)
+    top = ia.map_structure(lambda new, old: jnp.where(choose, new, old), alternative, top)
     fixed = jnp.concatenate((outer.real_coeffs[:1], outer.real_coeffs[1] * inner.real_coeffs[1:]))
     return MixedIntervalPolynomial.create(fixed, top, dim=region.shape[0])

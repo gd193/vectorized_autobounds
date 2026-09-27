@@ -272,33 +272,33 @@ def test_bounds_rejects_invalid_settings_for_identity(batched, settings, error) 
 
 
 def test_map_over_enclosure_maps_real_and_interval_coefficients() -> None:
-    """map_over_enclosure must transform real, lower, and upper coefficients."""
+    """Structural mapping preserves coefficient axis and endpoint ordering."""
     poly = MixedIntervalPolynomial.create(
         real_coeffs=jnp.asarray([[1.0, -2.0], [3.0, -4.0]], dtype=jnp.float32),
         interval_coeffs=Interval(
             jnp.asarray([[5.0, -6.0]], dtype=jnp.float32),
-            jnp.asarray([[7.0, -8.0]], dtype=jnp.float32),
+            jnp.asarray([[7.0, -4.0]], dtype=jnp.float32),
         ),
         dim=1,
     )
 
-    mapped = map_over_enclosure(poly, jnp.negative)
+    mapped = map_over_enclosure(poly, lambda x: jnp.flip(x, axis=0))
 
     assert_close(
         mapped.real_coeffs,
-        -np.asarray(poly.real_coeffs),
+        np.asarray(poly.real_coeffs)[:, ::-1],
         n_ulp=0,
         abs_floor=np.finfo(np.float32).tiny,
     )
     assert_close(
         mapped.interval_coeffs.lower,
-        -np.asarray(poly.interval_coeffs.lower),
+        np.asarray(poly.interval_coeffs.lower)[:, ::-1],
         n_ulp=0,
         abs_floor=np.finfo(np.float32).tiny,
     )
     assert_close(
         mapped.interval_coeffs.upper,
-        -np.asarray(poly.interval_coeffs.upper),
+        np.asarray(poly.interval_coeffs.upper)[:, ::-1],
         n_ulp=0,
         abs_floor=np.finfo(np.float32).tiny,
     )

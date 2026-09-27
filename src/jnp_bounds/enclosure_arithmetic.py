@@ -27,8 +27,8 @@ from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
 from jnp_bounds.types import (
     DtypePolicy,
     ElementwiseTaylorEnclosure,
-    Interval,
     IntervalInput,
+    IntervalRep,
     MixedIntervalPolynomial,
     TaylorEnclosure,
     jax_NDArray,
@@ -140,7 +140,7 @@ class TaylorEnclosureArithmetic:
     def __init__(
         self,
         max_degree: int,
-        trust_region: Interval,
+        trust_region: IntervalRep,
         precision_mode: str | None = None,
         policy: DtypePolicy | None = None,
         composition_algorithm: CompositionAlgorithm | Literal["softplus_cheap"] | None = None,
@@ -165,7 +165,7 @@ class TaylorEnclosureArithmetic:
             — strictly tighter bounds than "fp32" at ~30–50% kernel cost.
             Only used by Warp implementations; ignored by JAX.
           policy: dtype policy threaded through allocation sites in the bound
-            walk. If None, derived from ``trust_region.lower.dtype`` and
+            walk. If None, derived from ``trust_region.dtype`` and
             ``precision_mode``.
         """
         self.max_degree = max_degree
@@ -195,7 +195,7 @@ class TaylorEnclosureArithmetic:
             )
         self.precision_mode = precision_mode
         if policy is None:
-            policy = DtypePolicy.from_x0(trust_region.lower, precision_mode)
+            policy = DtypePolicy.from_x0(trust_region, precision_mode)
         self.policy = policy
         if self.composition_implementation != "jax":
             print(f"Using WARP for Taylor Enclosure Arithmetic (precision_mode={precision_mode})")
@@ -323,8 +323,9 @@ class TaylorEnclosureArithmetic:
             # top-degree interval part is empty. This also fixes the
             # Warp-FFI `buffer.data is None` crash observed at max_degree=1.
             inner_real = arg_enclosure.real_coeffs
-            inner_intv_lo = arg_enclosure.interval_coeffs.lower
-            inner_intv_hi = arg_enclosure.interval_coeffs.upper
+            inner_intv_lo, inner_intv_hi = interval_arithmetic.endpoints(
+                arg_enclosure.interval_coeffs
+            )
             if arg_enclosure.num_interval_coeffs == 0:
                 num_real_kept = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree - 1)]
                 # Split the flat real-only storage into (kept-real, promoted-
@@ -349,18 +350,18 @@ class TaylorEnclosureArithmetic:
                 compute_dtype=compute_dtype,
             )
             new_real, new_lo, new_hi = compose_kernel(
-                self.trust_region.lower,
-                self.trust_region.upper,
+                *interval_arithmetic.endpoints(self.trust_region),
                 elementwise_enclosure.real_coeffs,
-                elementwise_enclosure.interval_coeffs.lower,
-                elementwise_enclosure.interval_coeffs.upper,
+                *interval_arithmetic.endpoints(elementwise_enclosure.interval_coeffs),
                 inner_real,
                 inner_intv_lo,
                 inner_intv_hi,
             )
             return MixedIntervalPolynomial(
                 real_coeffs=new_real,
-                interval_coeffs=Interval(lower=new_lo, upper=new_hi),
+                interval_coeffs=interval_arithmetic.from_endpoints(
+                    new_lo, new_hi, like=arg_enclosure.interval_coeffs
+                ),
             )
 
         if (
@@ -385,7 +386,9 @@ class TaylorEnclosureArithmetic:
             inner_real = jnp.concatenate(
                 [
                     arg_enclosure.real_coeffs,
-                    jnp.flip(arg_enclosure.interval_coeffs.lower, axis=0),
+                    jnp.flip(
+                        interval_arithmetic.endpoints(arg_enclosure.interval_coeffs)[0], axis=0
+                    ),
                 ],
                 axis=0,
             )
@@ -399,15 +402,17 @@ class TaylorEnclosureArithmetic:
             result_iu = jnp.zeros((num_intv_out, *data_shape), dtype=dtype)
             result_r, result_il, result_iu = kernel(
                 elementwise_enclosure.real_coeffs,
-                elementwise_enclosure.interval_coeffs.lower,
-                elementwise_enclosure.interval_coeffs.upper,
+                *interval_arithmetic.endpoints(elementwise_enclosure.interval_coeffs),
                 inner_real,
                 result_r,
                 result_il,
                 result_iu,
             )
             return MixedIntervalPolynomial(
-                real_coeffs=result_r, interval_coeffs=Interval(lower=result_il, upper=result_iu)
+                real_coeffs=result_r,
+                interval_coeffs=interval_arithmetic.from_endpoints(
+                    result_il, result_iu, like=arg_enclosure.interval_coeffs
+                ),
             )
 
         return ipoly.compose_polynomials(
@@ -421,10 +426,10 @@ class TaylorEnclosureArithmetic:
 
     def get_elementwise_fun(
         self,
-        get_elementwise_enclosure: Callable[[jax_NDArray, Interval, int], TaylorEnclosure],
+        get_elementwise_enclosure: Callable[[jax_NDArray, IntervalRep, int], TaylorEnclosure],
         *,
-        query_region: Interval | None = None,
-    ) -> Callable[[TaylorEnclosure, Interval | None], TaylorEnclosure]:
+        query_region: IntervalRep | None = None,
+    ) -> Callable[[TaylorEnclosure, IntervalRep | None], TaylorEnclosure]:
         """Returns elementwise function that inputs/output TaylorEnclosures."""
         # If the activation has a Warp-registered fused kernel, remember its
         # function_index up-front so the hot-path branch below can avoid the
@@ -439,7 +444,7 @@ class TaylorEnclosureArithmetic:
         )
 
         def func(
-            arg_enclosure: TaylorEnclosure, arg_trust_region: Interval | None = None
+            arg_enclosure: TaylorEnclosure, arg_trust_region: IntervalRep | None = None
         ) -> TaylorEnclosure:
             self._validate_taylor_enclosure(arg_enclosure)
 
@@ -521,15 +526,15 @@ class TaylorEnclosureArithmetic:
                         compute_dtype=compute_dtype,
                     )
                     r, il, iu = kernel(
-                        self.trust_region.lower,
-                        self.trust_region.upper,
+                        *interval_arithmetic.endpoints(self.trust_region),
                         arg_enclosure.real_coeffs,
-                        arg_enclosure.interval_coeffs.lower,
-                        arg_enclosure.interval_coeffs.upper,
+                        *interval_arithmetic.endpoints(arg_enclosure.interval_coeffs),
                     )
                     return MixedIntervalPolynomial(
                         real_coeffs=r,
-                        interval_coeffs=Interval(lower=il, upper=iu),
+                        interval_coeffs=interval_arithmetic.from_endpoints(
+                            il, iu, like=arg_enclosure.interval_coeffs
+                        ),
                     )
 
                 # Group A: inner_degree == 1, outer_degree == max_degree > 1.
@@ -546,7 +551,10 @@ class TaylorEnclosureArithmetic:
                     inner_real = jnp.concatenate(
                         [
                             arg_enclosure.real_coeffs,
-                            jnp.flip(arg_enclosure.interval_coeffs.lower, axis=0),
+                            jnp.flip(
+                                interval_arithmetic.endpoints(arg_enclosure.interval_coeffs)[0],
+                                axis=0,
+                            ),
                         ],
                         axis=0,
                     )
@@ -570,8 +578,7 @@ class TaylorEnclosureArithmetic:
                     out_il_buf = jnp.zeros((num_intv_out, *data_shape), dtype=dtype)
                     out_iu_buf = jnp.zeros((num_intv_out, *data_shape), dtype=dtype)
                     r, il, iu = kernel(
-                        self.trust_region.lower,
-                        self.trust_region.upper,
+                        *interval_arithmetic.endpoints(self.trust_region),
                         inner_real,
                         out_r_buf,
                         out_il_buf,
@@ -579,7 +586,9 @@ class TaylorEnclosureArithmetic:
                     )
                     return MixedIntervalPolynomial(
                         real_coeffs=r,
-                        interval_coeffs=Interval(lower=il, upper=iu),
+                        interval_coeffs=interval_arithmetic.from_endpoints(
+                            il, iu, like=arg_enclosure.interval_coeffs
+                        ),
                     )
 
             # ── Fallback: original pure-JAX + non-fused-Warp-compose path ──
@@ -597,8 +606,8 @@ class TaylorEnclosureArithmetic:
                     raise ValueError(degree_0_enclosure)
                 arg_trust_region = degree_0_enclosure.interval_coeffs[0]
             x0 = arg_enclosure[0]
-            if isinstance(x0, Interval):
-                x0 = x0.lower
+            if interval_arithmetic.is_interval(x0):
+                x0 = interval_arithmetic.endpoints(x0)[0]
             if arg_trust_region.ndim == 0:
                 raise ValueError(
                     arg_trust_region.ndim
@@ -663,15 +672,20 @@ class TaylorEnclosureArithmetic:
 
 
 def map_over_enclosure(
-    a: TaylorEnclosure, fun: Callable[[jnp.ndarray], jnp.ndarray]
+    a: TaylorEnclosure,
+    fun: Callable[[jnp.ndarray], jnp.ndarray],
+    *,
+    interval_fun: Callable[[IntervalRep], IntervalRep] | None = None,
 ) -> TaylorEnclosure:
-    """Apply a function to each coefficient in a TaylorEnclosure."""
-    new_real_coeffs = jax.vmap(fun)(a.real_coeffs)
-    new_interval_lower = jax.vmap(fun)(a.interval_coeffs.lower)
-    new_interval_upper = jax.vmap(fun)(a.interval_coeffs.upper)
-    new_interval_coeffs = Interval(new_interval_lower, new_interval_upper)
+    """Map shape/index transforms, or an explicit native interval operation."""
+    mapped_fun = jax.vmap(fun)
+    new_interval_coeffs = (
+        interval_arithmetic.map_structure(mapped_fun, a.interval_coeffs)
+        if interval_fun is None
+        else jax.vmap(interval_fun)(a.interval_coeffs)
+    )
     return MixedIntervalPolynomial.create(
-        real_coeffs=new_real_coeffs, interval_coeffs=new_interval_coeffs
+        real_coeffs=mapped_fun(a.real_coeffs), interval_coeffs=new_interval_coeffs
     )
 
 

@@ -26,6 +26,7 @@ import jax.numpy as jnp
 from jax.tree_util import register_pytree_node_class
 
 # pylint: disable=g-multiple-import
+from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.types import *
 
 
@@ -88,19 +89,19 @@ class FunctionData:
     even_symmetric: bool = False  # whether f(x) = f(-x) for all x.
 
     @functools.partial(jax.jit, static_argnames=("self",))
-    def monotone_over(self, region: Interval) -> tuple[jnp.ndarray, jnp.ndarray]:
+    def monotone_over(self, region: IntervalRep) -> tuple[jnp.ndarray, jnp.ndarray]:
         """Returns jnp.ndarray showing whether the function is monotone over `region`.
 
         Args:
-          region: an `Interval`
+          region: an `IntervalRep`
         Returns:
           a pair of boolean jnp.ndarray `(decreasing, increasing)`, where the
           elements of `decreasing` (resp `increasing`) indicate whether the
           function is monotonically decreasing (resp increasing) over the interval
           specified by the corresponding elements of `region`.
         """
-        x_min = region.lower[None]
-        x_max = region.upper[None]
+        x_min = ia.lower(region)[None]
+        x_max = ia.upper(region)[None]
         local_minima = jnp.asarray(self.local_minima)
         local_maxima = jnp.asarray(self.local_maxima)
         extrema = jnp.concatenate([local_minima, local_maxima])
@@ -356,21 +357,22 @@ def _get_range(
     return minval, maxval
 
 
-def get_range(function_id: FunctionId, trust_region: Interval) -> Interval:
+def get_range(function_id: FunctionId, trust_region: IntervalRep) -> IntervalRep:
     """Returns exact range of specified function over `trust_region`."""
     f = get_function(function_id)
     function_data = get_function_data(function_id)
     # local_minima/maxima are Python floats; jnp.asarray defaults to fp64 under
     # x64=True, which silently widens the returned interval. Pin to trust_region's dtype.
-    out_dtype = trust_region.lower.dtype
-    return Interval(
+    out_dtype = trust_region.dtype
+    return ia.from_endpoints(
         *_get_range(
             f,
-            trust_region.lower,
-            trust_region.upper,
+            ia.lower(trust_region),
+            ia.upper(trust_region),
             jnp.asarray(function_data.local_minima, dtype=out_dtype),
             jnp.asarray(function_data.local_maxima, dtype=out_dtype),
-        )
+        ),
+        like=trust_region,
     )
 
 

@@ -117,7 +117,9 @@ def _broadcast_in_dim_pushforward_fun(
     return enclosure_arithmetic.map_over_enclosure(enclosure, broadcast_ndarray)
 
 
-def constant_intermediate_enclosure(val: jax_NDArray) -> IntermediateEnclosure:
+def constant_intermediate_enclosure(
+    val: jax_NDArray, *, like: IntervalRep | None = None
+) -> IntermediateEnclosure:
     val = jnp.asarray(val)
     # Pin empty interval-coeff arrays to val's dtype: under x64=True with
     # fp32 input, jnp.array([]) defaults to fp64 and the dtype mismatch
@@ -127,9 +129,9 @@ def constant_intermediate_enclosure(val: jax_NDArray) -> IntermediateEnclosure:
     empty = jnp.empty((0, *val.shape), dtype=val.dtype)
     return IntermediateEnclosure(
         enclosure=MixedIntervalPolynomial.create(
-            jnp.expand_dims(val, axis=0), Interval(empty, empty)
+            jnp.expand_dims(val, axis=0), interval_arithmetic.from_point(empty, like=like)
         ),
-        trust_region=Interval(val, val),
+        trust_region=interval_arithmetic.from_point(val, like=like),
     )
 
 
@@ -253,8 +255,18 @@ def batched_elementwise_funs(arithmetic, query_region):
 
 def _pass_thru_pushforward_fun(primitive):
     def fun(intermediate, *, outvars: list[jex.core.Var] | None = None, **params):
+        array_fun = functools.partial(primitive.bind, **params)
+        interval_fun = None
+        if primitive in (
+            jax.lax.convert_element_type_p,
+            jax.lax.reduce_sum_p,
+            jax.lax.reduce_window_sum_p,
+        ):
+            # Native dispatch preserves the endpoint primitive's rounding order;
+            # ia.sum uses different, outward-rounded arithmetic.
+            interval_fun = functools.partial(interval_arithmetic.apply_elementwise_fn, fn=array_fun)
         return enclosure_arithmetic.map_over_enclosure(
-            intermediate.enclosure, functools.partial(primitive.bind, **params)
+            intermediate.enclosure, array_fun, interval_fun=interval_fun
         )
 
     return fun
@@ -309,9 +321,11 @@ def get_intermediate(
     invar: jex.core.Var | jex.core.Literal,
     var_to_intermediate: Mapping[jex.core.Var, IntermediateEnclosure]
     | Mapping[jex.core.Var | jex.core.Literal, IntermediateEnclosure],
+    *,
+    like: IntervalRep | None = None,
 ) -> IntermediateEnclosure:
     if isinstance(invar, jex.core.Var):
         return var_to_intermediate[invar]
     else:
         assert isinstance(invar, jex.core.Literal)
-        return constant_intermediate_enclosure(invar.val)
+        return constant_intermediate_enclosure(invar.val, like=like)

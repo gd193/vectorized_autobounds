@@ -339,7 +339,8 @@ def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=F
     With batched=True, coefficients are [C,B,...] and regions [B,D]; only
     the small region buffer is transposed, never the coefficient arrays.
     """
-    from jnp_bounds.types import Interval, MixedIntervalPolynomial
+    from jnp_bounds import interval_arithmetic as ia
+    from jnp_bounds.types import MixedIntervalPolynomial
 
     dim = region.shape[1] if batched else region.shape[0]
     shape = inner.data_shape
@@ -347,23 +348,26 @@ def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=F
     batch = prod(shape)
     real = inner.real_coeffs.reshape(dim + 1, batch)
     affine = inner.num_interval_coeffs == 0
-    lower = inner.interval_coeffs.lower.reshape(inner.num_interval_coeffs, batch)
-    upper = inner.interval_coeffs.upper.reshape(inner.num_interval_coeffs, batch)
+    # This kernel ABI consumes endpoints; storage conversion is explicit here.
+    lower, upper = (
+        x.reshape(inner.num_interval_coeffs, batch) for x in ia.endpoints(inner.interval_coeffs)
+    )
+    region_lower, region_upper = ia.endpoints(region)
     coeff_inputs = (real,) if affine else (real, lower, upper)
     if batched:
         if not shape or region.shape != (shape[0], dim):
             raise ValueError("Query regions must be [B,D] for coefficients [C,B,...]")
         region_features = prod(shape[1:])
-        zl, zu = region.lower.T, region.upper.T
+        zl, zu = region_lower.T, region_upper.T
     elif prod(region.shape[1:]) == 1:
         region_features = batch
-        zl, zu = region.lower.reshape(dim, 1), region.upper.reshape(dim, 1)
+        zl, zu = region_lower.reshape(dim, 1), region_upper.reshape(dim, 1)
     else:
         region_features = 1
         region_shape = (dim,) + (1,) * (len(shape) + 1 - region.ndim) + region.shape[1:]
         zl, zu = (
             jnp.broadcast_to(z.reshape(region_shape), (dim, *shape)).reshape(dim, batch)
-            for z in (region.lower, region.upper)
+            for z in (region_lower, region_upper)
         )
     build = partial(
         build_softplus_kernel,
@@ -379,6 +383,6 @@ def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=F
     r, lo, hi = result
     return MixedIntervalPolynomial.create(
         r.reshape(dim + 1, *shape),
-        Interval(lo.reshape(n, *shape), hi.reshape(n, *shape)),
+        ia.from_endpoints(lo.reshape(n, *shape), hi.reshape(n, *shape), like=inner.interval_coeffs),
         dim=dim,
     )

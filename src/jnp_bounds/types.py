@@ -2,7 +2,7 @@
 
 import dataclasses
 from collections.abc import Callable, Sequence
-from typing import Literal, Protocol, Union, cast
+from typing import Any, Literal, Protocol, Union, cast, runtime_checkable
 
 import jax.numpy as jnp
 from jax.tree_util import register_pytree_node_class
@@ -15,7 +15,7 @@ jax_IndexArray = UInt[Array, "*any"]
 jax_NDMatrix = Num[Array, "*any"]
 Number = float | int
 Numeric = Number | jax_NDArray
-IntervalInput = Union["Interval", jax_NDArray]
+IntervalInput = Union["IntervalRep", jax_NDArray]
 IndexInput = int | slice | jax_IndexArray
 Axis = int | Sequence[int] | None
 
@@ -61,7 +61,9 @@ class DtypePolicy:
         return x.astype(self.storage_dtype)
 
     @classmethod
-    def from_x0(cls, x0: jnp.ndarray, precision_mode: str | None = None) -> "DtypePolicy":
+    def from_x0(
+        cls, x0: "jnp.ndarray | IntervalRep", precision_mode: str | None = None
+    ) -> "DtypePolicy":
         """Build a policy from x0's dtype + the precision_mode flag.
 
         precision_mode='mixed' → storage=x0.dtype (must be fp32),
@@ -95,15 +97,35 @@ PolynomialBasis = Literal["monomial", "bernstein", "chebyshev"]
 # implementing the same shape.
 
 
+@runtime_checkable
 class IntervalRep(Protocol):
-    """Object exposing .lower/.upper accessors for an interval-valued
-    tensor. The default `Interval` NamedTuple-like class satisfies this
-    structurally; future (center, radius)-storage variants implement it
-    with computed lower/upper.
+    """Storage-independent interval tensor, separately registered as a JAX pytree.
+
+    Native arithmetic and endpoint conversion belong to its registered backend
+    in ``interval_arithmetic``. No endpoint storage is required by this contract.
+
+    Every dynamic array leaf has the logical interval shape and dtype, with the
+    same axes (including coefficient/query/output layout ``[C, B, H]``). Metadata
+    belongs in static pytree auxiliary data. Ordinary JAX vmap therefore maps
+    logical axes on every leaf; packed storage axes and custom vmaps are not
+    supported by this contract.
     """
 
-    lower: jax_NDArray
-    upper: jax_NDArray
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+
+    @property
+    def dtype(self) -> jnp.dtype: ...
+
+    @property
+    def ndim(self) -> int: ...
+
+    def __getitem__(self, idx: Any) -> "IntervalRep": ...
+
+    def tree_flatten(self) -> tuple[Any, Any]: ...
+
+    @classmethod
+    def tree_unflatten(cls, aux_data: Any, children: Any) -> "IntervalRep": ...
 
 
 class PolynomialEnclosureRep(Protocol):
@@ -170,7 +192,11 @@ class Interval:
         """Returns the number of dimensions of the interval."""
         return self.lower.ndim
 
-    def __getitem__(self, idx: int | slice) -> "Interval":
+    @property
+    def dtype(self):
+        return self.lower.dtype
+
+    def __getitem__(self, idx: Any) -> "Interval":
         """Supports indexing and slicing."""
         return Interval(self.lower[idx], self.upper[idx])
 
@@ -183,13 +209,6 @@ class Interval:
     def reshape(self, *shape: int) -> "Interval":
         """Returns a reshaped copy of the interval."""
         return Interval(self.lower.reshape(*shape), self.upper.reshape(*shape))
-
-
-def to_interval(x: IntervalInput) -> "Interval":
-    """Converts a numeric type to a point Interval."""
-    if isinstance(x, Interval):
-        return x
-    return Interval(x, x)
 
 
 @register_pytree_node_class
@@ -216,13 +235,13 @@ class MixedIntervalPolynomial:
 
     # Define attributes for type checker
     real_coeffs: jax_NDArray
-    interval_coeffs: Interval
+    interval_coeffs: IntervalRep
     basis: PolynomialBasis
 
     def __init__(
         self,
         real_coeffs: jax_NDArray,
-        interval_coeffs: Interval,
+        interval_coeffs: IntervalRep,
         basis: PolynomialBasis = "monomial",
     ):
         self.real_coeffs = real_coeffs
@@ -246,7 +265,7 @@ class MixedIntervalPolynomial:
         return (children, aux_data)
 
     @classmethod
-    def tree_unflatten(cls, aux_data, children: tuple[jax_NDArray, Interval]):
+    def tree_unflatten(cls, aux_data, children: tuple[jax_NDArray, IntervalRep]):
         """Recreate from flattened data. Tolerates older pickles with
         aux_data=None by defaulting basis to 'monomial'."""
         basis = "monomial"
@@ -268,7 +287,7 @@ class MixedIntervalPolynomial:
     def num_interval_coeffs(self) -> int:
         return self.interval_coeffs.shape[0]
 
-    def __getitem__(self, idx: int) -> jax_NDArray | Interval:
+    def __getitem__(self, idx: int) -> jax_NDArray | IntervalRep:
         if not (-self.num_coeffs < idx < self.num_coeffs):
             raise IndexError("Coefficient index out of range.")
         if idx < 0:
@@ -296,13 +315,13 @@ class MixedIntervalPolynomial:
         if self.num_real_coeffs > 0:
             return self.real_coeffs.dtype
         else:
-            return self.interval_coeffs.lower.dtype
+            return self.interval_coeffs.dtype
 
     @classmethod
     def create(
         cls,
         real_coeffs: jax_NDArray,
-        interval_coeffs: Interval,
+        interval_coeffs: IntervalRep,
         dim: int | None = None,
         basis: PolynomialBasis = "monomial",
     ):
@@ -327,7 +346,7 @@ TaylorEnclosure = MixedIntervalPolynomial
 # and returns an ElementwiseTaylorEnclosure (see examples in
 # primitive_enclosures.py).
 ElementwiseEnclosureGeneratingFunction = Callable[
-    [jnp.ndarray, Interval, int], ElementwiseTaylorEnclosure
+    [jnp.ndarray, IntervalRep, int], ElementwiseTaylorEnclosure
 ]
 
 
@@ -336,9 +355,9 @@ class IntermediateEnclosure:
     """An enclosure for some intermediate variable in a Jaxpr expression."""
 
     enclosure: TaylorEnclosure
-    trust_region: Interval | None = None
+    trust_region: IntervalRep | None = None
 
-    def __init__(self, enclosure: TaylorEnclosure, trust_region: Interval | None = None):
+    def __init__(self, enclosure: TaylorEnclosure, trust_region: IntervalRep | None = None):
         self.enclosure = enclosure
         self.trust_region = trust_region
 
@@ -358,12 +377,12 @@ class IntermediateEnclosure:
         return children, aux_data
 
     @classmethod
-    def tree_unflatten(cls, aux_data: None, children: tuple[TaylorEnclosure, Interval | None]):
+    def tree_unflatten(cls, aux_data: None, children: tuple[TaylorEnclosure, IntervalRep | None]):
         enclosure, trust_region = children
         return cls(enclosure=enclosure, trust_region=trust_region)
 
     @classmethod
-    def create(cls, enclosure: TaylorEnclosure, trust_region: Interval | None = None):
+    def create(cls, enclosure: TaylorEnclosure, trust_region: IntervalRep | None = None):
         return cls(enclosure=enclosure, trust_region=trust_region)
 
 

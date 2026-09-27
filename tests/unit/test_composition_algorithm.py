@@ -28,15 +28,31 @@ from jnp_bounds.types import (
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize(
-    "algorithm,implementation",
+    "dim,algorithm,implementation",
     [
-        (None, "jax"),
-        ("softplus_cheap", "jax"),
-        pytest.param("softplus_cheap", "warp", marks=pytest.mark.warp),
-        pytest.param("softplus_cheap", "warp_fused", marks=pytest.mark.warp),
+        pytest.param(
+            dim,
+            algorithm,
+            implementation,
+            # Generic multivariate composition produces a large XLA graph,
+            # including in eager mode through its internally jitted operations.
+            marks=(
+                [pytest.mark.slow]
+                if algorithm is None and dim >= 2
+                else [pytest.mark.warp]
+                if implementation != "jax"
+                else []
+            ),
+        )
+        for dim in (1, 2, 3)
+        for algorithm, implementation in (
+            (None, "jax"),
+            ("softplus_cheap", "jax"),
+            ("softplus_cheap", "warp"),
+            ("softplus_cheap", "warp_fused"),
+        )
     ],
 )
-@pytest.mark.parametrize("dim", [1, 2, 3])
 def test_softplus_cheap_quotient(dtype, compiled, algorithm, implementation, dim):
     """Exact mathematical quotient of stored inputs, not rounded JAX softplus."""
     from mpmath import mp

@@ -20,14 +20,19 @@ import pytest
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "3")
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--runslow",
+        action="store_true",
+        default=False,
+        help="Include slow tests (expensive compilation or execution).",
+    )
+
+
 def pytest_configure(config: pytest.Config) -> None:
-    # The `slow` marker tags tests whose runtime exceeds ~30s on the
-    # project GPU — bunny e2e validity sweeps, multi-batch TinyNN
-    # validity loops, etc. Default `make test`/`make test-all` runs
-    # them; users iterating fast can deselect with `-m "not slow"`.
     config.addinivalue_line(
         "markers",
-        'slow: long-running tests (>30s); deselect with `-m "not slow"`',
+        "slow: expensive compilation or execution (>30s); opt in with --runslow",
     )
     config.addinivalue_line(
         "markers",
@@ -165,3 +170,11 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
     if gaps:
         raise pytest.UsageError("required_axes coverage gaps detected:\n" + "\n".join(gaps))
+
+    # Validate the declared coverage above before excluding expensive cases.
+    # Keep existing -m backend gates unchanged; --runslow only adds eligibility.
+    if not config.getoption("--runslow"):
+        slow = [item for item in items if item.get_closest_marker("slow") is not None]
+        if slow:
+            items[:] = [item for item in items if item.get_closest_marker("slow") is None]
+            config.hook.pytest_deselected(items=slow)

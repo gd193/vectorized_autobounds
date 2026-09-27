@@ -36,8 +36,8 @@ from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.types import (
     DtypePolicy,
     IntermediateEnclosure,
-    Interval,
     IntervalInput,
+    IntervalRep,
     MixedIntervalPolynomial,
     TaylorEnclosure,
     jax_NDArray,
@@ -181,7 +181,7 @@ def taylor_bounds(
 
     def bound_fun(
         *pos_args: Any,
-        x_trust_region: Interval | None = None,
+        x_trust_region: IntervalRep | None = None,
         trust_region_size: jnp.ndarray | None = None,
     ) -> TaylorBounds:
         """Computes Taylor bounds on f around x0 over the given trust region.
@@ -215,13 +215,14 @@ def taylor_bounds(
             allowed_shapes = ((), x0.shape, (x0.shape[0], 1)) if batched else ((), x0.shape)
             if trust_region_size.shape not in allowed_shapes:
                 raise ValueError(f"trust_region_size must have shape in {allowed_shapes}")
-            trust_region = Interval(
+            trust_region = interval_arithmetic.from_endpoints(
                 -jnp.ones_like(x0) * trust_region_size / 2.0,
                 jnp.ones_like(x0) * trust_region_size / 2.0,
             )
         elif x_trust_region is not None:
-            if x_trust_region.shape != x0.shape or x_trust_region.upper.shape != x0.shape:
-                raise ValueError("x_trust_region endpoints must match x0.shape")
+            interval_arithmetic.validate(x_trust_region)
+            if x_trust_region.shape != x0.shape:
+                raise ValueError("x_trust_region must match x0.shape")
             trust_region = interval_arithmetic.subtract(x_trust_region, x0)
         else:
             raise ValueError("Either x_trust_region or trust_region_size must be provided")
@@ -232,7 +233,7 @@ def taylor_bounds(
         # the dtype-leak class (fp64 leak under x64=True with fp32 input).
         policy = DtypePolicy.from_x0(x0, precision_mode=precision_mode)
 
-        def make_arithmetic(region: Interval) -> enclosure_arithmetic.TaylorEnclosureArithmetic:
+        def make_arithmetic(region: IntervalRep) -> enclosure_arithmetic.TaylorEnclosureArithmetic:
             return enclosure_arithmetic.TaylorEnclosureArithmetic(
                 max_degree,
                 region,
@@ -262,7 +263,9 @@ def taylor_bounds(
         # Constvars: anything ``f`` still closes over (rare once params are
         # lifted to runtime args, but supported for completeness).
         var_to_intermediate = {
-            var: intermediate_enclosures.constant_intermediate_enclosure(jnp.asarray(val))
+            var: intermediate_enclosures.constant_intermediate_enclosure(
+                jnp.asarray(val), like=trust_region
+            )
             for var, val in zip(jaxpr.constvars, closed_jaxpr.consts, strict=True)
         }
         # All invars except the last correspond to runtime ``f_param_args``
@@ -281,7 +284,7 @@ def taylor_bounds(
             )
         for var, val in zip(jaxpr.invars[:-1], flat_param_leaves, strict=True):
             var_to_intermediate[var] = intermediate_enclosures.constant_intermediate_enclosure(
-                jnp.asarray(val)
+                jnp.asarray(val), like=trust_region
             )
 
         def identity_enclosure(center: jax_NDArray) -> MixedIntervalPolynomial:
@@ -296,7 +299,7 @@ def taylor_bounds(
             empty = jnp.empty((0, *center.shape), dtype=center.dtype)
             return MixedIntervalPolynomial.create(
                 real_coeffs=jnp.concatenate((center[None], identity), axis=0),
-                interval_coeffs=Interval(empty, empty),
+                interval_coeffs=interval_arithmetic.from_point(empty, like=trust_region),
                 dim=dim,
             )
 
@@ -315,13 +318,15 @@ def taylor_bounds(
         query_axes = IntermediateEnclosure(cast(Any, 1), cast(Any, 0))
         for eqn in jaxpr.eqns:
             invar_intermediates = [
-                intermediate_enclosures.get_intermediate(invar, var_to_intermediate)
+                intermediate_enclosures.get_intermediate(
+                    invar, var_to_intermediate, like=trust_region
+                )
                 for invar in eqn.invars
             ]
             mapped = any(isinstance(var, jex.core.Var) and var in query_vars for var in eqn.invars)
 
             def propagate(
-                region: Interval, *inputs: IntermediateEnclosure, eqn: jex.core.JaxprEqn = eqn
+                region: IntervalRep, *inputs: IntermediateEnclosure, eqn: jex.core.JaxprEqn = eqn
             ) -> tuple[IntermediateEnclosure, ...]:
                 if any(not i.is_constant() for i in inputs):
                     arithmetic = make_arithmetic(region) if batched else base_arithmetic
@@ -343,7 +348,8 @@ def taylor_bounds(
                 if len(eqn.outvars) == 1:
                     vals = (vals,)
                 return tuple(
-                    intermediate_enclosures.constant_intermediate_enclosure(v) for v in vals
+                    intermediate_enclosures.constant_intermediate_enclosure(v, like=region)
+                    for v in vals
                 )
 
             if (
@@ -383,7 +389,7 @@ def taylor_bounds(
 
         assert len(jaxpr.outvars) == 1
         output_intermediate = intermediate_enclosures.get_intermediate(
-            jaxpr.outvars[0], var_to_intermediate
+            jaxpr.outvars[0], var_to_intermediate, like=trust_region
         )
         enclosure = output_intermediate.enclosure
         if batched and not (

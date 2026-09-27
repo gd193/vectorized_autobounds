@@ -15,13 +15,167 @@ import warnings
 from collections.abc import Callable, Sequence
 from fractions import Fraction
 from numbers import Integral
-from typing import Any, cast, overload
+from typing import Any, ParamSpec, Protocol, TypeVar, cast, overload
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.core import Tracer
 
 from jnp_bounds.types import *
+
+
+class IntervalBackend(Protocol):
+    """Required representation interface; native arithmetic methods are optional.
+
+    Implement each supported arithmetic operation with its public signature
+    (excluding ``like``). An absent operation raises ``NotImplementedError``.
+    """
+
+    def endpoints(self, a: IntervalRep) -> tuple[jax_NDArray, jax_NDArray]: ...
+
+    def from_endpoints(self, lower: jax_NDArray, upper: jax_NDArray) -> IntervalRep: ...
+
+    def from_point(self, x: Numeric) -> IntervalRep: ...
+
+    def map_structure(
+        self, fn: Callable[..., jax_NDArray], *intervals: IntervalRep
+    ) -> IntervalRep: ...
+
+
+_BACKENDS: dict[type, IntervalBackend] = {}
+
+
+def register_interval_backend(rep_type: type[IntervalRep], backend: IntervalBackend) -> None:
+    """Register one native operation backend per concrete representation type.
+
+    Register before tracing; changing a backend does not invalidate JAX caches.
+    Backend methods use the public operation signatures, including point inputs
+    in either order. Missing methods fail explicitly, never via endpoint fallback.
+    Backend methods omit the public ``like`` selector. ``map_structure`` handles only structural
+    transforms and must preserve representation invariants and static metadata.
+    """
+    if rep_type in _BACKENDS:
+        raise ValueError(f"Backend already registered for {rep_type.__name__}")
+    _BACKENDS[rep_type] = backend
+
+
+def is_interval(x: Any) -> bool:
+    """Recognize interval tensors without assuming a storage representation."""
+    return type(x) in _BACKENDS or (hasattr(type(x), "tree_flatten") and isinstance(x, IntervalRep))
+
+
+def validate(a: IntervalRep) -> IntervalRep:
+    """Check registration and aligned-leaf metadata at a Python/trace boundary.
+
+    No numerical checks or runtime JAX operations. Keep this out of constructors,
+    which must accept placeholders during JAX pytree reconstruction.
+    """
+    if not is_interval(a):
+        raise TypeError("Expected a registered interval representation")
+    _backend_for(a)
+    for leaf in jax.tree_util.tree_leaves(a):
+        if not isinstance(leaf, (jax.Array, Tracer, np.ndarray)):
+            raise TypeError("Interval dynamic leaves must be arrays; metadata must be static")
+        if leaf.shape != a.shape:
+            raise ValueError(f"Interval leaf shape {leaf.shape} does not match {a.shape}")
+        if leaf.dtype != a.dtype:
+            raise ValueError(f"Interval leaf dtype {leaf.dtype} does not match {a.dtype}")
+    return a
+
+
+def _backend_for(*operands: Any) -> IntervalBackend:
+    reps = {type(x) for x in operands if is_interval(x)}
+    if len(reps) > 1:
+        raise TypeError("Mixed interval representations require explicit conversion")
+    rep = next(iter(reps), Interval)
+    try:
+        return _BACKENDS[rep]
+    except KeyError:
+        raise TypeError(f"No interval backend registered for {rep.__name__}") from None
+
+
+def _operation(backend: IntervalBackend, name: str) -> Callable[..., Any]:
+    try:
+        return getattr(backend, name)
+    except AttributeError:
+        raise NotImplementedError(f"Interval backend does not implement {name}") from None
+
+
+def endpoints(a: IntervalInput) -> tuple[jax_NDArray, jax_NDArray]:
+    """Explicit endpoint extraction; point inputs have equal endpoints."""
+    if is_interval(a):
+        return _backend_for(a).endpoints(cast(IntervalRep, a))
+    point = cast(jax_NDArray, a)
+    return point, point
+
+
+def lower(a: IntervalInput) -> jax_NDArray:
+    return endpoints(a)[0]
+
+
+def upper(a: IntervalInput) -> jax_NDArray:
+    return endpoints(a)[1]
+
+
+def from_endpoints(
+    lower: jax_NDArray, upper: jax_NDArray, like: IntervalRep | None = None
+) -> IntervalRep:
+    """Construct an interval using ``like`` storage (endpoint storage by default)."""
+    return _operation(_backend_for(like), "from_endpoints")(lower, upper)
+
+
+def from_point(x: Numeric | IntervalRep, like: IntervalRep | None = None) -> IntervalRep:
+    """Construct a point interval, or preserve an existing matching interval."""
+    if is_interval(x):
+        _backend_for(x, like)
+        return cast(IntervalRep, x)
+    return _operation(_backend_for(like), "from_point")(jnp.asarray(x))
+
+
+def map_structure(fn: Callable[..., jax_NDArray], *intervals: IntervalRep) -> IntervalRep:
+    """Apply a shape/index/selection transform, preserving representation.
+
+    This is NOT an arithmetic map: numeric transforms (including dtype casts,
+    reductions and negation) must use native operations or explicit endpoints.
+    All operands must use the same representation and compatible pytree metadata.
+    """
+    if not intervals or not all(is_interval(x) for x in intervals):
+        raise TypeError("map_structure requires interval operands")
+    return _operation(_backend_for(*intervals), "map_structure")(fn, *intervals)
+
+
+def concatenate(intervals: Sequence[IntervalRep], axis: int = 0) -> IntervalRep:
+    return map_structure(lambda *xs: cast(jax_NDArray, jnp.concatenate(xs, axis=axis)), *intervals)
+
+
+def stack(intervals: Sequence[IntervalRep], axis: int = 0) -> IntervalRep:
+    return map_structure(lambda *xs: cast(jax_NDArray, jnp.stack(xs, axis=axis)), *intervals)
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _dispatch(func: Callable[_P, _R]) -> Callable[_P, _R]:
+    """Choose native implementation in Python, before any JAX computation."""
+    signature = inspect.signature(func)
+    operand_names = tuple(n for n in ("a", "b", "values", "like") if n in signature.parameters)
+
+    @functools.wraps(func)
+    def dispatched(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        bound = signature.bind(*args, **kwargs)
+        operands = (bound.arguments[n] for n in operand_names if n in bound.arguments)
+        backend = _backend_for(*operands)
+        implementation = (
+            func if backend is _BACKENDS[Interval] else _operation(backend, func.__name__)
+        )
+        if "like" in signature.parameters:
+            bound.arguments.pop("like", None)
+            return implementation(*bound.args, **bound.kwargs)
+        return implementation(*args, **kwargs)
+
+    return dispatched
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(2,))
@@ -62,13 +216,16 @@ def _multiply_bounds(a, b):
     return Interval(_step_endpoint(h, ~exact, False), _step_endpoint(h, ~exact, True))
 
 
-def multiply_points(a: jax_NDArray, b: jax_NDArray) -> Interval:
+@_dispatch
+def multiply_points(a: jax_NDArray, b: jax_NDArray, like: IntervalRep | None = None) -> IntervalRep:
     """Outward interval for one product of stored floating-point values."""
     return _multiply_bounds(a, b)
 
 
-def multiply_interval_by_point(a: Interval, b: jax_NDArray) -> Interval:
+@_dispatch
+def multiply_interval_by_point(a: IntervalRep, b: jax_NDArray) -> IntervalRep:
     """Outward product of an interval and a stored floating-point value."""
+    a = cast(Interval, a)
     lower_product = _multiply_bounds(a.lower, b)
     upper_product = _multiply_bounds(a.upper, b)
     return Interval(
@@ -154,8 +311,8 @@ def binary_interval_operator(
             if isinstance(a, jnp.ndarray) and isinstance(b, jnp.ndarray):
                 return binary_op(a, b, **kwargs)
             else:
-                bound_args.arguments[name_a] = to_interval(a)
-                bound_args.arguments[name_b] = to_interval(b)
+                bound_args.arguments[name_a] = from_point(a)
+                bound_args.arguments[name_b] = from_point(b)
                 return func(**bound_args.arguments)  # type: ignore
 
         return wrapper
@@ -164,15 +321,16 @@ def binary_interval_operator(
 
 
 @overload
-def add(a: jax_NDArray, b: jax_NDArray) -> jax_NDArray: ...
+def add(a: Numeric, b: Numeric) -> jax_NDArray: ...
 @overload
-def add(a: Interval, b: Interval) -> Interval: ...
+def add(a: IntervalRep, b: IntervalRep) -> IntervalRep: ...
 @overload
-def add(a: jax_NDArray, b: Interval) -> Interval: ...
+def add(a: Numeric, b: IntervalRep) -> IntervalRep: ...
 @overload
-def add(a: Interval, b: jax_NDArray) -> Interval: ...
+def add(a: IntervalRep, b: Numeric) -> IntervalRep: ...
+@_dispatch
 @binary_interval_operator(binary_op=jnp.add)
-def add(a: IntervalInput, b: IntervalInput) -> IntervalInput:
+def add(a: Numeric | IntervalRep, b: Numeric | IntervalRep) -> IntervalInput:
     """Interval addition."""
     a = cast(Interval, a)
     b = cast(Interval, b)
@@ -192,7 +350,8 @@ def add(a: IntervalInput, b: IntervalInput) -> IntervalInput:
 @overload
 def negative(a: jax_NDArray) -> jax_NDArray: ...
 @overload
-def negative(a: Interval) -> Interval: ...
+def negative(a: IntervalRep) -> IntervalRep: ...
+@_dispatch
 @unary_interval_operator(unary_op=jnp.negative)
 def negative(a: IntervalInput) -> IntervalInput:
     """Interval negation."""
@@ -203,11 +362,12 @@ def negative(a: IntervalInput) -> IntervalInput:
 @overload
 def subtract(a: jax_NDArray, b: jax_NDArray) -> jax_NDArray: ...
 @overload
-def subtract(a: Interval, b: Interval) -> Interval: ...
+def subtract(a: IntervalRep, b: IntervalRep) -> IntervalRep: ...
 @overload
-def subtract(a: jax_NDArray, b: Interval) -> Interval: ...
+def subtract(a: jax_NDArray, b: IntervalRep) -> IntervalRep: ...
 @overload
-def subtract(a: Interval, b: jax_NDArray) -> Interval: ...
+def subtract(a: IntervalRep, b: jax_NDArray) -> IntervalRep: ...
+@_dispatch
 @binary_interval_operator(binary_op=jnp.subtract)
 def subtract(a: IntervalInput, b: IntervalInput) -> IntervalInput:
     """Interval subtraction."""
@@ -216,12 +376,17 @@ def subtract(a: IntervalInput, b: IntervalInput) -> IntervalInput:
     return add(a, negative(b))
 
 
+@_dispatch
 def apply_elementwise_fn(
     a: IntervalInput,
     fn: Callable[[jax_NDArray], jax_NDArray],
     monotone: str = "increasing",
 ) -> IntervalInput:
-    """Apply a monotone function elementwise to an interval.
+    """Apply a coordinatewise monotone array function to an interval.
+
+    The endpoint backend also supports positive-linear reductions and monotone
+    dtype conversions here, preserving the supplied function exactly. Other
+    representations dispatch to their own implementation of this operation.
 
     ``fn`` MUST be monotone in the specified direction over the entire
     input range — caller's responsibility. Non-monotone ``fn`` produces
@@ -236,6 +401,7 @@ def apply_elementwise_fn(
         "decreasing". For decreasing, the bound's lower/upper are
         swapped to preserve `lo <= hi`.
     """
+    a = cast(Interval | jax_NDArray, a)
     if not isinstance(a, Interval):
         return fn(a)
     if monotone == "increasing":
@@ -249,6 +415,7 @@ def apply_elementwise_fn(
     )
 
 
+@_dispatch
 @functools.partial(jax.jit, static_argnames=("bilinear",))
 def arbitrary_product_bilinear(
     a: IntervalInput,
@@ -270,6 +437,7 @@ def arbitrary_product_bilinear(
     Mismatched shapes (interval vector × interval vector with the same
     length, indicating a likely contraction) raise ``ValueError``.
     """
+    a, b = cast(Interval | jax_NDArray, a), cast(Interval | jax_NDArray, b)
     if isinstance(a, Interval) and isinstance(b, Interval):
         # Shape guard: scalar-fiber semantics require the bilinear's
         # output to be a per-element product. We can't introspect
@@ -321,6 +489,7 @@ def arbitrary_product_bilinear(
         raise TypeError("Invalid types for arbitrary_product_bilinear.")
 
 
+@_dispatch
 def matrix_multiplication(
     a: IntervalInput, b: IntervalInput, **params: dict[Any, Any]
 ) -> IntervalInput:
@@ -351,6 +520,7 @@ def matrix_multiplication(
     if not interval_on_left:
         a, b = b, a
         dot = lambda x, y: jax.lax.dot_general(y, x, **params)
+    a = cast(Interval, a)
     n = math.prod(a.lower.shape[d] for d in contract_axes)
     dtype = np.dtype(a.lower.dtype)
     u = Fraction(float(np.finfo(dtype).eps)) / 2
@@ -376,6 +546,7 @@ def matrix_multiplication(
     return Interval(c - radius, c + radius)
 
 
+@_dispatch
 @functools.partial(jax.jit, static_argnames=("bilinear", "assume_product"))
 def arbitrary_bilinear(
     a: IntervalInput,
@@ -461,14 +632,16 @@ def arbitrary_bilinear(
 @overload
 def multiply(a: jax_NDArray, b: Numeric) -> jax_NDArray: ...
 @overload
-def multiply(a: Interval, b: Numeric) -> Interval: ...
+def multiply(a: IntervalRep, b: Numeric) -> IntervalRep: ...
 @overload
-def multiply(a: jax_NDArray, b: Interval) -> Interval: ...
+def multiply(a: jax_NDArray, b: IntervalRep) -> IntervalRep: ...
 @overload
-def multiply(a: Interval, b: Interval) -> Interval: ...
+def multiply(a: IntervalRep, b: IntervalRep) -> IntervalRep: ...
+@_dispatch
 @binary_interval_operator(binary_op=jnp.multiply)
 def multiply(a: IntervalInput, b: Number | IntervalInput) -> IntervalInput:
     """Endpoint-corrected multiplication; see the module docstring for FP limits."""
+    a, b = cast(Interval, a), cast(Interval, b)
     corners = [_multiply_bounds(x, y) for x in (a.lower, a.upper) for y in (b.lower, b.upper)]
     return Interval(
         jnp.min(jnp.stack([p.lower for p in corners]), axis=0),
@@ -479,7 +652,8 @@ def multiply(a: IntervalInput, b: Number | IntervalInput) -> IntervalInput:
 @overload
 def sum(a: jax_NDArray, axis: Axis = None, keepdims: bool = False) -> jax_NDArray: ...
 @overload
-def sum(a: Interval, axis: Axis = None, keepdims: bool = False) -> Interval: ...
+def sum(a: IntervalRep, axis: Axis = None, keepdims: bool = False) -> IntervalRep: ...
+@_dispatch
 @unary_interval_operator(unary_op=jnp.sum)
 def sum(a: IntervalInput, axis: Axis = None, keepdims: bool = False) -> IntervalInput:
     """Interval sum."""
@@ -504,7 +678,7 @@ def sum(a: IntervalInput, axis: Axis = None, keepdims: bool = False) -> Interval
         jnp.transpose(a.upper, axes + remaining).reshape((n, *shape)),
     )
     while n > 1:
-        paired = add(values[: n - n % 2 : 2], values[1 : n - n % 2 : 2])
+        paired = cast(Interval, add(values[: n - n % 2 : 2], values[1 : n - n % 2 : 2]))
         values = (
             Interval(
                 jnp.concatenate([paired.lower, values.lower[-1:]]),
@@ -514,36 +688,41 @@ def sum(a: IntervalInput, axis: Axis = None, keepdims: bool = False) -> Interval
             else paired
         )
         n = values.shape[0]
-    result = values[0] if n else zeros(shape, dtype=a.lower.dtype)
+    result = values[0] if n else cast(Interval, zeros(shape, dtype=a.lower.dtype))
     if keepdims:
         result = result.reshape(*(1 if i in axes else a.shape[i] for i in range(a.lower.ndim)))
     return result
 
 
+@_dispatch
 @unary_interval_operator(unary_op=jnp.ones_like)
 def ones_like(a: IntervalInput) -> jax_NDArray:
     a = cast(Interval, a)
     return jnp.ones_like(a.lower)
 
 
-def zeros(shape: Sequence[int], dtype=None) -> Interval:
+@_dispatch
+def zeros(shape: Sequence[int], dtype=None, like: IntervalRep | None = None) -> IntervalRep:
     """Returns an Interval of zeros with the given shape and dtype."""
     if dtype is None:
         return Interval(jnp.zeros(shape), jnp.zeros(shape))
     return Interval(jnp.zeros(shape, dtype=dtype), jnp.zeros(shape, dtype=dtype))
 
 
+@_dispatch
 @unary_interval_operator(unary_op=jnp.zeros_like)
 def zeros_like(a: IntervalInput) -> jax_NDArray:
     a = cast(Interval, a)
     return jnp.zeros_like(a.lower)
 
 
-def zeros_like_interval(a: IntervalInput) -> Interval:
+@_dispatch
+def zeros_like_interval(a: IntervalInput) -> IntervalRep:
     """Returns an Interval of zeros with the same shape as a."""
     return Interval(jnp.zeros(a.shape), jnp.zeros(a.shape))
 
 
+@_dispatch
 @unary_interval_operator(unary_op=jnp.pad)
 def pad(
     a: IntervalInput, pad_width: Sequence[int], mode: str = "constant", **kwargs: Any
@@ -555,6 +734,7 @@ def pad(
     return Interval(lower_padded, upper_padded)
 
 
+@_dispatch
 @binary_interval_operator(binary_op=jnp.append)
 def append(a: IntervalInput, b: IntervalInput, axis: int = 0) -> IntervalInput:
     """Interval append."""
@@ -565,6 +745,7 @@ def append(a: IntervalInput, b: IntervalInput, axis: int = 0) -> IntervalInput:
     return Interval(lower_appended, upper_appended)
 
 
+@_dispatch
 @binary_interval_operator(binary_op=NotImplementedError())  # type: ignore
 def intersect(a: IntervalInput, b: IntervalInput) -> IntervalInput:
     """Elementwise interval intersection. JIT-safe.
@@ -595,22 +776,24 @@ def intersect(a: IntervalInput, b: IntervalInput) -> IntervalInput:
     return Interval(new_lo, new_hi)
 
 
+@_dispatch
 @unary_interval_operator(unary_op=jnp.prod)
 @functools.partial(jax.jit, static_argnames=("axis", "unroll"))
 def prod(a: IntervalInput, axis: int = 0, unroll: bool = True) -> IntervalInput:
     """Interval product along an axis."""
     a = cast(Interval, a)
     interval_to_scan = Interval(jnp.moveaxis(a.lower, axis, 0), jnp.moveaxis(a.upper, axis, 0))
-    init = to_interval(jnp.ones(interval_to_scan.shape[1:], dtype=a.lower.dtype))
+    init = cast(Interval, from_point(jnp.ones(interval_to_scan.shape[1:], dtype=a.lower.dtype)))
 
     def scan_fn(carry: Interval, x: Interval) -> tuple[Interval, None]:
-        new_carry = multiply(carry, x)
+        new_carry = cast(Interval, multiply(carry, x))
         return new_carry, None
 
     prod_interval, _ = jax.lax.scan(scan_fn, init, interval_to_scan, unroll=unroll)
     return prod_interval
 
 
+@_dispatch
 @unary_interval_operator(unary_op=jnp.power)
 def power(a: IntervalInput, exponent: int | jax_NDArray) -> IntervalInput:
     """Interval exponentiation.
@@ -689,6 +872,7 @@ def power(a: IntervalInput, exponent: int | jax_NDArray) -> IntervalInput:
     return jax.lax.switch(index, fn_map, *(a, exponent))
 
 
+@_dispatch
 @unary_interval_operator(unary_op=jax.ops.segment_sum)
 def segment_sum(
     a: IntervalInput,
@@ -711,19 +895,20 @@ def segment_sum(
 @overload
 def at_set(a: jax_NDArray, indices: IndexInput, values: Numeric) -> jax_NDArray: ...
 @overload
-def at_set(a: jax_NDArray, indices: IndexInput, values: Interval) -> Interval: ...
+def at_set(a: jax_NDArray, indices: IndexInput, values: IntervalRep) -> IntervalRep: ...
 @overload
-def at_set(a: Interval, indices: IndexInput, values: Interval) -> Interval: ...
+def at_set(a: IntervalRep, indices: IndexInput, values: IntervalRep) -> IntervalRep: ...
 @overload
-def at_set(a: Interval, indices: IndexInput, values: Numeric) -> Interval: ...
+def at_set(a: IntervalRep, indices: IndexInput, values: Numeric) -> IntervalRep: ...
 
 
-def at_set(a: IntervalInput, indices: IndexInput, values: Interval | Numeric) -> IntervalInput:
+@_dispatch
+def at_set(a: IntervalInput, indices: IndexInput, values: IntervalRep | Numeric) -> IntervalInput:
     if isinstance(a, jnp.ndarray) and not isinstance(values, Interval):
-        return a.at[indices].set(values)
+        return cast(jax_NDArray, a).at[indices].set(values)
     elif isinstance(a, jnp.ndarray) and isinstance(values, Interval):
-        lower_set = a.at[indices].set(values.lower)
-        upper_set = a.at[indices].set(values.upper)
+        lower_set = cast(jax_NDArray, a).at[indices].set(values.lower)
+        upper_set = cast(jax_NDArray, a).at[indices].set(values.upper)
         return Interval(lower_set, upper_set)
     elif isinstance(a, Interval) and isinstance(values, Interval):
         lower_set = a.lower.at[indices].set(values.lower)
@@ -740,22 +925,23 @@ def at_set(a: IntervalInput, indices: IndexInput, values: Interval | Numeric) ->
 @overload
 def at_add(a: jax_NDArray, indices: IndexInput, values: Numeric) -> jax_NDArray: ...
 @overload
-def at_add(a: jax_NDArray, indices: IndexInput, values: Interval) -> Interval: ...
+def at_add(a: jax_NDArray, indices: IndexInput, values: IntervalRep) -> IntervalRep: ...
 @overload
-def at_add(a: Interval, indices: IndexInput, values: Interval) -> Interval: ...
+def at_add(a: IntervalRep, indices: IndexInput, values: IntervalRep) -> IntervalRep: ...
 @overload
-def at_add(a: Interval, indices: IndexInput, values: Numeric) -> Interval: ...
+def at_add(a: IntervalRep, indices: IndexInput, values: Numeric) -> IntervalRep: ...
 
 
+@_dispatch
 def at_add(a: IntervalInput, indices: IndexInput, values: Numeric | IntervalInput) -> IntervalInput:
     if isinstance(a, jnp.ndarray) and not isinstance(values, Interval):
-        return a.at[indices].add(values)
+        return cast(jax_NDArray, a).at[indices].add(values)
     if not isinstance(a, (jnp.ndarray, Interval)):
         raise TypeError("Invalid types for at_add operation.")
-    a = to_interval(a)
+    a = cast(Interval, from_point(a))
     if isinstance(indices, jnp.ndarray) and indices.ndim:
         # Preserve repeated-index semantics; the composition caller uses scalars.
-        values = to_interval(values)
+        values = cast(Interval, from_point(values))
         shape = a.lower[indices].shape
         lo = jnp.broadcast_to(values.lower, shape).reshape((-1, *a.shape[1:]))
         hi = jnp.broadcast_to(values.upper, shape).reshape((-1, *a.shape[1:]))
@@ -767,3 +953,26 @@ def at_add(a: IntervalInput, indices: IndexInput, values: Numeric | IntervalInpu
         return jax.lax.scan(update, a, (indices.ravel(), lo, hi))[0]
     updated = add(a[indices], values)
     return at_set(a, indices, updated)
+
+
+class _EndpointBackend:
+    """Existing endpoint kernels; all floating-point formulas are unchanged."""
+
+    from_endpoints = staticmethod(Interval)
+
+    @staticmethod
+    def from_point(x: Numeric) -> Interval:
+        point = cast(jax_NDArray, x)
+        return Interval(point, point)
+
+    @staticmethod
+    def endpoints(a: IntervalRep) -> tuple[jax_NDArray, jax_NDArray]:
+        a = cast(Interval, a)
+        return a.lower, a.upper
+
+    @staticmethod
+    def map_structure(fn: Callable[..., jax_NDArray], *intervals: IntervalRep) -> IntervalRep:
+        return jax.tree_util.tree_map(fn, *intervals)
+
+
+register_interval_backend(Interval, _EndpointBackend())

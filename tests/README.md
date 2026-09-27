@@ -49,3 +49,15 @@ Tests must:
 | e2e | unbounded | <30 min |
 
 If a unit test exceeds 30s, move it to `integration/`. If `integration/` exceeds 2 min/file, move to `e2e/`.
+
+Slow tests (including expensive XLA compilation) are excluded by default from
+both direct pytest runs and the Make targets. Opt in explicitly:
+
+```bash
+pytest tests --runslow                  # include slow tests
+pytest tests --runslow -m slow          # only slow tests
+make test-all PYTEST_ARGS="--runslow -n auto"
+```
+
+Backend filters such as `-m "not warp and not mlp"` still apply when using
+`--runslow`.
