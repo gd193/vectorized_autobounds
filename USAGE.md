@@ -34,8 +34,8 @@ sample_values = jax.jit(lambda b, xs: jax.vmap(b, in_axes=1, out_axes=1)(xs))(
 | --- | --- |
 | `bounds.x0` | `[B,D]` |
 | fixed coefficients | `[C_real,B,*output_shape]` |
-| interval lower / upper coefficients | `[C_interval,B,*output_shape]` |
-| evaluated lower / upper values | `[B,*output_shape]` |
+| interval storage components | `[C_interval,B,*output_shape]` |
+| evaluated interval components | `[B,*output_shape]` |
 
 The coefficient counts may differ, but all coefficient arrays use the same axis
 order, including empty blocks. Shared weights have no query axis. Constant-factor
@@ -64,6 +64,44 @@ The explicit coefficient-major query API currently supports JAX only. Until the
 Warp I/O port, Warp uses the single-query API with an outer ordinary `vmap`;
 that path returns `[B,C,*output_shape]`. Combining `batched=True` with Warp
 raises an error rather than silently transposing at each call.
+
+## Interval representation
+
+Select storage at construction/trace time:
+
+```python
+build = ab.taylor_bounds(
+    f, 2, batched=True, interval_representation="midpoint_radius",
+    composition_algorithm="softplus_cheap", composition_implementation="jax",
+)
+# bounds = build(params, centers, trust_region_size=...)
+from jnp_bounds import interval_arithmetic as ia
+lo, hi = ia.endpoints(bounds(points))
+```
+
+`"endpoints"` selects `Interval(lower, upper)`; `"midpoint_radius"` selects
+`MidpointRadius(midpoint, radius)`, representing [m-r, m+r]. The default
+(`None`) preserves an explicitly supplied region's representation, or uses
+endpoints when a region is constructed from its width. Both retain [C,B,H].
+Use `ia.convert(interval, RepresentationClass)` for explicit conversion.
+
+Midpoint/radius has native addition, multiplication, reductions and
+interval–point matrix multiplication. The affine path uses three optimized
+JAX contractions directly on m/r.
+
+Power, intersection and opaque bilinear algorithms explicitly use the existing
+endpoint implementations. Native m/r multiplication recenters to the exact
+product hull in real arithmetic; downward shift and upward radius corrections
+cover floating-point rounding. Endpoint and m/r paths can still differ by
+rounding and conversion, rather than the earlier unshifted-product widening.
+This is an opt-in representation, not an accuracy upgrade.
+
+Conversions account for rounding using the existing interval corrections.
+The affine error bound assumes full-precision, finite normal arithmetic without
+underflow/overflow; backend flush-to-zero and existing nonlinear numerical
+limitations remain. An unbounded one-sided interval widens to the whole real
+line in symmetric storage. Fixed lower-degree coefficients are unchanged by the
+representation.
 
 ### Mixed precision — `precision_mode`
 
@@ -115,9 +153,9 @@ in your process.
   Adding new activations: extend `intermediate_enclosures._JAXPR_REWRITE_RULES`.
 - **Type seams (extension points).** The bound walk operates on objects
   satisfying two `typing.Protocol` declarations in `jnp_bounds.types`:
-  `IntervalRep` (any `.lower` / `.upper` accessor object — the default
-  `Interval` satisfies it; a future `(center, radius)` storage variant
-  would too) and `PolynomialEnclosureRep` (`.real_coeffs`,
+  `IntervalRep` (aligned pytree leaves with shape/dtype metadata; both
+  `Interval` and `MidpointRadius` implement it; endpoints are extracted
+  through `interval_arithmetic`, not required storage accessors) and `PolynomialEnclosureRep` (`.real_coeffs`,
   `.interval_coeffs`, `.basis`). `MixedIntervalPolynomial.basis` defaults
   to `"monomial"`; the tag is reserved for future Bernstein/Chebyshev
   parallel implementations registered against the same dispatcher.

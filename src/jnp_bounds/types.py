@@ -212,6 +212,41 @@ class Interval:
 
 
 @register_pytree_node_class
+class MidpointRadius:
+    """Interval {x: |x-midpoint| <= radius}, with aligned array leaves.
+
+    Radius is nonnegative. A finite midpoint and infinite radius denote the
+    whole real line; NaN denotes invalid input. Numerical conversion and
+    arithmetic belong to interval_arithmetic, not to this storage object.
+    """
+
+    def __init__(self, midpoint: jax_NDArray, radius: jax_NDArray):
+        self.midpoint, self.radius = midpoint, radius
+
+    def tree_flatten(self):
+        return (self.midpoint, self.radius), None
+
+    @classmethod
+    def tree_unflatten(cls, aux_data, children):
+        return cls(*children)
+
+    @property
+    def shape(self):
+        return self.midpoint.shape
+
+    @property
+    def dtype(self):
+        return self.midpoint.dtype
+
+    @property
+    def ndim(self):
+        return self.midpoint.ndim
+
+    def __getitem__(self, index):
+        return type(self)(self.midpoint[index], self.radius[index])
+
+
+@register_pytree_node_class
 class MixedIntervalPolynomial:
     """
     A class representing a polynomial with a mix of fixed and interval coefficients.

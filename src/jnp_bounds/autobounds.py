@@ -36,8 +36,10 @@ from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.types import (
     DtypePolicy,
     IntermediateEnclosure,
+    Interval,
     IntervalInput,
     IntervalRep,
+    MidpointRadius,
     MixedIntervalPolynomial,
     TaylorEnclosure,
     jax_NDArray,
@@ -89,6 +91,7 @@ def taylor_bounds(
     | None = None,
     composition_implementation: enclosure_arithmetic.CompositionImplementation | None = None,
     batched: bool = False,
+    interval_representation: Literal["endpoints", "midpoint_radius"] | None = None,
 ) -> Callable[..., TaylorBounds]:
     """Returns version of f that returns a TaylorBounds object.
 
@@ -137,6 +140,10 @@ def taylor_bounds(
         or ``[B, D]``. The returned bound evaluates one point per query.
         Supported by JAX and degree-2 opt-in Warp Softplus composition.
 
+      interval_representation: Static storage choice, "endpoints" or
+        "midpoint_radius". None preserves an explicit region's representation,
+        or uses endpoints when constructing a region from its width.
+
     Returns:
       A function ``bound_fn`` whose positional args mirror those of ``f``
       (last is ``x0``), plus ``x_trust_region`` / ``trust_region_size``
@@ -152,6 +159,10 @@ def taylor_bounds(
       ``jax.config.update('jax_default_matmul_precision', 'highest')``
       or use ``precision_mode='mixed'`` (storage fp32, compute fp64).
     """
+    representations = {"endpoints": Interval, "midpoint_radius": MidpointRadius}
+    if interval_representation is not None and interval_representation not in representations:
+        raise ValueError(f"Unknown interval representation {interval_representation!r}")
+    interval_type = representations.get(interval_representation)
     if max_degree < 0:
         raise ValueError(max_degree)
 
@@ -218,11 +229,14 @@ def taylor_bounds(
             trust_region = interval_arithmetic.from_endpoints(
                 -jnp.ones_like(x0) * trust_region_size / 2.0,
                 jnp.ones_like(x0) * trust_region_size / 2.0,
+                like=interval_type,
             )
         elif x_trust_region is not None:
             interval_arithmetic.validate(x_trust_region)
             if x_trust_region.shape != x0.shape:
                 raise ValueError("x_trust_region must match x0.shape")
+            if interval_type is not None:
+                x_trust_region = interval_arithmetic.convert(x_trust_region, interval_type)
             trust_region = interval_arithmetic.subtract(x_trust_region, x0)
         else:
             raise ValueError("Either x_trust_region or trust_region_size must be provided")

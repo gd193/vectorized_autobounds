@@ -85,7 +85,11 @@ def validate(a: IntervalRep) -> IntervalRep:
 
 
 def _backend_for(*operands: Any) -> IntervalBackend:
-    reps = {type(x) for x in operands if is_interval(x)}
+    reps = {
+        x if isinstance(x, type) else type(x)
+        for x in operands
+        if (isinstance(x, type) and x in _BACKENDS) or is_interval(x)
+    }
     if len(reps) > 1:
         raise TypeError("Mixed interval representations require explicit conversion")
     rep = next(iter(reps), Interval)
@@ -119,13 +123,15 @@ def upper(a: IntervalInput) -> jax_NDArray:
 
 
 def from_endpoints(
-    lower: jax_NDArray, upper: jax_NDArray, like: IntervalRep | None = None
+    lower: jax_NDArray, upper: jax_NDArray, like: IntervalRep | type[IntervalRep] | None = None
 ) -> IntervalRep:
     """Construct an interval using ``like`` storage (endpoint storage by default)."""
     return _operation(_backend_for(like), "from_endpoints")(lower, upper)
 
 
-def from_point(x: Numeric | IntervalRep, like: IntervalRep | None = None) -> IntervalRep:
+def from_point(
+    x: Numeric | IntervalRep, like: IntervalRep | type[IntervalRep] | None = None
+) -> IntervalRep:
     """Construct a point interval, or preserve an existing matching interval."""
     if is_interval(x):
         _backend_for(x, like)
@@ -217,7 +223,9 @@ def _multiply_bounds(a, b):
 
 
 @_dispatch
-def multiply_points(a: jax_NDArray, b: jax_NDArray, like: IntervalRep | None = None) -> IntervalRep:
+def multiply_points(
+    a: jax_NDArray, b: jax_NDArray, like: IntervalRep | type[IntervalRep] | None = None
+) -> IntervalRep:
     """Outward interval for one product of stored floating-point values."""
     return _multiply_bounds(a, b)
 
@@ -657,40 +665,37 @@ def sum(a: IntervalRep, axis: Axis = None, keepdims: bool = False) -> IntervalRe
 @unary_interval_operator(unary_op=jnp.sum)
 def sum(a: IntervalInput, axis: Axis = None, keepdims: bool = False) -> IntervalInput:
     """Interval sum."""
-    a = cast(Interval, a)
+    return _sum_interval(cast(IntervalRep, a), axis, keepdims)
+
+
+def _sum_interval(a, axis=None, keepdims=False):
+    """Balanced native addition, shared by all interval storage backends."""
     axes = (
-        tuple(range(a.lower.ndim))
+        tuple(range(a.ndim))
         if axis is None
         else ((axis,) if isinstance(axis, int) else tuple(axis))
     )
-    if not a.lower.ndim and axes in ((0,), (-1,)):
+    if not a.ndim and axes in ((0,), (-1,)):
         axes = ()
-    if any(not -a.lower.ndim <= i < a.lower.ndim for i in axes):
+    if any(not -a.ndim <= i < a.ndim for i in axes):
         raise ValueError("reduction axis out of range")
-    axes = tuple(i % a.lower.ndim for i in axes)
+    axes = tuple(i % a.ndim for i in axes)
     if len(set(axes)) != len(axes):
         raise ValueError("duplicate reduction axes")
-    remaining = tuple(i for i in range(a.lower.ndim) if i not in axes)
+    remaining = tuple(i for i in range(a.ndim) if i not in axes)
     shape = tuple(a.shape[i] for i in remaining)
     n = math.prod(a.shape[i] for i in axes)
-    values = Interval(
-        jnp.transpose(a.lower, axes + remaining).reshape((n, *shape)),
-        jnp.transpose(a.upper, axes + remaining).reshape((n, *shape)),
-    )
+    values = map_structure(lambda x: jnp.transpose(x, axes + remaining).reshape((n, *shape)), a)
     while n > 1:
-        paired = cast(Interval, add(values[: n - n % 2 : 2], values[1 : n - n % 2 : 2]))
-        values = (
-            Interval(
-                jnp.concatenate([paired.lower, values.lower[-1:]]),
-                jnp.concatenate([paired.upper, values.upper[-1:]]),
-            )
-            if n % 2
-            else paired
-        )
+        paired = add(values[: n - n % 2 : 2], values[1 : n - n % 2 : 2])
+        values = concatenate((paired, values[-1:])) if n % 2 else paired
         n = values.shape[0]
-    result = values[0] if n else cast(Interval, zeros(shape, dtype=a.lower.dtype))
+    result = values[0] if n else from_point(jnp.zeros(shape, a.dtype), like=a)
     if keepdims:
-        result = result.reshape(*(1 if i in axes else a.shape[i] for i in range(a.lower.ndim)))
+        result = map_structure(
+            lambda x: x.reshape(tuple(1 if i in axes else a.shape[i] for i in range(a.ndim))),
+            result,
+        )
     return result
 
 
@@ -702,7 +707,9 @@ def ones_like(a: IntervalInput) -> jax_NDArray:
 
 
 @_dispatch
-def zeros(shape: Sequence[int], dtype=None, like: IntervalRep | None = None) -> IntervalRep:
+def zeros(
+    shape: Sequence[int], dtype=None, like: IntervalRep | type[IntervalRep] | None = None
+) -> IntervalRep:
     """Returns an Interval of zeros with the given shape and dtype."""
     if dtype is None:
         return Interval(jnp.zeros(shape), jnp.zeros(shape))
@@ -976,3 +983,226 @@ class _EndpointBackend:
 
 
 register_interval_backend(Interval, _EndpointBackend())
+
+
+def convert(a: IntervalRep, representation: type[IntervalRep]) -> IntervalRep:
+    """Explicit storage conversion; matching storage is an identity."""
+    if type(a) is representation:
+        return a
+    return from_endpoints(*endpoints(a), like=representation)
+
+
+def _upper_constant(value: Fraction, dtype) -> jax_NDArray:
+    dtype = np.dtype(dtype)
+    rounded = dtype.type(float(value))
+    if Fraction(float(rounded)) < value:
+        rounded = np.nextafter(rounded, dtype.type(np.inf))
+    return jnp.asarray(rounded)
+
+
+def _midrad_point(x):
+    if isinstance(x, MidpointRadius):
+        return x
+    x = jnp.asarray(x)
+    return MidpointRadius(x, jnp.zeros_like(x))
+
+
+def _midrad_from_endpoints(lo, hi):
+    # Any finite m is valid when the two distances are rounded upward.
+    # Equal endpoints bypass halving (important for tiny point intervals).
+    equal = lo == hi
+    finite = jnp.isfinite(lo) & jnp.isfinite(hi)
+    m = jnp.where(equal, lo, jnp.where(finite, lo * 0.5 + hi * 0.5, 0))
+    r = jnp.maximum(_add_endpoint(m, -lo, True), _add_endpoint(hi, -m, True))
+    r = jnp.where(equal, 0, jnp.where(finite, r, jnp.inf))
+    valid = (lo <= hi) & ~jnp.isnan(lo) & ~jnp.isnan(hi)
+    return MidpointRadius(jnp.where(valid, m, jnp.nan), jnp.where(valid, r, jnp.nan))
+
+
+def _midrad_endpoints(a):
+    return _add_endpoint(a.midpoint, -a.radius, False), _add_endpoint(a.midpoint, a.radius, True)
+
+
+def _midrad_add(a, b):
+    a, b = _midrad_point(a), _midrad_point(b)
+    if not a.midpoint.size:
+        return b
+    if not b.midpoint.size:
+        return a
+    m = a.midpoint + b.midpoint
+    v = m - a.midpoint
+    error = (a.midpoint - (m - v)) + (b.midpoint - v)
+    r = _add_endpoint(_add_endpoint(a.radius, b.radius, True), jnp.abs(error), True)
+    return MidpointRadius(m, r)
+
+
+def _midrad_multiply(a, b):
+    """Recenter the product hull without converting interval storage.
+
+    In reals, R=p+q+t and k=min(p,q,t) give m=ma*mb+sign(ma*mb)*k,
+    r=R-k, where p=|ma|*rb, q=|mb|*ra, t=ra*rb. Any 0<=k0<=k
+    still encloses the hull with radius R-k0. Use downward k0 and upward
+    R-k0, then cover rounding of the shifted midpoint independently.
+    Uses the same normal-arithmetic/flush-to-zero limitations as the helpers.
+    """
+    a, b = _midrad_point(a), _midrad_point(b)
+    p = _multiply_bounds(jnp.abs(a.midpoint), b.radius)
+    q = _multiply_bounds(jnp.abs(b.midpoint), a.radius)
+    t = _multiply_bounds(a.radius, b.radius)
+    k = jnp.maximum(0, jnp.minimum(jnp.minimum(p.lower, q.lower), t.lower))
+    k = jnp.where(jnp.isinf(k), 0, k)
+    shift = jnp.where(jnp.signbit(a.midpoint) == jnp.signbit(b.midpoint), k, -k)
+    product = _multiply_bounds(a.midpoint, b.midpoint)
+    m = a.midpoint * b.midpoint
+    # Match the endpoint backend's exact zero-times-unbounded convention.
+    m = jnp.where(((a.midpoint == 0) | (b.midpoint == 0)) & ~jnp.isnan(product.lower), 0, m)
+    m = m + shift
+    lower = _add_endpoint(product.lower, shift, False)
+    upper = _add_endpoint(product.upper, shift, True)
+    error = jnp.maximum(_add_endpoint(m, -lower, True), _add_endpoint(upper, -m, True))
+    r = _add_endpoint(_add_endpoint(p.upper, q.upper, True), t.upper, True)
+    r = _add_endpoint(_add_endpoint(r, -k, True), error, True)
+    return MidpointRadius(m, r)
+
+
+def _midrad_matmul(a, b, **params):
+    """Three native GEMMs; no endpoint arrays are formed.
+
+    Let g=gamma_n, h=1-u, s=fl(|m| |W|), t=fl(r |W|).
+    The real output radius around c=fl(m W) is at most
+        R0 = g*s/(1-g) + t/(1-g).
+    Each positive term in fl(alpha*s+beta*t) suffers at most two roundings,
+    so alpha=g/((1-g)*h**2), beta=1/((1-g)*h**2) suffice.
+    No midpoint-preparation or final endpoint-rounding factors are needed.
+    Assumptions match matrix_multiplication: full-precision round-to-nearest,
+    finite normal arithmetic without underflow/overflow; FMA removes roundings.
+    See Rump, Fast Interval Matrix Multiplication, section 2.
+    """
+    if isinstance(a, MidpointRadius) and isinstance(b, MidpointRadius):
+        raise TypeError("matrix_multiplication requires at least one point operand")
+    left = isinstance(a, MidpointRadius)
+    axes = params["dimension_numbers"][0][0 if left else 1]
+    dot = functools.partial(jax.lax.dot_general, **params)
+    if not left:
+        a, b = b, a
+        dot = lambda x, y: jax.lax.dot_general(y, x, **params)
+    n = math.prod(a.shape[d] for d in axes)
+    u = Fraction(float(np.finfo(a.dtype).eps)) / 2
+    if 2 * n * u >= 1:
+        raise ValueError("Contraction too long for the rounding-error bound")
+    g, h = n * u / (1 - n * u), 1 - u
+    alpha = _upper_constant(g / ((1 - g) * h**2), a.dtype)
+    beta = _upper_constant(1 / ((1 - g) * h**2), a.dtype)
+    c = dot(a.midpoint, b)
+    s = dot(jnp.abs(a.midpoint), jnp.abs(b))
+    t = dot(a.radius, jnp.abs(b))
+    return MidpointRadius(c, alpha * s + beta * t)
+
+
+def _midrad_endpoint_operation(operation, *args, **kwargs):
+    """Explicit endpoint algorithms for nonlinear/opaque operations.
+
+    These are not used by native add/multiply/sum or affine contractions.
+    Their existing numerical limitations remain; conversion does not certify
+    powers, transcendentals, or arbitrary user-supplied bilinear operations.
+    """
+    endpoint_args = tuple(Interval(*endpoints(x)) if is_interval(x) else x for x in args)
+    endpoint_kwargs = {
+        k: Interval(*endpoints(v)) if is_interval(v) else v for k, v in kwargs.items()
+    }
+    result = operation(*endpoint_args, **endpoint_kwargs)
+    return _midrad_from_endpoints(*endpoints(result)) if is_interval(result) else result
+
+
+class _MidpointRadiusBackend:
+    from_endpoints = staticmethod(_midrad_from_endpoints)
+    from_point = staticmethod(_midrad_point)
+    endpoints = staticmethod(_midrad_endpoints)
+    map_structure = staticmethod(jax.tree_util.tree_map)
+    add = staticmethod(_midrad_add)
+    multiply = staticmethod(_midrad_multiply)
+    multiply_points = staticmethod(_midrad_multiply)
+    multiply_interval_by_point = staticmethod(_midrad_multiply)
+    matrix_multiplication = staticmethod(_midrad_matmul)
+    sum = staticmethod(_sum_interval)
+
+    @staticmethod
+    def negative(a):
+        return MidpointRadius(-a.midpoint, a.radius)
+
+    @staticmethod
+    def subtract(a, b):
+        return _midrad_add(a, _MidpointRadiusBackend.negative(_midrad_point(b)))
+
+    @staticmethod
+    def zeros(shape, dtype=None):
+        return _midrad_point(jnp.zeros(shape, dtype))
+
+    @staticmethod
+    def zeros_like(a):
+        return jnp.zeros_like(a.midpoint)
+
+    @staticmethod
+    def ones_like(a):
+        return jnp.ones_like(a.midpoint)
+
+    @staticmethod
+    def zeros_like_interval(a):
+        return _midrad_point(jnp.zeros_like(a.midpoint))
+
+    @staticmethod
+    def append(a, b, axis=0):
+        return concatenate((_midrad_point(a), _midrad_point(b)), axis)
+
+    @staticmethod
+    def at_set(a, indices, values):
+        a, values = _midrad_point(a), _midrad_point(values)
+        return MidpointRadius(
+            a.midpoint.at[indices].set(values.midpoint), a.radius.at[indices].set(values.radius)
+        )
+
+    @staticmethod
+    def at_add(a, indices, values):
+        a = _midrad_point(a)
+        if isinstance(indices, jnp.ndarray) and indices.ndim:
+            # Preserve repeated-index semantics; do not reduce updates first.
+            values = _midrad_point(values)
+            shape = a.midpoint[indices].shape
+            values = map_structure(
+                lambda x: jnp.broadcast_to(x, shape).reshape((-1, *a.shape[1:])), values
+            )
+
+            def update(carry, item):
+                index, value = item
+                return _MidpointRadiusBackend.at_add(carry, index, value), None
+
+            return jax.lax.scan(update, a, (indices.ravel(), values))[0]
+        return _MidpointRadiusBackend.at_set(a, indices, _midrad_add(a[indices], values))
+
+    @staticmethod
+    def prod(a, axis=0, unroll=True):
+        values = map_structure(lambda x: jnp.moveaxis(x, axis, 0), a)
+        initial = _midrad_point(jnp.ones(values.shape[1:], a.dtype))
+        if unroll:
+            for i in range(values.shape[0]):
+                initial = _midrad_multiply(initial, values[i])
+            return initial
+        return jax.lax.scan(lambda acc, x: (_midrad_multiply(acc, x), None), initial, values)[0]
+
+    # These algorithms inherently use endpoints or an opaque caller function.
+    power = staticmethod(functools.partial(_midrad_endpoint_operation, power))
+    intersect = staticmethod(functools.partial(_midrad_endpoint_operation, intersect))
+    pad = staticmethod(functools.partial(_midrad_endpoint_operation, pad))
+    segment_sum = staticmethod(functools.partial(_midrad_endpoint_operation, segment_sum))
+    apply_elementwise_fn = staticmethod(
+        functools.partial(_midrad_endpoint_operation, apply_elementwise_fn)
+    )
+    arbitrary_product_bilinear = staticmethod(
+        functools.partial(_midrad_endpoint_operation, arbitrary_product_bilinear)
+    )
+    arbitrary_bilinear = staticmethod(
+        functools.partial(_midrad_endpoint_operation, arbitrary_bilinear)
+    )
+
+
+register_interval_backend(MidpointRadius, _MidpointRadiusBackend())

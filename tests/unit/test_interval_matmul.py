@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.types import Interval
+from jnp_bounds.types import Interval, MidpointRadius
 
 jax.config.update("jax_enable_x64", True)
 pytestmark = pytest.mark.required_axes(dtype={"float32", "float64"})
@@ -21,23 +21,42 @@ _DTYPES = [np.float32, np.float64]
 _DIMS = (((1,), (0,)), ((), ()))
 
 
-def _assert_exact(out, lo, hi, b, axes=(1, 0)):
+@pytest.fixture(autouse=True)
+def full_precision_matmul():
+    # The gamma_n bound assumes full mantissa products, not TF32/default GPU dots.
+    with jax.default_matmul_precision("highest"):
+        yield
+
+
+def _assert_exact(out, lo, hi, b, axes=(1, 0), source=None):
     """Object-array contractions perform exact rational arithmetic."""
+    if source is not None:
+        assert type(out) is type(source)
     rational = np.vectorize(lambda x: F(float(x)), otypes=[object])
     l, u, w = map(rational, (lo, hi, b))
+    if isinstance(source, MidpointRadius):
+        m, r = (rational(np.asarray(x)) for x in (source.midpoint, source.radius))
+        l, u = m - r, m + r
     wp, wn = np.maximum(w, 0), np.minimum(w, 0)
     lower = np.tensordot(l, wp, axes=axes) + np.tensordot(u, wn, axes=axes)
     upper = np.tensordot(u, wp, axes=axes) + np.tensordot(l, wn, axes=axes)
-    ol, ou = np.asarray(out.lower), np.asarray(out.upper)
+    ol, ou = map(np.asarray, ia.endpoints(out))
     assert ol.shape == ou.shape == lower.shape
     assert ol.dtype == ou.dtype == lo.dtype
     assert np.all(np.isfinite(ol)) and np.all(np.isfinite(ou))
-    assert np.all(rational(ol) <= lower)
+    exact_lo, exact_hi = rational(ol), rational(ou)
+    if isinstance(out, MidpointRadius):
+        m, r = (rational(np.asarray(x)) for x in (out.midpoint, out.radius))
+        exact_lo, exact_hi = m - r, m + r
+    assert np.all(exact_lo <= lower)
     assert np.all(lower <= upper)
-    assert np.all(upper <= rational(ou))
+    assert np.all(upper <= exact_hi)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize(
+    "representation", [Interval, MidpointRadius], ids=["endpoints", "midpoint_radius"]
+)
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
@@ -55,7 +74,7 @@ def _assert_exact(out, lo, hi, b, axes=(1, 0)):
         (8, 1.0, "zero"),
     ],
 )
-def test_matmul_containment(dtype, compiled, reverse, n, radius, kind):
+def test_matmul_containment(dtype, compiled, reverse, representation, n, radius, kind):
     rng = np.random.default_rng(6501)
     m = rng.normal(size=(2, n)).astype(dtype)
     b = rng.normal(size=(n, 4)).astype(dtype)
@@ -75,18 +94,17 @@ def test_matmul_containment(dtype, compiled, reverse, n, radius, kind):
     def fn(a, b):
         if reverse:
             result = ia.matrix_multiplication(
-                b.T, Interval(a.lower.T, a.upper.T), dimension_numbers=_DIMS
+                b.T, ia.map_structure(lambda x: x.T, a), dimension_numbers=_DIMS
             )
-            return Interval(result.lower.T, result.upper.T)
+            return ia.map_structure(lambda x: x.T, result)
         return ia.matrix_multiplication(a, b, dimension_numbers=_DIMS)
 
-    out = (jax.jit(fn) if compiled else fn)(
-        Interval(jnp.asarray(lo), jnp.asarray(hi)), jnp.asarray(b)
-    )
-    _assert_exact(out, lo, hi, b)
+    source = ia.from_endpoints(jnp.asarray(lo), jnp.asarray(hi), like=representation)
+    out = (jax.jit(fn) if compiled else fn)(source, jnp.asarray(b))
+    _assert_exact(out, lo, hi, b, source=source)
     if kind == "zero":
-        np.testing.assert_array_equal(out.lower, 0)
-        np.testing.assert_array_equal(out.upper, 0)
+        np.testing.assert_array_equal(ia.lower(out), 0)
+        np.testing.assert_array_equal(ia.upper(out), 0)
 
     # Native rounded endpoint evaluations, independently of exact-real tests.
     def witness(x):
@@ -94,8 +112,8 @@ def test_matmul_containment(dtype, compiled, reverse, n, radius, kind):
 
     l = jnp.where(b[None] >= 0, lo[:, :, None], hi[:, :, None])
     u = jnp.where(b[None] >= 0, hi[:, :, None], lo[:, :, None])
-    assert np.all(np.asarray(out.lower) <= np.asarray(jax.jit(witness)(l)))
-    assert np.all(np.asarray(out.upper) >= np.asarray(jax.jit(witness)(u)))
+    assert np.all(np.asarray(ia.lower(out)) <= np.asarray(jax.jit(witness)(l)))
+    assert np.all(np.asarray(ia.upper(out)) >= np.asarray(jax.jit(witness)(u)))
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)

@@ -25,7 +25,7 @@ import jax.numpy as jnp
 # before any jax computation; conftest GPU pin still applies.
 jax.config.update("jax_enable_x64", True)
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.types import Interval
+from jnp_bounds.types import Interval, MidpointRadius
 from tests._helpers import assert_close, assert_dtype
 
 # Dtype matrix for parametrize widening. Both fp32 and fp64 must hit the
@@ -2498,3 +2498,101 @@ def test_warp_corrected_endpoints_exact_reference(dtype, predicate_products):
                 context = (device, dt, av, bv, k)
                 assert row[2 * k] == -np.inf or F(float(row[2 * k])) <= lower, context
                 assert row[2 * k + 1] == np.inf or upper <= F(float(row[2 * k + 1])), context
+
+
+@pytest.mark.parametrize(
+    "representation", [Interval, MidpointRadius], ids=["endpoints", "midpoint_radius"]
+)
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("operation", ["add", "multiply", "sum"])
+def test_native_arithmetic_exact_stored_reference(dtype, compiled, operation, representation):
+    """Check exact represented sets; outward endpoint extraction must not hide misses."""
+    from fractions import Fraction
+
+    def make(midpoint, radius):
+        return ia.convert(MidpointRadius(midpoint, radius), representation)
+
+    rng = np.random.default_rng(417)
+    a = make(
+        jnp.asarray(rng.normal(size=(4, 8)), dtype), jnp.asarray(rng.uniform(0, 0.2, (4, 8)), dtype)
+    )
+    b = make(
+        jnp.asarray(rng.normal(size=(4, 8)), dtype), jnp.asarray(rng.uniform(0, 0.2, (4, 8)), dtype)
+    )
+    if operation == "multiply":
+        from itertools import product
+
+        # All signs, zero-crossings, points, ties, and each possible minimum k.
+        grid = np.asarray(list(product([-2, -1, 0, 1, 2], [0, 0.5, 1, 2], repeat=2)))
+        random = np.ldexp(rng.uniform(0.5, 2, (256, 4)), rng.integers(-30, 31, (256, 4)))
+        random[:, (0, 2)] *= rng.choice([-1, 1], (256, 2))
+        data = jnp.asarray(np.concatenate((grid, random)), dtype)
+        a, b = make(data[:, 0], data[:, 1]), make(data[:, 2], data[:, 3])
+    rational = np.vectorize(lambda x: Fraction(float(x)), otypes=[object])
+
+    def exact(x):
+        # Only the independent reference oracle inspects physical storage.
+        if isinstance(x, MidpointRadius):
+            m, r = rational(np.asarray(x.midpoint)), rational(np.asarray(x.radius))
+            return m - r, m + r
+        return tuple(rational(np.asarray(v)) for v in ia.endpoints(x))
+
+    al, au = exact(a)
+    bl, bu = exact(b)
+    if operation == "sum":
+        fn = lambda x, y: ia.sum(x, axis=0)
+        lower, upper = al.sum(axis=0), au.sum(axis=0)
+    elif operation == "add":
+        fn = ia.add
+        lower, upper = al + bl, au + bu
+    else:
+        fn = ia.multiply
+        corners = np.stack((al * bl, al * bu, au * bl, au * bu))
+        lower, upper = corners.min(axis=0), corners.max(axis=0)
+    out = (jax.jit(fn) if compiled else fn)(a, b)
+    assert isinstance(out, representation)
+    assert out.shape == lower.shape and out.dtype == dtype
+    ol, ou = exact(out)
+    assert np.all(ol <= lower)
+    assert np.all(ou >= upper)
+    if operation == "multiply":
+        # Width excess must be rounding-scale, not the old extra 2*min(p,q,t).
+        # Containment above remains strict exact-rational comparison.
+        scale = np.maximum(np.abs(lower), np.abs(upper))
+        excess = (ou - ol) - (upper - lower)
+        assert np.all(excess <= 32 * Fraction(float(np.finfo(dtype).eps)) * scale)
+        shifted = (al == 1) & (au == 3) & (bl == 1) & (bu == 3)
+        np.testing.assert_allclose(
+            np.asarray(ol[shifted], float), 1, atol=16 * np.finfo(dtype).eps, rtol=0
+        )
+        np.testing.assert_allclose(
+            np.asarray(ou[shifted], float), 9, atol=16 * np.finfo(dtype).eps, rtol=0
+        )
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_midpoint_radius_conversion(dtype):
+    from fractions import Fraction
+
+    from jnp_bounds.types import MidpointRadius
+
+    lo = jnp.asarray([-1.0, 0.1, 1e-20, 0.0, -jnp.inf, 2.0, jnp.inf], dtype)
+    hi = jnp.asarray([2.0, 0.1001, 1e-20, 0.0, 3.0, jnp.inf, jnp.inf], dtype)
+    value = jax.jit(lambda l, h: ia.from_endpoints(l, h, like=MidpointRadius))(lo, hi)
+    for i in range(4):
+        m, r, l, h = (
+            Fraction(float(x)) for x in (value.midpoint[i], value.radius[i], lo[i], hi[i])
+        )
+        assert m - r <= l <= h <= m + r
+    assert value.radius[2] == value.radius[3] == value.radius[6] == 0
+    assert value.midpoint[6] == jnp.inf
+    assert np.all(np.isinf(np.asarray(value.radius)[4:6]))
+    lower, upper = ia.endpoints(value)
+    assert np.all(np.asarray(lower) <= np.asarray(lo))
+    assert np.all(np.asarray(upper) >= np.asarray(hi))
+    assert ia.convert(value, MidpointRadius) is value
+    invalid = ia.from_endpoints(
+        jnp.asarray([1.0], dtype), jnp.asarray([-1.0], dtype), like=MidpointRadius
+    )
+    assert np.isnan(invalid.midpoint[0]) and np.isnan(invalid.radius[0])

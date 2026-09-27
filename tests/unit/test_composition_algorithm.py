@@ -383,14 +383,17 @@ def test_softplus_cheap_uses_standard_fallback(implementation):
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_public_api_reaches_softplus_cheap(monkeypatch, dim, dtype):
+@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
+def test_public_api_reaches_softplus_cheap(monkeypatch, dim, dtype, representation):
     from jnp_bounds import _softplus_composition as sc
 
     name = "compose_softplus_cheap" if dim == 1 else "compose_softplus_secant"
     implementation = Mock(wraps=getattr(sc, name))
     monkeypatch.setattr(sc, name, implementation)
     forward = lambda x: jax.nn.softplus(jax.nn.softplus(x))
-    bound = autobounds.taylor_bounds(forward, 2, composition_algorithm="softplus_cheap")
+    bound = autobounds.taylor_bounds(
+        forward, 2, composition_algorithm="softplus_cheap", interval_representation=representation
+    )
     x0 = jnp.full((dim,), 0.3, dtype=dtype)
     result = jax.jit(lambda x: bound(x, trust_region_size=jnp.array(1.0)))(x0)
     assert implementation.call_count >= 1
