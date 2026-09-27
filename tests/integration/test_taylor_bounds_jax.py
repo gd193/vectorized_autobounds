@@ -109,12 +109,9 @@ def test_public_softplus_chain_evaluation(
         2,
         composition_implementation=implementation,
         composition_algorithm=algorithm,
-        batched=implementation == "jax",
+        batched=True,
     )
-    if implementation == "jax":
-        build = jax.jit(lambda x0, radius: bound_fn(x0, trust_region_size=2 * radius[:, None]))
-    else:
-        build = jax.jit(jax.vmap(lambda x0, radius: bound_fn(x0, trust_region_size=2 * radius)))
+    build = jax.jit(lambda x0, radius: bound_fn(x0, trust_region_size=2 * radius[:, None]))
 
     @jax.jit
     def evaluate(bounds, points):

@@ -60,6 +60,13 @@ def eval(poly: MixedIntervalPolynomial, x: IntervalInput) -> IntervalInput:
     return result
 
 
+def _add_real_prefix(coeffs: jax_NDArray, prefix: jax_NDArray) -> jax_NDArray:
+    """Add known leading coefficients without a scatter or padded zero block."""
+    n = prefix.shape[0]
+    updated = coeffs[:n] + prefix
+    return updated if n == coeffs.shape[0] else jnp.concatenate((updated, coeffs[n:]), axis=0)
+
+
 @functools.partial(jax.jit, static_argnames=("dim",))
 def add_real_coeffs_only(
     poly_a: MixedIntervalPolynomial, poly_b: MixedIntervalPolynomial, dim: int
@@ -81,9 +88,8 @@ def add_real_coeffs_only(
     else:
         higher_degree_poly = poly_a if degree_a > degree_b else poly_b
         lower_degree_poly = poly_b if degree_a > degree_b else poly_a
-        indices_to_add = jnp.arange(0, lower_degree_poly.num_coeffs)
-        new_real_coeffs = higher_degree_poly.real_coeffs.at[indices_to_add].add(
-            lower_degree_poly.real_coeffs
+        new_real_coeffs = _add_real_prefix(
+            higher_degree_poly.real_coeffs, lower_degree_poly.real_coeffs
         )
     return MixedIntervalPolynomial.create(
         real_coeffs=new_real_coeffs, interval_coeffs=new_intv_coeffs, dim=dim
@@ -128,6 +134,16 @@ def add(
         higher_degree_poly = poly_a if degree_a > degree_b else poly_b
         lower_degree_poly = poly_b if degree_a > degree_b else poly_a
         num_indices_to_add = lower_degree_poly.num_coeffs
+        if (
+            lower_degree_poly.num_interval_coeffs == 0
+            and num_indices_to_add <= higher_degree_poly.num_real_coeffs
+        ):
+            return MixedIntervalPolynomial.create(
+                _add_real_prefix(higher_degree_poly.real_coeffs, lower_degree_poly.real_coeffs),
+                higher_degree_poly.interval_coeffs,
+                dim=dim,
+                basis=higher_degree_poly.basis,
+            )
 
         min_num_real_coeffs = higher_degree_poly.num_real_coeffs
         if lower_degree_poly.num_interval_coeffs != 0:
@@ -356,8 +372,9 @@ def matmul_by_point(
 
         return jax.tree.map(coefficient_first, result)
 
-    # Fixed W @ vector coefficients use vector @ W.T to retain the tested
-    # native-JVP rounding layout. Algorithm-specific precision is not swapped.
+    # W @ vector uses coefficient blocks @ W.T so both real and interval
+    # results are coefficient-first. This retains the tested real/JVP layout.
+    # Algorithm-specific precision is not swapped.
     precision = params.get("precision")
     standard_precision = (
         precision is None
@@ -367,7 +384,6 @@ def matmul_by_point(
             and all(isinstance(p, jax.lax.Precision) for p in precision)
         )
     )
-    real_contract = contract
     if (
         not polynomial_on_left
         and point.ndim == 2
@@ -375,15 +391,15 @@ def matmul_by_point(
         and params["dimension_numbers"] == (((1,), (0,)), ((), ()))
         and standard_precision
     ):
-        real_params = dict(
+        canonical_params = dict(
             params, dimension_numbers=(((1,), (1,)), ((), ())), out_sharding=output_sharding
         )
         if isinstance(precision, tuple):
-            real_params["precision"] = precision[::-1]
-        real_contract = functools.partial(contract, left=True, dot_params=real_params, axis=0)
+            canonical_params["precision"] = precision[::-1]
+        contract = functools.partial(contract, left=True, dot_params=canonical_params, axis=0)
 
     empty = jnp.empty((0, *output_shape), dtype=output_dtype, out_sharding=output_sharding)
-    real = cast(jax_NDArray, real_contract(poly.real_coeffs)) if poly.num_real_coeffs else empty
+    real = cast(jax_NDArray, contract(poly.real_coeffs)) if poly.num_real_coeffs else empty
     interval = (
         cast(Interval, contract(poly.interval_coeffs))
         if poly.num_interval_coeffs

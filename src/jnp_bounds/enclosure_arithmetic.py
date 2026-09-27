@@ -422,6 +422,8 @@ class TaylorEnclosureArithmetic:
     def get_elementwise_fun(
         self,
         get_elementwise_enclosure: Callable[[jax_NDArray, Interval, int], TaylorEnclosure],
+        *,
+        query_region: Interval | None = None,
     ) -> Callable[[TaylorEnclosure, Interval | None], TaylorEnclosure]:
         """Returns elementwise function that inputs/output TaylorEnclosures."""
         # If the activation has a Warp-registered fused kernel, remember its
@@ -457,6 +459,8 @@ class TaylorEnclosureArithmetic:
                 )
                 and arg_enclosure.basis == "monomial"
             )
+            if query_region is not None and not use_softplus_cheap:
+                raise NotImplementedError("Batched Warp requires the degree-2 Softplus path")
             if use_softplus_cheap:
                 if self.composition_implementation != "jax":
                     from jnp_bounds.warp_kernels.compose_polynomials.softplus import (
@@ -465,7 +469,8 @@ class TaylorEnclosureArithmetic:
 
                     return compose_softplus_warp(
                         arg_enclosure,
-                        self.trust_region,
+                        self.trust_region if query_region is None else query_region,
+                        batched=query_region is not None,
                         fused=self.composition_implementation == "warp_fused",
                         compute_dtype=_resolve_compute_dtype(
                             self.precision_mode, arg_enclosure.dtype

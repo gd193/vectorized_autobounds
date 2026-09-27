@@ -190,7 +190,10 @@ def test_affine_dot_outer_vmap_and_precision(dtype, algorithm):
     assert dots[0].params["dimension_numbers"] == (((1,), (1,)), ((), ()))
     assert dots[0].invars[0].aval.shape == ((4, 3) if algorithm else (2, 3))
     for dot in dots[1:]:
-        assert dot.params["precision"] == eqn.params["precision"]
+        # Both coefficient blocks now use the same operand orientation;
+        # per-operand precision follows the operand, not its former side.
+        assert dot.params["precision"] == dots[0].params["precision"]
+        assert dot.invars[0].aval.shape == ((4, 3) if algorithm else (1, 3))
         assert dot.params["preferred_element_type"] == np.dtype(dtype)
 
 

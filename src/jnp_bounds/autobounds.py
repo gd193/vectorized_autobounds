@@ -135,7 +135,7 @@ def taylor_bounds(
         Coefficients stay ``[C, B, *output_shape]`` throughout the walk; parameters
         are shared. Regions match centers; widths may be scalar, ``[B, 1]``,
         or ``[B, D]``. The returned bound evaluates one point per query.
-        Currently supported by the JAX backend only.
+        Supported by JAX and degree-2 opt-in Warp Softplus composition.
 
     Returns:
       A function ``bound_fn`` whose positional args mirror those of ``f``
@@ -155,8 +155,12 @@ def taylor_bounds(
     if max_degree < 0:
         raise ValueError(max_degree)
 
-    if batched and composition_implementation not in (None, "jax"):
-        raise ValueError("Coefficient-major query batching currently requires the JAX backend")
+    if (
+        batched
+        and composition_implementation in ("warp", "warp_fused")
+        and (composition_algorithm != "softplus_cheap" or max_degree != 2)
+    ):
+        raise ValueError("Coefficient-major Warp batching requires degree-2 softplus_cheap")
 
     # Count how many positional params ``f`` declares; all but the last are
     # runtime constants (``params``) of the bound walk. ``n_f_param_args=0``
@@ -241,6 +245,11 @@ def taylor_bounds(
         # Validate configuration even when the graph returns an input or constant.
         base_arithmetic = make_arithmetic(trust_region[0] if batched else trust_region)
         base_rules = intermediate_enclosures.pushforward_funs(base_arithmetic)
+        batched_rules = (
+            intermediate_enclosures.batched_elementwise_funs(base_arithmetic, trust_region)
+            if batched
+            else {}
+        )
         # Trace the original single-query function, preserving JAX promotion semantics.
         query_spec = jax.ShapeDtypeStruct(
             x0.shape[1:] if batched else x0.shape,
@@ -276,12 +285,14 @@ def taylor_bounds(
             )
 
         def identity_enclosure(center: jax_NDArray) -> MixedIntervalPolynomial:
-            if center.ndim != 1:
+            if center.ndim != (2 if batched else 1):
                 raise NotImplementedError("The bounded input must be a vector [D]")
-            dim = center.shape[0]
+            dim = center.shape[-1]
             identity = jnp.asarray(
                 dim_degree_to_exponents_cache.static[(dim, 1)][0][1:], dtype=center.dtype
             )
+            if batched:
+                identity = jnp.broadcast_to(identity[:, None, :], (dim, *center.shape))
             empty = jnp.empty((0, *center.shape), dtype=center.dtype)
             return MixedIntervalPolynomial.create(
                 real_coeffs=jnp.concatenate((center[None], identity), axis=0),
@@ -291,9 +302,7 @@ def taylor_bounds(
 
         if max_degree == 0:
             raise NotImplementedError("max_degree=0 not implemented yet")
-        x0_enclosure = (
-            jax.vmap(identity_enclosure, out_axes=1)(x0) if batched else identity_enclosure(x0)
-        )
+        x0_enclosure = identity_enclosure(x0)
 
         assert len(closed_jaxpr.consts) == len(jaxpr.constvars)
         # x0 is the LAST invar (param invars precede it); bind its enclosure here.
@@ -337,7 +346,15 @@ def taylor_bounds(
                     intermediate_enclosures.constant_intermediate_enclosure(v) for v in vals
                 )
 
-            if mapped:
+            if (
+                mapped
+                and eqn.primitive in batched_rules
+                and any(not i.is_constant() for i in invar_intermediates)
+            ):
+                enclosure = batched_rules[eqn.primitive](*invar_intermediates, **eqn.params)
+                base_arithmetic._validate_taylor_enclosure(enclosure)  # pyright: ignore[reportPrivateUsage]
+                outvar_intermediates = (IntermediateEnclosure(enclosure=enclosure),)
+            elif mapped:
                 # Query dependence is independent of polynomial degree: x**0
                 # remains mapped even though its enclosure has one coefficient.
                 input_axes = tuple(

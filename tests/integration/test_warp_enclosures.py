@@ -871,7 +871,8 @@ def test_warp_taylor_coeffs_match_jax_deg2(name, dt_str, jnp_dt, wp_dt, np_dt):
 @pytest.mark.parametrize(
     "dtype,dim,features",
     [(dtype, dim, 16) for dtype in (jnp.float32, jnp.float64) for dim in (1, 2, 3)]
-    + [(jnp.float32, 3, 7)],
+    + [(jnp.float32, 3, 7)]
+    + [(dtype, dim, 1) for dtype in (jnp.float32, jnp.float64) for dim in (1, 2, 3)],
 )
 @pytest.mark.parametrize("affine", [False, True])
 def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine):
@@ -913,6 +914,50 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine):
                 jax.tree.map(lambda x: x[q], batched),
                 single,
             )
+        # Direct coefficient-major launch: no per-query coefficient transpose
+        # at the FFI boundary. Distinct regions catch query/feature indexing bugs.
+        from jnp_bounds.warp_kernels.compose_polynomials.softplus import compose_softplus_warp
+
+        inner_batch = MixedIntervalPolynomial.create(
+            jnp.moveaxis(real, 0, 1),
+            Interval(jnp.moveaxis(lower, 0, 1), jnp.moveaxis(upper, 0, 1)),
+            dim=dim,
+        )
+
+        def direct_call(p, z):
+            return compose_softplus_warp(p, z, fused=implementation == "warp_fused", batched=True)
+
+        direct = jax.jit(direct_call)(inner_batch, Interval(zl, zu))
+        program = jax.make_jaxpr(direct_call)(inner_batch, Interval(zl, zu)).jaxpr
+        calls = [eq for eq in program.eqns if eq.primitive.name == "ffi_call"]
+        assert len(calls) == (1 if implementation == "warp_fused" else 2)
+        # Output-only buffers must not be passed back as initialized inputs.
+        assert [len(eq.invars) for eq in calls] == (
+            [3 if affine else 5] if implementation == "warp_fused" else [5, 6 if affine else 8]
+        )
+        assert all(eq.invars[0].aval.shape == (dim, queries) for eq in calls)
+        assert all(
+            eq.invars[0].aval.shape == (queries, dim)
+            for eq in program.eqns
+            if eq.primitive.name == "transpose"
+        )
+        jax.tree.map(
+            np.testing.assert_array_equal,
+            direct,
+            jax.tree.map(lambda x: jnp.moveaxis(x, 0, 1), batched),
+        )
+        if affine:
+            # Register-zero specialization agrees with an explicitly quadratic
+            # input whose top coefficients are zero; no tolerance change.
+            zero = jnp.zeros((dim * (dim + 1) // 2, queries, features), dtype)
+            padded = MixedIntervalPolynomial.create(
+                inner_batch.real_coeffs, Interval(zero, zero), dim=dim
+            )
+            jax.tree.map(
+                np.testing.assert_array_equal,
+                direct,
+                jax.jit(direct_call)(padded, Interval(zl, zu)),
+            )
         # The adapter also accepts scalar polynomials and multi-axis batches.
         for shape in ((), (2, features // 2) if features % 2 == 0 else (1, features)):
             take = 1 if not shape else features
@@ -937,7 +982,6 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine):
             )
         results.append(batched)
     jax.tree.map(np.testing.assert_array_equal, *results)
-    from jnp_bounds.warp_kernels.compose_polynomials.softplus import compose_softplus_warp
 
     # A shared (dim,) region is read once per query; per-output regions keep the
     # general (dim, features) layout. Identical values must give identical bits.
@@ -1062,6 +1106,22 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
         buffers = [wp.array(x, device="cuda:0") for x in host]
         wp.launch(kernel, dim=size, inputs=buffers, device="cuda:0")
         outputs.append([b.numpy() for b in buffers[2:]])
+    # Same pathological inputs in coefficient-major buffers exercise volatile
+    # reloads as well as the ordinary fast-path addressing.
+    kernel = build((size,), dtype, dim).kernel
+    kernel.module.options.update(options)
+    kernel.module.mark_modified()
+    buffers = [wp.array(np.ascontiguousarray(x), device="cuda:0") for x in (lo, hi, r, al, au)]
+    wp.launch(kernel, dim=size, inputs=buffers, device="cuda:0")
+    outputs.append(
+        [
+            np.moveaxis(b.numpy().reshape(-1, queries, features), 0, 1).reshape(-1, features)
+            for b in buffers[2:]
+        ]
+    )
+    # Check the layout change before any known checked-vs-FMA discrepancy.
+    for got, want in zip(outputs[-1], outputs[2]):
+        np.testing.assert_array_equal(got, want)
     for actual in outputs[1:]:
         for got, want in zip(actual, outputs[0]):
             np.testing.assert_array_equal(got, want)  # NaN == NaN

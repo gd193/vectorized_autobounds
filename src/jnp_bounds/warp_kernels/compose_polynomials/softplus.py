@@ -166,13 +166,16 @@ def build_softplus_kernel(
     mode="fused",
     return_jax_ffi_flag=True,
     compute_dtype=None,
-    shared_region=False,
+    region_features: int = 1,
+    affine: bool = False,
 ):
     """Coefficient-axis-first wrappers: enclose, compose, or fused.
 
     Arrays are flattened to (coefficients, prod(data_shape)) by the caller.
     Region arrays have the same trailing query shape, including under vmap,
-    or with shared_region a single column (dim, 1) read by every output.
+    with each region column shared by region_features consecutive outputs.
+    Affine inputs have no quadratic buffer to read: zero coefficients are
+    constructed in registers, and the quadratic outputs are allocated by FFI.
     Native precision only: mixed-precision endpoint stores need a separate audit.
     """
     if compute_dtype is not None and jnp.dtype(compute_dtype) != jnp.dtype(jnp_dtype):
@@ -183,6 +186,8 @@ def build_softplus_kernel(
     prepare, enclose, compose = softplus_composition_functions(dtype, dim)
     prepare_fast, _, compose_fast = softplus_composition_functions(dtype, dim, unchecked=True)
     batch = (prod(data_shape),)
+    if region_features < 1 or batch[0] % region_features:
+        raise ValueError("region_features must be a positive divisor of the output count")
     n = dim * (dim + 1) // 2
     # JAX FFI guarantees packed row-major arrays (any dtype/dim): compile-time
     # strides keep 64-bit addresses from living through the math. Raw Warp
@@ -192,9 +197,9 @@ def build_softplus_kernel(
     two_pass = dim > 1
     io = create_mixed_coeff_io(2, dim + 1, n, dtype, batch, contiguous=contiguous)
     outer_io = create_mixed_coeff_io(2, 2, 1, dtype, batch, contiguous=contiguous)
-    # A shared region is indexed by query only: every thread of a warp loads
-    # the same address, and no (dim, outputs) broadcast buffer is needed.
-    region_batch = (1,) if shared_region else batch
+    # Features of the same query share region addresses; no (dim, outputs)
+    # broadcast buffer is needed.
+    region_batch = (batch[0] // region_features,)
     region_io = create_real_coeff_io(2, dim, dtype, region_batch, contiguous=contiguous)
     # The checked fallback re-reads inputs with volatile loads: nothing from the
     # fast pass (or its inputs) has to stay live for it, keeping registers low.
@@ -205,13 +210,10 @@ def build_softplus_kernel(
     wr, wa, wb = io.write_real, io.write_intv_l, io.write_intv_u
     ro, rol, rou = outer_io.read_real, outer_io.read_intv_l, outer_io.read_intv_u
     wo, wol, wou = outer_io.write_real, outer_io.write_intv_l, outer_io.write_intv_u
-    features = batch[0]
 
     @wp.func
     def region_tid(tid: wp.int32) -> wp.int32:
-        if wp.static(shared_region):
-            return tid / wp.int32(wp.static(features))
-        return tid
+        return tid / wp.int32(wp.static(region_features))
 
     arr = wp.array2d(dtype=dtype)
     _, outer_t, _ = get_enclosure_types(dtype)
@@ -222,7 +224,9 @@ def build_softplus_kernel(
         @wp.func
         def load(zl: arr, zu: arr, r: arr, al: arr, au: arr, tid: wp.int32):
             q = region_tid(tid)
-            top = rb(au, ra(al, a_t(), tid), tid)
+            top = a_t()
+            if wp.static(not affine):
+                top = rb(au, ra(al, top, tid), tid)
             return rr(r, r_t(), tid), top, rz(zl, z_t(), q), rz(zu, z_t(), q)
 
         return load
@@ -311,51 +315,67 @@ def build_softplus_kernel(
 
         kernel = softplus_fused
         outputs = ["r", "al", "au"]
-    return wrap_ffi(kernel, batch, outputs, return_jax_ffi_flag)
+    if mode == "enclose":
+        output_only_shapes = {
+            "out_r": (2, batch[0]),
+            "out_l": (1, batch[0]),
+            "out_u": (1, batch[0]),
+        }
+    elif affine:
+        output_only_shapes = {"al": (n, batch[0]), "au": (n, batch[0])}
+    else:
+        output_only_shapes = None
+    return wrap_ffi(
+        kernel, batch, outputs, return_jax_ffi_flag, output_only_shapes=output_only_shapes
+    )
 
 
-def compose_softplus_warp(inner, region, *, fused, compute_dtype=None):
+def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=False):
     """JAX-facing adapter; reshape/broadcast only, no duplicate device math.
 
     Like the ND JAX algorithm, recompute the domain rather than trusting an
-    optional full-range hint. Affine inputs use exact-zero quadratic buffers.
+    optional full-range hint. Affine inputs carry an empty quadratic block;
+    its exact-zero coefficients are constructed inside the kernel.
+    With batched=True, coefficients are [C,B,...] and regions [B,D]; only
+    the small region buffer is transposed, never the coefficient arrays.
     """
     from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
-    dim = region.shape[0]
+    dim = region.shape[1] if batched else region.shape[0]
     shape = inner.data_shape
     n = dim * (dim + 1) // 2
     batch = prod(shape)
     real = inner.real_coeffs.reshape(dim + 1, batch)
-    if inner.num_interval_coeffs:
-        lower = inner.interval_coeffs.lower.reshape(n, batch)
-        upper = inner.interval_coeffs.upper.reshape(n, batch)
-    else:
-        lower = upper = jnp.zeros((n, batch), dtype=inner.dtype)
-    shared = prod(region.shape[1:]) == 1
-    if shared:
+    affine = inner.num_interval_coeffs == 0
+    lower = inner.interval_coeffs.lower.reshape(inner.num_interval_coeffs, batch)
+    upper = inner.interval_coeffs.upper.reshape(inner.num_interval_coeffs, batch)
+    coeff_inputs = (real,) if affine else (real, lower, upper)
+    if batched:
+        if not shape or region.shape != (shape[0], dim):
+            raise ValueError("Query regions must be [B,D] for coefficients [C,B,...]")
+        region_features = prod(shape[1:])
+        zl, zu = region.lower.T, region.upper.T
+    elif prod(region.shape[1:]) == 1:
+        region_features = batch
         zl, zu = region.lower.reshape(dim, 1), region.upper.reshape(dim, 1)
     else:
+        region_features = 1
         region_shape = (dim,) + (1,) * (len(shape) + 1 - region.ndim) + region.shape[1:]
         zl, zu = (
             jnp.broadcast_to(z.reshape(region_shape), (dim, *shape)).reshape(dim, batch)
             for z in (region.lower, region.upper)
         )
-    build = partial(build_softplus_kernel, compute_dtype=compute_dtype, shared_region=shared)
+    build = partial(
+        build_softplus_kernel,
+        compute_dtype=compute_dtype,
+        region_features=region_features,
+        affine=affine,
+    )
     if fused:
-        result = build(shape, inner.dtype, dim, "fused")(zl, zu, real, lower, upper)
+        result = build(shape, inner.dtype, dim, "fused")(zl, zu, *coeff_inputs)
     else:
-        outer = build(shape, inner.dtype, dim, "enclose")(
-            zl,
-            zu,
-            real,
-            lower,
-            upper,
-            jnp.empty((2, batch), inner.dtype),
-            jnp.empty((1, batch), inner.dtype),
-            jnp.empty((1, batch), inner.dtype),
-        )
-        result = build(shape, inner.dtype, dim, "compose")(zl, zu, *outer, real, lower, upper)
+        outer = build(shape, inner.dtype, dim, "enclose")(zl, zu, real, lower, upper)
+        result = build(shape, inner.dtype, dim, "compose")(zl, zu, *outer, *coeff_inputs)
     r, lo, hi = result
     return MixedIntervalPolynomial.create(
         r.reshape(dim + 1, *shape),

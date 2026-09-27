@@ -1051,6 +1051,34 @@ def test_add_real_coeffs_only_structural(dim, degree_a, degree_b):
     )
 
 
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("dim", [1, 2, 3])
+def test_point_add_preserves_coefficient_major_tail(dtype, dim):
+    """Bias only updates c0; other coefficient planes are forwarded untouched."""
+    shape = (5, 7)
+    real = jnp.arange((dim + 1) * 35, dtype=dtype).reshape(dim + 1, *shape) / 8
+    real = real.at[1, 0, 0].set(dtype(-0.0))
+    lower = jnp.full((dim * (dim + 1) // 2, *shape), -0.5, dtype)
+    upper = lower + dtype(0.25)
+    poly = MixedIntervalPolynomial.create(real, Interval(lower, upper), dim=dim)
+    bias = jnp.arange(7, dtype=dtype)[None] / 4
+    empty = jnp.empty((0, 7), dtype)
+    point = MixedIntervalPolynomial.create(bias, Interval(empty, empty), dim=dim)
+
+    def add(p, b):
+        return ipoly.add.__wrapped__(p, b, dim)
+
+    for lhs, rhs in ((poly, point), (point, poly)):
+        result = jax.jit(add)(lhs, rhs)
+        np.testing.assert_array_equal(result.real_coeffs[0], real[0] + bias[0])
+        np.testing.assert_array_equal(result.real_coeffs[1:], real[1:])
+        np.testing.assert_array_equal(np.signbit(result.real_coeffs[1:]), np.signbit(real[1:]))
+        np.testing.assert_array_equal(result.interval_coeffs.lower, lower)
+        np.testing.assert_array_equal(result.interval_coeffs.upper, upper)
+        program = jax.make_jaxpr(add)(lhs, rhs).jaxpr
+        assert not any(eq.primitive.name.startswith("scatter") for eq in program.eqns)
+
+
 def test_add_real_coeffs_only_returns_empty_interval_block():
     """Output's interval_coeffs slot must be empty — fast path is
     real-only by contract."""

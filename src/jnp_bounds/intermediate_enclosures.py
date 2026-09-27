@@ -219,13 +219,36 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
     return fun
 
 
-def _elementwise_pushforward_fun(arithmetic, get_enclosure):
-    f = arithmetic.get_elementwise_fun(get_enclosure)
+def _elementwise_pushforward_fun(arithmetic, get_enclosure, *, query_region=None):
+    f = arithmetic.get_elementwise_fun(get_enclosure, query_region=query_region)
 
     def g(intermediate, **params):
         return f(intermediate.enclosure, intermediate.trust_region)
 
     return g
+
+
+def batched_elementwise_funs(arithmetic, query_region):
+    """Rules that consume [C,B,...] directly instead of per-query vmap.
+
+    Only the opt-in degree-2 Warp Softplus kernels support per-query regions.
+    Other rules retain the ordinary single-query interpreter path.
+    """
+    from jnp_bounds.primitive_enclosures import softplus_enclosure
+
+    if not (
+        arithmetic.softplus_cheap
+        and arithmetic.max_degree == 2
+        and arithmetic.composition_implementation in ("warp", "warp_fused")
+    ):
+        return {}
+    return {
+        primitive: _elementwise_pushforward_fun(
+            arithmetic, get_enclosure, query_region=query_region
+        )
+        for primitive, get_enclosure in _ELEMENTWISE_PRIMITIVE_ENCLOSURES.items()
+        if get_enclosure is softplus_enclosure
+    }
 
 
 def _pass_thru_pushforward_fun(primitive):

@@ -125,7 +125,7 @@ def _bench_softplus(args):
     Nsight Compute can target regex:softplus_fused with --launch-skip=WARMUP
     --launch-count=1. Block-size experiments here use raw Warp; the installed
     JAX FFI adapter fixes its block size at 256. Use its packed kernel here,
-    with the same (queries * coefficients, hidden features) layout as vmap.
+    with coefficient-major (coefficients, queries * hidden features) buffers.
     Cache state and clocks are not controlled: use Nsight for bottleneck data.
     """
     import numpy as np
@@ -147,7 +147,7 @@ def _bench_softplus(args):
         raise ValueError("Require positive hidden size/iterations and nonnegative warmup")
     print(
         f"{device.name}: Softplus dim={dim}, {dtype.__name__}, "
-        f"block={args.block_dim}, region={args.region_layout}, FMA=on"
+        f"block={args.block_dim}, region={args.region_layout}, layout=CBH, FMA=on"
     )
     print(
         "queries,outputs,compile_load_ms,kernel_median_ms,kernel_p10_ms,kernel_p90_ms,outputs_per_s"
@@ -158,21 +158,23 @@ def _bench_softplus(args):
         batch = queries * features
         radius = rng.choice([0.005, 0.02, 0.5, 2.0], (queries, 1, 1)).astype(dtype)
         columns = 1 if shared else features
-        region = np.broadcast_to(radius, (queries, dim, columns)).reshape(-1, columns).copy()
+        region = np.moveaxis(np.broadcast_to(radius, (queries, dim, columns)), 0, 1)
+        region = region.reshape(dim, queries * columns).copy()
         real = rng.uniform(-2, 2, (queries, dim + 1, features)).astype(dtype)
         real[:, 0] = rng.uniform(-40, 40, (queries, features)).astype(dtype)
-        arrays = [
-            -region,
-            region,
-            real.reshape(-1, features),
-            rng.uniform(-0.2, 0, (queries * n, features)).astype(dtype),
-            rng.uniform(0, 0.2, (queries * n, features)).astype(dtype),
+        arrays = [-region, region] + [
+            np.moveaxis(x, 0, 1).reshape(x.shape[1], batch).copy()
+            for x in (
+                real,
+                rng.uniform(-0.2, 0, (queries, n, features)).astype(dtype),
+                rng.uniform(0, 0.2, (queries, n, features)).astype(dtype),
+            )
         ]
         buffers = [wp.array(x, device=device) for x in arrays]
         originals = [wp.clone(x) for x in buffers[2:]]
         start = time.perf_counter()
         kernel = build_softplus_kernel(
-            (features,), np.dtype(dtype), dim, shared_region=shared
+            (batch,), np.dtype(dtype), dim, region_features=features if shared else 1
         ).kernel
         kernel.module.load(device, block_dim=args.block_dim)
         compile_ms = (time.perf_counter() - start) * 1000
