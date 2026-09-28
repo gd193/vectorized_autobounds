@@ -330,7 +330,19 @@ def taylor_bounds(
         query_vars = {jaxpr.invars[-1]} if batched else set()
         # JAX axis specifications are integer pytree prefixes, not array values.
         query_axes = IntermediateEnclosure(cast(Any, 1), cast(Any, 0))
-        for eqn in jaxpr.eqns:
+        bias_fusions = (
+            intermediate_enclosures.softplus_bias_fusions(jaxpr)
+            if trace_hook is None
+            and max_degree == 2
+            and composition_algorithm == "softplus_cheap"
+            and composition_implementation in ("warp", "warp_fused")
+            and precision_mode in (None, "fp32" if x0.dtype == jnp.float32 else "fp64")
+            else {}
+        )
+        skip_through = -1
+        for eqn_index, eqn in enumerate(jaxpr.eqns):
+            if eqn_index <= skip_through:
+                continue
             invar_intermediates = [
                 intermediate_enclosures.get_intermediate(
                     invar, var_to_intermediate, like=trust_region
@@ -338,6 +350,49 @@ def taylor_bounds(
                 for invar in eqn.invars
             ]
             mapped = any(isinstance(var, jex.core.Var) and var in query_vars for var in eqn.invars)
+
+            activation = bias_fusions.get(eqn_index)
+            if activation is not None:
+                point_indices = [
+                    i
+                    for i, value in enumerate(invar_intermediates)
+                    if value.is_constant()
+                    and not (
+                        isinstance(eqn.invars[i], jex.core.Var) and eqn.invars[i] in query_vars
+                    )
+                ]
+                if len(point_indices) == 1:
+                    k = point_indices[0]
+                    bias = invar_intermediates[k].constant_value()
+                    inner = invar_intermediates[1 - k].enclosure
+                    dim = x0.shape[-1]
+                    feature_shape = inner.data_shape[1:] if mapped else inner.data_shape
+                    eligible = (
+                        inner.num_real_coeffs == dim + 1
+                        and inner.num_interval_coeffs in (0, dim * (dim + 1) // 2)
+                        and inner.basis == "monomial"
+                        and bias.dtype == inner.dtype
+                        and jnp.broadcast_shapes(bias.shape, feature_shape) == feature_shape
+                    )
+                    if eligible:
+                        from jnp_bounds.warp_kernels.compose_polynomials.softplus import (
+                            compose_softplus_warp,
+                        )
+
+                        enclosure = compose_softplus_warp(
+                            inner,
+                            trust_region,
+                            bias=bias,
+                            batched=mapped,
+                            fused=composition_implementation == "warp_fused",
+                        )
+                        outvar = activation.outvars[0]
+                        skip_through = eqn_index + 1
+                        base_arithmetic._validate_taylor_enclosure(enclosure)  # pyright: ignore[reportPrivateUsage]
+                        var_to_intermediate[outvar] = IntermediateEnclosure(enclosure=enclosure)
+                        if mapped:
+                            query_vars.add(outvar)
+                        continue
 
             def propagate(
                 region: IntervalRep, *inputs: IntermediateEnclosure, eqn: jex.core.JaxprEqn = eqn

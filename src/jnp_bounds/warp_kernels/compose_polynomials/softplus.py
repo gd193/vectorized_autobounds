@@ -19,7 +19,10 @@ from jnp_bounds.warp_kernels.interval_arithmetic import (
     corrected_interval_arithmetic,
     midpoint_radius_functions,
 )
-from jnp_bounds.warp_kernels.utils.coeff_io import create_mixed_coeff_io, create_real_coeff_io
+from jnp_bounds.warp_kernels.utils.coeff_io import (
+    create_mixed_coeff_io,
+    create_real_coeff_io,
+)
 from jnp_bounds.warp_kernels.utils.misc import wrap_ffi
 from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map, get_enclosure_types
 
@@ -172,6 +175,7 @@ def build_softplus_kernel(
     region_features: int = 1,
     affine: bool = False,
     interval_representation: str = "endpoints",
+    bias_size: int = 0,
 ):
     """Coefficient-axis-first wrappers: enclose, compose, or fused.
 
@@ -180,6 +184,8 @@ def build_softplus_kernel(
     with each region column shared by region_features consecutive outputs.
     Affine inputs have no quadratic buffer to read: zero coefficients are
     constructed in registers, and the quadratic outputs are allocated by FFI.
+    Bias is a flattened feature buffer (empty when absent), added only to c0
+    by the shared loader, including checked reloads. It is not stored separately.
     Native precision only: mixed-precision stores need a separate audit.
     midpoint_radius specializes input/output storage; endpoint formulas stay
     register-local. Separate enclose/compose rounds its elemental interval once
@@ -192,6 +198,8 @@ def build_softplus_kernel(
     if interval_representation not in ("endpoints", "midpoint_radius"):
         raise ValueError(f"Unknown interval representation {interval_representation!r}")
     midrad = interval_representation == "midpoint_radius"
+    if bias_size < 0 or (bias_size and prod(data_shape) % bias_size):
+        raise ValueError("bias_size must divide the flattened output count")
     dtype = wp.dtype_from_jax(jnp_dtype)
     pack, unpack = midpoint_radius_functions(dtype)
     interval = dtype_to_vec2_map[dtype]
@@ -228,13 +236,14 @@ def build_softplus_kernel(
         return tid / wp.int32(wp.static(region_features))
 
     arr = wp.array2d(dtype=dtype)
+    bias_arr = wp.array(dtype=dtype)
     _, outer_t, _ = get_enclosure_types(dtype)
 
     def loader(io, region_io):
         rr, ra, rb, rz = io.read_real, io.read_intv_l, io.read_intv_u, region_io.reader
 
         @wp.func
-        def load(zl: arr, zu: arr, r: arr, al: arr, au: arr, tid: wp.int32):
+        def load(zl: arr, zu: arr, r: arr, al: arr, au: arr, bias: bias_arr, tid: wp.int32):
             q = region_tid(tid)
             top = a_t()
             if wp.static(not affine):
@@ -249,7 +258,13 @@ def build_softplus_kernel(
                     value = unpack(interval(lo[i], hi[i]))
                     lo[i] = value[0]
                     hi[i] = value[1]
-            return rr(r, r_t(), tid), top, lo, hi
+            real = rr(r, r_t(), tid)
+            if wp.static(bias_size > 0):
+                # FFI outer vmap stacks complete launches, including bias buffers.
+                group = tid / wp.int32(wp.static(batch[0]))
+                feature = tid % wp.int32(wp.static(bias_size))
+                real[0] = real[0] + bias[group * wp.int32(wp.static(bias_size)) + feature]
+            return real, top, lo, hi
 
         return load
 
@@ -270,10 +285,18 @@ def build_softplus_kernel(
 
         @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
         def softplus_enclose(
-            zl: arr, zu: arr, r: arr, al: arr, au: arr, out_r: arr, out_l: arr, out_u: arr
+            zl: arr,
+            zu: arr,
+            bias: bias_arr,
+            r: arr,
+            al: arr,
+            au: arr,
+            out_r: arr,
+            out_l: arr,
+            out_u: arr,
         ):
             tid = wp.tid()
-            real, top, lo, hi = load(zl, zu, r, al, au, tid)
+            real, top, lo, hi = load(zl, zu, r, al, au, bias, tid)
             ctx = prepare_fast(real, top, lo, hi)
             domain = ctx.domain
             if wp.static(two_pass):  # noqa: SIM102 (static pruning needs its own if)
@@ -298,10 +321,18 @@ def build_softplus_kernel(
 
         @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
         def softplus_compose(
-            zl: arr, zu: arr, outer_r: arr, outer_l: arr, outer_u: arr, r: arr, al: arr, au: arr
+            zl: arr,
+            zu: arr,
+            bias: bias_arr,
+            outer_r: arr,
+            outer_l: arr,
+            outer_u: arr,
+            r: arr,
+            al: arr,
+            au: arr,
         ):
             tid = wp.tid()
-            real, top, lo, hi = load(zl, zu, r, al, au, tid)
+            real, top, lo, hi = load(zl, zu, r, al, au, bias, tid)
             oreal = ro(outer_r, or_t(), tid)
             otop = rou(outer_u, rol(outer_l, oa_t(), tid), tid)
             bounds = interval(otop[0], otop[1])
@@ -315,7 +346,7 @@ def build_softplus_kernel(
             else:
                 # Stores sit in both arms so no fast result lives through the rare one.
                 if wp.isnan(probe):
-                    real2, top2, lo2, hi2 = reload(zl, zu, r, al, au, tid)
+                    real2, top2, lo2, hi2 = reload(zl, zu, r, al, au, bias, tid)
                     ctx2 = prepare(real2, top2, lo2, hi2)
                     checked_real, checked_top, _ = compose(real2, top2, lo2, hi2, outer, ctx2)
                     store(r, al, au, checked_real, checked_top, tid)
@@ -326,10 +357,9 @@ def build_softplus_kernel(
         outputs = ["r", "al", "au"]
     else:
 
-        @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-        def softplus_fused(zl: arr, zu: arr, r: arr, al: arr, au: arr):
-            tid = wp.tid()
-            real, top, lo, hi = load(zl, zu, r, al, au, tid)
+        @wp.func
+        def fused_thread(zl: arr, zu: arr, bias: bias_arr, r: arr, al: arr, au: arr, tid: wp.int32):
+            real, top, lo, hi = load(zl, zu, r, al, au, bias, tid)
             ctx = prepare_fast(real, top, lo, hi)
             outer = enclose(real[0], ctx.domain[0], ctx.domain[1])
             fast_real, fast_top, probe = compose_fast(real, top, lo, hi, outer, ctx)
@@ -338,13 +368,17 @@ def build_softplus_kernel(
             else:
                 # Stores sit in both arms so no fast result lives through the rare one.
                 if wp.isnan(probe):
-                    real2, top2, lo2, hi2 = reload(zl, zu, r, al, au, tid)
+                    real2, top2, lo2, hi2 = reload(zl, zu, r, al, au, bias, tid)
                     ctx2 = prepare(real2, top2, lo2, hi2)
                     outer2 = enclose(real2[0], ctx2.domain[0], ctx2.domain[1])
                     checked_real, checked_top, _ = compose(real2, top2, lo2, hi2, outer2, ctx2)
                     store(r, al, au, checked_real, checked_top, tid)
                 else:
                     store(r, al, au, fast_real, fast_top, tid)
+
+        @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
+        def softplus_fused(zl: arr, zu: arr, bias: bias_arr, r: arr, al: arr, au: arr):
+            fused_thread(zl, zu, bias, r, al, au, wp.tid())
 
         kernel = softplus_fused
         outputs = ["r", "al", "au"]
@@ -363,7 +397,7 @@ def build_softplus_kernel(
     )
 
 
-def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=False):
+def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=False, bias=None):
     """JAX-facing adapter; reshape/broadcast only, no duplicate device math.
 
     Like the ND JAX algorithm, recompute the domain rather than trusting an
@@ -375,10 +409,19 @@ def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=F
     from jnp_bounds import interval_arithmetic as ia
     from jnp_bounds.types import MidpointRadius, MixedIntervalPolynomial
 
+    dtype = inner.real_coeffs.dtype
     dim = region.shape[1] if batched else region.shape[0]
-    shape = inner.data_shape
+    shape = inner.real_coeffs.shape[1:]
     n = dim * (dim + 1) // 2
     batch = prod(shape)
+    # Feature-only bias repeats across queries; never materialize a [B,H] buffer.
+    feature_shape = shape[1:] if batched else shape
+    if bias is not None:
+        if bias.dtype != dtype:
+            raise TypeError("Softplus bias must have the coefficient dtype")
+        bias = (bias if bias.ndim == 0 else jnp.broadcast_to(bias, feature_shape)).reshape(-1)
+    else:
+        bias = jnp.empty((0,), dtype=dtype)
     real = inner.real_coeffs.reshape(dim + 1, batch)
     affine = inner.num_interval_coeffs == 0
     midrad = isinstance(inner.interval_coeffs, MidpointRadius)
@@ -390,7 +433,7 @@ def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=F
     else:
         components = ia.endpoints(inner.interval_coeffs)
         region_lower, region_upper = ia.endpoints(region)
-    lower, upper = (x.reshape(inner.num_interval_coeffs, batch) for x in components)
+    lower, upper = (x.reshape(0 if affine else n, batch) for x in components)
     coeff_inputs = (real,) if affine else (real, lower, upper)
     if batched:
         if not shape or region.shape != (shape[0], dim):
@@ -412,13 +455,14 @@ def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=F
         compute_dtype=compute_dtype,
         region_features=region_features,
         affine=affine,
+        bias_size=bias.size,
         interval_representation="midpoint_radius" if midrad else "endpoints",
     )
     if fused:
-        result = build(shape, inner.dtype, dim, "fused")(zl, zu, *coeff_inputs)
+        result = build(shape, dtype, dim, "fused")(zl, zu, bias, *coeff_inputs)
     else:
-        outer = build(shape, inner.dtype, dim, "enclose")(zl, zu, real, lower, upper)
-        result = build(shape, inner.dtype, dim, "compose")(zl, zu, *outer, *coeff_inputs)
+        outer = build(shape, dtype, dim, "enclose")(zl, zu, bias, real, lower, upper)
+        result = build(shape, dtype, dim, "compose")(zl, zu, bias, *outer, *coeff_inputs)
     r, lo, hi = result
     return MixedIntervalPolynomial.create(
         r.reshape(dim + 1, *shape),

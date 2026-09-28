@@ -230,6 +230,27 @@ def _elementwise_pushforward_fun(arithmetic, get_enclosure, *, query_region=None
     return g
 
 
+def softplus_bias_fusions(jaxpr: jex.core.Jaxpr) -> dict[int, jex.core.JaxprEqn]:
+    """Find adjacent, single-use add -> Softplus pairs at trace time."""
+    from collections import Counter
+
+    uses = Counter(
+        var
+        for var in [*jaxpr.outvars, *(v for eq in jaxpr.eqns for v in eq.invars)]
+        if isinstance(var, jex.core.Var)
+    )
+    return {
+        i: activation
+        for i, (add, activation) in enumerate(zip(jaxpr.eqns, jaxpr.eqns[1:], strict=False))
+        if add.primitive is jax.lax.add_p
+        and len(add.outvars) == 1
+        and uses[add.outvars[0]] == 1
+        and activation.invars == add.outvars
+        and _ELEMENTWISE_PRIMITIVE_ENCLOSURES.get(activation.primitive)
+        is primitive_enclosures.softplus_enclosure
+    }
+
+
 def batched_elementwise_funs(arithmetic, query_region):
     """Rules that consume [C,B,...] directly instead of per-query vmap.
 
