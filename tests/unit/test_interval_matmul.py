@@ -160,7 +160,7 @@ def test_matmul_plain_array_passthrough(dtype):
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_matmul_three_dots_without_endpoint_stepping(dtype, representation):
+def test_matmul_native_dots_without_endpoint_stepping(dtype, representation):
     """Structural performance guard, not a validity test."""
     a = ia.from_endpoints(
         jnp.ones((2, 32), dtype), jnp.full((2, 32), 2, dtype), like=representation
@@ -168,7 +168,31 @@ def test_matmul_three_dots_without_endpoint_stepping(dtype, representation):
     b = jnp.ones((32, 4), dtype)
     fn = lambda a, b: ia.matrix_multiplication(a, b, dimension_numbers=_DIMS)
     names = [eq.primitive.name for eq in jax.make_jaxpr(fn)(a, b).jaxpr.eqns]
-    assert names.count("dot_general") == 3
+    assert names.count("dot_general") == (2 if representation is MidpointRadius else 3)
     assert not {"nextafter", "bitcast_convert_type", "select_n", "custom_jvp_call"}.intersection(
         names
     )
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_prepared_matmul_contract(dtype):
+    """Prepared data is not an interval and cannot cross contraction lengths."""
+    from dataclasses import replace
+
+    n = 8
+    m = jnp.full((2, n), 0.37, dtype)
+    r = jnp.full_like(m, 0.01)
+    w = jnp.full((n, 3), -0.23, dtype)
+    alpha, beta = ia.midpoint_radius_matmul_factors(n, dtype)
+    prepared = ia.PreparedMatmulOperand(m, alpha * jnp.abs(m) + beta * r, n)
+    assert not ia.is_interval(prepared)
+    fn = jax.jit(lambda a, b: ia.prepared_matmul(a, b, dimension_numbers=_DIMS))
+    out = fn(prepared, w)
+    source = MidpointRadius(m, r)
+    _assert_exact(out, np.asarray(m - r), np.asarray(m + r), np.asarray(w), source=source)
+    with pytest.raises(ValueError, match="contraction length"):
+        fn(replace(prepared, contraction_size=n + 1), w)
+    u = F(float(np.finfo(dtype).eps)) / 2
+    g, h = n * u / (1 - n * u), 1 - u
+    assert (1 - g) * h * h * F(float(alpha)) >= g
+    assert (1 - g) * h * h * F(float(beta)) >= 1

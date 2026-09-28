@@ -13,6 +13,7 @@ import math
 import os
 import warnings
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from fractions import Fraction
 from numbers import Integral
 from typing import Any, ParamSpec, Protocol, TypeVar, cast, overload
@@ -502,7 +503,7 @@ def arbitrary_product_bilinear(
 def matrix_multiplication(
     a: IntervalInput, b: IntervalInput, **params: dict[Any, Any]
 ) -> IntervalInput:
-    """Point/interval contraction in either order using three optimized dots.
+    """Point/interval contraction: three endpoint dots or two midpoint/radius dots.
 
     Uses |fl(AB)-AB| <= gamma_n |A||B| (Rump, Fast Interval Matrix
     Multiplication, section 2). Assumes full-precision round-to-nearest
@@ -510,6 +511,8 @@ def matrix_multiplication(
     backend FTZ are not covered. Encloses the real product of stored inputs,
     not every rounded implementation of that product.
 
+    The endpoint path below converts to midpoint/radius internally; native
+    midpoint/radius inputs dispatch to _midrad_matmul without that conversion.
     With h=1-u, g=gamma_n, the raw radius r=max(fl(m-L),fl(U-m))
     can underestimate by h. Thus R0 <= g*S/(1-g)+T/((1-g)*h).
     Final endpoint rounding needs R >= (R0+u*abs(C))/h. Three positive
@@ -993,12 +996,16 @@ def convert(a: IntervalRep, representation: type[IntervalRep]) -> IntervalRep:
     return from_endpoints(*endpoints(a), like=representation)
 
 
-def _upper_constant(value: Fraction, dtype) -> jax_NDArray:
+def _upper_scalar(value: Fraction, dtype: Any) -> np.floating[Any]:
     dtype = np.dtype(dtype)
     rounded = dtype.type(float(value))
     if Fraction(float(rounded)) < value:
         rounded = np.nextafter(rounded, dtype.type(np.inf))
-    return jnp.asarray(rounded)
+    return rounded
+
+
+def _upper_constant(value: Fraction, dtype) -> jax_NDArray:
+    return jnp.asarray(_upper_scalar(value, dtype))
 
 
 def _midrad_point(x):
@@ -1084,38 +1091,73 @@ def _midrad_multiply(a, b):
     return MidpointRadius(m, r)
 
 
-def _midrad_matmul(a, b, **params):
-    """Three native GEMMs; no endpoint arrays are formed.
+@functools.partial(
+    jax.tree_util.register_dataclass,
+    data_fields=("midpoint", "radius_operand"),
+    meta_fields=("contraction_size",),
+)
+@dataclass(frozen=True)
+class PreparedMatmulOperand:
+    """M and Q=alpha*abs(M)+beta*R for one contraction; NOT an interval."""
 
-    Let g=gamma_n, h=1-u, s=fl(|m| |W|), t=fl(r |W|).
-    The real output radius around c=fl(m W) is at most
-        R0 = g*s/(1-g) + t/(1-g).
-    Each positive term in fl(alpha*s+beta*t) suffers at most two roundings,
-    so alpha=g/((1-g)*h**2), beta=1/((1-g)*h**2) suffice.
-    No midpoint-preparation or final endpoint-rounding factors are needed.
-    Assumptions match matrix_multiplication: full-precision round-to-nearest,
-    finite normal arithmetic without underflow/overflow; FMA removes roundings.
-    See Rump, Fast Interval Matrix Multiplication, section 2.
+    midpoint: jax_NDArray
+    radius_operand: jax_NDArray
+    contraction_size: int
+
+
+def midpoint_radius_matmul_factors(n: int, dtype: Any) -> tuple[float, float]:
+    """Python scalars for full-precision RN GEMMs; shared with fused producers."""
+    u = Fraction(float(np.finfo(dtype).eps)) / 2
+    if n < 0 or 2 * n * u >= 1:
+        raise ValueError("Contraction length outside the rounding-error bound")
+    g, h = n * u / (1 - n * u), 1 - u
+    return (
+        float(_upper_scalar(g / ((1 - g) * h**2), dtype)),
+        float(_upper_scalar(1 / ((1 - g) * h**2), dtype)),
+    )
+
+
+def prepared_matmul(
+    a: PreparedMatmulOperand,
+    b: jax_NDArray,
+    *,
+    prepared_on_left: bool = True,
+    **params: Any,
+) -> MidpointRadius:
+    """Consume a prepared operand with native dot_general, returning a completed interval.
+
+    For g=gamma_n, h=1-u, alpha>=g/((1-g)*h²), beta>=1/((1-g)*h²):
+      Q=fl(alpha*abs(M)+beta*R) >= h²*(alpha*abs(M)+beta*R)
+      rho=fl(Q*abs(W)) >= (1-g)*Q*abs(W) >= (g*abs(M)+R)*abs(W).
+    This covers abs(fl(MW)-MW)+R*abs(W), without a third GEMM.
+    Assumes full-precision RN, finite arithmetic without underflow/overflow.
+    FMA may remove roundings. It does not certify a rounded network evaluation.
     """
+    axes = params["dimension_numbers"][0][0 if prepared_on_left else 1]
+    if math.prod(a.midpoint.shape[d] for d in axes) != a.contraction_size:
+        raise ValueError("Prepared operand contraction length does not match consumer")
+
+    def dot(x: jax_NDArray, y: jax_NDArray) -> jax_NDArray:
+        return (
+            jax.lax.dot_general(x, y, **params)
+            if prepared_on_left
+            else jax.lax.dot_general(y, x, **params)
+        )
+
+    return MidpointRadius(dot(a.midpoint, b), dot(a.radius_operand, jnp.abs(b)))
+
+
+def _midrad_matmul(a, b, **params):
     if isinstance(a, MidpointRadius) and isinstance(b, MidpointRadius):
         raise TypeError("matrix_multiplication requires at least one point operand")
     left = isinstance(a, MidpointRadius)
-    axes = params["dimension_numbers"][0][0 if left else 1]
-    dot = functools.partial(jax.lax.dot_general, **params)
     if not left:
         a, b = b, a
-        dot = lambda x, y: jax.lax.dot_general(y, x, **params)
+    axes = params["dimension_numbers"][0][0 if left else 1]
     n = math.prod(a.shape[d] for d in axes)
-    u = Fraction(float(np.finfo(a.dtype).eps)) / 2
-    if 2 * n * u >= 1:
-        raise ValueError("Contraction too long for the rounding-error bound")
-    g, h = n * u / (1 - n * u), 1 - u
-    alpha = _upper_constant(g / ((1 - g) * h**2), a.dtype)
-    beta = _upper_constant(1 / ((1 - g) * h**2), a.dtype)
-    c = dot(a.midpoint, b)
-    s = dot(jnp.abs(a.midpoint), jnp.abs(b))
-    t = dot(a.radius, jnp.abs(b))
-    return MidpointRadius(c, alpha * s + beta * t)
+    alpha, beta = midpoint_radius_matmul_factors(n, a.dtype)
+    prepared = PreparedMatmulOperand(a.midpoint, alpha * jnp.abs(a.midpoint) + beta * a.radius, n)
+    return prepared_matmul(prepared, b, prepared_on_left=left, **params)
 
 
 def _midrad_endpoint_operation(operation, *args, **kwargs):
