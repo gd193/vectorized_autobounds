@@ -327,3 +327,47 @@ def test_pow_kth_deriv_sign_rejects_invalid_domains(
 ) -> None:
     with pytest.raises(ValueError):
         pow_kth_deriv_sign(*args)
+
+
+@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("right", [False, True])
+def test_prepared_parameters(representation, batched, right):
+    """Reusable parameter snapshots preserve coefficients and outer vmap."""
+    from jnp_bounds.autobounds import prepare_parameters
+
+    w = jnp.arange(15, dtype=jnp.float32).reshape(5, 3) / 20 - 0.3
+    if right:
+        w = w.T
+    params = {"weight": w, "bias": jnp.zeros(5)}
+    x = jnp.asarray([[0.1, -0.2, 0.3], [-0.1, 0.2, 0.4]])
+    if not batched:
+        x = x[0]
+
+    def network(p, x):
+        z = x * x
+        return (z @ p["weight"] if right else p["weight"] @ z) + p["bias"]
+
+    bound = taylor_bounds(network, 2, batched=batched, interval_representation=representation)
+    compiled = jax.jit(bound)
+    for scale in (1.0, -2.0):
+        current = jax.tree.map(lambda v: v * scale, params)
+        prepared = prepare_parameters(current)
+        got = compiled(prepared, x, trust_region_size=jnp.float32(0.04))
+        want = compiled(current, x, trust_region_size=jnp.float32(0.04))
+        jax.tree.map(np.testing.assert_array_equal, got, want)
+        if not batched:
+            mapped = jax.jit(
+                jax.vmap(lambda q: bound(prepared, q, trust_region_size=jnp.float32(0.04)))
+            )(jnp.stack((x, -x)))
+            direct = jax.jit(
+                jax.vmap(lambda q: bound(current, q, trust_region_size=jnp.float32(0.04)))
+            )(jnp.stack((x, -x)))
+            jax.tree.map(np.testing.assert_array_equal, mapped, direct)
+    traced = jax.make_jaxpr(bound)(prepared, x, trust_region_size=jnp.float32(0.04))
+    assert sum(v.aval.shape == w.shape for v in traced.jaxpr.invars) == 2
+    assert not any(v.shape == w.shape for v in traced.consts)
+    assert not any(
+        eq.primitive.name == "abs" and eq.invars[0].aval.shape == w.shape
+        for eq in traced.jaxpr.eqns
+    )

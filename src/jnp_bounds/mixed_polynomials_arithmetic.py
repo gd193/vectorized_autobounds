@@ -348,6 +348,7 @@ def matmul_by_point(
     polynomial_on_left: bool,
     output_shape: tuple[int, ...],
     output_dtype: Any,
+    point_abs: jax_NDArray | None = None,
     **params: Any,
 ) -> MixedIntervalPolynomial:
     """Apply a point-operand dot to whole coefficient blocks, keeping C first.
@@ -403,11 +404,13 @@ def matmul_by_point(
     ) -> IntervalInput:
         if isinstance(block, interval_arithmetic.PreparedMatmulOperand):
             result = interval_arithmetic.prepared_matmul(
-                block, point, prepared_on_left=left, **dot_params
+                block, point, prepared_on_left=left, point_abs=point_abs, **dot_params
             )
         else:
             lhs, rhs = (block, point) if left else (point, block)
-            result = interval_arithmetic.matrix_multiplication(lhs, rhs, **dot_params)
+            result = interval_arithmetic.matrix_multiplication(
+                lhs, rhs, point_abs=point_abs, **dot_params
+            )
 
         def coefficient_first(x: jax_NDArray) -> jax_NDArray:
             return jnp.moveaxis(x, axis, 0)

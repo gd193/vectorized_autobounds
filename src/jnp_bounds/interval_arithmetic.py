@@ -501,7 +501,11 @@ def arbitrary_product_bilinear(
 
 @_dispatch
 def matrix_multiplication(
-    a: IntervalInput, b: IntervalInput, **params: dict[Any, Any]
+    a: IntervalInput,
+    b: IntervalInput,
+    *,
+    point_abs: jax_NDArray | None = None,
+    **params: Any,
 ) -> IntervalInput:
     """Point/interval contraction: three endpoint dots or two midpoint/radius dots.
 
@@ -552,8 +556,9 @@ def matrix_multiplication(
     m = a.lower * 0.5 + a.upper * 0.5
     r = jnp.maximum(m - a.lower, a.upper - m)
     c = dot(m, b)
-    s = dot(jnp.abs(m), jnp.abs(b))
-    t = dot(r, jnp.abs(b))
+    magnitude = _point_magnitude(b, point_abs)
+    s = dot(jnp.abs(m), magnitude)
+    t = dot(r, magnitude)
     radius = (alpha * s + beta * t) + eta * jnp.abs(c)
     return Interval(c - radius, c + radius)
 
@@ -1117,11 +1122,21 @@ def midpoint_radius_matmul_factors(n: int, dtype: Any) -> tuple[float, float]:
     )
 
 
+def _point_magnitude(point, magnitude):
+    """Consume trusted abs(point) prepared with the same parameter snapshot."""
+    if magnitude is None:
+        return jnp.abs(point)
+    if magnitude.shape != point.shape or magnitude.dtype != point.dtype:
+        raise ValueError("Prepared absolute operand must match point shape and dtype")
+    return magnitude
+
+
 def prepared_matmul(
     a: PreparedMatmulOperand,
     b: jax_NDArray,
     *,
     prepared_on_left: bool = True,
+    point_abs: jax_NDArray | None = None,
     **params: Any,
 ) -> MidpointRadius:
     """Consume a prepared operand with native dot_general, returning a completed interval.
@@ -1144,10 +1159,10 @@ def prepared_matmul(
             else jax.lax.dot_general(y, x, **params)
         )
 
-    return MidpointRadius(dot(a.midpoint, b), dot(a.radius_operand, jnp.abs(b)))
+    return MidpointRadius(dot(a.midpoint, b), dot(a.radius_operand, _point_magnitude(b, point_abs)))
 
 
-def _midrad_matmul(a, b, **params):
+def _midrad_matmul(a, b, *, point_abs=None, **params):
     if isinstance(a, MidpointRadius) and isinstance(b, MidpointRadius):
         raise TypeError("matrix_multiplication requires at least one point operand")
     left = isinstance(a, MidpointRadius)
@@ -1157,7 +1172,7 @@ def _midrad_matmul(a, b, **params):
     n = math.prod(a.shape[d] for d in axes)
     alpha, beta = midpoint_radius_matmul_factors(n, a.dtype)
     prepared = PreparedMatmulOperand(a.midpoint, alpha * jnp.abs(a.midpoint) + beta * a.radius, n)
-    return prepared_matmul(prepared, b, prepared_on_left=left, **params)
+    return prepared_matmul(prepared, b, prepared_on_left=left, point_abs=point_abs, **params)
 
 
 def _midrad_endpoint_operation(operation, *args, **kwargs):

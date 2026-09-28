@@ -1373,3 +1373,44 @@ def test_softplus_affine_graph_fusion(
         and consumer not in ("shared-activation", "late-point")
     )
     assert (2 in sizes) == eligible
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+def test_softplus_prepared_parameters(representation, batched, shared):
+    """Prepared weights work with the producer fusion and its ordinary fallback."""
+    from jnp_bounds.autobounds import prepare_parameters, taylor_bounds
+
+    if not wp.is_cuda_available():
+        pytest.skip("CUDA required")
+    params = (
+        jnp.asarray([[0.3, -0.7, 0.2], [0.4, 0.1, -0.2]], jnp.float32),
+        jnp.asarray([[0.2, -0.4], [0.1, 0.5]], jnp.float32),
+    )
+    x = jnp.asarray([[0.2, -0.3, 0.1], [-0.5, 0.1, 0.7]], jnp.float32)
+    if not batched:
+        x = x[0]
+
+    def network(p, x):
+        h = jax.nn.softplus(p[0] @ x)
+        y = p[1] @ h
+        return y + h if shared else y
+
+    bound = jax.jit(
+        taylor_bounds(
+            network,
+            2,
+            batched=batched,
+            interval_representation=representation,
+            composition_algorithm="softplus_cheap",
+            composition_implementation="warp_fused",
+        )
+    )
+    for scale in (1.0, -2.0):
+        current = jax.tree.map(lambda w: w * scale, params)
+        prepared = prepare_parameters(current)
+        got = bound(prepared, x, trust_region_size=jnp.float32(0.04))
+        want = bound(current, x, trust_region_size=jnp.float32(0.04))
+        jax.tree.map(np.testing.assert_array_equal, got, want)

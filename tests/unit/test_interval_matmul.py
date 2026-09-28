@@ -124,15 +124,20 @@ def test_matmul_containment(dtype, compiled, reverse, representation, n, radius,
         ((2, 3, 8), (8, 4), (2, 0)),
     ],
 )
-def test_matmul_layouts(dtype, a_shape, b_shape, axes, representation):
+@pytest.mark.parametrize("prepared", [False, True])
+def test_matmul_layouts(dtype, a_shape, b_shape, axes, representation, prepared):
     rng = np.random.default_rng(11)
     lo = rng.normal(size=a_shape).astype(dtype)
     hi = (lo + dtype(0.01)).astype(dtype)
     b = rng.normal(size=b_shape).astype(dtype)
     dims = (((axes[0],), (axes[1],)), ((), ()))
-    fn = jax.jit(lambda a, b: ia.matrix_multiplication(a, b, dimension_numbers=dims))
+    fn = jax.jit(
+        lambda a, b, magnitude: ia.matrix_multiplication(
+            a, b, point_abs=magnitude, dimension_numbers=dims
+        )
+    )
     source = ia.from_endpoints(jnp.asarray(lo), jnp.asarray(hi), like=representation)
-    out = fn(source, jnp.asarray(b))
+    out = fn(source, jnp.asarray(b), jnp.abs(jnp.asarray(b)) if prepared else None)
     _assert_exact(out, lo, hi, b, axes, source=source)
 
 

@@ -186,6 +186,7 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
         lhs_intermediate: IntermediateEnclosure,
         rhs_intermediate: IntermediateEnclosure,
         outvars: list[jex.core.Var],
+        point_abs=None,
         **params,
     ):
         if len(outvars) != 1:
@@ -203,6 +204,7 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
                 polynomial_on_left=not lhs_is_point,
                 output_shape=output.shape,
                 output_dtype=output.dtype,
+                point_abs=point_abs,
                 **params,
             )
             return arithmetic._truncate_if_necessary(result)  # pyright: ignore[reportPrivateUsage]

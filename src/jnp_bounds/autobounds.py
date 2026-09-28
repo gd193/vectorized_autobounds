@@ -49,6 +49,28 @@ from jnp_bounds.types import (
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
 
 
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class PreparedParameters:
+    """Parameter snapshot and matching absolute matrices; use prepare_parameters."""
+
+    values: Any
+    absolute_matrices: Any
+
+
+def prepare_parameters(parameters: Any) -> PreparedParameters:
+    """Prepare shared matrix operands outside the query JIT.
+
+    Pass the result in place of a parameter argument to a taylor_bounds function.
+    Both trees are runtime operands, not embedded XLA constants. Rebuild this
+    snapshot whenever parameters change. Only direct matrix parameter operands
+    reuse these magnitudes; matrices computed inside f retain ordinary arithmetic.
+    """
+    values = jax.tree.map(jnp.asarray, parameters)
+    magnitudes = jax.tree.map(lambda v: jnp.abs(v) if v.ndim >= 2 else None, values)
+    return PreparedParameters(values, magnitudes)
+
+
 @dataclasses.dataclass
 class TaylorBounds:
     """Upper and lower bounds on a function, valid over a trust region."""
@@ -110,7 +132,9 @@ def taylor_bounds(
           ``f(p1, p2, ..., x)``    → ``bound_fn(p1, ..., x0, x_trust_region=...)``
 
         ``params`` may be any pytree; it is flattened to leaves before being
-        handed to the bound walk.
+        handed to the bound walk. For repeated queries, pass
+        ``prepare_parameters(params)`` in place of ``params`` to reuse absolute
+        matrices. Prepare outside JIT and rebuild when parameters change.
       max_degree: the maximum degree TaylorEnclosure for the returned function
       precision_mode: only meaningful for Warp implementations. One of:
 
@@ -208,7 +232,25 @@ def taylor_bounds(
                 f"bound_fn expected at least {n_f_param_args + 1} positional args "
                 f"({n_f_param_args} param(s) + x0), got {len(pos_args)}"
             )
-        f_param_args = pos_args[:n_f_param_args]
+        supplied_params = pos_args[:n_f_param_args]
+        f_param_args = tuple(
+            p.values if isinstance(p, PreparedParameters) else p for p in supplied_params
+        )
+        flat_magnitudes = []
+        for p in supplied_params:
+            values = p.values if isinstance(p, PreparedParameters) else p
+            leaves, structure = jax.tree.flatten(values)
+            magnitudes = (
+                structure.flatten_up_to(p.absolute_matrices)
+                if isinstance(p, PreparedParameters)
+                else [None] * len(leaves)
+            )
+            for value, magnitude in zip(leaves, magnitudes, strict=True):
+                if magnitude is not None and (
+                    magnitude.shape != value.shape or magnitude.dtype != value.dtype
+                ):
+                    raise ValueError("Prepared matrix must match parameter shape and dtype")
+            flat_magnitudes.extend(magnitudes)
         x0 = pos_args[n_f_param_args]
         if batched and (x0.ndim != 2 or 0 in x0.shape):
             raise ValueError("Batched x0 must have nonempty shape [B, D]")
@@ -303,6 +345,12 @@ def taylor_bounds(
                 jnp.asarray(val), like=trust_region
             )
 
+        var_to_magnitude = {
+            var: magnitude
+            for var, magnitude in zip(jaxpr.invars[:-1], flat_magnitudes, strict=True)
+            if magnitude is not None
+        }
+
         def identity_enclosure(center: jax_NDArray) -> MixedIntervalPolynomial:
             if center.ndim != (2 if batched else 1):
                 raise NotImplementedError("The bounded input must be a vector [D]")
@@ -390,6 +438,7 @@ def taylor_bounds(
                             contract = partial(
                                 ipoly.matmul_by_point,
                                 point=point,
+                                point_abs=var_to_magnitude.get(point_var),
                                 polynomial_on_left=k == 1,
                                 output_shape=output.shape,
                                 output_dtype=output.dtype,
@@ -485,7 +534,18 @@ def taylor_bounds(
                     fun = rules.get(eqn.primitive)
                     if fun is None:
                         raise NotImplementedError(eqn.primitive)
-                    enclosures = fun(*inputs, outvars=eqn.outvars, **eqn.params)
+                    rule_params = eqn.params
+                    if eqn.primitive == jax.lax.dot_general_p:
+                        magnitudes = [
+                            var_to_magnitude[var]
+                            for var, value in zip(eqn.invars, inputs, strict=True)
+                            if isinstance(var, jex.core.Var)
+                            and var in var_to_magnitude
+                            and value.is_constant()
+                        ]
+                        if len(magnitudes) == 1:
+                            rule_params = dict(rule_params, point_abs=magnitudes[0])
+                    enclosures = fun(*inputs, outvars=eqn.outvars, **rule_params)
                     if isinstance(enclosures, MixedIntervalPolynomial):
                         enclosures = (enclosures,)
                     for enclosure in enclosures:
