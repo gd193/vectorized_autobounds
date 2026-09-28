@@ -19,10 +19,7 @@ from jnp_bounds.warp_kernels.interval_arithmetic import (
     corrected_interval_arithmetic,
     midpoint_radius_functions,
 )
-from jnp_bounds.warp_kernels.utils.coeff_io import (
-    create_mixed_coeff_io,
-    create_real_coeff_io,
-)
+from jnp_bounds.warp_kernels.utils.coeff_io import create_mixed_coeff_io, create_real_coeff_io
 from jnp_bounds.warp_kernels.utils.misc import wrap_ffi
 from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map, get_enclosure_types
 
@@ -176,6 +173,7 @@ def build_softplus_kernel(
     affine: bool = False,
     interval_representation: str = "endpoints",
     bias_size: int = 0,
+    prepare_matmul: int = 0,
 ):
     """Coefficient-axis-first wrappers: enclose, compose, or fused.
 
@@ -186,6 +184,9 @@ def build_softplus_kernel(
     constructed in registers, and the quadratic outputs are allocated by FFI.
     Bias is a flattened feature buffer (empty when absent), added only to c0
     by the shared loader, including checked reloads. It is not stored separately.
+    prepare_matmul is the next contraction length: store Q=alpha*abs(M)+beta*R
+    instead of R. These outputs are prepared operands, NOT interval coefficients.
+    Only fused 3D f32 midpoint/radius is audited for this producer epilogue.
     Native precision only: mixed-precision stores need a separate audit.
     midpoint_radius specializes input/output storage; endpoint formulas stay
     register-local. Separate enclose/compose rounds its elemental interval once
@@ -198,8 +199,19 @@ def build_softplus_kernel(
     if interval_representation not in ("endpoints", "midpoint_radius"):
         raise ValueError(f"Unknown interval representation {interval_representation!r}")
     midrad = interval_representation == "midpoint_radius"
+    if prepare_matmul and not (
+        mode == "fused" and midrad and dim == 3 and jnp.dtype(jnp_dtype) == jnp.dtype(jnp.float32)
+    ):
+        raise ValueError("Prepared matmul output requires fused 3D f32 midpoint/radius")
     if bias_size < 0 or (bias_size and prod(data_shape) % bias_size):
         raise ValueError("bias_size must divide the flattened output count")
+    from jnp_bounds.interval_arithmetic import midpoint_radius_matmul_factors
+
+    alpha, beta = (
+        tuple(float(v) for v in midpoint_radius_matmul_factors(prepare_matmul, jnp_dtype))
+        if prepare_matmul
+        else (0.0, 1.0)
+    )
     dtype = wp.dtype_from_jax(jnp_dtype)
     pack, unpack = midpoint_radius_functions(dtype)
     interval = dtype_to_vec2_map[dtype]
@@ -278,6 +290,11 @@ def build_softplus_kernel(
                 value = pack(interval(top[2 * k], top[2 * k + 1]))
                 top[2 * k] = value[0]
                 top[2 * k + 1] = value[1]
+                if wp.static(prepare_matmul > 0):
+                    top[2 * k + 1] = (
+                        dtype(wp.static(alpha)) * wp.abs(value[0])
+                        + dtype(wp.static(beta)) * value[1]
+                    )
         wa(al, top, tid)
         wb(au, top, tid)
 
@@ -397,9 +414,13 @@ def build_softplus_kernel(
     )
 
 
-def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=False, bias=None):
+def compose_softplus_warp(
+    inner, region, *, fused, compute_dtype=None, batched=False, bias=None, prepare_matmul=0
+):
     """JAX-facing adapter; reshape/broadcast only, no duplicate device math.
 
+    prepare_matmul returns a PreparedMatmulPolynomial for the next dot, not
+    an enclosure. Its Q buffer must not be interpreted as an interval radius.
     Like the ND JAX algorithm, recompute the domain rather than trusting an
     optional full-range hint. Affine inputs carry an empty quadratic block;
     its exact-zero coefficients are constructed inside the kernel.
@@ -407,8 +428,11 @@ def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=F
     the small region buffer is transposed, never the coefficient arrays.
     """
     from jnp_bounds import interval_arithmetic as ia
+    from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
     from jnp_bounds.types import MidpointRadius, MixedIntervalPolynomial
 
+    if prepare_matmul and not fused:
+        raise ValueError("Prepared matmul output requires fused Softplus")
     dtype = inner.real_coeffs.dtype
     dim = region.shape[1] if batched else region.shape[0]
     shape = inner.real_coeffs.shape[1:]
@@ -456,6 +480,7 @@ def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=F
         region_features=region_features,
         affine=affine,
         bias_size=bias.size,
+        prepare_matmul=prepare_matmul,
         interval_representation="midpoint_radius" if midrad else "endpoints",
     )
     if fused:
@@ -464,6 +489,11 @@ def compose_softplus_warp(inner, region, *, fused, compute_dtype=None, batched=F
         outer = build(shape, dtype, dim, "enclose")(zl, zu, bias, real, lower, upper)
         result = build(shape, dtype, dim, "compose")(zl, zu, bias, *outer, *coeff_inputs)
     r, lo, hi = result
+    if prepare_matmul:
+        return PreparedMatmulPolynomial(
+            r.reshape(dim + 1, *shape),
+            ia.PreparedMatmulOperand(lo.reshape(n, *shape), hi.reshape(n, *shape), prepare_matmul),
+        )
     return MixedIntervalPolynomial.create(
         r.reshape(dim + 1, *shape),
         (

@@ -691,13 +691,7 @@ def _build_random_input_for_compose(dim, batch, num_real, num_intv, np_dt, seed)
     real[0] = 0.0  # x0 = 0 keeps us in the smooth core of the function.
     intv_mid = (rng.normal(size=(num_intv, batch)) * 0.1).astype(np_dt)
     intv_hw = (rng.uniform(size=(num_intv, batch)) * 0.01).astype(np_dt)
-    return (
-        tr_l,
-        tr_u,
-        real,
-        (intv_mid - intv_hw).astype(np_dt),
-        (intv_mid + intv_hw).astype(np_dt),
-    )
+    return tr_l, tr_u, real, (intv_mid - intv_hw).astype(np_dt), (intv_mid + intv_hw).astype(np_dt)
 
 
 def _run_fused_deg2(jnp_dt, compute_dtype, dim, batch, function_index, np_inputs):
@@ -932,9 +926,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
             )
         # Direct coefficient-major launch: no per-query coefficient transpose
         # at the FFI boundary. Distinct regions catch query/feature indexing bugs.
-        from jnp_bounds.warp_kernels.compose_polynomials.softplus import (
-            compose_softplus_warp,
-        )
+        from jnp_bounds.warp_kernels.compose_polynomials.softplus import compose_softplus_warp
 
         inner_batch = MixedIntervalPolynomial.create(
             jnp.moveaxis(real, 0, 1),
@@ -948,10 +940,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
         direct = jax.jit(direct_call)(inner_batch, iv(zl, zu))
         # Bias is applied once to c0 by both modular and fused loaders.
         # Distinct feature values catch query/feature addressing errors.
-        for bias in (
-            jnp.asarray(0.37, dtype),
-            jnp.linspace(-0.7, 0.4, features, dtype=dtype),
-        ):
+        for bias in (jnp.asarray(0.37, dtype), jnp.linspace(-0.7, 0.4, features, dtype=dtype)):
             shifted = MixedIntervalPolynomial.create(
                 inner_batch.real_coeffs.at[0].add(bias),
                 inner_batch.interval_coeffs,
@@ -963,9 +952,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
                 )
             )(inner_batch, iv(zl, zu), bias)
             jax.tree.map(
-                np.testing.assert_array_equal,
-                with_bias,
-                jax.jit(direct_call)(shifted, iv(zl, zu)),
+                np.testing.assert_array_equal, with_bias, jax.jit(direct_call)(shifted, iv(zl, zu))
             )
 
         program = jax.make_jaxpr(direct_call)(inner_batch, iv(zl, zu)).jaxpr
@@ -1050,9 +1037,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
         )
     result = results[0]
     if dtype == jnp.float32 and dim == 3 and not affine:
-        from jnp_bounds.warp_kernels.compose_polynomials.softplus import (
-            build_softplus_kernel,
-        )
+        from jnp_bounds.warp_kernels.compose_polynomials.softplus import build_softplus_kernel
 
         # Native Warp callers may use strided views; only the JAX FFI path
         # specializes to packed buffers. Compare both paths on identical data.
@@ -1080,10 +1065,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
             ],
             device="cuda:0",
         )
-        expected = (
-            results[1].real_coeffs,
-            *jax.tree.leaves(results[1].interval_coeffs),
-        )
+        expected = (results[1].real_coeffs, *jax.tree.leaves(results[1].interval_coeffs))
         for actual, wanted in zip(buffers[2:], expected):
             np.testing.assert_array_equal(actual.numpy(), np.asarray(wanted).reshape(-1, features))
     assert np.all(ia.lower(result.interval_coeffs) <= ia.upper(result.interval_coeffs))
@@ -1207,6 +1189,40 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
     # Check the layout change before any known checked-vs-FMA discrepancy.
     for got, want in zip(outputs[-1], outputs[2]):
         np.testing.assert_array_equal(got, want)
+    if dtype == jnp.float32 and dim == 3:
+        # Exercise prepared stores through the fast AND checked-fallback paths.
+        # Q is checked against the same rounded midpoint/radius output.
+        from jnp_bounds import interval_arithmetic as ia
+
+        prepared_outputs = []
+        for prepare in (0, 32):
+            kernel = build(
+                (size,),
+                dtype,
+                dim,
+                interval_representation="midpoint_radius",
+                prepare_matmul=prepare,
+            ).kernel
+            kernel.module.options.update(options)
+            kernel.module.mark_modified()
+            arrays = (lo, np.abs(hi), r, al, np.abs(au))
+            buffers = [wp.array(np.ascontiguousarray(x), device="cuda:0") for x in arrays]
+            wp.launch(
+                kernel,
+                dim=size,
+                inputs=[*buffers[:2], wp.empty(0, dtype=wd, device="cuda:0"), *buffers[2:]],
+                device="cuda:0",
+            )
+            prepared_outputs.append([b.numpy() for b in buffers[2:]])
+        ordinary, prepared = prepared_outputs
+        for got, want in zip(prepared[:2], ordinary[:2], strict=True):
+            np.testing.assert_array_equal(got, want)
+        alpha, beta = ia.midpoint_radius_matmul_factors(32, dtype)
+        with np.errstate(invalid="ignore", over="ignore"):
+            expected = alpha * np.abs(ordinary[1]) + beta * ordinary[2]
+        # One FMA versus separately rounded multiply+add can differ by one ULP.
+        np.testing.assert_array_max_ulp(prepared[2], expected, maxulp=1)
+
     for actual in outputs[1:]:
         for got, want in zip(actual, outputs[0]):
             np.testing.assert_array_equal(got, want)  # NaN == NaN
@@ -1216,13 +1232,28 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 def test_softplus_opt_in_rejects_mixed_precision(dtype):
-    from jnp_bounds.warp_kernels.compose_polynomials.softplus import (
-        build_softplus_kernel,
-    )
+    from jnp_bounds.warp_kernels.compose_polynomials.softplus import build_softplus_kernel
 
     other = jnp.float64 if dtype == jnp.float32 else jnp.float32
     with pytest.raises(ValueError, match="mixed precision"):
         build_softplus_kernel((1,), dtype, 2, compute_dtype=other)
+
+    with pytest.raises(ValueError, match="Prepared matmul output"):
+        build_softplus_kernel((1,), dtype, 3, prepare_matmul=4)
+    with pytest.raises(ValueError, match="Prepared matmul output"):
+        build_softplus_kernel(
+            (1,),
+            dtype,
+            3,
+            mode="compose",
+            interval_representation="midpoint_radius",
+            prepare_matmul=4,
+        )
+    if dtype == jnp.float64:
+        with pytest.raises(ValueError, match="Prepared matmul output"):
+            build_softplus_kernel(
+                (1,), dtype, 3, interval_representation="midpoint_radius", prepare_matmul=4
+            )
 
 
 @pytest.mark.warp
@@ -1236,11 +1267,16 @@ def test_softplus_opt_in_rejects_mixed_precision(dtype):
         "single",
         "shared-bias",
         "shared-dot",
+        "shared-activation",
         "no-bias",
+        "late-point",
+        "producer-no-bias",
     ],
 )
-def test_softplus_affine_graph_fusion(dtype, representation, implementation, batched, consumer):
-    """Bias fusion preserves coefficients and respects shared consumers."""
+def test_softplus_affine_graph_fusion(
+    dtype, representation, implementation, batched, consumer, monkeypatch
+):
+    """Bias/producer fusion preserves coefficients and respects shared consumers."""
     from jnp_bounds.autobounds import taylor_bounds
 
     if not wp.is_cuda_available():
@@ -1252,14 +1288,19 @@ def test_softplus_affine_graph_fusion(dtype, representation, implementation, bat
         x = x[0]
 
     def network(w, b, x):
-        weight = w[:, :2]
+        # Adjacent producer-consumer fusion requires the point operand ready.
+        weight = None if consumer == "late-point" else w[:, :2]
         if consumer == "no-bias":
             weight = weight.T
         first = w @ x
-        hidden = jax.nn.softplus(first + b)
+        hidden = jax.nn.softplus(first if consumer == "producer-no-bias" else first + b)
+        if consumer == "late-point":
+            weight = w[:, :2]  # deliberately separates Softplus from its dot
         affine = hidden @ weight if consumer == "no-bias" else weight @ hidden
         y = affine if consumer == "no-bias" else affine + b
         z = jax.nn.softplus(y)
+        if consumer == "shared-activation":
+            return z + hidden
         if consumer == "shared-bias":
             return z + y
         if consumer == "shared-dot":
@@ -1304,9 +1345,31 @@ def test_softplus_affine_graph_fusion(dtype, representation, implementation, bat
     ffi = list(calls(program.jaxpr))
     per_layer = 1 if implementation == "warp_fused" else 2
     assert len(ffi) == 2 * per_layer
-    assert all(eq.invars[2].aval.shape == (2,) for eq in ffi[:per_layer])
+    first_bias_shape = (0,) if consumer == "producer-no-bias" else (2,)
+    assert all(eq.invars[2].aval.shape == first_bias_shape for eq in ffi[:per_layer])
     bias_shape = (0,) if consumer in ("shared-bias", "no-bias") else (2,)
     assert all(eq.invars[2].aval.shape == bias_shape for eq in ffi[per_layer:])
     if implementation == "warp_fused":
         assert len(ffi[0].invars) == 4  # zero quadratic block: output-only
         assert len(ffi[1].invars) == 6
+
+    # Observe trace-time specialization, independently of generated kernel names.
+    from jnp_bounds.warp_kernels.compose_polynomials import softplus
+
+    build = softplus.build_softplus_kernel
+    sizes = []
+
+    def record(*args, **kwargs):
+        sizes.append(kwargs.get("prepare_matmul", 0))
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(softplus, "build_softplus_kernel", record)
+    fresh = taylor_bounds(network, 2, **options)
+    jax.make_jaxpr(fresh)(w, b, x, **kwargs)
+    eligible = (
+        dtype == jnp.float32
+        and representation == "midpoint_radius"
+        and implementation == "warp_fused"
+        and consumer not in ("shared-activation", "late-point")
+    )
+    assert (2 in sizes) == eligible

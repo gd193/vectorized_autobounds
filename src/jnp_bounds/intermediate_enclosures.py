@@ -251,6 +251,27 @@ def softplus_bias_fusions(jaxpr: jex.core.Jaxpr) -> dict[int, jex.core.JaxprEqn]
     }
 
 
+def softplus_matmul_fusions(jaxpr: jex.core.Jaxpr) -> dict[int, jex.core.JaxprEqn]:
+    """Single-use adjacent Softplus -> dot candidates; eligibility checked by caller."""
+    from collections import Counter
+
+    uses = Counter(
+        var
+        for var in [*jaxpr.outvars, *(v for eq in jaxpr.eqns for v in eq.invars)]
+        if isinstance(var, jex.core.Var)
+    )
+    return {
+        i: dot
+        for i, (activation, dot) in enumerate(zip(jaxpr.eqns, jaxpr.eqns[1:], strict=False))
+        if _ELEMENTWISE_PRIMITIVE_ENCLOSURES.get(activation.primitive)
+        is primitive_enclosures.softplus_enclosure
+        and len(activation.outvars) == 1
+        and uses[activation.outvars[0]] == 1
+        and dot.primitive is jax.lax.dot_general_p
+        and activation.outvars[0] in dot.invars
+    }
+
+
 def batched_elementwise_funs(arithmetic, query_region):
     """Rules that consume [C,B,...] directly instead of per-query vmap.
 

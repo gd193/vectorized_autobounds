@@ -16,7 +16,9 @@
 
 import dataclasses
 import inspect
+import math
 from collections.abc import Callable
+from functools import partial
 from typing import Any, Literal, cast
 
 import jax
@@ -339,6 +341,78 @@ def taylor_bounds(
             and precision_mode in (None, "fp32" if x0.dtype == jnp.float32 else "fp64")
             else {}
         )
+        producer_fusions = (
+            intermediate_enclosures.softplus_matmul_fusions(jaxpr)
+            if trace_hook is None
+            and max_degree == 2
+            and composition_algorithm == "softplus_cheap"
+            and composition_implementation == "warp_fused"
+            and precision_mode in (None, "fp32")
+            and x0.dtype == jnp.float32
+            and x0.shape[-1] == 3
+            and isinstance(trust_region, MidpointRadius)
+            else {}
+        )
+
+        def compose_activation(
+            inner: MixedIntervalPolynomial, bias: jax_NDArray | None, index: int, mapped: bool
+        ) -> tuple[MixedIntervalPolynomial, jex.core.Var, int]:
+            from jnp_bounds.warp_kernels.compose_polynomials.softplus import compose_softplus_warp
+
+            activation = jaxpr.eqns[index]
+            consumer = producer_fusions.get(index)
+            prepare_size = 0
+            contract = None
+            target, last_index = activation.outvars[0], index
+            if consumer is not None:
+                k = 1 - consumer.invars.index(activation.outvars[0])
+                point_var = consumer.invars[k]
+                value = intermediate_enclosures.get_intermediate(
+                    point_var, var_to_intermediate, like=trust_region
+                )
+                output = cast(jax.core.ShapedArray, consumer.outvars[0].aval)
+                if value.is_constant() and not (
+                    isinstance(point_var, jex.core.Var) and point_var in query_vars
+                ):
+                    point = value.constant_value()
+                    if (
+                        inner.num_real_coeffs == 4
+                        and inner.num_interval_coeffs in (0, 6)
+                        and inner.basis == "monomial"
+                        and isinstance(inner.interval_coeffs, MidpointRadius)
+                        and point.ndim == 2
+                        and point.dtype == inner.dtype == output.dtype
+                    ):
+                        axes = consumer.params["dimension_numbers"][0][1 - k]
+                        input_shape = cast(jax.core.ShapedArray, activation.outvars[0].aval).shape
+                        prepare_size = math.prod(input_shape[d] for d in axes)
+                        if prepare_size:
+                            contract = partial(
+                                ipoly.matmul_by_point,
+                                point=point,
+                                polynomial_on_left=k == 1,
+                                output_shape=output.shape,
+                                output_dtype=output.dtype,
+                                **consumer.params,
+                            )
+                            target, last_index = consumer.outvars[0], index + 1
+            result = compose_softplus_warp(
+                inner,
+                trust_region,
+                bias=bias,
+                batched=mapped,
+                fused=composition_implementation == "warp_fused",
+                prepare_matmul=prepare_size,
+            )
+            if contract is not None:
+                result = (
+                    jax.vmap(contract, in_axes=1, out_axes=1)(result)
+                    if mapped
+                    else contract(result)
+                )
+            assert isinstance(result, MixedIntervalPolynomial)
+            return result, target, last_index
+
         skip_through = -1
         for eqn_index, eqn in enumerate(jaxpr.eqns):
             if eqn_index <= skip_through:
@@ -350,6 +424,20 @@ def taylor_bounds(
                 for invar in eqn.invars
             ]
             mapped = any(isinstance(var, jex.core.Var) and var in query_vars for var in eqn.invars)
+
+            if (
+                eqn_index in producer_fusions
+                and invar_intermediates[0].enclosure.num_real_coeffs == 4
+                and invar_intermediates[0].enclosure.num_interval_coeffs in (0, 6)
+                and invar_intermediates[0].enclosure.basis == "monomial"
+            ):
+                inner = invar_intermediates[0].enclosure
+                enclosure, outvar, skip_through = compose_activation(inner, None, eqn_index, mapped)
+                base_arithmetic._validate_taylor_enclosure(enclosure)  # pyright: ignore[reportPrivateUsage]
+                var_to_intermediate[outvar] = IntermediateEnclosure(enclosure=enclosure)
+                if mapped:
+                    query_vars.add(outvar)
+                continue
 
             activation = bias_fusions.get(eqn_index)
             if activation is not None:
@@ -375,19 +463,9 @@ def taylor_bounds(
                         and jnp.broadcast_shapes(bias.shape, feature_shape) == feature_shape
                     )
                     if eligible:
-                        from jnp_bounds.warp_kernels.compose_polynomials.softplus import (
-                            compose_softplus_warp,
+                        enclosure, outvar, skip_through = compose_activation(
+                            inner, bias, eqn_index + 1, mapped
                         )
-
-                        enclosure = compose_softplus_warp(
-                            inner,
-                            trust_region,
-                            bias=bias,
-                            batched=mapped,
-                            fused=composition_implementation == "warp_fused",
-                        )
-                        outvar = activation.outvars[0]
-                        skip_through = eqn_index + 1
                         base_arithmetic._validate_taylor_enclosure(enclosure)  # pyright: ignore[reportPrivateUsage]
                         var_to_intermediate[outvar] = IntermediateEnclosure(enclosure=enclosure)
                         if mapped:
