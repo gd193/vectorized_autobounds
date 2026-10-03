@@ -158,7 +158,8 @@ def taylor_bounds(
         the standard algorithm. ``"softplus_cheap"`` selects quadratic
         Softplus composition: cheap in 1D, secant transfer in higher dimensions,
         and degree-three 1D composition with fixed coefficients below degree
-        three. Other cases use standard composition with stable Softplus primitives.
+        three. Warp also specializes degree-one transfer in dimensions 1–3.
+        Other cases use standard composition with stable Softplus primitives.
       composition_implementation: backend for the selected algorithm:
         ``"jax"``, ``"warp"``, or ``"warp_fused"``.
       batched: interpret independent queries with centers shaped ``[B, D]``.
@@ -196,9 +197,11 @@ def taylor_bounds(
     if (
         batched
         and composition_implementation in ("warp", "warp_fused")
-        and (composition_algorithm != "softplus_cheap" or max_degree != 2)
+        and (composition_algorithm != "softplus_cheap" or max_degree not in (1, 2, 3))
     ):
-        raise ValueError("Coefficient-major Warp batching requires degree-2 softplus_cheap")
+        raise ValueError(
+            "Coefficient-major Warp batching requires softplus_cheap degree 1, 2, or 3"
+        )
 
     # Count how many positional params ``f`` declares; all but the last are
     # runtime constants (``params``) of the bound walk. ``n_f_param_args=0``

@@ -41,9 +41,61 @@ def _mp_ratio_at(center: float, endpoint: float, degree: int):
         return (1 - value if degree == 1 else -value) if flip else value
 
 
+def _warp_odd_data(dtype, degree, centers, lower, upper=None):
+    """Embed production per-thread functions in a raw kernel (no FFI)."""
+    import warp as wp
+
+    from jnp_bounds.warp_kernels.enclosures.softplus import (
+        softplus_functions,
+        softplus_ratio_functions,
+    )
+
+    scalar = wp.dtype_from_jax(dtype)
+    enclose, _ = softplus_functions(scalar, degree)
+    _, cubic, linear, _, _ = softplus_ratio_functions(scalar)
+    ratio = linear if degree == 1 else cubic
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def kernel(
+        c: wp.array(dtype=scalar),
+        lo: wp.array(dtype=scalar),
+        hi: wp.array(dtype=scalar),
+        fixed: wp.array2d(dtype=scalar),
+        top: wp.array2d(dtype=scalar),
+    ):
+        i = wp.tid()
+        fixed[i, 0] = scalar(0)  # Capture the annotation dtype under PEP 649.
+        if wp.static(upper is None):
+            bounds = ratio(c[i], lo[i])
+            top[i, 0] = bounds[0]
+            top[i, 1] = bounds[1]
+        else:
+            outer = enclose(c[i], lo[i], hi[i])
+            fixed[i, 0] = outer.p0
+            if wp.static(degree == 1):
+                top[i, 0] = outer.p1_l
+                top[i, 1] = outer.p1_u
+            else:
+                fixed[i, 1] = outer.p1
+                fixed[i, 2] = outer.p2
+                top[i, 0] = outer.p3_l
+                top[i, 1] = outer.p3_u
+
+    wp.init()
+    inputs = [
+        wp.array(x, dtype=scalar, device="cuda:0")
+        for x in (centers, lower, lower if upper is None else upper)
+    ]
+    fixed = wp.zeros((len(centers), degree), dtype=scalar, device="cuda:0")
+    top = wp.zeros((len(centers), 2), dtype=scalar, device="cuda:0")
+    wp.launch(kernel, len(centers), inputs=[*inputs, fixed, top], device="cuda:0")
+    return fixed.numpy(), top.numpy()
+
+
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("degree", [1, 3])
-def test_softplus_odd_ratio_stability(dtype, degree):
+@pytest.mark.parametrize("backend", ["jax", pytest.param("warp", marks=pytest.mark.warp)])
+def test_softplus_odd_ratio_stability(dtype, degree, backend):
     np_dtype = np.dtype(dtype)
     threshold = np_dtype.type(0.5)
     alpha = float(mp.acosh(2))
@@ -87,7 +139,11 @@ def test_softplus_odd_ratio_stability(dtype, degree):
     centers = np.asarray([c for c, _ in cases], dtype=np_dtype)
     endpoints = np.asarray([x for _, x in cases], dtype=np_dtype)
     evaluator = softplus_linear_ratio_bounds if degree == 1 else softplus_cubic_ratio_bounds
-    result = jax.jit(evaluator)(jnp.asarray(centers), jnp.asarray(endpoints))
+    if backend == "jax":
+        result = jax.jit(evaluator)(jnp.asarray(centers), jnp.asarray(endpoints))
+    else:
+        _, top = _warp_odd_data(dtype, degree, centers, endpoints)
+        result = Interval(jnp.asarray(top[:, 0]), jnp.asarray(top[:, 1]))
     assert result.lower.dtype == result.upper.dtype == dtype
     assert np.all(np.asarray(result.lower) <= np.asarray(result.upper))
     for c, x, lo, hi in zip(
@@ -101,7 +157,8 @@ def test_softplus_odd_ratio_stability(dtype, degree):
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("degree", [1, 3])
-def test_softplus_odd_primitive_domains(dtype, degree):
+@pytest.mark.parametrize("backend", ["jax", pytest.param("warp", marks=pytest.mark.warp)])
+def test_softplus_odd_primitive_domains(dtype, degree, backend):
     """Monotone sharp branch, critical-point fallback and signed evaluation."""
     alpha = float(mp.acosh(2))
     domains = [
@@ -118,12 +175,16 @@ def test_softplus_odd_primitive_domains(dtype, degree):
     ]
     data = np.asarray(domains, dtype=np.dtype(dtype))
     f = jax.jit(jax.vmap(lambda c, lo, hi: pe.softplus_enclosure(c, Interval(lo, hi), degree)))
-    out = f(*(jnp.asarray(data[:, i]) for i in range(3)))
-    fixed, lower_values, upper_values = (
-        out.real_coeffs,
-        out.interval_coeffs.lower,
-        out.interval_coeffs.upper,
-    )
+    if backend == "jax":
+        out = f(*(jnp.asarray(data[:, i]) for i in range(3)))
+        fixed, lower_values, upper_values = (
+            out.real_coeffs,
+            out.interval_coeffs.lower,
+            out.interval_coeffs.upper,
+        )
+    else:
+        fixed, top = _warp_odd_data(dtype, degree, *(data[:, i] for i in range(3)))
+        lower_values, upper_values = top[:, :1], top[:, 1:]
     assert fixed.dtype == lower_values.dtype == dtype
     assert fixed.shape == (len(domains), degree)
     for index, (c, lo, hi) in enumerate(data):
@@ -143,7 +204,8 @@ def test_softplus_odd_primitive_domains(dtype, degree):
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("degree", [1, 3])
 @pytest.mark.parametrize("center", [-3.0, 0.0, 1.3169578969248167, -100.0, 100.0])
-def test_softplus_odd_stored_coefficients(dtype, degree, center):
+@pytest.mark.parametrize("backend", ["jax", pytest.param("warp", marks=pytest.mark.warp)])
+def test_softplus_odd_stored_coefficients(dtype, degree, center, backend):
     """Exact stored-polynomial vs mathematical sp, including inherited FTZ.
 
     The -100/fp32 cases retain >4-ULP failures on CPU, where native JAX
@@ -155,8 +217,15 @@ def test_softplus_odd_stored_coefficients(dtype, degree, center):
     )
     a, b = jnp.asarray(lo, dtype), jnp.asarray(hi, dtype)
     out = jax.jit(lambda c, a, b: pe.softplus_enclosure(c, Interval(a, b), degree))(c, a, b)
-    fixed = np.asarray(out.real_coeffs)
-    lower, upper = _scalar(out.interval_coeffs.lower), _scalar(out.interval_coeffs.upper)
+    if backend == "jax":
+        fixed = np.asarray(out.real_coeffs)
+        lower, upper = _scalar(out.interval_coeffs.lower), _scalar(out.interval_coeffs.upper)
+    else:
+        fixed, top = _warp_odd_data(
+            dtype, degree, np.asarray([c]), np.asarray([a]), np.asarray([b])
+        )
+        fixed = fixed[0]
+        lower, upper = map(float, top[0])
     coeffs = [mp.mpf(float(v)) for v in fixed]
     check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
     for x in np.r_[float(c), np.linspace(float(a), float(b), 33)]:

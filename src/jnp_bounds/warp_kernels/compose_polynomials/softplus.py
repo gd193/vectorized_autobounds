@@ -1,4 +1,4 @@
-"""Opt-in quadratic Softplus: reusable per-thread math and thin launch wrappers.
+"""Opt-in Softplus degrees 1–3: reusable per-thread math and thin launch wrappers.
 
 Coefficient order is the existing grlex order. Region buffers use coordinate
 order, coefficient axis first, and may vary for every query/output. A region
@@ -14,37 +14,78 @@ import jax.numpy as jnp
 import warp as wp
 
 from jnp_bounds._softplus_composition import _quadratic_layout
+from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 from jnp_bounds.warp_kernels.enclosures.softplus import softplus_functions
 from jnp_bounds.warp_kernels.interval_arithmetic import (
     corrected_interval_arithmetic,
+    interval_power_functions,
     midpoint_radius_functions,
 )
 from jnp_bounds.warp_kernels.utils.coeff_io import create_mixed_coeff_io, create_real_coeff_io
 from jnp_bounds.warp_kernels.utils.misc import wrap_ffi
-from jnp_bounds.warp_kernels.utils.types import dtype_to_vec2_map, get_enclosure_types
+from jnp_bounds.warp_kernels.utils.types import (
+    dtype_to_vec2_map,
+    enclosure_coefficient_functions,
+    get_enclosure_types,
+)
+
+SOFTPLUS_COMPOSITION_DIMENSIONS = {1: (1, 2, 3), 2: (1, 2, 3), 3: (1,)}
 
 
 @cache
-def softplus_composition_functions(dtype, dim, unchecked=False):
-    """Return (prepare, enclose, compose) for embedding in arbitrary kernels.
+def softplus_linear_composition_functions(dtype: type, dim: int, unchecked: bool = False) -> tuple:
+    """Linear box transfer, reusable inside standalone or fused kernels."""
+    if dim not in (1, 2, 3):
+        raise ValueError("Softplus composition supports dimensions 1, 2, 3")
+    if unchecked:
+        return softplus_linear_composition_functions(dtype, dim, False)
+    interval = dtype_to_vec2_map[dtype]
+    add, _, _, mul, _, _, _, _ = corrected_interval_arithmetic(dtype)
+    enclose, _ = softplus_functions(dtype, 1)
+    outer_t = get_enclosure_types(dtype)[0]
+    real_t = wp.types.vector(length=1, dtype=dtype)
+    top_t = wp.types.vector(length=2 * dim, dtype=dtype)
+    region_t = wp.types.vector(length=dim, dtype=dtype)
+    axes, _ = _quadratic_layout(dim)
 
-    prepare(real, top, region_lower, region_upper) supplies the elemental
-    domain and secant context. enclose(c, domain_lo, domain_hi) is independent.
-    compose(real, top, region_lower, region_upper, outer, context) returns
-    real/top vectors and a probe. top interleaves lower/upper endpoints. All
-    work is local. Inputs are ordered intervals; lo/hi are offsets from the
-    center. Use default non-fast-math compilation for directed endpoints.
+    @wp.struct
+    class Context:
+        domain: interval
+        probe: dtype
 
-    unchecked=True uses interval products without per-operation NaN branches.
-    The caller must redo prepare/enclose/compose checked if the probe is NaN
-    (an exceptional product or endpoint sum). Ordinary arithmetic can contract
-    differently with FMA, so cross-kernel bitwise identity is not promised.
-    Checked probes are unused. dim=1 stays checked: its square() can drop NaN.
-    """
+    @wp.func
+    def prepare(r: real_t, a: top_t, lo: region_t, hi: region_t) -> Context:
+        delta = interval(dtype(0), dtype(0))
+        for k in range(wp.static(dim)):
+            i = wp.static(axes[k])
+            delta = add(delta, mul(interval(a[2 * k], a[2 * k + 1]), interval(lo[i], hi[i])))
+        full = add(interval(r[0], r[0]), delta)
+        domain = interval(wp.min(r[0], full[0]), wp.max(r[0], full[1]))
+        return Context(domain, domain[0] + domain[1])
+
+    @wp.func
+    def compose(r: real_t, a: top_t, lo: region_t, hi: region_t, outer: outer_t, ctx: Context):
+        result, top = real_t(), top_t()
+        result[0] = outer.p0
+        slope = interval(outer.p1_l, outer.p1_u)
+        for k in range(wp.static(dim)):
+            value = mul(slope, interval(a[2 * k], a[2 * k + 1]))
+            top[2 * k] = value[0]
+            top[2 * k + 1] = value[1]
+        return result, top, ctx.probe
+
+    return prepare, enclose, compose
+
+
+@cache
+def softplus_quadratic_composition_functions(
+    dtype: type, dim: int, unchecked: bool = False
+) -> tuple:
+    """Existing quadratic transfer; its fast path has a checked retry."""
     if dim not in (1, 2, 3):
         raise ValueError("Softplus composition supports dimensions 1, 2, 3")
     if unchecked and dim == 1:
-        return softplus_composition_functions(dtype, dim)
+        return softplus_quadratic_composition_functions(dtype, dim, False)
     enclose, secant = softplus_functions(dtype)
     add, points, point, mul, square, mul_nonneg, nonneg_mul, point_nonneg = (
         corrected_interval_arithmetic(
@@ -65,6 +106,7 @@ def softplus_composition_functions(dtype, dim, unchecked=False):
         linear: interval
         full: interval
         domain: interval
+        probe: dtype
 
     @wp.func
     def prepare(r: real_t, a: top_t, lo: region_t, hi: region_t) -> Context:
@@ -90,7 +132,7 @@ def softplus_composition_functions(dtype, dim, unchecked=False):
         domain = interval(wp.min(r[0], linear[0]), wp.max(r[0], linear[1]))
         if wp.static(dim == 1):
             domain = interval(wp.min(domain[0], full[0]), wp.max(domain[1], full[1]))
-        return Context(linear, full, domain)
+        return Context(linear, full, domain, linear[0] + linear[1] + full[0] + full[1])
 
     @wp.func
     def compose(r: real_t, a: top_t, lo: region_t, hi: region_t, outer: outer_t, ctx: Context):
@@ -101,7 +143,7 @@ def softplus_composition_functions(dtype, dim, unchecked=False):
         p = interval(wp.max(dtype(0), outer.p2_l), wp.min(dtype(0.125), outer.p2_u))
         top = top_t()
         # NaN reaches these sums before any min/max could drop it.
-        probe = ctx.linear[0] + ctx.linear[1] + ctx.full[0] + ctx.full[1]
+        probe = ctx.probe
         if wp.static(dim == 1):
             g = r[1]
             z = interval(lo[0], hi[0])
@@ -162,6 +204,77 @@ def softplus_composition_functions(dtype, dim, unchecked=False):
 
 
 @cache
+def softplus_cubic_composition_functions(dtype: type, dim: int, unchecked: bool = False) -> tuple:
+    """Signed 1D cubic quotient, reusable inside standalone or fused kernels."""
+    if dim != 1:
+        raise ValueError("Specialized cubic Softplus composition requires dimension 1")
+    if unchecked:
+        return softplus_cubic_composition_functions(dtype, dim, False)
+    interval = dtype_to_vec2_map[dtype]
+    add, _, point, mul, square, _, _, _ = corrected_interval_arithmetic(dtype)
+    (cube,) = interval_power_functions(dtype)
+    enclose, _ = softplus_functions(dtype, 3)
+    outer_t = get_enclosure_types(dtype)[2]
+    real_t = wp.types.vector(length=3, dtype=dtype)
+    top_t = wp.types.vector(length=2, dtype=dtype)
+    region_t = wp.types.vector(length=1, dtype=dtype)
+
+    @wp.struct
+    class Context:
+        domain: interval
+        probe: dtype
+
+    @wp.func
+    def prepare(r: real_t, a: top_t, lo: region_t, hi: region_t) -> Context:
+        z = interval(lo[0], hi[0])
+        delta = add(point(z, r[1]), add(point(square(z), r[2]), mul(interval(a[0], a[1]), cube(z))))
+        full = add(interval(r[0], r[0]), delta)
+        domain = interval(wp.min(r[0], full[0]), wp.max(r[0], full[1]))
+        return Context(domain, domain[0] + domain[1])
+
+    @wp.func
+    def compose(r: real_t, a: top_t, lo: region_t, hi: region_t, outer: outer_t, ctx: Context):
+        result, top = real_t(), top_t()
+        z, aa = interval(lo[0], hi[0]), interval(a[0], a[1])
+        w = add(interval(r[2], r[2]), mul(aa, z))
+        v = add(interval(r[1], r[1]), mul(z, w))
+        cross = add(point(w, dtype(2) * r[1]), mul(z, square(w)))
+        value = add(
+            add(point(aa, outer.p1), point(cross, outer.p2)),
+            mul(interval(outer.p3_l, outer.p3_u), cube(v)),
+        )
+        result[0] = outer.p0
+        result[1] = outer.p1 * r[1]
+        result[2] = outer.p1 * r[2] + outer.p2 * r[1] * r[1]
+        top[0] = value[0]
+        top[1] = value[1]
+        return result, top, ctx.probe
+
+    return prepare, enclose, compose
+
+
+@cache
+def softplus_composition_functions(
+    dtype: type, dim: int, unchecked: bool = False, degree: int = 2
+) -> tuple:
+    """Bind independent prepare/enclose/compose stages at Python build time.
+
+    Each degree implements the same contract: prepare returns a context with
+    domain/probe; compose returns real/top vectors and its numerical probe.
+    Checked and unchecked functions are identical unless a retry is supported.
+    All inputs/outputs are register-local; interval endpoints are interleaved.
+    """
+    factories = {
+        1: softplus_linear_composition_functions,
+        2: softplus_quadratic_composition_functions,
+        3: softplus_cubic_composition_functions,
+    }
+    if degree not in factories:
+        raise ValueError("Softplus composition supports degrees 1, 2, 3")
+    return factories[degree](dtype, dim, unchecked)
+
+
+@cache
 def build_softplus_kernel(
     data_shape,
     jnp_dtype,
@@ -174,14 +287,16 @@ def build_softplus_kernel(
     interval_representation: str = "endpoints",
     bias_size: int = 0,
     prepare_matmul: int = 0,
+    degree: int = 2,
 ):
     """Coefficient-axis-first wrappers: enclose, compose, or fused.
 
     Arrays are flattened to (coefficients, prod(data_shape)) by the caller.
     Region arrays have the same trailing query shape, including under vmap,
     with each region column shared by region_features consecutive outputs.
-    Affine inputs have no quadratic buffer to read: zero coefficients are
-    constructed in registers, and the quadratic outputs are allocated by FFI.
+    affine=True constructs an empty top block as zeros in registers (degrees
+    2/3). For degree 1, normalize affine slopes into interval inputs first.
+    Top-degree outputs are allocated by FFI when affine=True.
     Bias is a flattened feature buffer (empty when absent), added only to c0
     by the shared loader, including checked reloads. It is not stored separately.
     prepare_matmul is the next contraction length: store Q=alpha*abs(M)+beta*R
@@ -200,7 +315,11 @@ def build_softplus_kernel(
         raise ValueError(f"Unknown interval representation {interval_representation!r}")
     midrad = interval_representation == "midpoint_radius"
     if prepare_matmul and not (
-        mode == "fused" and midrad and dim == 3 and jnp.dtype(jnp_dtype) == jnp.dtype(jnp.float32)
+        degree == 2
+        and mode == "fused"
+        and midrad
+        and dim == 3
+        and jnp.dtype(jnp_dtype) == jnp.dtype(jnp.float32)
     ):
         raise ValueError("Prepared matmul output requires fused 3D f32 midpoint/radius")
     if bias_size < 0 or (bias_size and prod(data_shape) % bias_size):
@@ -215,27 +334,30 @@ def build_softplus_kernel(
     dtype = wp.dtype_from_jax(jnp_dtype)
     pack, unpack = midpoint_radius_functions(dtype)
     interval = dtype_to_vec2_map[dtype]
-    prepare, enclose, compose = softplus_composition_functions(dtype, dim)
-    prepare_fast, _, compose_fast = softplus_composition_functions(dtype, dim, unchecked=True)
+    prepare, enclose, compose = softplus_composition_functions(dtype, dim, degree=degree)
+    prepare_fast, _, compose_fast = softplus_composition_functions(
+        dtype, dim, unchecked=True, degree=degree
+    )
     batch = (prod(data_shape),)
     if region_features < 1 or batch[0] % region_features:
         raise ValueError("region_features must be a positive divisor of the output count")
-    n = dim * (dim + 1) // 2
+    num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
+    n = dim_degree_to_coeff_len_cache[(dim, degree)] - num_real
     # JAX FFI guarantees packed row-major arrays (any dtype/dim): compile-time
     # strides keep 64-bit addresses from living through the math. Raw Warp
     # callers may pass strided views, so they keep general addressing.
     contiguous = return_jax_ffi_flag
-    # dim=1 has no unchecked pass (see softplus_composition_functions).
-    two_pass = dim > 1
-    io = create_mixed_coeff_io(2, dim + 1, n, dtype, batch, contiguous=contiguous)
-    outer_io = create_mixed_coeff_io(2, 2, 1, dtype, batch, contiguous=contiguous)
+    # The selected stage factory decides whether a checked retry exists.
+    two_pass = prepare_fast is not prepare
+    io = create_mixed_coeff_io(2, num_real, n, dtype, batch, contiguous=contiguous)
+    outer_io = create_mixed_coeff_io(2, degree, 1, dtype, batch, contiguous=contiguous)
     # Features of the same query share region addresses; no (dim, outputs)
     # broadcast buffer is needed.
     region_batch = (batch[0] // region_features,)
     region_io = create_real_coeff_io(2, dim, dtype, region_batch, contiguous=contiguous)
     # The checked fallback re-reads inputs with volatile loads: nothing from the
     # fast pass (or its inputs) has to stay live for it, keeping registers low.
-    io_v = create_mixed_coeff_io(2, dim + 1, n, dtype, batch, volatile=True)
+    io_v = create_mixed_coeff_io(2, num_real, n, dtype, batch, volatile=True)
     region_v = create_real_coeff_io(2, dim, dtype, region_batch, volatile=True)
     r_t, a_t, z_t = io.real_t, io.intv_t, region_io.vec_t
     or_t, oa_t = outer_io.real_t, outer_io.intv_t
@@ -249,7 +371,8 @@ def build_softplus_kernel(
 
     arr = wp.array2d(dtype=dtype)
     bias_arr = wp.array(dtype=dtype)
-    _, outer_t, _ = get_enclosure_types(dtype)
+    outer_t = get_enclosure_types(dtype)[degree - 1]
+    to_coefficients, from_coefficients = enclosure_coefficient_functions(dtype, degree)
 
     def loader(io, region_io):
         rr, ra, rb, rz = io.read_real, io.read_intv_l, io.read_intv_u, region_io.reader
@@ -298,6 +421,23 @@ def build_softplus_kernel(
         wa(al, top, tid)
         wb(au, top, tid)
 
+    @wp.func
+    def outer_vectors(outer: outer_t):
+        real, bounds = to_coefficients(outer)
+        top = oa_t()
+        if wp.static(midrad):
+            bounds = pack(bounds)
+        top[0] = bounds[0]
+        top[1] = bounds[1]
+        return real, top
+
+    @wp.func
+    def outer_struct(real: or_t, top: oa_t) -> outer_t:
+        bounds = interval(top[0], top[1])
+        if wp.static(midrad):
+            bounds = unpack(bounds)
+        return from_coefficients(real, bounds)
+
     if mode == "enclose":
 
         @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
@@ -317,17 +457,10 @@ def build_softplus_kernel(
             ctx = prepare_fast(real, top, lo, hi)
             domain = ctx.domain
             if wp.static(two_pass):  # noqa: SIM102 (static pruning needs its own if)
-                if wp.isnan(ctx.linear[0] + ctx.linear[1] + ctx.full[0] + ctx.full[1]):
+                if wp.isnan(ctx.probe):
                     domain = prepare(real, top, lo, hi).domain
             outer = enclose(real[0], domain[0], domain[1])
-            oreal, otop = or_t(), oa_t()
-            oreal[0] = outer.p0
-            oreal[1] = outer.p1
-            bounds = interval(outer.p2_l, outer.p2_u)
-            if wp.static(midrad):
-                bounds = pack(bounds)
-            otop[0] = bounds[0]
-            otop[1] = bounds[1]
+            oreal, otop = outer_vectors(outer)
             wo(out_r, oreal, tid)
             wol(out_l, otop, tid)
             wou(out_u, otop, tid)
@@ -352,10 +485,7 @@ def build_softplus_kernel(
             real, top, lo, hi = load(zl, zu, r, al, au, bias, tid)
             oreal = ro(outer_r, or_t(), tid)
             otop = rou(outer_u, rol(outer_l, oa_t(), tid), tid)
-            bounds = interval(otop[0], otop[1])
-            if wp.static(midrad):
-                bounds = unpack(bounds)
-            outer = outer_t(oreal[0], oreal[1], bounds[0], bounds[1])
+            outer = outer_struct(oreal, otop)
             ctx = prepare_fast(real, top, lo, hi)
             fast_real, fast_top, probe = compose_fast(real, top, lo, hi, outer, ctx)
             if wp.static(not two_pass):
@@ -401,7 +531,7 @@ def build_softplus_kernel(
         outputs = ["r", "al", "au"]
     if mode == "enclose":
         output_only_shapes = {
-            "out_r": (2, batch[0]),
+            "out_r": (degree, batch[0]),
             "out_l": (1, batch[0]),
             "out_u": (1, batch[0]),
         }
@@ -414,8 +544,26 @@ def build_softplus_kernel(
     )
 
 
+@cache
+def softplus_composition_layouts(dim: int, degree: int) -> frozenset[tuple[int, int]]:
+    """Supported fixed/interval coefficient counts, resolved before tracing kernels."""
+    if dim not in SOFTPLUS_COMPOSITION_DIMENSIONS.get(degree, ()):
+        return frozenset()
+    fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
+    top = dim_degree_to_coeff_len_cache[(dim, degree)] - fixed
+    return frozenset(((fixed, top), (fixed, 0), (dim + 1, 0)))
+
+
 def compose_softplus_warp(
-    inner, region, *, fused, compute_dtype=None, batched=False, bias=None, prepare_matmul=0
+    inner,
+    region,
+    *,
+    fused,
+    compute_dtype=None,
+    batched=False,
+    bias=None,
+    prepare_matmul=0,
+    degree=2,
 ):
     """JAX-facing adapter; reshape/broadcast only, no duplicate device math.
 
@@ -423,7 +571,9 @@ def compose_softplus_warp(
     an enclosure. Its Q buffer must not be interpreted as an interval radius.
     Like the ND JAX algorithm, recompute the domain rather than trusting an
     optional full-range hint. Affine inputs carry an empty quadratic block;
-    its exact-zero coefficients are constructed inside the kernel.
+    its exact-zero coefficients are constructed inside the kernel. Cubics
+    similarly pad affine inputs with a zero fixed quadratic coefficient;
+    linear inputs move fixed slopes into point intervals before launch.
     With batched=True, coefficients are [C,B,...] and regions [B,D]; only
     the small region buffer is transposed, never the coefficient arrays.
     """
@@ -436,8 +586,26 @@ def compose_softplus_warp(
     dtype = inner.real_coeffs.dtype
     dim = region.shape[1] if batched else region.shape[0]
     shape = inner.real_coeffs.shape[1:]
-    n = dim * (dim + 1) // 2
+    num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
+    n = dim_degree_to_coeff_len_cache[(dim, degree)] - num_real
     batch = prod(shape)
+    # Normalize lower-degree fixed polynomials before crossing FFI. The kernel
+    # sees one layout for each degree; coefficients remain axis first.
+    if inner.num_real_coeffs > num_real:
+        if inner.num_interval_coeffs:
+            raise ValueError(
+                "Fixed coefficients above the selected split require explicit reduction"
+            )
+        inner = MixedIntervalPolynomial.create(
+            inner.real_coeffs[:num_real],
+            ia.from_point(inner.real_coeffs[num_real:], like=inner.interval_coeffs),
+            dim=dim,
+        )
+    elif inner.num_real_coeffs < num_real:
+        padding = jnp.zeros((num_real - inner.num_real_coeffs, *shape), dtype=dtype)
+        inner = MixedIntervalPolynomial.create(
+            jnp.concatenate((inner.real_coeffs, padding)), inner.interval_coeffs, dim=dim
+        )
     # Feature-only bias repeats across queries; never materialize a [B,H] buffer.
     feature_shape = shape[1:] if batched else shape
     if bias is not None:
@@ -446,7 +614,7 @@ def compose_softplus_warp(
         bias = (bias if bias.ndim == 0 else jnp.broadcast_to(bias, feature_shape)).reshape(-1)
     else:
         bias = jnp.empty((0,), dtype=dtype)
-    real = inner.real_coeffs.reshape(dim + 1, batch)
+    real = inner.real_coeffs.reshape(num_real, batch)
     affine = inner.num_interval_coeffs == 0
     midrad = isinstance(inner.interval_coeffs, MidpointRadius)
     # Native storage crosses the FFI boundary; conversions happen in registers.
@@ -481,6 +649,7 @@ def compose_softplus_warp(
         affine=affine,
         bias_size=bias.size,
         prepare_matmul=prepare_matmul,
+        degree=degree,
         interval_representation="midpoint_radius" if midrad else "endpoints",
     )
     if fused:
@@ -491,11 +660,11 @@ def compose_softplus_warp(
     r, lo, hi = result
     if prepare_matmul:
         return PreparedMatmulPolynomial(
-            r.reshape(dim + 1, *shape),
+            r.reshape(num_real, *shape),
             ia.PreparedMatmulOperand(lo.reshape(n, *shape), hi.reshape(n, *shape), prepare_matmul),
         )
     return MixedIntervalPolynomial.create(
-        r.reshape(dim + 1, *shape),
+        r.reshape(num_real, *shape),
         (
             MidpointRadius(lo.reshape(n, *shape), hi.reshape(n, *shape))
             if midrad

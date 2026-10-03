@@ -156,7 +156,8 @@ class TaylorEnclosureArithmetic:
             the standard algorithm. ``"softplus_cheap"`` specializes degree-two
             Softplus: cheap in 1D, secant transfer in higher dimensions, plus
             degree-three 1D inputs with fixed constant/linear/quadratic terms.
-            Warp supports quadratic dimensions 1–3 in native f32/f64 precision.
+            Warp also specializes degree-one transfer in dimensions 1–3.
+            Specialized Warp arithmetic uses native f32/f64 precision.
             Unsupported cases use the standard path.
           composition_implementation: backend for the selected algorithm:
             ``"jax"``, ``"warp"``, or ``"warp_fused"``.
@@ -454,6 +455,30 @@ class TaylorEnclosureArithmetic:
             if (
                 self.softplus_cheap
                 and get_elementwise_enclosure is softplus_enclosure
+                and self.composition_implementation != "jax"
+                and arg_enclosure.basis == "monomial"
+            ):
+                from jnp_bounds.warp_kernels.compose_polynomials.softplus import (
+                    compose_softplus_warp,
+                    softplus_composition_layouts,
+                )
+
+                layout = (arg_enclosure.num_real_coeffs, arg_enclosure.num_interval_coeffs)
+                if layout in softplus_composition_layouts(self.dim, self.max_degree):
+                    return compose_softplus_warp(
+                        arg_enclosure,
+                        self.trust_region if query_region is None else query_region,
+                        degree=self.max_degree,
+                        batched=query_region is not None,
+                        fused=self.composition_implementation == "warp_fused",
+                        compute_dtype=_resolve_compute_dtype(
+                            self.precision_mode, arg_enclosure.dtype
+                        ),
+                    )
+
+            if (
+                self.softplus_cheap
+                and get_elementwise_enclosure is softplus_enclosure
                 and self.composition_implementation == "jax"
                 and self.max_degree == 3
                 and self.dim == 1
@@ -468,7 +493,8 @@ class TaylorEnclosureArithmetic:
                 )
 
             use_softplus_cheap = (
-                self.softplus_cheap
+                self.composition_implementation == "jax"
+                and self.softplus_cheap
                 and get_elementwise_enclosure is softplus_enclosure
                 and self.max_degree == 2
                 and arg_enclosure.num_real_coeffs == self.dim + 1
@@ -482,22 +508,10 @@ class TaylorEnclosureArithmetic:
                 and arg_enclosure.basis == "monomial"
             )
             if query_region is not None and not use_softplus_cheap:
-                raise NotImplementedError("Batched Warp requires the degree-2 Softplus path")
+                raise NotImplementedError(
+                    "Batched Warp requires specialized Softplus: degree 1/2 in 1–3D or degree 3 in 1D"
+                )
             if use_softplus_cheap:
-                if self.composition_implementation != "jax":
-                    from jnp_bounds.warp_kernels.compose_polynomials.softplus import (
-                        compose_softplus_warp,
-                    )
-
-                    return compose_softplus_warp(
-                        arg_enclosure,
-                        self.trust_region if query_region is None else query_region,
-                        batched=query_region is not None,
-                        fused=self.composition_implementation == "warp_fused",
-                        compute_dtype=_resolve_compute_dtype(
-                            self.precision_mode, arg_enclosure.dtype
-                        ),
-                    )
                 from jnp_bounds._softplus_composition import (
                     compose_softplus_cheap,
                     compose_softplus_secant,

@@ -81,7 +81,7 @@ def _softplus_chain_cases():
             ("softplus_cheap", "warp"),
             ("softplus_cheap", "warp_fused"),
         ):
-            for degree in (1, 2, 3) if implementation == "jax" else (2,):
+            for degree in (1, 2, 3) if implementation == "jax" or dim == 1 else (1, 2):
                 for depth in (1, 2, 4, 8):
                     marks = [pytest.mark.warp] if implementation != "jax" else []
                     # Cubic multidimensional composition currently uses the

@@ -29,6 +29,7 @@ def kernel_fused_elementwise_compose_inner_deg1(
     function_index: int,
     return_jax_ffi_flag: bool = True,
     compute_dtype=None,
+    enclosure_factory=None,
     **kwargs,
 ):
     """
@@ -95,13 +96,18 @@ def kernel_fused_elementwise_compose_inner_deg1(
     ia = IntervalArithmetic(compute_wp_dtype)
     interval_mul_si = ia.mul_si
 
-    from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import get_elementwise_enclosures
+    if enclosure_factory is None:
+        from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import (
+            get_elementwise_enclosures,
+        )
 
-    enclosure_registry = get_elementwise_enclosures(compute_wp_dtype, degree=outer_degree)
+        enclosure_registry = get_elementwise_enclosures(compute_wp_dtype, degree=outer_degree)
 
-    if function_index not in enclosure_registry:
-        raise ValueError(f"Unsupported function index: {function_index}")
-    target_fn = enclosure_registry[function_index]
+        if function_index not in enclosure_registry:
+            raise ValueError(f"Unsupported function index: {function_index}")
+        target_fn = enclosure_registry[function_index]
+    else:
+        target_fn = enclosure_factory(compute_wp_dtype, outer_degree)
 
     # Wrapper normalizes enclosure result to a vector:
     #   indices 0..outer_degree-1 = real p_k

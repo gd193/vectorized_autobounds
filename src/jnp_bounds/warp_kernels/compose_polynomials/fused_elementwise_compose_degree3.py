@@ -36,6 +36,7 @@ def kernel_fused_elementwise_compose_degree3(
     return_jax_ffi_flag: bool = True,
     debug_kernel_flag: bool = False,
     compute_dtype=None,
+    enclosure_factory=None,
     **kwargs,
 ):
     if compute_dtype is None:
@@ -124,13 +125,18 @@ def kernel_fused_elementwise_compose_degree3(
     exps_out = dim_degree_to_exponents_cache.static[(dim, 3)][0]
     deg3_exponents = exps_out[num_real_inner:]
 
-    from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import get_elementwise_enclosures
+    if enclosure_factory is None:
+        from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import (
+            get_elementwise_enclosures,
+        )
 
-    enclosure_registry = get_elementwise_enclosures(compute_wp_dtype, degree=3)
+        enclosure_registry = get_elementwise_enclosures(compute_wp_dtype, degree=3)
 
-    if function_index not in enclosure_registry:
-        raise ValueError(f"Unsupported function index: {function_index}")
-    target_fn = enclosure_registry[function_index]
+        if function_index not in enclosure_registry:
+            raise ValueError(f"Unsupported function index: {function_index}")
+        target_fn = enclosure_registry[function_index]
+    else:
+        target_fn = enclosure_factory(compute_wp_dtype, 3)
 
     @wp.func
     def eval_inner_poly_tr(

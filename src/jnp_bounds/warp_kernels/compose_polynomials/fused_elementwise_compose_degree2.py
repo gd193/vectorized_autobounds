@@ -25,6 +25,7 @@ def kernel_fused_elementwise_compose_degree2(
     debug_read_flag: bool = False,
     debug_write_flag: bool = False,
     compute_dtype=None,
+    enclosure_factory=None,
     **kwargs,
 ):
     """Build a fused-elementwise-compose-deg2 kernel.
@@ -120,14 +121,19 @@ def kernel_fused_elementwise_compose_degree2(
     exponents_raw = dim_degree_to_exponents_cache.static[(dim, 2)][0]
     deg2_exponents = exponents_raw[num_real_inner_coeffs:]
 
-    from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import get_elementwise_enclosures
+    if enclosure_factory is None:
+        from jnp_bounds.warp_kernels.enclosures.elementwise_enclosures import (
+            get_elementwise_enclosures,
+        )
 
-    enclosure_registry = get_elementwise_enclosures(compute_wp_dtype, degree=2)
+        enclosure_registry = get_elementwise_enclosures(compute_wp_dtype, degree=2)
 
-    # Select enclosure function
-    if function_index not in enclosure_registry:
-        raise ValueError(f"Unsupported function index: {function_index}")
-    target_fn = enclosure_registry[function_index]
+        # Select enclosure function
+        if function_index not in enclosure_registry:
+            raise ValueError(f"Unsupported function index: {function_index}")
+        target_fn = enclosure_registry[function_index]
+    else:
+        target_fn = enclosure_factory(compute_wp_dtype, 2)
 
     @wp.func
     def eval_inner_poly_tr(

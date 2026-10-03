@@ -344,6 +344,21 @@ def corrected_interval_arithmetic(dtype, *, predicate_products=False, unchecked=
 
 
 @cache
+def interval_power_functions(dtype: type) -> tuple:
+    """Return a directed endpoint cube; the real map is monotone on R."""
+    _, points, point, _, _, _, _, _ = corrected_interval_arithmetic(dtype)
+    interval = dtype_to_vec2_map[dtype]
+
+    @wp.func
+    def cube(a: interval) -> interval:
+        left = point(points(a[0], a[0]), a[0])
+        right = point(points(a[1], a[1]), a[1])
+        return interval(left[0], right[1])
+
+    return (cube,)
+
+
+@cache
 def midpoint_radius_functions(dtype):
     """Register-local endpoint conversion, sharing CUDA directed additions."""
     interval = dtype_to_vec2_map[dtype]

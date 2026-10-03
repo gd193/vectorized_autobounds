@@ -91,8 +91,27 @@ pytest tests/integration/test_softplus_enclosure_stability.py \
 
 Use `--runslow` to include expensive generic composition cases. Cubic
 `softplus_cheap` specializes 1D inputs; multidimensional cubic inputs still
-use generic composition. These tests
+use generic composition. Warp includes stable degree-1/3 primitives, degree-1
+composition in dimensions 1–3, and specialized 1D cubics in both fused and
+unfused modes, with endpoint and midpoint/radius storage and coefficient-major
+batching. Higher-dimensional cubics use generic Warp composition; the new
+smoke tests cover unbatched inputs, with 3D compilation marked slow. These tests
 distinguish mathematical remainder-ratio containment from containment with
 stored native coefficients and from native JAX network evaluation. Exact
 containment passes; positive misses up to 4 reference-output ULPs xfail;
 larger misses fail. The MLP file retains its original strict degree-2 assertion.
+
+Each degree exposes independent per-thread `prepare`, `enclose`, and `compose`
+factories. Fused and unfused wrappers use those same stages and select them in
+Python; device math does not dispatch on degree. The embedding regression calls
+the stages from an external Warp kernel. Generic fused composition accepts a
+primitive factory, so the stable Softplus path does not build the legacy
+elementwise enclosure collection.
+
+Run the focused Warp additions without the older API tests:
+
+```bash
+pytest tests/integration/test_softplus_enclosure_stability.py \
+       tests/unit/test_composition_algorithm.py -m warp \
+       -k 'odd or cubic_cheap or cubic_warp_generic or modular_thread_embedding'
+```

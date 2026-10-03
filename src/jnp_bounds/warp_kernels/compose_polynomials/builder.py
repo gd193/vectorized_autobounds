@@ -63,10 +63,12 @@ def build_compose_kernel(
             ``jnp_dtype == jnp.float32`` to enable mixed precision: storage
             stays fp32, all per-thread arithmetic happens in fp64.
         composition_algorithm: None for standard composition; "softplus_cheap"
-            for the opt-in quadratic path. Its buffers are (coefficients,
+            for the opt-in Softplus path. Its buffers are (coefficients,
             prod(data_shape)), including per-query region buffers. The standalone
-            signature is (region_lo, region_hi, outer_r, outer_lo, outer_hi,
+            signature is (region_lo, region_hi, bias, outer_r, outer_lo, outer_hi,
             inner_r, inner_lo, inner_hi); fused omits the outer buffers.
+            Degree 1 has one fixed coefficient and dim interval slopes;
+            degree 3 has three fixed coefficients and one cubic interval (1D).
         **kwargs: Passed to the standard kernel factory (debug flags, etc.).
 
     Returns:
@@ -78,8 +80,8 @@ def build_compose_kernel(
 
         if composition_algorithm != "softplus_cheap":
             raise ValueError(f"Unknown Warp composition algorithm {composition_algorithm!r}")
-        if inner_degree != 2 or outer_degree != 2:
-            raise ValueError("Warp softplus_cheap builder requires quadratic buffers")
+        if inner_degree != outer_degree or inner_degree not in (1, 2, 3):
+            raise ValueError("Warp softplus_cheap builder requires equal degrees in 1, 2, 3")
         if function_index not in (None, FUNCTION_NAME_MAP["softplus"]):
             raise ValueError("softplus_cheap is specific to Softplus")
         return build_softplus_kernel(
@@ -89,9 +91,18 @@ def build_compose_kernel(
             mode="compose" if function_index is None else "fused",
             return_jax_ffi_flag=return_jax_ffi_flag,
             compute_dtype=compute_dtype,
+            degree=outer_degree,
+            **kwargs,
         )
 
     fused = function_index is not None
+    if fused:
+        from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
+
+        if function_index == FUNCTION_NAME_MAP["softplus"]:
+            from jnp_bounds.warp_kernels.enclosures.softplus import softplus_enclosure_factory
+
+            kwargs.setdefault("enclosure_factory", softplus_enclosure_factory)
 
     # Group A: inner=1, outer>1
     if inner_degree == 1 and outer_degree > 1:

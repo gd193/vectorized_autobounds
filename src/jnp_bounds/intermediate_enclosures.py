@@ -277,14 +277,16 @@ def softplus_matmul_fusions(jaxpr: jex.core.Jaxpr) -> dict[int, jex.core.JaxprEq
 def batched_elementwise_funs(arithmetic, query_region):
     """Rules that consume [C,B,...] directly instead of per-query vmap.
 
-    Only the opt-in degree-2 Warp Softplus kernels support per-query regions.
+    Opt-in Warp Softplus supports degrees 1/2 in 1–3D and degree 3 in 1D.
     Other rules retain the ordinary single-query interpreter path.
     """
     from jnp_bounds.primitive_enclosures import softplus_enclosure
 
     if not (
         arithmetic.softplus_cheap
-        and arithmetic.max_degree == 2
+        and (
+            arithmetic.max_degree in (1, 2) or (arithmetic.max_degree == 3 and arithmetic.dim == 1)
+        )
         and arithmetic.composition_implementation in ("warp", "warp_fused")
     ):
         return {}

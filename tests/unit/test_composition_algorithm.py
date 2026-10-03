@@ -412,7 +412,14 @@ def _arithmetic(**kwargs: Any) -> TaylorEnclosureArithmetic:
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("without_top", [False, True])
-@pytest.mark.parametrize("implementation", ["jax"])
+@pytest.mark.parametrize(
+    "implementation",
+    [
+        "jax",
+        pytest.param("warp", marks=pytest.mark.warp),
+        pytest.param("warp_fused", marks=pytest.mark.warp),
+    ],
+)
 def test_softplus_cubic_cheap_quotient(dtype, compiled, without_top, implementation):
     """Signed cubic quotient in exact arithmetic on stored inner parameters."""
     from mpmath import mp
@@ -480,7 +487,14 @@ def test_softplus_cubic_cheap_quotient(dtype, compiled, without_top, implementat
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("degree", [1, 3])
 @pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
-@pytest.mark.parametrize("implementation", ["jax"])
+@pytest.mark.parametrize(
+    "implementation",
+    [
+        "jax",
+        pytest.param("warp", marks=pytest.mark.warp),
+        pytest.param("warp_fused", marks=pytest.mark.warp),
+    ],
+)
 def test_softplus_odd_public_api(dtype, degree, representation, implementation):
     """Native JAX forward/AD and public enclosure evaluation for both degrees."""
     from jnp_bounds import interval_arithmetic as ia
@@ -521,6 +535,197 @@ def test_softplus_odd_public_api(dtype, degree, representation, implementation):
             np.asarray(hi),
             np.asarray(jax.jit(forward)(x)),
             msg=f"public d={degree} {dtype} x={value}",
+        )
+    check.finish()
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("degree,dim", [(1, 1), (1, 2), (1, 3), (3, 1)])
+@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
+@pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
+def test_softplus_odd_warp_batched_layout(
+    dtype, degree, dim, representation, implementation, monkeypatch
+):
+    """Independent query boxes, affine normalization, grlex and feature stride."""
+    from jnp_bounds import interval_arithmetic as ia
+    from jnp_bounds.warp_kernels.compose_polynomials import softplus as kernels
+    from tests._containment import ContainmentCheck
+
+    calls = []
+    original = kernels.compose_softplus_warp
+
+    def observe(inner, region, **kwargs):
+        calls.append((kwargs.get("batched"), inner.real_coeffs.shape[1:], region.shape))
+        return original(inner, region, **kwargs)
+
+    monkeypatch.setattr(kernels, "compose_softplus_warp", observe)
+    w = jnp.asarray(np.linspace(-1.1, 1.3, dim * 4).reshape(dim, 4), dtype)
+    bias = jnp.asarray([-0.2, 0.3, -0.4, 0.5], dtype)
+
+    def forward(x):
+        return jax.nn.softplus(jax.nn.softplus(jnp.dot(x, w, precision="highest") + bias))
+
+    build = autobounds.taylor_bounds(
+        forward,
+        degree,
+        batched=True,
+        composition_algorithm="softplus_cheap",
+        composition_implementation=implementation,
+        interval_representation=representation,
+    )
+    centers = jnp.asarray(np.linspace(-0.7, 0.9, 3 * dim).reshape(3, dim), dtype)
+    widths = jnp.asarray([[0.1], [0.3], [0.5]], dtype)
+    bound = jax.jit(lambda c, widths: build(c, trust_region_size=widths))(centers, widths)
+    polynomial = bound.polynomial_enclosure
+    assert polynomial.real_coeffs.shape == (degree, 3, 4)
+    assert polynomial.num_interval_coeffs == (dim if degree == 1 else 1)
+    assert polynomial.dtype == dtype
+    check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
+    evaluate = jax.jit(lambda b, x: b(x))
+    reference = jax.jit(forward)
+    for t in np.linspace(-0.5, 0.5, 11):
+        signs = jnp.asarray((-1.0) ** np.arange(dim), dtype)
+        points = centers + dtype(t) * widths * signs
+        lo, hi = ia.endpoints(evaluate(bound, points))
+        check.observe(
+            np.asarray(lo),
+            np.asarray(hi),
+            np.asarray(reference(points)),
+            msg=f"{implementation} {dtype} d={degree} dim={dim} {representation} t={t}",
+        )
+    # Outer vmap stacks complete FFI launches while preserving region_features.
+    stacked = jax.jit(jax.vmap(lambda c: build(c, trust_region_size=widths)))(
+        jnp.stack((centers, centers))
+    )
+    np.testing.assert_array_equal(
+        stacked.polynomial_enclosure.real_coeffs[0], polynomial.real_coeffs
+    )
+    assert calls and all(call == (True, (3, 4), (3, dim)) for call in calls)
+    check.finish()
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("degree,dim", [(1, 1), (1, 3), (3, 1)])
+def test_softplus_modular_thread_embedding(dtype, degree, dim):
+    """An external Warp kernel can compose using only the public math stages."""
+    import warp as wp
+
+    from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
+    from jnp_bounds.warp_kernels.compose_polynomials.softplus import (
+        compose_softplus_warp,
+        softplus_composition_functions,
+    )
+    from jnp_bounds.warp_kernels.enclosures.softplus import softplus_functions
+
+    scalar = wp.dtype_from_jax(dtype)
+    prepare, enclose, compose = softplus_composition_functions(scalar, dim, degree=degree)
+    assert enclose is softplus_functions(scalar, degree)[0]
+    assert (prepare, enclose, compose) == softplus_composition_functions(
+        scalar, dim, unchecked=True, degree=degree
+    )
+    num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
+    num_top = dim_degree_to_coeff_len_cache[(dim, degree)] - num_real
+    real_t = wp.types.vector(length=num_real, dtype=scalar)
+    top_t = wp.types.vector(length=2 * num_top, dtype=scalar)
+    region_t = wp.types.vector(length=dim, dtype=scalar)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def embedded(
+        rs: wp.array(dtype=real_t),
+        tops: wp.array(dtype=top_t),
+        lows: wp.array(dtype=region_t),
+        highs: wp.array(dtype=region_t),
+        result: wp.array(dtype=real_t),
+        top_result: wp.array(dtype=top_t),
+    ):
+        tid = wp.tid()
+        # Capture annotation types under Python's deferred annotation semantics.
+        r, a = real_t(rs[tid]), top_t(tops[tid])
+        lo, hi = region_t(lows[tid]), region_t(highs[tid])
+        ctx = prepare(r, a, lo, hi)
+        outer = enclose(r[0], ctx.domain[0], ctx.domain[1])
+        new_r, new_a, probe = compose(r, a, lo, hi, outer, ctx)
+        result[tid] = new_r
+        top_result[tid] = new_a
+
+    real = np.linspace(0.3, -0.4, num_real).astype(dtype)
+    top = np.tile(np.asarray([-0.2, 0.3], dtype=dtype), num_top)
+    lower, upper = np.full(dim, -0.3, dtype=dtype), np.full(dim, 0.7, dtype=dtype)
+    device_inputs = [
+        wp.array(value[None], dtype=kind, device="cuda:0")
+        for value, kind in zip(
+            (real, top, lower, upper), (real_t, top_t, region_t, region_t), strict=True
+        )
+    ]
+    result = wp.zeros(1, dtype=real_t, device="cuda:0")
+    top_result = wp.zeros(1, dtype=top_t, device="cuda:0")
+    wp.launch(embedded, 1, inputs=[*device_inputs, result, top_result], device="cuda:0")
+    inner = MixedIntervalPolynomial.create(
+        jnp.asarray(real[:, None]),
+        Interval(jnp.asarray(top[::2, None]), jnp.asarray(top[1::2, None])),
+        dim=dim,
+    )
+    expected = compose_softplus_warp(
+        inner, Interval(jnp.asarray(lower), jnp.asarray(upper)), degree=degree, fused=True
+    )
+    # Different compilation contexts may contract FMAs differently. This is
+    # coefficient agreement, while separate quotient tests check containment.
+    eps = np.finfo(np.dtype(dtype)).eps
+    np.testing.assert_allclose(
+        result.numpy()[0], np.asarray(expected.real_coeffs[:, 0]), rtol=8 * eps, atol=0
+    )
+    np.testing.assert_allclose(
+        top_result.numpy()[0, ::2],
+        np.asarray(expected.interval_coeffs.lower[:, 0]),
+        rtol=8 * eps,
+        atol=0,
+    )
+    np.testing.assert_allclose(
+        top_result.numpy()[0, 1::2],
+        np.asarray(expected.interval_coeffs.upper[:, 0]),
+        rtol=8 * eps,
+        atol=0,
+    )
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("dim", [2, pytest.param(3, marks=pytest.mark.slow)])
+@pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
+def test_softplus_cubic_warp_generic_public(dtype, dim, implementation, monkeypatch):
+    """The ND fallback binds the modular primitive without the legacy collection."""
+    from jnp_bounds import interval_arithmetic as ia
+    from jnp_bounds.warp_kernels.enclosures import elementwise_enclosures as legacy
+    from tests._containment import ContainmentCheck
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Modular Softplus must not build the legacy enclosure collection")
+
+    monkeypatch.setattr(legacy, "get_elementwise_enclosures", forbidden)
+
+    def forward(x):
+        return jax.nn.softplus(jax.nn.softplus(x))
+
+    build = autobounds.taylor_bounds(
+        forward,
+        3,
+        composition_algorithm="softplus_cheap",
+        composition_implementation=implementation,
+    )
+    center = jnp.asarray(np.linspace(-0.2, 0.5, dim), dtype)
+    bound = jax.jit(lambda c: build(c, trust_region_size=jnp.asarray(0.3, dtype)))(center)
+    check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
+    evaluate = jax.jit(lambda x: bound(x))
+    for t in np.linspace(-0.15, 0.15, 9):
+        point = center + dtype(t) * jnp.asarray((-1.0) ** np.arange(dim), dtype)
+        lo, hi = ia.endpoints(evaluate(point))
+        check.observe(
+            np.asarray(lo),
+            np.asarray(hi),
+            np.asarray(jax.jit(forward)(point)),
+            msg=f"generic {implementation} {dtype} dim={dim} t={t}",
         )
     check.finish()
 
