@@ -157,7 +157,8 @@ def taylor_bounds(
       composition_algorithm: mathematical composition strategy. Defaults to
         the standard algorithm. ``"softplus_cheap"`` selects quadratic
         Softplus composition: cheap in 1D, secant transfer in higher dimensions,
-        with standard fallback elsewhere.
+        and degree-three 1D composition with fixed coefficients below degree
+        three. Other cases use standard composition with stable Softplus primitives.
       composition_implementation: backend for the selected algorithm:
         ``"jax"``, ``"warp"``, or ``"warp_fused"``.
       batched: interpret independent queries with centers shaped ``[B, D]``.

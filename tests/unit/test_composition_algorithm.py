@@ -409,6 +409,122 @@ def _arithmetic(**kwargs: Any) -> TaylorEnclosureArithmetic:
     return TaylorEnclosureArithmetic(max_degree=2, trust_region=trust_region, **kwargs)
 
 
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("without_top", [False, True])
+@pytest.mark.parametrize("implementation", ["jax"])
+def test_softplus_cubic_cheap_quotient(dtype, compiled, without_top, implementation):
+    """Signed cubic quotient in exact arithmetic on stored inner parameters."""
+    from mpmath import mp
+
+    from jnp_bounds.primitive_enclosures import softplus_enclosure
+    from tests._containment import ContainmentCheck
+
+    states = jnp.asarray(
+        [[c, g, h] for c in (-3, 0, 3) for g, h in ((1, 0.2), (-2, -0.1), (0, 0))], dtype
+    )
+    n = len(states)
+    a = (
+        Interval(jnp.empty((0, n), dtype), jnp.empty((0, n), dtype))
+        if without_top
+        else Interval(jnp.full((1, n), -0.2, dtype), jnp.full((1, n), 0.3, dtype))
+    )
+    inner = MixedIntervalPolynomial.create(states.T, a, dim=1)
+
+    def compose(inner, region):
+        arithmetic = TaylorEnclosureArithmetic(
+            3,
+            region,
+            composition_algorithm="softplus_cheap",
+            composition_implementation=implementation,
+        )
+        return arithmetic.get_elementwise_fun(softplus_enclosure)(inner)
+
+    f = jax.jit(compose) if compiled else compose
+    check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
+    with mp.workdps(120):
+        for zl, zh in ((-1.0, 1.0), (-0.3, 0.7), (0.0, 0.0)):
+            region = Interval(jnp.asarray([zl], dtype), jnp.asarray([zh], dtype))
+            out = f(inner, region)
+            assert out.num_real_coeffs == 3 and out.num_interval_coeffs == 1
+            assert out.dtype == dtype
+            low, high = (
+                np.asarray(out.interval_coeffs.lower)[0],
+                np.asarray(out.interval_coeffs.upper)[0],
+            )
+            for i, (c, g, h) in enumerate(np.asarray(states)):
+                c, g, h = (mp.mpf(float(v)) for v in (c, g, h))
+                s = 1 / (1 + mp.exp(-c))
+                k = s * (1 - s) / 2
+                for top in (0.0,) if without_top else (float(a.lower[0, i]), float(a.upper[0, i])):
+                    top = mp.mpf(top)
+                    for z in np.linspace(zl, zh, 17):
+                        z = mp.mpf(float(z))
+                        target = (
+                            (
+                                mp.log1p(mp.exp(c + g * z + h * z * z + top * z**3))
+                                - mp.log1p(mp.exp(c))
+                                - s * g * z
+                                - (s * h + k * g * g) * z * z
+                            )
+                            / z**3
+                            if z
+                            else s * top + 2 * k * g * h + s * (1 - s) * (1 - 2 * s) * g**3 / 6
+                        )
+                        check.observe(
+                            float(low[i]), float(high[i]), target, msg=f"{dtype} cubic z={z} c={c}"
+                        )
+    check.finish()
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("degree", [1, 3])
+@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
+@pytest.mark.parametrize("implementation", ["jax"])
+def test_softplus_odd_public_api(dtype, degree, representation, implementation):
+    """Native JAX forward/AD and public enclosure evaluation for both degrees."""
+    from jnp_bounds import interval_arithmetic as ia
+    from tests._containment import ContainmentCheck
+
+    forward = lambda x: jax.nn.softplus(jax.nn.softplus(x))
+    bound = autobounds.taylor_bounds(
+        forward,
+        degree,
+        composition_algorithm="softplus_cheap",
+        interval_representation=representation,
+        composition_implementation=implementation,
+    )
+    c = jnp.asarray([0.3], dtype)
+    result = jax.jit(lambda x: bound(x, trust_region_size=jnp.asarray(0.5, dtype)))(c)
+    p = result.polynomial_enclosure
+    assert p.dtype == dtype and p.num_real_coeffs == degree
+    if implementation == "jax":
+        np.testing.assert_array_equal(p.real_coeffs[0], jax.jit(forward)(c))
+    if degree == 3:
+        np.testing.assert_allclose(
+            p.real_coeffs[1],
+            jax.jit(jax.jacfwd(forward))(c)[0],
+            rtol=2 * np.finfo(np.dtype(dtype)).eps,
+        )
+        np.testing.assert_allclose(
+            p.real_coeffs[2],
+            jax.jit(jax.jacfwd(jax.jacfwd(forward)))(c)[0, 0] / 2,
+            rtol=4 * np.finfo(np.dtype(dtype)).eps,
+        )
+    check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
+    evaluate = jax.jit(lambda x: result(x))
+    for value in np.r_[float(c[0]), np.linspace(0.05, 0.55, 17)]:
+        x = jnp.asarray([value], dtype)
+        lo, hi = ia.endpoints(evaluate(x))
+        check.observe(
+            np.asarray(lo),
+            np.asarray(hi),
+            np.asarray(jax.jit(forward)(x)),
+            msg=f"public d={degree} {dtype} x={value}",
+        )
+    check.finish()
+
+
 def test_legacy_composition_switches_are_not_public_parameters():
     assert "use_warp" not in inspect.signature(autobounds.taylor_bounds).parameters
     assert "use_warp_enclosure" not in inspect.signature(TaylorEnclosureArithmetic).parameters

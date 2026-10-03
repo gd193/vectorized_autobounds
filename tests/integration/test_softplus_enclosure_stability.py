@@ -1,4 +1,4 @@
-"""Numerical-accuracy tests for the stable Softplus degree-2 enclosure."""
+"""Numerical-accuracy tests for stable Softplus degree-1/2/3 enclosures."""
 
 from __future__ import annotations
 
@@ -12,12 +12,162 @@ import pytest
 from mpmath import mp
 
 from jnp_bounds import primitive_enclosures as pe
+from jnp_bounds._softplus_enclosures import (
+    softplus_cubic_ratio_bounds,
+    softplus_linear_ratio_bounds,
+)
 from jnp_bounds.types import Interval
 from tests._containment import ContainmentCheck
 
 jax.config.update("jax_enable_x64", True)
 mp.dps = 80
 _DTYPES = [jnp.float32, jnp.float64]
+
+
+def _mp_ratio_at(center: float, endpoint: float, degree: int):
+    """Mathematical quotient at exact stored inputs, not native AD coefficients."""
+    with mp.workdps(180):
+        c, x = mp.mpf(center), mp.mpf(endpoint)
+        flip = c > 0
+        if flip:
+            c, x = -c, -x
+        t = x - c
+        s = mp.exp(c) / (1 + mp.exp(c))
+        if t == 0:
+            value = s if degree == 1 else s * (1 - s) * (1 - 2 * s) / 6
+        else:
+            delta = max(x, 0) + mp.log1p(mp.exp(-abs(x))) - mp.log1p(mp.exp(c))
+            value = delta / t if degree == 1 else (delta - s * t - s * (1 - s) * t * t / 2) / t**3
+        return (1 - value if degree == 1 else -value) if flip else value
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("degree", [1, 3])
+def test_softplus_odd_ratio_stability(dtype, degree):
+    np_dtype = np.dtype(dtype)
+    threshold = np_dtype.type(0.5)
+    alpha = float(mp.acosh(2))
+    cases = [
+        (c, float(np_dtype.type(c + t)))
+        for c in (
+            -1000.0,
+            -100.0,
+            -40.0,
+            -2.0,
+            -alpha,
+            -1e-7,
+            0.0,
+            1e-7,
+            alpha,
+            2.0,
+            40.0,
+            100.0,
+            1000.0,
+        )
+        for t in (
+            0.0,
+            -1e-12,
+            1e-12,
+            -1e-6,
+            1e-6,
+            -0.1,
+            0.1,
+            -float(threshold),
+            float(threshold),
+            -float(np.nextafter(threshold, np_dtype.type(np.inf))),
+            float(np.nextafter(threshold, np_dtype.type(np.inf))),
+            -2.0,
+            2.0,
+            -10.0,
+            10.0,
+            -1000.0,
+            1000.0,
+        )
+    ]
+    centers = np.asarray([c for c, _ in cases], dtype=np_dtype)
+    endpoints = np.asarray([x for _, x in cases], dtype=np_dtype)
+    evaluator = softplus_linear_ratio_bounds if degree == 1 else softplus_cubic_ratio_bounds
+    result = jax.jit(evaluator)(jnp.asarray(centers), jnp.asarray(endpoints))
+    assert result.lower.dtype == result.upper.dtype == dtype
+    assert np.all(np.asarray(result.lower) <= np.asarray(result.upper))
+    for c, x, lo, hi in zip(
+        centers, endpoints, np.asarray(result.lower), np.asarray(result.upper), strict=True
+    ):
+        expected = _mp_ratio_at(float(c), float(x), degree)
+        assert mp.mpf(float(lo)) <= expected <= mp.mpf(float(hi)), (
+            f"{dtype} d={degree} c={c} x={x}: [{lo}, {hi}] vs {expected}"
+        )
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("degree", [1, 3])
+def test_softplus_odd_primitive_domains(dtype, degree):
+    """Monotone sharp branch, critical-point fallback and signed evaluation."""
+    alpha = float(mp.acosh(2))
+    domains = [
+        (-3.0, -4.0, -2.0),
+        (3.0, 2.0, 4.0),
+        (0.0, -0.5, 0.5),
+        (alpha, alpha - 0.01, alpha + 0.01),
+        (-alpha, -alpha - 0.01, -alpha + 0.01),
+        (0.0, -10.0, 10.0),
+        (100.0, 0.0, 100.0),
+        (-100.0, -100.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (2.0, 2.0, 2.0),
+    ]
+    data = np.asarray(domains, dtype=np.dtype(dtype))
+    f = jax.jit(jax.vmap(lambda c, lo, hi: pe.softplus_enclosure(c, Interval(lo, hi), degree)))
+    out = f(*(jnp.asarray(data[:, i]) for i in range(3)))
+    fixed, lower_values, upper_values = (
+        out.real_coeffs,
+        out.interval_coeffs.lower,
+        out.interval_coeffs.upper,
+    )
+    assert fixed.dtype == lower_values.dtype == dtype
+    assert fixed.shape == (len(domains), degree)
+    for index, (c, lo, hi) in enumerate(data):
+        lower, upper = (float(np.asarray(x)[index, 0]) for x in (lower_values, upper_values))
+        for x in np.linspace(float(lo), float(hi), 33):
+            expected = _mp_ratio_at(float(c), float(x), degree)
+            assert mp.mpf(lower) <= expected <= mp.mpf(upper)
+        # On proven monotone domains, coefficient width must agree with the
+        # mathematical endpoint hull up to the evaluator's outward budget.
+        if index < 3 and lo != hi:
+            expected = sorted(_mp_ratio_at(float(c), float(x), degree) for x in (lo, hi))
+            excess = float((mp.mpf(upper) - mp.mpf(lower)) - (expected[1] - expected[0]))
+            scale = max(abs(float(v)) for v in expected)
+            assert excess <= 4096 * np.finfo(np.dtype(dtype)).eps * scale
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("degree", [1, 3])
+@pytest.mark.parametrize("center", [-3.0, 0.0, 1.3169578969248167, -100.0, 100.0])
+def test_softplus_odd_stored_coefficients(dtype, degree, center):
+    """Exact stored-polynomial vs mathematical sp, including inherited FTZ.
+
+    The -100/fp32 cases retain >4-ULP failures on CPU, where native JAX
+    flushes the fixed constant to zero. Top-degree widening cannot fix z=0.
+    """
+    c = jnp.asarray(center, dtype)
+    lo, hi = (
+        (min(center, 0), max(center, 0)) if abs(center) == 100 else (center - 0.1, center + 0.1)
+    )
+    a, b = jnp.asarray(lo, dtype), jnp.asarray(hi, dtype)
+    out = jax.jit(lambda c, a, b: pe.softplus_enclosure(c, Interval(a, b), degree))(c, a, b)
+    fixed = np.asarray(out.real_coeffs)
+    lower, upper = _scalar(out.interval_coeffs.lower), _scalar(out.interval_coeffs.upper)
+    coeffs = [mp.mpf(float(v)) for v in fixed]
+    check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
+    for x in np.r_[float(c), np.linspace(float(a), float(b), 33)]:
+        t = mp.mpf(float(x)) - mp.mpf(float(c))
+        poly = sum(v * t**i for i, v in enumerate(coeffs))
+        ends = [mp.mpf(v) * t**degree for v in (lower, upper)]
+        truth = mp.log1p(mp.exp(mp.mpf(float(x))))
+        check.observe(
+            poly + min(ends), poly + max(ends), truth, msg=f"{dtype} d={degree} c={c} x={x}"
+        )
+    check.finish()
 
 
 def _scalar(value: Any) -> float:

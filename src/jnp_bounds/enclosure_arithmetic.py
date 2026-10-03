@@ -154,8 +154,9 @@ class TaylorEnclosureArithmetic:
           trust_region: an interval that contains x-x0 (not x!).
           composition_algorithm: mathematical composition strategy. Defaults to
             the standard algorithm. ``"softplus_cheap"`` specializes degree-two
-            Softplus: cheap in 1D, secant transfer in higher dimensions.
-            Warp supports dimensions 1–3 in native f32/f64 precision.
+            Softplus: cheap in 1D, secant transfer in higher dimensions, plus
+            degree-three 1D inputs with fixed constant/linear/quadratic terms.
+            Warp supports quadratic dimensions 1–3 in native f32/f64 precision.
             Unsupported cases use the standard path.
           composition_implementation: backend for the selected algorithm:
             ``"jax"``, ``"warp"``, or ``"warp_fused"``.
@@ -449,6 +450,22 @@ class TaylorEnclosureArithmetic:
             self._validate_taylor_enclosure(arg_enclosure)
 
             from jnp_bounds.primitive_enclosures import softplus_enclosure
+
+            if (
+                self.softplus_cheap
+                and get_elementwise_enclosure is softplus_enclosure
+                and self.composition_implementation == "jax"
+                and self.max_degree == 3
+                and self.dim == 1
+                and arg_enclosure.basis == "monomial"
+                and arg_enclosure.num_real_coeffs == 3
+                and arg_enclosure.num_interval_coeffs in (0, 1)
+            ):
+                from jnp_bounds._softplus_composition import compose_softplus_cubic
+
+                return compose_softplus_cubic(
+                    arg_enclosure, self.trust_region, get_elementwise_enclosure, arg_trust_region
+                )
 
             use_softplus_cheap = (
                 self.softplus_cheap

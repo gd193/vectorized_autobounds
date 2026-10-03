@@ -81,18 +81,28 @@ def _softplus_chain_cases():
             ("softplus_cheap", "warp"),
             ("softplus_cheap", "warp_fused"),
         ):
-            for depth in (1, 2, 4, 8):
-                marks = [pytest.mark.warp] if implementation != "jax" else []
-                if algorithm is None and dim >= 2 and depth >= 2:
-                    marks.append(pytest.mark.slow)
-                yield pytest.param(dim, algorithm, implementation, depth, marks=marks)
+            for degree in (1, 2, 3) if implementation == "jax" else (2,):
+                for depth in (1, 2, 4, 8):
+                    marks = [pytest.mark.warp] if implementation != "jax" else []
+                    # Cubic multidimensional composition currently uses the
+                    # generic path even when softplus_cheap is selected.
+                    if (
+                        implementation == "jax"
+                        and dim >= 2
+                        and depth >= 2
+                        and (algorithm is None or degree == 3)
+                    ):
+                        marks.append(pytest.mark.slow)
+                    if degree == 3 and dim == 1 and algorithm is None and depth >= 4:
+                        marks.append(pytest.mark.slow)
+                    yield pytest.param(degree, dim, algorithm, implementation, depth, marks=marks)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("ulp_tolerance", [4.0])
-@pytest.mark.parametrize("dim,algorithm,implementation,depth", list(_softplus_chain_cases()))
+@pytest.mark.parametrize("degree,dim,algorithm,implementation,depth", list(_softplus_chain_cases()))
 def test_public_softplus_chain_evaluation(
-    dtype, depth, ulp_tolerance, algorithm, implementation, dim
+    dtype, depth, ulp_tolerance, algorithm, implementation, dim, degree
 ):
     """Compare the public point evaluator to a separately compiled JAX chain."""
 
@@ -106,7 +116,7 @@ def test_public_softplus_chain_evaluation(
 
     bound_fn = ab.taylor_bounds(
         forward,
-        2,
+        degree,
         composition_implementation=implementation,
         composition_algorithm=algorithm,
         batched=True,
@@ -165,7 +175,7 @@ def test_public_softplus_chain_evaluation(
                 lower[i],
                 upper[i],
                 truth[i],
-                msg=f"public Softplus dim={dim} depth={depth} center={center} radius={radius}",
+                msg=f"public Softplus degree={degree} dim={dim} depth={depth} center={center} radius={radius}",
             )
         except AssertionError as exc:
             failures.append(str(exc))

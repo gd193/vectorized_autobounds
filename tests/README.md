@@ -76,3 +76,23 @@ make test-all PYTEST_ARGS="--runslow -n auto"
 
 Backend filters such as `-m "not warp and not mlp"` still apply when using
 `--runslow`.
+
+## Softplus degrees 1–3
+
+The existing stability, composition, public-chain and MLP tests include JAX
+degrees 1 and 3 in both float32 and float64 alongside degree 2:
+
+```bash
+pytest tests/integration/test_softplus_enclosure_stability.py \
+       tests/unit/test_composition_algorithm.py \
+       tests/integration/test_taylor_bounds_jax.py \
+       tests/integration/test_taylor_bounds_mlp.py -m "not warp and not slow"
+```
+
+Use `--runslow` to include expensive generic composition cases. Cubic
+`softplus_cheap` specializes 1D inputs; multidimensional cubic inputs still
+use generic composition. These tests
+distinguish mathematical remainder-ratio containment from containment with
+stored native coefficients and from native JAX network evaluation. Exact
+containment passes; positive misses up to 4 reference-output ULPs xfail;
+larger misses fail. The MLP file retains its original strict degree-2 assertion.

@@ -54,14 +54,21 @@ def _make_mlp(depth: int, seed: int, dtype: Any) -> Callable[[jax.Array], jax.Ar
         (jnp.float64, 4, 1),
     ],
 )
+@pytest.mark.parametrize("degree", [1, 2, 3])
 def test_taylor_bounds_mlp_strictly_contains_sampled_truth(
-    dtype: Any, depth: int, seed: int
+    dtype: Any, depth: int, seed: int, degree: int
 ) -> None:
-    """Degree-2 bounds must contain corners and interior samples."""
+    """All three degrees must contain corners and interior samples.
+
+    Retain the original strict degree-2 assertion. New degrees report
+    ≤4-ULP native arithmetic misses as xfail under the shared policy.
+    """
+    from tests._containment import ContainmentCheck
+
     mlp = _make_mlp(depth, seed, dtype)
     x0 = jnp.asarray([0.2, -0.3], dtype=dtype)
     radius = dtype(0.03)
-    bounds = ab.taylor_bounds(mlp, 2, composition_implementation="jax")(
+    bounds = ab.taylor_bounds(mlp, degree, composition_implementation="jax")(
         x0, trust_region_size=jnp.asarray(2, dtype=dtype) * radius
     )
 
@@ -85,8 +92,18 @@ def test_taylor_bounds_mlp_strictly_contains_sampled_truth(
     truth_np = np.asarray(truth)
     lower_excess = np.maximum(lower - truth_np, 0.0)
     upper_excess = np.maximum(truth_np - upper, 0.0)
-    assert np.all(lower <= truth_np) and np.all(truth_np <= upper), (
-        f"TaylorBounds unsound for dtype={dtype}, depth={depth}, seed={seed}: "
-        f"lower miss={np.max(lower_excess):.3e}, "
-        f"upper miss={np.max(upper_excess):.3e}"
+    if degree == 2:
+        assert np.all(lower <= truth_np) and np.all(truth_np <= upper), (
+            f"TaylorBounds unsound for dtype={dtype}, depth={depth}, seed={seed}: "
+            f"lower miss={np.max(lower_excess):.3e}, upper miss={np.max(upper_excess):.3e}"
+        )
+        return
+    check = ContainmentCheck(dtype=np_dtype, ulp_tolerance=4)
+    check.observe(
+        lower,
+        upper,
+        truth_np,
+        msg=f"MLP degree={degree} dtype={dtype} depth={depth} seed={seed}; "
+        f"lower miss={np.max(lower_excess):.3e}, upper miss={np.max(upper_excess):.3e}",
     )
+    check.finish()

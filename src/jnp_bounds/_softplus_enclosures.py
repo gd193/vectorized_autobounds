@@ -1,4 +1,4 @@
-"""Stable degree-2 Softplus remainder-ratio evaluation.
+"""Stable Softplus remainder-ratio evaluation in float32 and float64.
 
 The remainder ratio is
 
@@ -35,6 +35,8 @@ against high-precision references; they are not a formal rounding-error proof.
 """
 
 from __future__ import annotations
+
+import math
 
 import jax.numpy as jnp
 
@@ -116,13 +118,6 @@ _B_COEFFS_F32 = (
 )
 
 
-def _coeffs(dtype: jnp.dtype) -> tuple[tuple[float, ...], tuple[float, ...]]:
-    """(A, B) tables for the working dtype, resolved at trace time."""
-    if dtype == jnp.float32:
-        return _A_COEFFS_F32, _B_COEFFS_F32
-    return _A_COEFFS_F64, _B_COEFFS_F64
-
-
 # Outward widening, as a multiple of eps applied relatively: k*eps*|q| is
 # between k and 2k ulp, so k bounds the covered error in ulp. Branch-dependent
 # because the two paths fail differently.
@@ -136,6 +131,57 @@ def _coeffs(dtype: jnp.dtype) -> tuple[tuple[float, ...], tuple[float, ...]]:
 # |t| > _T_SERIES, where the sharp width is ~1e-2 and 512 ulp is ~7e-15.
 _K_SERIES = 8
 _K_DIRECT = 512
+
+
+_CUBIC_T_SERIES = 0.5
+# B4(v) = (log1p(v)-v+v²/2-v³/3)/v⁴. Offline 100-digit
+# Chebyshev fits on [(exp(-1/2)-1)/2, (exp(1/2)-1)/2]. Estimated
+# absolute fitting errors: 1.82e-11 / 1.41e-22 (before dtype rounding).
+_B4_F32 = (
+    -0.2500000000061109,
+    0.19999999940953028,
+    -0.16666666002217218,
+    0.14285731739841423,
+    -0.1250013200890463,
+    0.11109810377015474,
+    -0.09990301918047155,
+    0.0911951833898822,
+    -0.08623055629725421,
+    0.07811233234162064,
+    -0.04386242156309289,
+)
+_B4_F64 = (
+    -0.25,
+    0.2,
+    -0.16666666666666666,
+    0.14285714285714285,
+    -0.12499999999999979,
+    0.11111111111111538,
+    -0.1000000000000641,
+    0.09090909090840728,
+    -0.0833333333231883,
+    0.0769230769753624,
+    -0.07142857235251372,
+    0.06666666510491445,
+    -0.06249994971404997,
+    0.058823495150819874,
+    -0.05555716494583445,
+    0.052635704675891175,
+    -0.04997293204615231,
+    0.04749126103434116,
+    -0.045578957585400606,
+    0.04517252349436072,
+    -0.04411911046910989,
+    0.03401799870812416,
+    -0.013559241857914728,
+)
+
+
+def _coeffs(dtype: jnp.dtype) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """(A, B) tables for the working dtype, resolved at trace time."""
+    if dtype == jnp.float32:
+        return _A_COEFFS_F32, _B_COEFFS_F32
+    return _A_COEFFS_F64, _B_COEFFS_F64
 
 
 def _reflect(
@@ -225,3 +271,129 @@ def softplus_ratio_bounds(x0: jax_NDArray, x: jax_NDArray) -> Interval:
     # NORMAL value for the absolute guard: GPU arithmetic may flush subnormals.
     pad = jnp.where(big, _K_DIRECT, _K_SERIES) * info.eps * jnp.abs(value) + 8 * info.tiny
     return Interval(jnp.maximum(value - pad, 0), value + pad)
+
+
+def softplus_secant(x: jax_NDArray, y: jax_NDArray) -> jax_NDArray:
+    """Stable point secant, not a directed-rounded interval operation.
+
+    sp(t)=max(t,0)+log1p(exp(-abs(t))). Factor the difference of
+    the two log1p terms; log1p(v)/v has continuous value 1 at zero.
+    Symmetric in x,y. Finite endpoints only; native underflow still applies.
+    """
+    lo, hi = jnp.minimum(x, y), jnp.maximum(x, y)
+    al, ah = jnp.abs(lo), jnp.abs(hi)
+    gap = jnp.abs(ah - al)
+    e = jnp.exp(-jnp.minimum(al, ah))
+    m = -jnp.expm1(-gap)
+    a = e / (1 + e * (1 - m))
+    v = a * m
+    log_ratio = jnp.log1p(v) / jnp.where(v == 0, 1, v)
+    log_ratio = jnp.where(v == 0, 1, log_ratio)
+    h = hi - lo
+    # Opposite extreme finite endpoints may overflow their difference.
+    scale = jnp.where(jnp.isinf(h), 0.5, 1)
+    h = jnp.where(jnp.isinf(h), hi * 0.5 - lo * 0.5, h)
+    safe_h = jnp.where(h == 0, 1, h)
+    relu_slope = jnp.where(lo >= 0, 1, jnp.where(hi <= 0, 0, hi * scale / safe_h))
+    correction = a * (m * scale / safe_h) * log_ratio
+    value = relu_slope + jnp.where(al >= ah, correction, -correction)
+    at_equal = jnp.where(lo >= 0, 1 / (1 + e), e / (1 + e))
+    return jnp.where(h == 0, at_equal, value)
+
+
+def softplus_linear_ratio_bounds(x0: jax_NDArray, x: jax_NDArray) -> Interval:
+    """Degree-1 endpoint slope with empirical outward/FTZ allowances.
+
+    The reference is the mathematical secant at stored endpoints. As with the
+    quadratic evaluator, these allowances are not a formal rounding proof.
+    """
+    value = softplus_secant(x0, x)
+    info = jnp.finfo(x0.dtype)
+    pad = 64 * info.eps * jnp.abs(value) + 8 * info.tiny
+    return Interval(jnp.maximum(0, value - pad), jnp.minimum(1, value + pad))
+
+
+def softplus_cubic_ratio_bounds(x0: jax_NDArray, x: jax_NDArray) -> Interval:
+    """Stable signed R3=(sp(x)-T2(x;x0))/(x-x0)³, including its limit.
+
+    Reflect to a nonpositive center. Cancel all small-displacement divisions
+    symbolically with anchored order-four tails; pad by contributing term
+    magnitudes rather than |R3|, which can vanish away from the center.
+    """
+    s, normalizer, flip = _reflect(x0)
+    t = jnp.where(flip, -(x - x0), x - x0)
+    endpoint = jnp.where(flip, -x, x)
+    big = jnp.abs(t) > _CUBIC_T_SERIES
+    ts = jnp.where(big, jnp.zeros_like(t), t)
+    f32 = x0.dtype == jnp.float32
+    ac = tuple(1 / math.factorial(i) for i in range(4, 13 if f32 else 19))
+    bc = _B4_F32 if f32 else _B4_F64
+    a4 = _horner(ac, ts)
+    a3 = 1 / 6 + ts * a4
+    e = 0.5 + ts * a3
+    h = 1 + ts * e
+    v = s * ts * h
+    b4 = _horner(bc, v)
+    k = s * (1 - s) / 2
+    # tanh avoids 1-2*s cancellation near the inflection center.
+    k3 = (k / 3) * jnp.tanh(jnp.abs(x0) / 2)
+    b = -s * (2 * a3 + e * e) / 2
+    c = s * s * e * (h * h + h + 1) / 3
+    d = s**3 * h**4 * b4
+    series = k3 + ts * s * (a4 + b + c + d)
+
+    # Reuse the stable quadratic evaluator on benign inactive arguments.
+    td = jnp.where(big, t, jnp.ones_like(t))
+    xd = jnp.where(big, endpoint, -jnp.abs(x0) + 1)
+    q2, direct2 = _q_on_form(s, normalizer, td, xd)
+    direct = (q2 - k) / td
+    info = jnp.finfo(x0.dtype)
+    series_scale = jnp.abs(k3) + jnp.abs(ts * s) * (
+        jnp.abs(a4) + jnp.abs(b) + jnp.abs(c) + jnp.abs(d)
+    )
+    fitting = (2e-11 if f32 else 2e-22) * jnp.abs(ts * s**4 * h**4)
+    series_pad = 24 * info.eps * series_scale + fitting
+    # Include q2's error, k construction and the subtraction/division.
+    direct_pad = (
+        info.eps
+        * ((jnp.where(direct2, _K_DIRECT, _K_SERIES) + 4) * jnp.abs(q2) + 4 * jnp.abs(k))
+        / jnp.abs(td)
+    )
+    value = jnp.where(big, direct, series)
+    value = jnp.where(flip, -value, value)
+    pad = jnp.where(big, direct_pad, series_pad) + 16 * info.tiny
+    return Interval(value - pad, value + pad)
+
+
+def softplus_cubic_coefficient_bounds(
+    x0: jax_NDArray, lower: jax_NDArray, upper: jax_NDArray
+) -> Interval:
+    """Sharp monotone-region endpoint rule, derivative-range fallback elsewhere.
+
+    Assumes ordered finite endpoints containing x0. Turning points of sp'''
+    are ±acosh(2); they are not turning points of the normalized remainder.
+    """
+    left = softplus_cubic_ratio_bounds(x0, lower)
+    right = softplus_cubic_ratio_bounds(x0, upper)
+    alpha = jnp.full_like(x0, 1.3169578969248167)
+    al = jnp.nextafter(alpha, jnp.full_like(alpha, -jnp.inf))
+    au = jnp.nextafter(alpha, jnp.full_like(alpha, jnp.inf))
+    increasing = (upper <= -au) | (lower >= au)
+    decreasing = (lower >= -al) & (upper <= al)
+
+    def derivative_ratio(x: jax_NDArray) -> jax_NDArray:
+        s, _, _ = _reflect(x)
+        return -(s * (1 - s) / 6) * jnp.tanh(x / 2)
+
+    dl, du = derivative_ratio(lower), derivative_ratio(upper)
+    lo, hi = jnp.minimum(dl, du), jnp.maximum(dl, du)
+    peak = jnp.full_like(x0, 0.016037507477489603)  # sqrt(3)/108
+    lo = jnp.where((lower <= au) & (upper >= al), -peak, lo)
+    hi = jnp.where((lower <= -al) & (upper >= -au), peak, hi)
+    info = jnp.finfo(x0.dtype)
+    pl = 32 * info.eps * jnp.abs(lo) + 8 * info.tiny
+    pu = 32 * info.eps * jnp.abs(hi) + 8 * info.tiny
+    return Interval(
+        jnp.where(increasing, left.lower, jnp.where(decreasing, right.lower, lo - pl)),
+        jnp.where(increasing, right.upper, jnp.where(decreasing, left.upper, hi + pu)),
+    )

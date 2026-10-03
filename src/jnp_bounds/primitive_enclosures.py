@@ -26,7 +26,11 @@ import jax.numpy as jnp
 
 from jnp_bounds import elementwise_functions as elementwise_functions
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds._softplus_enclosures import softplus_ratio_bounds
+from jnp_bounds._softplus_enclosures import (
+    softplus_cubic_coefficient_bounds,
+    softplus_linear_ratio_bounds,
+    softplus_ratio_bounds,
+)
 from jnp_bounds.types import (
     ElementwiseTaylorEnclosure,
     IntervalRep,
@@ -98,6 +102,22 @@ def get_elementwise_taylor_enclosure(
     taylor_coefficients = functools.partial(
         elementwise_functions.get_taylor_polynomial_coefficients, function_id, x0=x0
     )
+
+    if function_id == elementwise_functions.SOFTPLUS and degree in (1, 3):
+        coeffs = taylor_coefficients(degree)
+        lo, hi = ia.endpoints(trust_region)
+        if degree == 1:
+            left, right = softplus_linear_ratio_bounds(x0, lo), softplus_linear_ratio_bounds(x0, hi)
+            interval = (left.lower, right.upper)
+        else:
+            bound = softplus_cubic_coefficient_bounds(x0, lo, hi)
+            interval = (bound.lower, bound.upper)
+        return combine_coefficients_and_interval(
+            taylor_coefficents=coeffs[:degree],
+            final_interval_coeff_lower=interval[0],
+            final_interval_coeff_upper=interval[1],
+            like=trust_region,
+        )
 
     if deriv_data.monotonically_increasing or deriv_data.monotonically_decreasing:
         return sharp_enclosure_monotonic_derivative(

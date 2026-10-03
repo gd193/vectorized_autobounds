@@ -1,4 +1,4 @@
-"""Root-free quadratic Softplus composition (cheap 1D, secant multidimensional).
+"""Root-free Softplus composition (quadratic and JAX-only 1D cubic).
 
 For ``u(z) = c + g*z + [aL,aU]*z**2`` and ``s = sigmoid(c)``, one
 elemental Softplus remainder interval ``[m,M]`` over a domain containing the
@@ -20,7 +20,12 @@ import jax
 import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.types import IntervalRep, MixedIntervalPolynomial
+from jnp_bounds._softplus_enclosures import softplus_secant
+from jnp_bounds.types import (
+    ElementwiseEnclosureGeneratingFunction,
+    IntervalRep,
+    MixedIntervalPolynomial,
+)
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
 
 
@@ -129,47 +134,67 @@ def _quadratic_parts(inner, region):
     return c, g, a, linear, full, pairs
 
 
-def _elemental(c, domain, softplus_enclosure):
+def _elemental(c, domain, softplus_enclosure, degree=2):
     # Reuse production scalar primitive over arbitrary trailing batch shapes.
     def one(x, lo, hi):
-        return softplus_enclosure(x, ia.from_endpoints(lo, hi, like=domain), 2)
+        return softplus_enclosure(x, ia.from_endpoints(lo, hi, like=domain), degree)
 
     out = jax.vmap(one, out_axes=1)(
         c.reshape(-1), ia.lower(domain).reshape(-1), ia.upper(domain).reshape(-1)
     )
     return MixedIntervalPolynomial.create(
-        out.real_coeffs.reshape(2, *c.shape),
+        out.real_coeffs.reshape(degree, *c.shape),
         ia.map_structure(lambda x: x.reshape(1, *c.shape), out.interval_coeffs),
         dim=1,
     )
 
 
-def softplus_secant(x, y):
-    """Stable point secant, not a directed-rounded interval operation.
+def compose_softplus_cubic(
+    inner: MixedIntervalPolynomial,
+    region: IntervalRep,
+    softplus_enclosure: ElementwiseEnclosureGeneratingFunction,
+    supplied_range: IntervalRep | None = None,
+) -> MixedIntervalPolynomial:
+    """1D u=c+g*z+h*z²+A*z³, with fixed c/g/h and interval A.
 
-    sp(t)=max(t,0)+log1p(exp(-abs(t))). Factor the difference of
-    the two log1p terms; log1p(v)/v has continuous value 1 at zero.
-    Symmetric in x,y. Finite endpoints only; native underflow still applies.
+    In exact arithmetic the cubic quotient is
+    s*A + k*(2*g*w + z*w²) + R3(c,u)*v³, where w=h+A*z and
+    v=g+z*w. All signs of z/A/v are allowed. Floating-point fixed
+    coefficients retain the same limitations as quadratic composition.
     """
-    lo, hi = jnp.minimum(x, y), jnp.maximum(x, y)
-    al, ah = jnp.abs(lo), jnp.abs(hi)
-    gap = jnp.abs(ah - al)
-    e = jnp.exp(-jnp.minimum(al, ah))
-    m = -jnp.expm1(-gap)
-    a = e / (1 + e * (1 - m))
-    v = a * m
-    log_ratio = jnp.log1p(v) / jnp.where(v == 0, 1, v)
-    log_ratio = jnp.where(v == 0, 1, log_ratio)
-    h = hi - lo
-    # Opposite extreme finite endpoints may overflow their difference.
-    scale = jnp.where(jnp.isinf(h), 0.5, 1)
-    h = jnp.where(jnp.isinf(h), hi * 0.5 - lo * 0.5, h)
-    safe_h = jnp.where(h == 0, 1, h)
-    relu_slope = jnp.where(lo >= 0, 1, jnp.where(hi <= 0, 0, hi * scale / safe_h))
-    correction = a * (m * scale / safe_h) * log_ratio
-    value = relu_slope + jnp.where(al >= ah, correction, -correction)
-    at_equal = jnp.where(lo >= 0, 1 / (1 + e), e / (1 + e))
-    return jnp.where(h == 0, at_equal, value)
+    c, g, h = inner.real_coeffs[:3]
+    z = region[0]
+    a = (
+        inner.interval_coeffs[0]
+        if inner.num_interval_coeffs
+        else ia.zeros(c.shape, dtype=c.dtype, like=inner.interval_coeffs)
+    )
+    domain = ia.add(
+        _point(c, like=a),
+        ia.add(
+            ia.multiply_interval_by_point(z, g),
+            ia.add(
+                ia.multiply_interval_by_point(ia.power(z, 2), h), ia.multiply(a, ia.power(z, 3))
+            ),
+        ),
+    )
+    domain = _hull(domain, _point(c, like=a))
+    if supplied_range is not None:
+        domain = _hull(domain, supplied_range)
+    outer = _elemental(c, domain, softplus_enclosure, degree=3)
+    s, k = outer.real_coeffs[1:3]
+    w = ia.add(_point(h, like=a), ia.multiply(a, z))
+    v = ia.add(_point(g, like=a), ia.multiply(z, w))
+    cross = ia.add(ia.multiply_interval_by_point(w, 2 * g), ia.multiply(z, ia.power(w, 2)))
+    top = ia.add(
+        ia.add(ia.multiply_interval_by_point(a, s), ia.multiply_interval_by_point(cross, k)),
+        ia.multiply(outer.interval_coeffs[0], ia.power(v, 3)),
+    )
+    return MixedIntervalPolynomial.create(
+        real_coeffs=jnp.stack((outer.real_coeffs[0], s * g, s * h + k * g * g)),
+        interval_coeffs=ia.map_structure(lambda x: x[None], top),
+        dim=1,
+    )
 
 
 def compose_softplus_secant(inner, region, softplus_enclosure):
