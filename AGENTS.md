@@ -19,6 +19,22 @@
 - Keep exploratory diagnostics temporary and retain small bug regressions in
   existing suites. Preserve user files and useful research results.
 
+## Core research issue: width growth through matmuls
+
+- Target loss of cross-neuron dependence and signed cancellation when interval
+  coefficients pass through successive affine layers. In row convention,
+  radius transport uses `r @ abs(W)`; repeated boxing can make
+  `r @ abs(W1) @ abs(W2)` much wider than `r @ abs(W1 @ W2)` in the linear
+  control. This is mathematical wrapping/decorrelation, not GEMM rounding.
+- Existing no-mixing softplus-chain experiments isolate relatively small
+  nonlinear losses in the tested regimes. Do not redirect this investigation
+  toward scalar softplus bounds without new, matched attribution evidence.
+- Seek tighter local affine or affine–activation propagation for massively
+  batched queries: fixed-size query state, no accumulated symbols/history or
+  per-query iterative solver. Shared weight-matrix precomputation is encouraged.
+  Sharpness of interval GEMM for an independent box explains the loss; it does
+  not solve it or prove that all compatible local approaches are exhausted.
+
 ## Numerical work and tests
 
 - Name the reference: mathematical function, exact arithmetic on stored
@@ -67,3 +83,4 @@ Sources: `algo_papers/autobounds.pdf` §2.2 (definitions), §2.3 and chapter 5
 (Taylor models); `algo_papers/sharp_taylor_polynomial_enclosures.pdf` §§2–3
 (sharpness). Cite relevant definitions/assumptions; distinguish paper results,
 project conventions, and proposed extensions. Update this file as terms evolve.
+
