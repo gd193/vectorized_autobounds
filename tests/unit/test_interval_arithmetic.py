@@ -2501,7 +2501,7 @@ def test_warp_corrected_endpoints_exact_reference(dtype, predicate_products):
     """Stored-input arithmetic, including cancellation and overflow endpoints."""
     import warp as wp
 
-    from jnp_bounds.warp_kernels.interval_arithmetic import corrected_interval_arithmetic
+    from jnp_bounds.warp_kernels.common.interval_arithmetic import corrected_interval_arithmetic
 
     wd = wp.float32 if dtype == jnp.float32 else wp.float64
     vec = wp.vec2f if dtype == jnp.float32 else wp.vec2d

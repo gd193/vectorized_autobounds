@@ -73,6 +73,7 @@ if WORKER_FLAG in sys.argv:
             2,
             precision_mode=precision_mode,
             composition_implementation=implementation,
+            composition_algorithm="softplus_cheap" if use_warp else None,
         )
         x0 = jnp.array([0.1, -0.05, 0.2], dtype=storage_dt)
         ts = jnp.array(0.05, dtype=storage_dt)
@@ -196,6 +197,10 @@ try:
         if skip:
             pytest.skip(skip)
         r = _run_cell(precision_mode, x64, use_warp)
+        if use_warp and precision_mode == "mixed":
+            assert not r["ok"] and r["err_type"] == "ValueError"
+            assert "mixed precision" in r["err"]
+            return
         assert r["ok"], (
             f"precision_mode={precision_mode!r} x64={x64} use_warp={use_warp}: "
             f"{r.get('err_type')}: {r.get('err')}"
@@ -263,6 +268,15 @@ if __name__ == "__main__" and WORKER_FLAG not in sys.argv:
             print(f"{pm!s:>16s} {x64!s:>5s} {uw!s:>10s}  SKIP ({skip})")
             continue
         r = _run_cell(pm, x64, uw)
+        if (
+            uw
+            and pm == "mixed"
+            and not r["ok"]
+            and r.get("err_type") == "ValueError"
+            and "mixed precision" in r.get("err", "")
+        ):
+            print(f"{pm!s:>16s} {x64!s:>5s} {uw!s:>10s}  OK (unsupported mode rejected)")
+            continue
         if r["ok"] and r.get("real_finite"):
             expected_dt = "float64" if pm == "fp64" else "float32"
             if r["real_dtype"] == expected_dt:

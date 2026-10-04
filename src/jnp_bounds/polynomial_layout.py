@@ -282,6 +282,15 @@ def require_monomial_basis(basis: str, *, context: str = "operation") -> None:
         raise NotImplementedError(f"{context} supports only monomial polynomials today.") from exc
 
 
+@functools.cache
+def quadratic_layout(dim: int):
+    """Linear axes and quadratic index pairs in monomial coefficient order."""
+    exps = dim_degree_to_exponents_cache.static[dim, 2][0]
+    axes = tuple(next(i for i, p in enumerate(e) if p) for e in exps[1 : dim + 1])
+    pairs = tuple(tuple(i for i, p in enumerate(e) for _ in range(p)) for e in exps[dim + 1 :])
+    return axes, pairs
+
+
 __all__ = [
     "ImplementedPolynomialBasisName",
     "MonomialLayout",
@@ -291,5 +300,6 @@ __all__ = [
     "get_layout",
     "implemented_basis_name",
     "layout_from_coeff_len",
+    "quadratic_layout",
     "require_monomial_basis",
 ]

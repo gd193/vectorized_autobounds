@@ -176,7 +176,11 @@ def build_batched_bound_fn(f, max_degree, use_warp):
     """Returns jit'd batched bound: (x0_b, tr_size_scalar) -> TaylorBounds."""
     implementation = "warp_fused" if use_warp else "jax"
     per_sample = ab.taylor_bounds(
-        f, max_degree, composition_implementation=implementation, batched=not use_warp
+        f,
+        max_degree,
+        composition_implementation=implementation,
+        composition_algorithm="softplus_cheap",
+        batched=not use_warp,
     )
     if not use_warp:
         return jax.jit(lambda x0, ts: per_sample(x0, trust_region_size=ts))
@@ -463,7 +467,7 @@ def run_path_parity(label, f, max_degree, dtype, x0_b, radius):
     b_pure = build_batched_bound_fn(f, max_degree, use_warp=False)(x0_b, ts)
 
     def diffs(a, b):
-        # Align legacy Warp coefficients to JAX only for this comparison.
+        # Align query-major coefficients from outer Warp vmap to coefficient-major JAX.
         return float(jnp.max(jnp.abs(jnp.moveaxis(a, 0, 1) - b)))
 
     d_real = diffs(b_warp.polynomial_enclosure.real_coeffs, b_pure.polynomial_enclosure.real_coeffs)

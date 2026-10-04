@@ -4,7 +4,7 @@ from typing import Any
 
 import warp as wp
 
-from jnp_bounds.warp_kernels.utils.types import *
+from jnp_bounds.warp_kernels.common.types import wp_dtype
 
 
 @cache
@@ -50,69 +50,6 @@ def _volatile_2d_load(dtype):
     def load(a: wp.array2d(dtype=dtype), row: wp.int32, col: wp.int32) -> dtype: ...
 
     return load
-
-
-class Array1dReaderWriter:
-    """Old reader/writer for specialized 1D cases."""
-
-    def __init__(
-        self, io_len: int, buffer_shape: tuple[int], dtype: wp_dtype, print_debug: bool = False
-    ):
-        self.io_len = io_len
-        self.buffer_shape = buffer_shape
-        self.dtype = dtype
-        self.print_debug = print_debug
-
-    def strided_input_reader(
-        self, input_stride: int, input_start_index: int, buffer_stride: int, buffer_offset: int
-    ) -> Callable:
-        LENGTH = self.io_len
-        DEBUG = self.print_debug
-
-        @wp.func
-        def read_fn(input: wp.array1d(dtype=self.dtype), local_buffer: Any, tid: wp.int32) -> Any:
-            for i_ker in range(wp.static(LENGTH)):
-                input_index = wp.static((i_ker + input_start_index) * input_stride) + tid
-                buffer_index = wp.static((i_ker * buffer_stride) + buffer_offset)
-                local_buffer[buffer_index] = input[input_index]
-                if wp.static(DEBUG):
-                    wp.printf(
-                        "Array1dRead: tid %d, ker %d -> idx %d, val %f -> buff %d\n",
-                        tid,
-                        i_ker,
-                        input_index,
-                        float(input[input_index]),
-                        buffer_index,
-                    )
-            return local_buffer
-
-        return read_fn
-
-    def strided_output_writer(
-        self, output_stride: int, buffer_stride: int, buffer_offset: int
-    ) -> Callable:
-        LENGTH = self.io_len
-        DEBUG = self.print_debug
-
-        @wp.func
-        def write_fn(
-            output: wp.array1d(dtype=self.dtype), local_buffer: Any, tid: wp.int32
-        ) -> None:
-            for i in range(wp.static(LENGTH)):
-                buf_index = wp.static(i * buffer_stride + buffer_offset)
-                out_index = wp.static(i * output_stride) + tid
-                output[out_index] = local_buffer[buf_index]
-                if wp.static(DEBUG):
-                    wp.printf(
-                        "Array1dWrite: tid %d, i %d -> buff %d, val %f -> out %d\n",
-                        tid,
-                        i,
-                        buf_index,
-                        float(local_buffer[buf_index]),
-                        out_index,
-                    )
-
-        return write_fn
 
 
 class ArrayAccessor:

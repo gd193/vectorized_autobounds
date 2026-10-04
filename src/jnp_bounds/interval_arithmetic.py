@@ -85,6 +85,14 @@ def validate(a: IntervalRep) -> IntervalRep:
     return a
 
 
+def get_interval_backend(representation: type[IntervalRep]) -> IntervalBackend:
+    """Resolve a registered storage backend at a Python construction boundary."""
+    try:
+        return _BACKENDS[representation]
+    except KeyError:
+        raise TypeError(f"No interval backend registered for {representation}") from None
+
+
 def _backend_for(*operands: Any) -> IntervalBackend:
     reps = {
         x if isinstance(x, type) else type(x)
@@ -974,6 +982,12 @@ def at_add(a: IntervalInput, indices: IndexInput, values: Numeric | IntervalInpu
 class _EndpointBackend:
     """Existing endpoint kernels; all floating-point formulas are unchanged."""
 
+    @staticmethod
+    def warp_codec():
+        from .warp_kernels.common.io.intervals import ENDPOINT_CODEC
+
+        return ENDPOINT_CODEC
+
     from_endpoints = staticmethod(Interval)
 
     @staticmethod
@@ -1191,6 +1205,12 @@ def _midrad_endpoint_operation(operation, *args, **kwargs):
 
 
 class _MidpointRadiusBackend:
+    @staticmethod
+    def warp_codec():
+        from .warp_kernels.common.io.intervals import MIDPOINT_RADIUS_CODEC
+
+        return MIDPOINT_RADIUS_CODEC
+
     from_endpoints = staticmethod(_midrad_from_endpoints)
     from_point = staticmethod(_midrad_point)
     endpoints = staticmethod(_midrad_endpoints)

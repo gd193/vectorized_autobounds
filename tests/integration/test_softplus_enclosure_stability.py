@@ -45,7 +45,7 @@ def _warp_odd_data(dtype, degree, centers, lower, upper=None):
     """Embed production per-thread functions in a raw kernel (no FFI)."""
     import warp as wp
 
-    from jnp_bounds.warp_kernels.enclosures.softplus import (
+    from jnp_bounds.warp_kernels.primitives.softplus import (
         softplus_functions,
         softplus_ratio_functions,
     )

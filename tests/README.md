@@ -89,29 +89,32 @@ pytest tests/integration/test_softplus_enclosure_stability.py \
        tests/integration/test_taylor_bounds_mlp.py -m "not warp and not slow"
 ```
 
-Use `--runslow` to include expensive generic composition cases. Cubic
-`softplus_cheap` specializes 1D inputs; multidimensional cubic inputs still
-use generic composition. Warp includes stable degree-1/3 primitives, degree-1
-composition in dimensions 1–3, and specialized 1D cubics in both fused and
-unfused modes, with endpoint and midpoint/radius storage and coefficient-major
-batching. Higher-dimensional cubics use generic Warp composition; the new
-smoke tests cover unbatched inputs, with 3D compilation marked slow. These tests
-distinguish mathematical remainder-ratio containment from containment with
-stored native coefficients and from native JAX network evaluation. Exact
-containment passes; positive misses up to 4 reference-output ULPs xfail;
-larger misses fail. The MLP file retains its original strict degree-2 assertion.
+JAX retains generic composition, including multidimensional cubics. The Warp
+bound API routes optimized Softplus: degree 1/2 in dimensions 1–3 and degree 3 in
+1D, both fused/unfused, f32/f64, endpoint and midpoint/radius storage. New shared
+Warp composition/reduction math is independently tested in
+`tests/unit/test_warp_polynomial_math.py`: exact dyadic polynomial primitives,
+all three degrees and dimensions, both dtypes, representations and launch modes.
+Legacy Warp primitive, generic composition, reduction and hybrid-precision
+tests were removed together with their kernels.
 
-Each degree exposes independent per-thread `prepare`, `enclose`, and `compose`
-factories. Fused and unfused wrappers use those same stages and select them in
-Python; device math does not dispatch on degree. The embedding regression calls
-the stages from an external Warp kernel. Generic fused composition accepts a
-primitive factory, so the stable Softplus path does not build the legacy
-elementwise enclosure collection.
+The tests distinguish mathematical remainder-ratio containment from enclosure
+containment with stored native coefficients and from native JAX network
+evaluation. Exact containment passes; positive misses up to 4 reference-output
+ULPs xfail; larger misses fail. Numerical failures must be reported.
 
-Run the focused Warp additions without the older API tests:
+Each degree exposes register-local `prepare`, `enclose`, and `compose` factories.
+The embedding regression calls these from an external Warp kernel. The new
+provider/profile suite exercises shared standalone launchers, both dtypes,
+algorithm-local capability checks, composition-only checked recovery, backend
+storage codecs and unsupported-path errors.
+Add new primitive input/reference profiles there and detailed numerical oracles
+beside the existing primitive tests. See the
+[Warp enclosure architecture](../src/jnp_bounds/warp_kernels/README.md).
 
 ```bash
-pytest tests/integration/test_softplus_enclosure_stability.py \
-       tests/unit/test_composition_algorithm.py -m warp \
-       -k 'odd or cubic_cheap or cubic_warp_generic or modular_thread_embedding'
+pytest tests/unit/test_warp_protocols.py tests/unit/test_warp_enclosures.py \
+       tests/unit/test_composition_algorithm.py \
+       tests/integration/test_softplus_enclosure_stability.py \
+       tests/integration/test_warp_enclosures.py -m warp
 ```

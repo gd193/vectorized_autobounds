@@ -1,0 +1,142 @@
+# Warp enclosure layer
+
+The optimized Softplus scalar and transfer functions remain. Legacy Warp
+primitive collections, launchers and reduction kernels were removed; their
+sources remain in Git. The common composition and reduction below are new
+register-local implementations using the current JAX monomial metadata.
+
+```text
+warp_kernels/
+├── api.py                    # entry points for JAX/bound propagation
+├── protocols.py              # immutable Python factory contracts
+├── registry.py               # algorithm/capability selection and caches
+├── orchestration.py          # standalone, fused and unfused array launchers
+├── common/
+│   ├── composition.py        # reusable multiply/reduce and composition
+│   ├── degree_reduction.py   # monomial factoring, polynomial box range
+│   ├── interval_arithmetic.py # endpoint math, integer powers, conversion
+│   ├── types.py              # enclosure structs/coefficient adapters
+│   ├── ffi.py                # JAX FFI binding
+│   └── io/
+│       ├── arrays.py         # packed, strided and volatile access
+│       ├── coefficients.py   # coefficient buffer codecs
+│       └── intervals.py      # native interval storage codecs
+└── primitives/softplus/
+    ├── degree1.py
+    ├── degree2.py
+    ├── degree3.py
+    ├── numerics.py            # shared transcendental/secant helpers
+    └── compositions/
+        ├── linear.py
+        ├── quadratic.py
+        └── cubic_1d.py
+```
+
+## Supported behavior
+
+Softplus scalar enclosures support degrees 1–3 in f32/f64. Its `softplus_cheap`
+algorithm supports degrees 1/2 in dimensions 1–3 and degree 3 in dimension 1.
+Its explicit `generic` algorithm supports all three degrees in dimensions 1–3.
+Algorithms independently declare degree/dimension/dtype support; scalar support
+alone implies no composition capability. Both launch modes use the same math.
+Storage and compute precision must match. Endpoint and midpoint/radius storage
+are supported through the interval backend registry.
+
+`compose_enclosure(..., primitive=..., algorithm=..., fused=...)` selects an
+algorithm directly. The bound-propagation API currently routes only
+`composition_algorithm="softplus_cheap"` to Warp. Removed legacy paths raise;
+there is no implicit fallback or compatibility API.
+
+## Adding an enclosure
+
+1. Add a primitive directory and cached `factory(dtype) -> wp.Function` returning
+   `enclose(center, absolute_lower, absolute_upper)`. The result uses the degree's
+   struct from `common.types.get_enclosure_types(dtype)`. The current adapter
+   family supports degrees 1–3; extending it is explicit.
+2. Register immutable scalar `EnclosureSpec` entries in an `EnclosureProvider`.
+   To reuse common composition, attach `generic_composition_algorithm` with the
+   primitive's supported degrees, dimensions and dtypes. No transfer code is
+   required. Provider IDs cannot be replaced, keeping cached bindings valid.
+3. Add a reference/input `PrimitiveProfile` in `tests/unit/test_warp_protocols.py`.
+   It specifies centers, asymmetric offset endpoints and sample fractions,
+   including the exact center. The shared standalone launcher sweeps dtypes.
+   `tests/unit/test_warp_polynomial_math.py` additionally demonstrates registering
+   polynomial primitives and using common composition in both launch modes and
+   representations. Use the detailed Softplus tests as a model for audits of
+   transcendental rounding, branches and underflow. Smoke profiles are not proofs.
+
+Example registration (the scalar factory is supplied by the new primitive):
+
+```python
+register_provider(
+    EnclosureProvider(
+        id="example/stable",
+        primitive="example",
+        enclosures=(EnclosureSpec(2, scalar_factory),),
+        compositions=(generic_composition_algorithm(degrees=(2,)),),
+    ),
+    default=True,
+)
+```
+
+For a specialized transfer, attach a `CompositionAlgorithm` with its own
+`CompositionCapability(degree, dimensions, dtypes)` rows. Its cached factory
+accepts `(dtype, dim, degree, enclose)` and returns `CompositionFunctions`:
+
+- `enclose` is the supplied registered scalar function.
+- `checked=TransferStages(prepare, compose)` is always required.
+- `unchecked=TransferStages(prepare_fast, compose_fast)` explicitly enables NaN
+  recovery. It may share either stage with the checked pair. `unchecked=None`
+  selects checked execution only; function object identity has no semantic role.
+
+`prepare(real, top, offset_lower, offset_upper)` returns a context with absolute
+`domain` endpoints and a NaN-detection `probe`.
+`compose(real, top, offset_lower, offset_upper, outer, context)` returns fixed
+coefficients, interleaved top endpoints and a probe. An unchecked path must signal
+invalid arithmetic via NaN in its probe, before NaN-dropping operations hide it.
+Orchestration reloads inputs and invokes checked stages on recovery. Unfused
+composition reuses its stored outer enclosure; preparation failures are checked
+in the preceding enclosure launch.
+
+These functions can be embedded directly in external Warp kernels. Degree and
+algorithm selection happens in Python, with no device registry or dispatch.
+
+## Common mathematics
+
+`degree_reduction_function(dtype, dim, source_degree, target_degree,
+source_num_fixed=None)` copies the retained fixed prefix and factors every
+remaining monomial `z**alpha` into `z**beta * z**(alpha-beta)`. It uses JAX's first
+eligible degree-target `beta` and checked box powers for the residual. It returns
+register vectors, not arrays or a launch. `polynomial_range_function` performs
+reduction to a degree-zero box interval. The input polynomial degree is positive;
+a constant alone can be wrapped as a point interval.
+
+`reduced_product_function` sums product terms by monomial and applies the same
+factoring rule, without materializing a full degree-2d polynomial. It computes
+box factors once per product and uses scalar coefficient accumulators. Generic composition accumulates
+powers of `P-P(0)`, reducing after each multiplication. Each step encloses the
+pointwise polynomial in real arithmetic. Repeated
+truncation can yield wider intervals than JAX's compose-then-reduce algorithm;
+coefficient or bitwise agreement with that algorithm is not promised. Optimized
+Softplus transfers use their existing specialized mathematics instead.
+
+Checked interval operations cover their elementary rounding. Fixed coefficients
+below the target degree still use native scalar arithmetic, so these statements
+do not certify containment of every rounded JAX computation. Tests use exact
+dyadic polynomial fixtures to separate shared algebra from transcendental and
+fixed-coefficient rounding limitations.
+
+## Interval storage and execution
+
+`common/io/intervals.py` obtains codecs from the interval backend registry. A new
+representation supplies `warp_codec()` with two-buffer component extraction,
+reconstruction and register pack/unpack functions. `requires_conversion` selects
+conversion, while `prepared_matmul` declares support for the audited producer
+store. Additional storage buffers require an orchestration change. Primitive
+formulas operate on register endpoints and never inspect storage fields.
+
+Registration and factory caches run during Python construction/tracing. GPU work
+uses concrete calls, with one FFI call per fused activation and two per unfused
+activation. This is a structural property, not a measured runtime claim. Generic
+math can use more registers and take longer to compile than a specialized
+transfer; preservation of optimized Softplus PTX is checked independently.

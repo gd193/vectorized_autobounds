@@ -21,12 +21,12 @@ import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds._softplus_enclosures import softplus_secant
+from jnp_bounds.polynomial_layout import quadratic_layout
 from jnp_bounds.types import (
     ElementwiseEnclosureGeneratingFunction,
     IntervalRep,
     MixedIntervalPolynomial,
 )
-from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
 
 
 def _point(x, *, like=None):
@@ -99,16 +99,9 @@ def compose_softplus_cheap(outer, inner, region):
     )
 
 
-def _quadratic_layout(dim):
-    exps = dim_degree_to_exponents_cache.static[dim, 2][0]
-    axes = tuple(next(i for i, p in enumerate(e) if p) for e in exps[1 : dim + 1])
-    pairs = tuple(tuple(i for i, p in enumerate(e) for _ in range(p)) for e in exps[dim + 1 :])
-    return axes, pairs
-
-
 def _quadratic_parts(inner, region):
     dim = region.shape[0]
-    axes, pairs = _quadratic_layout(dim)
+    axes, pairs = quadratic_layout(dim)
     if inner.basis != "monomial" or inner.num_real_coeffs != dim + 1:
         raise ValueError("Requires fixed constant/linear monomial coefficients")
     if inner.num_interval_coeffs not in (0, len(pairs)):

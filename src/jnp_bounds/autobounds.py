@@ -159,14 +159,15 @@ def taylor_bounds(
         Softplus composition: cheap in 1D, secant transfer in higher dimensions,
         and degree-three 1D composition with fixed coefficients below degree
         three. Warp also specializes degree-one transfer in dimensions 1–3.
-        Other cases use standard composition with stable Softplus primitives.
+        Other JAX cases use standard composition with stable Softplus primitives.
+        Warp supports only these optimized Softplus paths; unsupported cases raise.
       composition_implementation: backend for the selected algorithm:
         ``"jax"``, ``"warp"``, or ``"warp_fused"``.
       batched: interpret independent queries with centers shaped ``[B, D]``.
         Coefficients stay ``[C, B, *output_shape]`` throughout the walk; parameters
         are shared. Regions match centers; widths may be scalar, ``[B, 1]``,
         or ``[B, D]``. The returned bound evaluates one point per query.
-        Supported by JAX and degree-2 opt-in Warp Softplus composition.
+        Supported by JAX and optimized Warp Softplus composition.
 
       interval_representation: Static storage choice, "endpoints" or
         "midpoint_radius". None preserves an explicit region's representation,
@@ -409,7 +410,7 @@ def taylor_bounds(
         def compose_activation(
             inner: MixedIntervalPolynomial, bias: jax_NDArray | None, index: int, mapped: bool
         ) -> tuple[MixedIntervalPolynomial, jex.core.Var, int]:
-            from jnp_bounds.warp_kernels.compose_polynomials.softplus import compose_softplus_warp
+            from jnp_bounds.warp_kernels.api import compose_enclosure
 
             activation = jaxpr.eqns[index]
             consumer = producer_fusions.get(index)
@@ -449,7 +450,7 @@ def taylor_bounds(
                                 **consumer.params,
                             )
                             target, last_index = consumer.outvars[0], index + 1
-            result = compose_softplus_warp(
+            result = compose_enclosure(
                 inner,
                 trust_region,
                 bias=bias,

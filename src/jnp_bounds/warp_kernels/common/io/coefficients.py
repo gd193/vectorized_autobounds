@@ -10,7 +10,7 @@ from collections import namedtuple
 
 import warp as wp
 
-from jnp_bounds.warp_kernels.utils.array_io import ArrayAccessor
+from jnp_bounds.warp_kernels.common.io.arrays import ArrayAccessor
 
 RealCoeffIO = namedtuple("RealCoeffIO", ["reader", "writer", "vec_t"])
 

@@ -14,7 +14,6 @@
 
 """Code for performing arithmetic on Taylor enclosures."""
 
-import functools
 from collections.abc import Callable
 from typing import Any, Literal, Protocol, cast
 
@@ -23,7 +22,6 @@ import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.elementwise_functions import FUNCTION_NAME_MAP
 from jnp_bounds.types import (
     DtypePolicy,
     ElementwiseTaylorEnclosure,
@@ -35,9 +33,7 @@ from jnp_bounds.types import (
 )
 from jnp_bounds.utils.dim_degree_coefficients import (
     dim_coeff_len_to_degree_cache,
-    dim_degree_to_coeff_len_cache,
 )
-from jnp_bounds.warp_kernels.compose_polynomials.builder import build_compose_kernel
 
 # Mixed-precision modes accepted by ``TaylorEnclosureArithmetic``:
 #   "fp32"   storage = fp32, compute = fp32 (current fp32 path)
@@ -158,13 +154,14 @@ class TaylorEnclosureArithmetic:
             degree-three 1D inputs with fixed constant/linear/quadratic terms.
             Warp also specializes degree-one transfer in dimensions 1–3.
             Specialized Warp arithmetic uses native f32/f64 precision.
-            Unsupported cases use the standard path.
+            JAX uses the standard path for unsupported cases. Warp raises
+            NotImplementedError; legacy Warp kernels have been removed.
           composition_implementation: backend for the selected algorithm:
             ``"jax"``, ``"warp"``, or ``"warp_fused"``.
           precision_mode: one of "fp32", "mixed", "fp64", or None (default,
             compute_dtype = storage_dtype — no behavioural change). "mixed"
-            runs all per-thread arithmetic in fp64 while keeping fp32 storage
-            — strictly tighter bounds than "fp32" at ~30–50% kernel cost.
+            is rejected by the optimized Warp kernels, which require matching
+            storage and compute dtypes.
             Only used by Warp implementations; ignored by JAX.
           policy: dtype policy threaded through allocation sites in the bound
             walk. If None, derived from ``trust_region.dtype`` and
@@ -199,8 +196,6 @@ class TaylorEnclosureArithmetic:
         if policy is None:
             policy = DtypePolicy.from_x0(trust_region, precision_mode)
         self.policy = policy
-        if self.composition_implementation != "jax":
-            print(f"Using WARP for Taylor Enclosure Arithmetic (precision_mode={precision_mode})")
 
     @property
     def dim(self) -> int:
@@ -307,115 +302,8 @@ class TaylorEnclosureArithmetic:
         if dim_arg_enclosure != self.dim:
             raise ValueError((dim_arg_enclosure, self.dim))
 
-        if (
-            self.composition_implementation in ("warp", "warp_fused")
-            and arg_enclosure.degree(dim=self.dim) == self.max_degree
-        ):
-            # The compose kernel at degree N is built expecting the inner in
-            # its canonical mixed form:
-            #   real_coeffs   — degrees 0..N-1 (= coeffs(dim, N-1) entries)
-            #   intv_coeffs   — degree-N monomials (= coeffs(dim, N)-coeffs(dim, N-1))
-            # An enclosure that hasn't yet accumulated degree-N uncertainty
-            # (e.g. the identity polynomial, or after only affine + constant
-            # ops) stores ALL coefficients in real_coeffs and has an empty
-            # interval_coeffs tensor. The Group A branch below handles this
-            # for max_degree >= 2 by doing a real→(real + flipped-intv)
-            # packing; we do the analogous conversion here for the general
-            # case so the kernel's input shape contract is met even when the
-            # top-degree interval part is empty. This also fixes the
-            # Warp-FFI `buffer.data is None` crash observed at max_degree=1.
-            inner_real = arg_enclosure.real_coeffs
-            inner_intv_lo, inner_intv_hi = interval_arithmetic.endpoints(
-                arg_enclosure.interval_coeffs
-            )
-            if arg_enclosure.num_interval_coeffs == 0:
-                num_real_kept = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree - 1)]
-                # Split the flat real-only storage into (kept-real, promoted-
-                # interval-lo=hi) pieces.  The Warp compose kernel takes the
-                # interval arrays as in/out-aliased buffers: the FFI writes the
-                # compose result into the same backing storage. Share-nothing
-                # JAX slices of one source array can confuse that aliasing under
-                # vmap's broadcast_all dispatch, so materialize each sub-array
-                # into its own buffer with jnp.array(...).
-                kept = jnp.array(inner_real[:num_real_kept])
-                promoted_lo = jnp.array(inner_real[num_real_kept:])
-                promoted_hi = jnp.array(inner_real[num_real_kept:])
-                inner_real = kept
-                inner_intv_lo = promoted_lo
-                inner_intv_hi = promoted_hi
-            compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
-            compose_kernel = get_compose_kernel(
-                data_shape=arg_enclosure.data_shape,
-                dtype=arg_enclosure.dtype,
-                dim=self.dim,
-                max_degree=self.max_degree,
-                compute_dtype=compute_dtype,
-            )
-            new_real, new_lo, new_hi = compose_kernel(
-                *interval_arithmetic.endpoints(self.trust_region),
-                elementwise_enclosure.real_coeffs,
-                *interval_arithmetic.endpoints(elementwise_enclosure.interval_coeffs),
-                inner_real,
-                inner_intv_lo,
-                inner_intv_hi,
-            )
-            return MixedIntervalPolynomial(
-                real_coeffs=new_real,
-                interval_coeffs=interval_arithmetic.from_endpoints(
-                    new_lo, new_hi, like=arg_enclosure.interval_coeffs
-                ),
-            )
-
-        if (
-            self.composition_implementation in ("warp", "warp_fused")
-            and arg_enclosure.degree(dim=self.dim) == 1
-            and self.max_degree > 1
-        ):
-            compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
-            kernel = get_group_a_kernel(
-                data_shape=arg_enclosure.data_shape,
-                dtype=arg_enclosure.dtype,
-                dim=self.dim,
-                outer_degree=self.max_degree,
-                compute_dtype=compute_dtype,
-            )
-            # Pack inner as all-real: [c0, c1_1, ..., c1_dim]
-            # Degree-1 inner has real constant + interval linear terms that are
-            # degenerate (lower == upper) by construction (identity polynomial).
-            # The polynomial stores degree-1 monomials in reverse-lex order
-            # (z_dim, z_{dim-1}, ..., z_1), but the kernel expects variable-index
-            # order (z_1, z_2, ..., z_dim), so we flip the linear coefficients.
-            inner_real = jnp.concatenate(
-                [
-                    arg_enclosure.real_coeffs,
-                    jnp.flip(
-                        interval_arithmetic.endpoints(arg_enclosure.interval_coeffs)[0], axis=0
-                    ),
-                ],
-                axis=0,
-            )
-            # Allocate result buffers
-            num_real_out = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree - 1)]
-            num_intv_out = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree)] - num_real_out
-            data_shape = arg_enclosure.data_shape
-            dtype = arg_enclosure.dtype
-            result_r = jnp.zeros((num_real_out, *data_shape), dtype=dtype)
-            result_il = jnp.zeros((num_intv_out, *data_shape), dtype=dtype)
-            result_iu = jnp.zeros((num_intv_out, *data_shape), dtype=dtype)
-            result_r, result_il, result_iu = kernel(
-                elementwise_enclosure.real_coeffs,
-                *interval_arithmetic.endpoints(elementwise_enclosure.interval_coeffs),
-                inner_real,
-                result_r,
-                result_il,
-                result_iu,
-            )
-            return MixedIntervalPolynomial(
-                real_coeffs=result_r,
-                interval_coeffs=interval_arithmetic.from_endpoints(
-                    result_il, result_iu, like=arg_enclosure.interval_coeffs
-                ),
-            )
+        if self.composition_implementation != "jax":
+            raise NotImplementedError("Generic Warp polynomial composition was removed; select JAX")
 
         return ipoly.compose_polynomials(
             elementwise_enclosure,
@@ -433,17 +321,6 @@ class TaylorEnclosureArithmetic:
         query_region: IntervalRep | None = None,
     ) -> Callable[[TaylorEnclosure, IntervalRep | None], TaylorEnclosure]:
         """Returns elementwise function that inputs/output TaylorEnclosures."""
-        # If the activation has a Warp-registered fused kernel, remember its
-        # function_index up-front so the hot-path branch below can avoid the
-        # JAX arg_range + primitive + compose + truncate chain entirely.
-        fused_function_index = (
-            _try_get_function_index(get_elementwise_enclosure)
-            if (
-                self.composition_algorithm is _standard_composition_algorithm
-                and self.composition_implementation == "warp_fused"
-            )
-            else None
-        )
 
         def func(
             arg_enclosure: TaylorEnclosure, arg_trust_region: IntervalRep | None = None
@@ -458,14 +335,14 @@ class TaylorEnclosureArithmetic:
                 and self.composition_implementation != "jax"
                 and arg_enclosure.basis == "monomial"
             ):
-                from jnp_bounds.warp_kernels.compose_polynomials.softplus import (
-                    compose_softplus_warp,
-                    softplus_composition_layouts,
+                from jnp_bounds.warp_kernels.api import (
+                    compose_enclosure,
+                    supported_composition_layouts,
                 )
 
                 layout = (arg_enclosure.num_real_coeffs, arg_enclosure.num_interval_coeffs)
-                if layout in softplus_composition_layouts(self.dim, self.max_degree):
-                    return compose_softplus_warp(
+                if layout in supported_composition_layouts(self.dim, self.max_degree):
+                    return compose_enclosure(
                         arg_enclosure,
                         self.trust_region if query_region is None else query_region,
                         degree=self.max_degree,
@@ -538,91 +415,13 @@ class TaylorEnclosureArithmetic:
                     self.trust_region,
                 )
 
-            # ── Fused Warp fast path ─────────────────────────────────────────
-            # The fused kernel computes arg_range, primitive enclosure, compose,
-            # and trust-region truncation internally — everything in one launch.
-            if fused_function_index is not None:
-                inner_degree = dim_coeff_len_to_degree_cache[(self.dim, arg_enclosure.num_coeffs)]
+            if self.composition_implementation != "jax":
+                raise NotImplementedError(
+                    "Warp supports only optimized Softplus with composition_algorithm="
+                    "'softplus_cheap': degree 1/2 in 1–3D, degree 3 in 1D, "
+                    "and supported monomial coefficient layouts"
+                )
 
-                # Group B: inner_degree == outer_degree == max_degree (≥ 2).
-                if inner_degree == self.max_degree and inner_degree >= 2:
-                    compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
-                    kernel = _get_fused_compose_kernel_cached(
-                        data_shape=arg_enclosure.data_shape,
-                        dtype=arg_enclosure.dtype,
-                        dim=self.dim,
-                        inner_degree=inner_degree,
-                        outer_degree=self.max_degree,
-                        function_index=fused_function_index,
-                        compute_dtype=compute_dtype,
-                    )
-                    r, il, iu = kernel(
-                        *interval_arithmetic.endpoints(self.trust_region),
-                        arg_enclosure.real_coeffs,
-                        *interval_arithmetic.endpoints(arg_enclosure.interval_coeffs),
-                    )
-                    return MixedIntervalPolynomial(
-                        real_coeffs=r,
-                        interval_coeffs=interval_arithmetic.from_endpoints(
-                            il, iu, like=arg_enclosure.interval_coeffs
-                        ),
-                    )
-
-                # Group A: inner_degree == 1, outer_degree == max_degree > 1.
-                # Kernels (fused + non-fused) now use the correct grlex
-                # ``inner_real[dim - j]`` indexing, matching
-                # ``ipoly.compose_polynomials``.  Pack inner as [real_coeffs;
-                # flip(intv_lower)] — for a true degree-1 inner the intv part
-                # is empty, so only the real part matters.  Storage order is
-                # preserved (NO flip on real_coeffs) because the kernel reads
-                # it in grlex convention directly.
-                if (
-                    inner_degree == 1 and self.max_degree > 1 and self.max_degree in (2, 3)
-                ):  # fused supports N∈{2,3}
-                    inner_real = jnp.concatenate(
-                        [
-                            arg_enclosure.real_coeffs,
-                            jnp.flip(
-                                interval_arithmetic.endpoints(arg_enclosure.interval_coeffs)[0],
-                                axis=0,
-                            ),
-                        ],
-                        axis=0,
-                    )
-                    compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
-                    kernel = _get_fused_compose_kernel_cached(
-                        data_shape=arg_enclosure.data_shape,
-                        dtype=arg_enclosure.dtype,
-                        dim=self.dim,
-                        inner_degree=1,
-                        outer_degree=self.max_degree,
-                        function_index=fused_function_index,
-                        compute_dtype=compute_dtype,
-                    )
-                    num_real_out = dim_degree_to_coeff_len_cache[(self.dim, self.max_degree - 1)]
-                    num_intv_out = (
-                        dim_degree_to_coeff_len_cache[(self.dim, self.max_degree)] - num_real_out
-                    )
-                    data_shape = arg_enclosure.data_shape
-                    dtype = arg_enclosure.dtype
-                    out_r_buf = jnp.zeros((num_real_out, *data_shape), dtype=dtype)
-                    out_il_buf = jnp.zeros((num_intv_out, *data_shape), dtype=dtype)
-                    out_iu_buf = jnp.zeros((num_intv_out, *data_shape), dtype=dtype)
-                    r, il, iu = kernel(
-                        *interval_arithmetic.endpoints(self.trust_region),
-                        inner_real,
-                        out_r_buf,
-                        out_il_buf,
-                        out_iu_buf,
-                    )
-                    return MixedIntervalPolynomial(
-                        real_coeffs=r,
-                        interval_coeffs=interval_arithmetic.from_endpoints(
-                            il, iu, like=arg_enclosure.interval_coeffs
-                        ),
-                    )
-
-            # ── Fallback: original pure-JAX + non-fused-Warp-compose path ──
             if arg_trust_region is None:
                 # TODO: CPU fusion of this range into Softplus can trigger LLVM
                 # onlyFirstLaneUsed compile blowups; static monomials/point products
@@ -717,94 +516,4 @@ def map_over_enclosure(
     )
     return MixedIntervalPolynomial.create(
         real_coeffs=mapped_fun(a.real_coeffs), interval_coeffs=new_interval_coeffs
-    )
-
-
-@functools.cache
-def get_group_a_kernel(
-    data_shape: tuple[int, ...],
-    dtype: Any,
-    dim: int,
-    outer_degree: int,
-    compute_dtype: Any = None,
-) -> Callable[..., Any]:
-    return build_compose_kernel(
-        data_shape=data_shape,
-        jnp_dtype=dtype,
-        dim=dim,
-        inner_degree=1,
-        outer_degree=outer_degree,
-        compute_dtype=compute_dtype,
-    )
-
-
-@functools.cache
-def get_compose_kernel(
-    data_shape: tuple[int, ...],
-    dtype: Any,
-    dim: int,
-    max_degree: int,
-    compute_dtype: Any = None,
-) -> Callable[..., Any]:
-    return build_compose_kernel(
-        data_shape=data_shape,
-        jnp_dtype=dtype,
-        dim=dim,
-        inner_degree=max_degree,
-        outer_degree=max_degree,
-        compute_dtype=compute_dtype,
-    )
-
-
-# ── Fused-kernel fast path ──────────────────────────────────────────
-# When the outer elementwise function has a Warp implementation
-# (tracked in FUNCTION_NAME_MAP) and the inner polynomial's degree
-# matches one of the dispatch cases in build_compose_kernel, we can
-# collapse the ``arg_range → primitive enclosure → compose → truncate``
-# JAX-side chain into a single Warp kernel.
-
-
-def _try_get_function_index(get_enclosure: Callable[..., Any]) -> int | None:
-    """Extract an integer function_index from a pushforward callable.
-
-    Activations register as
-    ``functools.partial(get_elementwise_taylor_enclosure, FUNCTION_ID, ...)``
-    (see ``primitive_enclosures.py``).  If the first partial-bound arg is a
-    ``FunctionId`` with a name in ``FUNCTION_NAME_MAP``, return the index.
-    Otherwise return ``None`` and the caller should fall back to the
-    pure-JAX path.
-    """
-    if isinstance(get_enclosure, functools.partial) and get_enclosure.args:
-        fid = get_enclosure.args[0]
-        name = getattr(fid, "name", None)
-        if name is not None:
-            return FUNCTION_NAME_MAP.get(name)
-    return None
-
-
-@functools.cache
-def _get_fused_compose_kernel_cached(
-    data_shape: tuple[int, ...],
-    dtype: Any,
-    dim: int,
-    inner_degree: int,
-    outer_degree: int,
-    function_index: int,
-    compute_dtype: Any = None,
-) -> Callable[..., Any]:
-    """Build+cache a JAX FFI wrapping the fused elementwise+compose kernel.
-
-    Passing ``function_index`` triggers the fused dispatch in
-    ``build_compose_kernel``:
-      - inner=1,outer>1 → fused_compose_inner_deg1
-      - inner==outer    → fused_elementwise_compose_degree{N}
-    """
-    return build_compose_kernel(
-        data_shape=data_shape,
-        jnp_dtype=dtype,
-        dim=dim,
-        inner_degree=inner_degree,
-        outer_degree=outer_degree,
-        function_index=function_index,
-        compute_dtype=compute_dtype,
     )

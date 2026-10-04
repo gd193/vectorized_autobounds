@@ -57,10 +57,14 @@ Without `batched=True`, centers are `[D]` and coefficients are
 
 `composition_implementation` selects `"jax"` (default), `"warp"`, or
 `"warp_fused"`. `composition_algorithm="softplus_cheap"` opts into specialized
-quadratic Softplus composition: cheap in 1D and secant transfer in higher
-dimensions; other cases use standard composition.
+Softplus composition: degree 1/2 in dimensions 1–3 and degree 3 in 1D.
+JAX retains general composition. The bound-propagation Warp backends route
+these optimized Softplus kernels; unsupported primitives, degrees and layouts
+raise `NotImplementedError`. The lower-level Warp enclosure API additionally
+supports explicitly selected generic composition for registered scalar factories;
+see its architecture guide below.
 
-The opt-in degree-2 Warp Softplus path supports `batched=True` with the same
+These Warp paths support `batched=True` with the same
 coefficient-major layout. Ordinary outer `vmap` remains supported.
 
 ## Interval representation
@@ -108,42 +112,21 @@ line in symmetric storage. Separate Warp enclosure/composition calls store an
 intermediate interval, so their interval coefficient bits need not match fused
 execution. Fixed lower-degree coefficients are unchanged by the representation.
 
-### Mixed precision — `precision_mode`
+### Precision selection — `precision_mode`
 
-Only meaningful for Warp implementations. Selects the storage-vs-compute precision split
-inside the warp compose kernels:
+The optimized Warp kernels support native f32 and f64:
 
-| `precision_mode` | storage (in JAX arrays) | compute (per-thread inside the kernel) |
-| --- | --- | --- |
-| `None` *(default)* | matches input dtype | matches input dtype — current behaviour |
-| `"fp32"` | fp32 | fp32 (errors on fp64 input) |
-| `"mixed"` | fp32 | fp64 (errors on fp64 input) |
-| `"fp64"` | fp64 | fp64 (errors on fp32 input) |
+| `precision_mode` | storage and compute |
+| --- | --- |
+| `None` | matches input dtype |
+| `"fp32"` | fp32; rejects fp64 storage |
+| `"fp64"` | fp64; rejects fp32 storage |
+| `"mixed"` | unsupported by retained Warp kernels |
 
-Mode/dtype mismatches raise `ValueError` — no silent demotion. The opt-in
-Softplus Warp kernels require matching storage/compute dtypes; `mixed` is
-not supported on that path.
-
-**When to pick `"mixed"`**: shallow models (depth ≤ 5) where fp32 storage
-preserves bandwidth but fp32 round-to-nearest in the per-thread interval
-arithmetic accumulates ~ulp drift per layer. On the bunny softplus MLP (depth=3,
-d_hidden=32), `precision_mode="mixed"` eliminates fp32 validity violations
-entirely — `raw_below: 6.9e-4 → 0` at deg=2 r=0.005, matching fp64 quality with
-fp32 storage. Cost: ~30–50 % kernel slowdown on consumer GPUs (much less on
-data-center GPUs). At deeper chains the bound width itself shrinks below fp32
-storage precision; mixed mode no longer helps past depth ~7.
-
-**Caveat — TF32 matmul.** JAX's default fp32 `dot_general` falls back to TF32
-(10-bit mantissa) on Ampere+. With `precision_mode="mixed"` the compose-kernel
-fp64 compute is then bottlenecked by the TF32 matmul errors that arrive at its
-input. To get the full benefit:
-
-```python
-jax.config.update("jax_default_matmul_precision", "highest")
-```
-
-This is *not* set automatically — the global setting affects all JAX matmuls
-in your process.
+Legacy mixed-precision kernels and their performance/accuracy claims no longer
+apply. The JAX mathematics remains available. For enclosure registration and
+Warp storage/composition protocols, see
+[src/jnp_bounds/warp_kernels/README.md](src/jnp_bounds/warp_kernels/README.md).
 
 ### Design choices
 
