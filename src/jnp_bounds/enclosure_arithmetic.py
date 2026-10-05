@@ -22,6 +22,7 @@ import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+from jnp_bounds.primitive_registry import PrimitiveBinding, binding_for_provider
 from jnp_bounds.types import (
     DtypePolicy,
     ElementwiseTaylorEnclosure,
@@ -177,15 +178,20 @@ class TaylorEnclosureArithmetic:
                 f"expected one of {_COMPOSITION_IMPLEMENTATIONS}"
             )
         self.softplus_cheap = composition_algorithm == "softplus_cheap"
-        if self.softplus_cheap:
-            composition_algorithm = None
-        if composition_algorithm is not None and not callable(composition_algorithm):
-            raise TypeError("composition_algorithm must be callable")
-        self.composition_algorithm = (
-            _standard_composition_algorithm
-            if composition_algorithm is None
-            else composition_algorithm
-        )
+        # An explicitly supplied composition callable takes precedence over
+        # registered default specializations for every primitive.
+        match composition_algorithm:
+            case "softplus_cheap":
+                self._provider_composition = "softplus_cheap"
+                self.composition_algorithm = _standard_composition_algorithm
+            case None:
+                self._provider_composition = "standard"
+                self.composition_algorithm = _standard_composition_algorithm
+            case custom if callable(custom):
+                self._provider_composition = None
+                self.composition_algorithm = custom
+            case _:
+                raise TypeError("composition_algorithm must be callable")
         self.composition_implementation = composition_implementation
         if precision_mode is not None and precision_mode not in _PRECISION_MODES:
             raise ValueError(
@@ -316,22 +322,27 @@ class TaylorEnclosureArithmetic:
 
     def get_elementwise_fun(
         self,
-        get_elementwise_enclosure: Callable[[jax_NDArray, IntervalRep, int], TaylorEnclosure],
+        get_elementwise_enclosure: Callable[[jax_NDArray, IntervalRep, int], TaylorEnclosure]
+        | None,
         *,
         query_region: IntervalRep | None = None,
+        binding: PrimitiveBinding | None = None,
     ) -> Callable[[TaylorEnclosure, IntervalRep | None], TaylorEnclosure]:
         """Returns elementwise function that inputs/output TaylorEnclosures."""
+
+        primitive_binding = (
+            binding if binding is not None else binding_for_provider(get_elementwise_enclosure)
+        )
 
         def func(
             arg_enclosure: TaylorEnclosure, arg_trust_region: IntervalRep | None = None
         ) -> TaylorEnclosure:
             self._validate_taylor_enclosure(arg_enclosure)
 
-            from jnp_bounds.primitive_enclosures import softplus_enclosure
-
             if (
                 self.softplus_cheap
-                and get_elementwise_enclosure is softplus_enclosure
+                and primitive_binding is not None
+                and primitive_binding.warp_provider is not None
                 and self.composition_implementation != "jax"
                 and arg_enclosure.basis == "monomial"
             ):
@@ -340,12 +351,24 @@ class TaylorEnclosureArithmetic:
                     supported_composition_layouts,
                 )
 
+                if primitive_binding.static_params:
+                    raise NotImplementedError(
+                        "Warp composition does not support parameterized primitives"
+                    )
                 layout = (arg_enclosure.num_real_coeffs, arg_enclosure.num_interval_coeffs)
-                if layout in supported_composition_layouts(self.dim, self.max_degree):
+                if layout in supported_composition_layouts(
+                    self.dim,
+                    self.max_degree,
+                    primitive=primitive_binding.identity,
+                    provider=primitive_binding.warp_provider,
+                    dtype=arg_enclosure.dtype,
+                ):
                     return compose_enclosure(
                         arg_enclosure,
                         self.trust_region if query_region is None else query_region,
                         degree=self.max_degree,
+                        primitive=primitive_binding.identity,
+                        provider=primitive_binding.warp_provider,
                         batched=query_region is not None,
                         fused=self.composition_implementation == "warp_fused",
                         compute_dtype=_resolve_compute_dtype(
@@ -353,73 +376,61 @@ class TaylorEnclosureArithmetic:
                         ),
                     )
 
-            if (
-                self.softplus_cheap
-                and get_elementwise_enclosure is softplus_enclosure
-                and self.composition_implementation == "jax"
-                and self.max_degree == 3
-                and self.dim == 1
-                and arg_enclosure.basis == "monomial"
-                and arg_enclosure.num_real_coeffs == 3
-                and arg_enclosure.num_interval_coeffs in (0, 1)
-            ):
-                from jnp_bounds._softplus_composition import compose_softplus_cubic
-
-                return compose_softplus_cubic(
-                    arg_enclosure, self.trust_region, get_elementwise_enclosure, arg_trust_region
-                )
-
-            use_softplus_cheap = (
-                self.composition_implementation == "jax"
-                and self.softplus_cheap
-                and get_elementwise_enclosure is softplus_enclosure
-                and self.max_degree == 2
-                and arg_enclosure.num_real_coeffs == self.dim + 1
-                and (
-                    arg_enclosure.num_interval_coeffs == self.dim * (self.dim + 1) // 2
-                    or (
-                        arg_enclosure.num_interval_coeffs == 0
-                        and (self.dim > 1 or self.composition_implementation != "jax")
-                    )
-                )
-                and arg_enclosure.basis == "monomial"
-            )
-            if query_region is not None and not use_softplus_cheap:
-                raise NotImplementedError(
-                    "Batched Warp requires specialized Softplus: degree 1/2 in 1–3D or degree 3 in 1D"
-                )
-            if use_softplus_cheap:
-                from jnp_bounds._softplus_composition import (
-                    compose_softplus_cheap,
-                    compose_softplus_secant,
-                    softplus_cheap_argument_range,
-                )
-
-                if self.dim > 1:
-                    # A supplied full-value range cannot replace the linear-path
-                    # domain needed by the secant decomposition. Recompute both.
-                    return compose_softplus_secant(
-                        arg_enclosure, self.trust_region, get_elementwise_enclosure
-                    )
-
-                elemental_region = softplus_cheap_argument_range(
-                    arg_enclosure, self.trust_region, arg_trust_region
-                )
-                x0 = arg_enclosure.real_coeffs[0]
-                elementwise_enclosure = jax.vmap(
-                    get_elementwise_enclosure, in_axes=(0, 0, None), out_axes=1
-                )(x0, elemental_region, self.max_degree)
-                return compose_softplus_cheap(
-                    cast(ElementwiseTaylorEnclosure, elementwise_enclosure),
-                    arg_enclosure,
-                    self.trust_region,
-                )
-
             if self.composition_implementation != "jax":
                 raise NotImplementedError(
-                    "Warp supports only optimized Softplus with composition_algorithm="
-                    "'softplus_cheap': degree 1/2 in 1–3D, degree 3 in 1D, "
-                    "and supported monomial coefficient layouts"
+                    f"No {self.composition_implementation} composition for "
+                    f"{primitive_binding.identity if primitive_binding else 'custom callable'} "
+                    f"at degree {self.max_degree}, dimension {self.dim}, "
+                    f"and coefficient layout "
+                    f"{(arg_enclosure.num_real_coeffs, arg_enclosure.num_interval_coeffs)}"
+                )
+
+            match get_elementwise_enclosure, primitive_binding:
+                case None, None:
+                    raise ValueError("elementwise provider requires a primitive binding")
+                case None, PrimitiveBinding(static_params=()):
+                    from jnp_bounds.jax_enclosures import get_enclosure
+
+                    resolved = get_enclosure(
+                        primitive_binding.identity,
+                        self.max_degree,
+                        dtype=arg_enclosure.dtype,
+                        provider=primitive_binding.jax_provider,
+                    )
+                    elemental_provider = lambda center, region, degree: resolved(center, region)
+                case None, _:
+                    raise NotImplementedError(
+                        "JAX provider resolution does not support parameterized primitives"
+                    )
+                case provider, _:
+                    elemental_provider = provider
+
+            if primitive_binding is not None and self._provider_composition is not None:
+                from jnp_bounds.jax_enclosures.composition import resolve_composition
+
+                composition_provider = resolve_composition(
+                    primitive_binding.identity,
+                    self._provider_composition,
+                    degree=self.max_degree,
+                    dim=self.dim,
+                    dtype=arg_enclosure.dtype,
+                )
+                if composition_provider is not None:
+                    if primitive_binding.static_params:
+                        raise NotImplementedError(
+                            "JAX composition does not support parameterized primitives"
+                        )
+                    specialized = composition_provider(
+                        arg_enclosure,
+                        self.trust_region,
+                        supplied_range=arg_trust_region,
+                        elemental_provider=elemental_provider,
+                    )
+                    if specialized is not None:
+                        return specialized
+            if query_region is not None:
+                raise NotImplementedError(
+                    "Batched evaluation requires a supported specialized composition"
                 )
 
             if arg_trust_region is None:
@@ -445,7 +456,7 @@ class TaylorEnclosureArithmetic:
             else:
                 # axis 0 is the coefficient axis of the polynomial, so we vmap over axis 1 else the coefficents get mixed up
                 elementwise_enclosure = jax.vmap(
-                    get_elementwise_enclosure, in_axes=(0, 0, None), out_axes=1
+                    elemental_provider, in_axes=(0, 0, None), out_axes=1
                 )(x0, arg_trust_region, self.max_degree)
                 elementwise_enclosure = cast(ElementwiseTaylorEnclosure, elementwise_enclosure)
                 # compose enclosures handles vmap internally (might change it in the future to be consistent with other functions)

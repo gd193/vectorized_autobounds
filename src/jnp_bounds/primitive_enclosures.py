@@ -27,10 +27,15 @@ import jax.numpy as jnp
 from jnp_bounds import elementwise_functions as elementwise_functions
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds._softplus_enclosures import (
-    softplus_cubic_coefficient_bounds,
-    softplus_linear_ratio_bounds,
-    softplus_ratio_bounds,
+    softplus_cubic_coefficient_bounds as softplus_cubic_coefficient_bounds,
 )
+from jnp_bounds._softplus_enclosures import (
+    softplus_linear_ratio_bounds as softplus_linear_ratio_bounds,
+)
+from jnp_bounds._softplus_enclosures import (
+    softplus_ratio_bounds as softplus_ratio_bounds,
+)
+from jnp_bounds.jax_enclosures.primitives.softplus import softplus_enclosure
 from jnp_bounds.types import (
     ElementwiseTaylorEnclosure,
     IntervalRep,
@@ -96,28 +101,15 @@ def get_elementwise_taylor_enclosure(
       `function_id`. Callers are responsible for using Taylor enclosures only
       where the function is differentiable to the requested degree.
     """
+    if function_id == elementwise_functions.SOFTPLUS and degree in (1, 2, 3):
+        return softplus_enclosure(x0, trust_region, degree)
+
     f = elementwise_functions.get_function(function_id)
     deriv_id = function_id.derivative_id(degree)
     deriv_data = elementwise_functions.get_function_data(deriv_id)
     taylor_coefficients = functools.partial(
         elementwise_functions.get_taylor_polynomial_coefficients, function_id, x0=x0
     )
-
-    if function_id == elementwise_functions.SOFTPLUS and degree in (1, 3):
-        coeffs = taylor_coefficients(degree)
-        lo, hi = ia.endpoints(trust_region)
-        if degree == 1:
-            left, right = softplus_linear_ratio_bounds(x0, lo), softplus_linear_ratio_bounds(x0, hi)
-            interval = (left.lower, right.upper)
-        else:
-            bound = softplus_cubic_coefficient_bounds(x0, lo, hi)
-            interval = (bound.lower, bound.upper)
-        return combine_coefficients_and_interval(
-            taylor_coefficents=coeffs[:degree],
-            final_interval_coeff_lower=interval[0],
-            final_interval_coeff_upper=interval[1],
-            like=trust_region,
-        )
 
     if deriv_data.monotonically_increasing or deriv_data.monotonically_decreasing:
         return sharp_enclosure_monotonic_derivative(
@@ -131,14 +123,7 @@ def get_elementwise_taylor_enclosure(
 
     elif degree == 2 and deriv_data.even_symmetric:
         coeffs = taylor_coefficients(degree)
-        ratio_bounds_fn = (
-            functools.partial(softplus_ratio_bounds, x0)
-            if function_id == elementwise_functions.SOFTPLUS
-            else None
-        )
-        return sharp_quadratic_enclosure_even_symmetric_hessian(
-            x0, trust_region, f, coeffs, ratio_bounds_fn
-        )
+        return sharp_quadratic_enclosure_even_symmetric_hessian(x0, trust_region, f, coeffs)
     else:
         # For indices where the derivative is monotonically decreasing or
         # monotonically increasing over the trust region, we return the sharp
@@ -170,9 +155,6 @@ exp_enclosure = functools.partial(get_elementwise_taylor_enclosure, elementwise_
 log_enclosure = functools.partial(get_elementwise_taylor_enclosure, elementwise_functions.LOG)
 sigmoid_enclosure = functools.partial(
     get_elementwise_taylor_enclosure, elementwise_functions.SIGMOID
-)
-softplus_enclosure = functools.partial(
-    get_elementwise_taylor_enclosure, elementwise_functions.SOFTPLUS
 )
 swish_enclosure = functools.partial(get_elementwise_taylor_enclosure, elementwise_functions.SWISH)
 relu_enclosure = functools.partial(get_elementwise_taylor_enclosure, elementwise_functions.RELU)

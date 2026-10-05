@@ -9,26 +9,50 @@ from jax.core import ShapedArray
 
 from jnp_bounds import enclosure_arithmetic, interval_arithmetic, primitive_enclosures
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+from jnp_bounds.primitive_registry import PrimitiveBinding, binding_for_provider
 from jnp_bounds.types import *
 
-_PRIMITIVE_NAMES: set[str] = set()
-# Rewrite rules are callables that return (pattern Jaxpr, replacement Jaxpr)
-# pairs.  We make them callables because the Jaxpr returned by jax.make_jaxpr
-# depends on how Jax is configured (in particular whether float64 is enabled),
-# and we need to use the Jaxprs that match whatever configuration is being
-# used when the rule is applied.
-_JAXPR_REWRITE_RULES: list[Callable[[], tuple[jex.core.Jaxpr, jex.core.Jaxpr]]] = []  # type: list[Callable[[], tuple[jax.core.Jaxpr, jax.core.Jaxpr]]]
-# Dict from Jax Primitive to ElementwiseEnclosureGeneratingFunction.
+# Graph primitives bind stable identities, static parameters, and providers.
 # TODO(mstreeter): support more elementwise functions.
 _ELEMENTWISE_PRIMITIVE_ENCLOSURES = {
-    jax.lax.abs_p: primitive_enclosures.abs_enclosure,
-    jax.lax.cbrt_p: (functools.partial(primitive_enclosures.pow_enclosure, 1 / 3)),
-    jax.lax.exp_p: primitive_enclosures.exp_enclosure,
-    jax.lax.log_p: primitive_enclosures.log_enclosure,
-    jax.lax.logistic_p: primitive_enclosures.sigmoid_enclosure,
-    jax.lax.rsqrt_p: (functools.partial(primitive_enclosures.pow_enclosure, -0.5)),
-    jax.lax.sqrt_p: (functools.partial(primitive_enclosures.pow_enclosure, 0.5)),
+    jax.lax.abs_p: PrimitiveBinding(identity="abs", provider=primitive_enclosures.abs_enclosure),
+    jax.lax.cbrt_p: PrimitiveBinding(
+        identity="pow",
+        static_params=(("exponent", 1 / 3),),
+        provider=functools.partial(primitive_enclosures.pow_enclosure, 1 / 3),
+    ),
+    jax.lax.exp_p: PrimitiveBinding(identity="exp", provider=primitive_enclosures.exp_enclosure),
+    jax.lax.log_p: PrimitiveBinding(identity="log", provider=primitive_enclosures.log_enclosure),
+    jax.lax.logistic_p: PrimitiveBinding(
+        identity="sigmoid", provider=primitive_enclosures.sigmoid_enclosure
+    ),
+    jax.lax.rsqrt_p: PrimitiveBinding(
+        identity="pow",
+        static_params=(("exponent", -0.5),),
+        provider=functools.partial(primitive_enclosures.pow_enclosure, -0.5),
+    ),
+    jax.lax.sqrt_p: PrimitiveBinding(
+        identity="pow",
+        static_params=(("exponent", 0.5),),
+        provider=functools.partial(primitive_enclosures.pow_enclosure, 0.5),
+    ),
 }
+
+
+def get_elementwise_binding(primitive: jex.core.Primitive) -> PrimitiveBinding | None:
+    """Return a graph operation's static mathematical/backend binding."""
+    return _ELEMENTWISE_PRIMITIVE_ENCLOSURES.get(primitive)
+
+
+def _is_softplus_primitive(primitive):
+    binding = _ELEMENTWISE_PRIMITIVE_ENCLOSURES.get(primitive)
+    return (
+        binding is not None
+        and binding.identity == "softplus"
+        and not binding.static_params
+        and binding.warp_provider is not None
+    )
+
 
 _PRIMITIVE_NAMES: set[str] = set()
 # Rewrite rules are callables that return (pattern Jaxpr, replacement Jaxpr)
@@ -54,20 +78,41 @@ _PASS_THRU_PRIMITIVES = frozenset(
 
 
 def register_elementwise_primitive(
-    p: jex.core.Primitive, get_enclosure: ElementwiseEnclosureGeneratingFunction
+    p: jex.core.Primitive,
+    get_enclosure: ElementwiseEnclosureGeneratingFunction | PrimitiveBinding,
+    *,
+    identity: str | None = None,
+    static_params: tuple = (),
 ):
     """Register an enclosure-generating function for a user-defined primitive.
 
     Args:
       p: a jex.core.Primitive
       get_enclosure: an ElementwiseEnclosureGeneratingFunction for p.
+      identity: explicit mathematical identity, or the provider declaration.
+      static_params: fixed mathematical parameters, such as a power exponent.
     """
-    _ELEMENTWISE_PRIMITIVE_ENCLOSURES[p] = get_enclosure
+    if isinstance(get_enclosure, PrimitiveBinding):
+        if identity is not None or static_params:
+            raise ValueError("binding records already contain identity and static parameters")
+        binding = get_enclosure
+    else:
+        declared = binding_for_provider(get_enclosure)
+        binding = PrimitiveBinding(
+            identity=identity or (declared.identity if declared else f"custom:{p.name}"),
+            static_params=static_params or (declared.static_params if declared else ()),
+            provider=get_enclosure,
+            jax_provider=declared.jax_provider if declared else None,
+            warp_provider=declared.warp_provider if declared else None,
+        )
+    _ELEMENTWISE_PRIMITIVE_ENCLOSURES[p] = binding
 
 
 def _register_elementwise_function(
     f: Callable[[jnp.ndarray], jnp.ndarray],
-    get_enclosure: ElementwiseEnclosureGeneratingFunction,
+    get_enclosure: ElementwiseEnclosureGeneratingFunction | PrimitiveBinding,
+    *,
+    identity: str | None = None,
 ):
     """Register enclosure-generating function for elementwise Jax function."""
     name = f"__autobound_{f.__name__}__"
@@ -94,13 +139,18 @@ def _register_elementwise_function(
         _JAXPR_REWRITE_RULES.append(
             lambda pattern=pattern, replacement=replacement: (pattern, replacement)
         )
-    register_elementwise_primitive(p, get_enclosure)
+    register_elementwise_primitive(p, get_enclosure, identity=identity)
 
 
-_register_elementwise_function(jax.nn.sigmoid, primitive_enclosures.sigmoid_enclosure)
-_register_elementwise_function(jax.nn.softplus, primitive_enclosures.softplus_enclosure)
-_register_elementwise_function(jax.nn.swish, primitive_enclosures.swish_enclosure)
-_register_elementwise_function(jax.nn.relu, primitive_enclosures.relu_enclosure)
+_register_elementwise_function(
+    jax.nn.sigmoid, primitive_enclosures.sigmoid_enclosure, identity="sigmoid"
+)
+_register_elementwise_function(
+    jax.nn.softplus,
+    PrimitiveBinding(identity="softplus", jax_provider="softplus", warp_provider="softplus/stable"),
+)
+_register_elementwise_function(jax.nn.swish, primitive_enclosures.swish_enclosure, identity="swish")
+_register_elementwise_function(jax.nn.relu, primitive_enclosures.relu_enclosure, identity="relu")
 
 
 def _broadcast_in_dim_pushforward_fun(
@@ -224,7 +274,9 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
 
 
 def _elementwise_pushforward_fun(arithmetic, get_enclosure, *, query_region=None):
-    f = arithmetic.get_elementwise_fun(get_enclosure, query_region=query_region)
+    f = arithmetic.get_elementwise_fun(
+        get_enclosure.provider, binding=get_enclosure, query_region=query_region
+    )
 
     def g(intermediate, **params):
         return f(intermediate.enclosure, intermediate.trust_region)
@@ -248,8 +300,7 @@ def softplus_bias_fusions(jaxpr: jex.core.Jaxpr) -> dict[int, jex.core.JaxprEqn]
         and len(add.outvars) == 1
         and uses[add.outvars[0]] == 1
         and activation.invars == add.outvars
-        and _ELEMENTWISE_PRIMITIVE_ENCLOSURES.get(activation.primitive)
-        is primitive_enclosures.softplus_enclosure
+        and _is_softplus_primitive(activation.primitive)
     }
 
 
@@ -265,8 +316,7 @@ def softplus_matmul_fusions(jaxpr: jex.core.Jaxpr) -> dict[int, jex.core.JaxprEq
     return {
         i: dot
         for i, (activation, dot) in enumerate(zip(jaxpr.eqns, jaxpr.eqns[1:], strict=False))
-        if _ELEMENTWISE_PRIMITIVE_ENCLOSURES.get(activation.primitive)
-        is primitive_enclosures.softplus_enclosure
+        if _is_softplus_primitive(activation.primitive)
         and len(activation.outvars) == 1
         and uses[activation.outvars[0]] == 1
         and dot.primitive is jax.lax.dot_general_p
@@ -277,25 +327,29 @@ def softplus_matmul_fusions(jaxpr: jex.core.Jaxpr) -> dict[int, jex.core.JaxprEq
 def batched_elementwise_funs(arithmetic, query_region):
     """Rules that consume [C,B,...] directly instead of per-query vmap.
 
-    Opt-in Warp Softplus supports degrees 1/2 in 1–3D and degree 3 in 1D.
-    Other rules retain the ordinary single-query interpreter path.
+    Registered Warp providers declare their supported layouts. Other rules
+    retain the ordinary single-query interpreter path.
     """
-    from jnp_bounds.primitive_enclosures import softplus_enclosure
-
     if not (
         arithmetic.softplus_cheap
-        and (
-            arithmetic.max_degree in (1, 2) or (arithmetic.max_degree == 3 and arithmetic.dim == 1)
-        )
         and arithmetic.composition_implementation in ("warp", "warp_fused")
     ):
         return {}
+    from jnp_bounds.warp_kernels.api import supported_composition_layouts
+
     return {
         primitive: _elementwise_pushforward_fun(
             arithmetic, get_enclosure, query_region=query_region
         )
         for primitive, get_enclosure in _ELEMENTWISE_PRIMITIVE_ENCLOSURES.items()
-        if get_enclosure is softplus_enclosure
+        if get_enclosure.warp_provider is not None
+        and not get_enclosure.static_params
+        and supported_composition_layouts(
+            arithmetic.dim,
+            arithmetic.max_degree,
+            primitive=get_enclosure.identity,
+            provider=get_enclosure.warp_provider,
+        )
     }
 
 

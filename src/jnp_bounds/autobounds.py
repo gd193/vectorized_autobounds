@@ -413,6 +413,8 @@ def taylor_bounds(
             from jnp_bounds.warp_kernels.api import compose_enclosure
 
             activation = jaxpr.eqns[index]
+            binding = intermediate_enclosures.get_elementwise_binding(activation.primitive)
+            assert binding is not None and binding.warp_provider is not None
             consumer = producer_fusions.get(index)
             prepare_size = 0
             contract = None
@@ -453,6 +455,8 @@ def taylor_bounds(
             result = compose_enclosure(
                 inner,
                 trust_region,
+                primitive=binding.identity,
+                provider=binding.warp_provider,
                 bias=bias,
                 batched=mapped,
                 fused=composition_implementation == "warp_fused",

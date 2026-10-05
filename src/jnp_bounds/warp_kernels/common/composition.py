@@ -39,6 +39,7 @@ def reduced_product_function(dtype: type, dim: int, degree: int):
     }
     fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
     count = len(exponents) - fixed
+    # TODO: Specialize product plans for known zero coefficients in powers of P-P(0).
     pairs = [[] for _ in doubled]
     for i, left in enumerate(exponents):
         for j, right in enumerate(exponents):
@@ -115,6 +116,7 @@ def reduced_product_function(dtype: type, dim: int, degree: int):
 
     tops = tuple(top_function(i) for i in range(count))
 
+    # TODO: Reduce code size/liveness so 3D cubic products avoid device calls and local memory.
     @wp.func(module="unique")
     def product(r1: real, a1: top, r2: real, a2: top, lo: region, hi: region):
         r, a, bounds = real(), top(), factor_type()
@@ -200,6 +202,7 @@ def generic_composition_functions(dtype: type, dim: int, degree: int, enclose: w
             probe = probe + result_a[i]
         return result_r, result_a, probe
 
+    # TODO: Track 3D cubic f32/f64 registers, local bytes and device calls in GPU regressions.
     return CompositionFunctions(enclose, TransferStages(prepare, compose))
 
 
