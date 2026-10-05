@@ -4,6 +4,8 @@ The stable ratio routines remain in ``_softplus_enclosures`` while their
 numerical implementation is shared with existing composition algorithms.
 """
 
+import math
+
 import jax
 import jax.numpy as jnp
 
@@ -22,21 +24,22 @@ from jnp_bounds.types import (
 
 
 def _coefficients(center: jax_NDArray, degree: int) -> jax_NDArray:
-    """Match the existing native-JAX fixed-coefficient evaluation."""
-    coeffs = jnp.zeros((degree, *center.shape), dtype=center.dtype)
-    coeffs = coeffs.at[0].set(jax.nn.softplus(center))
-    if degree >= 2:
-        first = jax.jvp(jax.nn.softplus, (center,), (jnp.ones_like(center),))[1]
-        coeffs = coeffs.at[1].set(first)
-    if degree >= 3:
-        # The legacy second derivative is sigmoid(x) * sigmoid(-x).
-        def sigmoid(x):
-            return jnp.where(x >= 0, 1 / (1 + jnp.exp(-x)), jnp.exp(x) / (1 + jnp.exp(x)))
+    """Native JAX Taylor coefficients: softplus and its repeated forward JVPs.
 
-        coeffs = coeffs.at[2].set(
-            sigmoid(center) * sigmoid(-center) / jnp.asarray(2, dtype=center.dtype)
-        )
-    return coeffs
+    The enclosed function is JAX's softplus, so fixed coefficients follow its AD
+    rule even where an algebraically equal form rounds better. The second JVP is
+    (1 - p1) * p1 for p1 = exp(x - softplus(x)), which loses accuracy and flushes
+    to zero for large positive x; the remainder bounds remain mathematical.
+    """
+
+    def jvp(f):
+        return lambda x: jax.jvp(f, (x,), (jnp.ones_like(x),))[1]
+
+    derivative, values = jax.nn.softplus, []
+    for order in range(degree):
+        values.append(derivative(center) / math.factorial(order))
+        derivative = jvp(derivative)
+    return jnp.stack(values) if values else jnp.zeros((0, *center.shape), center.dtype)
 
 
 def _validate(center: jax_NDArray, region: IntervalRep) -> tuple[jax_NDArray, jax_NDArray]:

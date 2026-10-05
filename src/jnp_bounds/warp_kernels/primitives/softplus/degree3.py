@@ -104,10 +104,9 @@ def softplus_cubic_functions(dtype: type) -> tuple:
             pl = dtype(wp.static(32 * eps)) * wp.abs(lower) + dtype(wp.static(8 * tiny))
             pu = dtype(wp.static(32 * eps)) * wp.abs(upper) + dtype(wp.static(8 * tiny))
             bounds = interval(lower - pl, upper + pu)
-        # Match the existing fixed quadratic coefficient, retaining positive tails.
-        sp = dtype(1) / (dtype(1) + e)
-        sm = e / (dtype(1) + e)
-        p2 = sp * sm / dtype(2)
+        # Match JAX's repeated JVP of softplus, (1 - p1) * p1, not the stable
+        # sigmoid product: the enclosed function is JAX's softplus.
+        p2 = (dtype(1) - p1) * p1 / dtype(2)
         return enclosure(p0, p1, p2, bounds[0], bounds[1])
 
     return enclose, softplus_secant_function(dtype)

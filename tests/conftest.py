@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "3")
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
