@@ -34,7 +34,7 @@ def test_stable_softplus_primitive(dtype):
     from mpmath import mp
 
     from jnp_bounds.warp_kernels.primitives.softplus import softplus_functions
-    from tests.integration.test_softplus_enclosure_stability import _mp_q_at
+    from tests._primitive_references import softplus_ratio
 
     centers = np.repeat(np.array([-120, -100, -40, -2, -0.37, 0, 0.37, 2, 40, 100, 120], dtype), 6)
     radii = np.tile(np.array([0, 0.005, 0.02, 0.5, 2, 100], dtype), 11)
@@ -48,7 +48,7 @@ def test_stable_softplus_primitive(dtype):
         truths, lowers, uppers = [], [], []
         for c, l, h, row in zip(centers, lo, hi, coeffs):
             for x in [l, c, h, np.clip(-c, l, h)]:
-                truths.append(_mp_q_at(float(c), float(x)))
+                truths.append(softplus_ratio(float(c), float(x), 2))
                 lowers.append(float(row[2]))
                 uppers.append(float(row[3]))
         check.observe(lowers, uppers, truths, msg="Warp Softplus mathematical remainder")

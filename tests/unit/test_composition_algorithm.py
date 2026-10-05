@@ -21,9 +21,12 @@ from jnp_bounds.types import (
     MixedIntervalPolynomial,
     TaylorEnclosure,
 )
+from tests._primitive_cases import settings
+
+_COMPOSITION = settings()["softplus_quadratic"]
 
 
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("dtype", [np.dtype(d).type for d in _COMPOSITION["dtypes"]])
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize(
     "dim,algorithm,implementation",
@@ -42,7 +45,7 @@ from jnp_bounds.types import (
                 else []
             ),
         )
-        for dim in (1, 2, 3)
+        for dim in _COMPOSITION["dimensions"]
         for algorithm, implementation in (
             (None, "jax"),
             ("softplus_cheap", "jax"),
@@ -68,15 +71,8 @@ def test_softplus_cheap_quotient(dtype, compiled, algorithm, implementation, dim
     states = np.array(
         [
             [c, g, a, a + width]
-            for c in (-120, -100, -40, -2, 0, 2, 40, 100, 120)
-            for g, a, width in (
-                (0, 0, 0),
-                (0, -2, 4),
-                (1, 512, 1),
-                (-2, -8, 0.5),
-                (1, -1, 0),
-                (1, 1e-12, 0),
-            )
+            for c in _COMPOSITION["centers"]
+            for g, a, width in _COMPOSITION["states"]
         ]
     )
 
@@ -90,7 +86,7 @@ def test_softplus_cheap_quotient(dtype, compiled, algorithm, implementation, dim
     f = jax.jit(compose) if compiled else compose
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
     failures = []
-    for zl, zh in ((-1.0, 1.0), (-0.02, 0.5), (0.0, 0.0), (0.2, 1.0), (-1.0, -0.2)):
+    for zl, zh in _COMPOSITION["boxes"]:
         region = Interval(jnp.full((dim,), zl, dtype), jnp.full((dim,), zh, dtype))
         data = jnp.asarray(states, dtype)
         linear = data[:, 1][None] * jnp.arange(1, dim + 1, dtype=dtype)[:, None] / dim
@@ -138,7 +134,9 @@ def test_softplus_cheap_quotient(dtype, compiled, algorithm, implementation, dim
                     low = project(out_lo[:, i], out_hi[:, i], False)
                     high = project(out_lo[:, i], out_hi[:, i], True)
                     for a in (al, ah):
-                        for z in np.linspace(float(region.lower[0]), float(region.upper[0]), 25):
+                        for z in np.linspace(
+                            float(region.lower[0]), float(region.upper[0]), _COMPOSITION["samples"]
+                        ):
                             z = mp.mpf(float(z))
                             v = z * (g + a * z)
                             psi = (
@@ -157,7 +155,7 @@ def test_softplus_cheap_quotient(dtype, compiled, algorithm, implementation, dim
                     highs,
                     truths,
                     msg=f"{implementation} {algorithm or 'standard'} quotient dim={dim} {dtype} Z=({zl},{zh}); "
-                    "index=(ray*states+state)*50+a_endpoint*25+z_index",
+                    f"index=(ray*states+state)*{2 * _COMPOSITION['samples']}+a_endpoint*{_COMPOSITION['samples']}+z_index",
                 )
             except AssertionError as exc:
                 failures.append(str(exc))
@@ -323,10 +321,13 @@ def test_softplus_cheap_dispatch_and_growth(dim):
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
 @pytest.mark.parametrize("affine", [False, True])
-def test_softplus_cheap_evaluates_one_elemental_enclosure(monkeypatch, dim, affine):
+def test_softplus_cheap_evaluates_one_elemental_enclosure(dim, affine):
     from jnp_bounds import primitive_enclosures
+    from jnp_bounds.primitive_registry import binding_for_provider
 
     original = primitive_enclosures.softplus_enclosure
+    binding = binding_for_provider(original)
+    assert binding is not None
     calls = 0
 
     def counted(*args, **kwargs):
@@ -334,7 +335,6 @@ def test_softplus_cheap_evaluates_one_elemental_enclosure(monkeypatch, dim, affi
         calls += 1
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(primitive_enclosures, "softplus_enclosure", counted)
     region = Interval(jnp.full((dim,), 0.5), jnp.ones(dim))
     n = 0 if affine else dim * (dim + 1) // 2
     batch = (1,) if dim == 1 else (2, 3)
@@ -348,10 +348,10 @@ def test_softplus_cheap_evaluates_one_elemental_enclosure(monkeypatch, dim, affi
     )
     # An optional full-path range must not replace the linear-path domain.
     supplied = Interval(jnp.array([-100.0]), jnp.array([100.0]))
-    result = arithmetic.get_elementwise_fun(counted)(inner, supplied)
+    result = arithmetic.get_elementwise_fun(counted, binding=binding)(inner, supplied)
     assert calls == 1
     if dim > 1:
-        without_hint = arithmetic.get_elementwise_fun(counted)(inner)
+        without_hint = arithmetic.get_elementwise_fun(counted, binding=binding)(inner)
         jax.tree.map(np.testing.assert_array_equal, result, without_hint)
         assert result.num_real_coeffs == dim + 1
         assert result.num_interval_coeffs == dim * (dim + 1) // 2

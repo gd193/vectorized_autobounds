@@ -1,0 +1,94 @@
+# Edit these inputs to change coverage. Lists within a scalar profile form a product.
+# Width is upper-lower; center_fraction locates the Taylor center inside that interval.
+[sampling]
+fractions = [0.0, 0.125, 0.25, 0.5, 0.75, 0.875, 1.0]
+
+# Explicit execution/storage combinations; the standalone Warp API uses endpoints.
+[executions]
+jax = ["endpoints", "midpoint_radius"]
+jax_jit = ["endpoints", "midpoint_radius"]
+warp = ["endpoints"]
+
+[[scalar]]
+name = "softplus"
+primitive = "softplus"
+dtypes = ["float32", "float64"]
+degrees = [1, 2, 3]
+backends = ["jax", "jax_jit", "warp"]
+midpoints = [-3.0, -2.0, 0.0, 0.37, 2.0, 3.0]
+widths = [0.0, 0.01, 1.0]
+center_fractions = [0.5]
+
+[[scalar]]
+name = "softplus_tails"
+primitive = "softplus"
+dtypes = ["float32", "float64"]
+degrees = [1, 2, 3]
+backends = ["jax_jit", "warp"]
+midpoints = [-50.0, 50.0]
+widths = [100.0]
+center_fractions = [0.0, 1.0]
+
+[[scalar]]
+name = "softplus_turning_points"
+primitive = "softplus"
+dtypes = ["float32", "float64"]
+degrees = [3]
+backends = ["jax_jit", "warp"]
+# +/- acosh(2): zeros of the fourth derivative.
+midpoints = [-1.3169578969248167, 1.3169578969248167]
+widths = [0.02]
+center_fractions = [0.25, 0.5, 0.75]
+
+[[scalar]]
+name = "exp_finite"
+primitive = "exp"
+dtypes = ["float32", "float64"]
+degrees = [1, 2, 3]
+backends = ["jax_jit"]
+midpoints = [-20.0, -2.0, 0.0, 2.0, 20.0, 80.0]
+widths = [0.0001, 0.1, 1.0]
+center_fractions = [0.5]
+
+[[scalar]]
+name = "exp_large_f64"
+primitive = "exp"
+dtypes = ["float64"]
+degrees = [1, 2, 3]
+backends = ["jax_jit"]
+midpoints = [100.0, 500.0, 700.0]
+widths = [0.01, 1.0]
+center_fractions = [0.5]
+
+[[scalar]]
+name = "exp_subnormal_f32"
+primitive = "exp"
+dtypes = ["float32"]
+degrees = [1, 2, 3]
+backends = ["jax_jit"]
+midpoints = [-90.0, -100.0]
+widths = [0.1]
+center_fractions = [0.5]
+
+# Native range behavior is separate from finite enclosure accuracy.
+[[native]]
+primitive = "exp"
+dtype = "float32"
+points = [100.0]
+expectation = "positive_infinity"
+
+[softplus_ratio]
+dtypes = ["float32", "float64"]
+degrees = [1, 2, 3]
+centers = [-1000.0, -100.0, -40.0, -2.0, -1.3169578969248167, 0.0, 1.3169578969248167, 2.0, 40.0, 100.0, 1000.0]
+offsets = [-1000.0, -10.0, -2.0, -0.5, -0.1, -0.000001, -0.000000000001, 0.0, 0.000000000001, 0.000001, 0.1, 0.5, 2.0, 10.0, 1000.0]
+
+[softplus_quadratic]
+dimensions = [1, 2, 3]
+dtypes = ["float32", "float64"]
+centers = [-120.0, -100.0, -40.0, -2.0, 0.0, 2.0, 40.0, 100.0, 120.0]
+# Each state is (linear coefficient, quadratic lower coefficient, quadratic width).
+states = [[0.0, 0.0, 0.0], [0.0, -2.0, 4.0], [1.0, 512.0, 1.0], [-2.0, -8.0, 0.5], [1.0, -1.0, 0.0], [1.0, 0.000000000001, 0.0]]
+# (Lower, upper) input-offset bounds, repeated along each dimension.
+boxes = [[-1.0, 1.0], [-0.02, 0.5], [0.0, 0.0], [0.2, 1.0], [-1.0, -0.2]]
+samples = 25

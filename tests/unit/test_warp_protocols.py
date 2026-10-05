@@ -1,7 +1,5 @@
 """Static extension contracts and shared primitive input/reference profiles."""
 
-from collections.abc import Callable
-from dataclasses import dataclass
 from functools import cache
 
 import jax
@@ -29,7 +27,6 @@ from jnp_bounds.warp_kernels import (
 )
 from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
 from jnp_bounds.warp_kernels.common.types import get_enclosure_types
-from tests._containment import ContainmentCheck
 
 pytestmark = pytest.mark.warp
 jax.config.update("jax_enable_x64", True)
@@ -57,62 +54,16 @@ register_provider(
 )
 
 
-# A new primitive supplies a factory plus an independent profile; the shared
-# launcher, storage and dtype sweep below need no per-primitive device code.
-@dataclass(frozen=True)
-class PrimitiveProfile:
-    primitive: str
-    degree: int
-    reference: Callable
-    centers: tuple[float, ...]
-    offset_lower: tuple[float, ...]
-    offset_upper: tuple[float, ...]
-    fractions: tuple[float, ...] = (-1.0, -0.5, 0.0, 0.5, 1.0)
-
-
-PROFILES = [
-    PrimitiveProfile("test_identity", 1, lambda x: x, (-2.0, 0.0, 2.0), (-0.5,), (0.5,)),
-    *[
-        PrimitiveProfile("softplus", degree, jax.nn.softplus, (-2.0, 0.0, 2.0), (-0.5,), (0.5,))
-        for degree in (1, 2, 3)
-    ],
-]
-
-
-@pytest.mark.parametrize("profile", PROFILES, ids=lambda p: f"{p.primitive}-deg{p.degree}")
-@pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_registered_primitive_profile(profile, dtype):
-    wp_dtype = wp.float32 if dtype == np.float32 else wp.float64
-    degree = profile.degree
-    centers = np.asarray(profile.centers, dtype=dtype)
-    delta_l, delta_u = (
-        np.broadcast_to(np.asarray(value, dtype=dtype), centers.shape)
-        for value in (profile.offset_lower, profile.offset_upper)
-    )
-    lower, upper = centers + delta_l, centers + delta_u
-    kernel = build_enclosure_kernel(profile.primitive, wp_dtype, degree)
-    inputs = [wp.from_numpy(value, dtype=wp_dtype) for value in (centers, lower, upper)]
-    outputs = [wp.empty((degree, centers.size), dtype=wp_dtype)] + [
-        wp.empty((1, centers.size), dtype=wp_dtype) for _ in range(2)
-    ]
-    wp.launch(kernel, dim=centers.size, inputs=inputs, outputs=outputs)
-    fixed, top_l, top_u = [value.numpy() for value in outputs]
-    assert np.all(top_l <= top_u)
-    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
-    for fraction in profile.fractions:
-        offset = dtype(fraction) * (delta_u if fraction >= 0 else -delta_l)
-        polynomial = sum(fixed[i] * offset**i for i in range(degree))
-        remainder = offset**degree
-        lo = polynomial + np.where(remainder >= 0, top_l[0], top_u[0]) * remainder
-        hi = polynomial + np.where(remainder >= 0, top_u[0], top_l[0]) * remainder
-        actual = np.asarray(profile.reference(jnp.asarray(centers + offset)))
-        check.observe(
-            lo,
-            hi,
-            actual,
-            msg=f"{profile.primitive} degree {degree}, fraction {fraction}, native JAX reference",
-        )
-    check.finish()
+@pytest.mark.parametrize("dtype", [wp.float32, wp.float64])
+def test_registered_identity_kernel(dtype):
+    kernel = build_enclosure_kernel("test_identity", dtype, 1)
+    center = wp.array([-2.0, 0.0, 2.0], dtype=dtype)
+    real = wp.empty((1, 3), dtype=dtype)
+    lower, upper = (wp.empty((1, 3), dtype=dtype) for _ in range(2))
+    wp.launch(kernel, dim=3, inputs=[center, center, center], outputs=[real, lower, upper])
+    np.testing.assert_array_equal(real.numpy()[0], center.numpy())
+    np.testing.assert_array_equal(lower.numpy(), np.ones((1, 3)))
+    np.testing.assert_array_equal(upper.numpy(), np.ones((1, 3)))
 
 
 def test_static_binding_and_capabilities():
@@ -167,7 +118,10 @@ def test_removed_paths_raise(implementation, primitive, degree, dim, algorithm):
         Interval(jnp.empty((0, 1)), jnp.empty((0, 1))),
         dim=dim,
     )
-    with pytest.raises(NotImplementedError, match="only optimized Softplus"):
+    with pytest.raises(
+        NotImplementedError,
+        match=rf"No {implementation} composition.*degree {degree}, dimension {dim}",
+    ):
         arithmetic.get_elementwise_fun(primitive)(inner)
 
 

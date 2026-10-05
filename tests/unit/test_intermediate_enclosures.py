@@ -399,7 +399,10 @@ def test_register_elementwise_primitive_adds_entry():
 
     try:
         ie.register_elementwise_primitive(p, fake_enclosure)
-        assert ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES[p] is fake_enclosure
+        binding = ie.get_elementwise_binding(p)
+        assert binding.identity == f"custom:{name}"
+        assert binding.provider is fake_enclosure
+        assert binding.static_params == ()
     finally:
         ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES.pop(p, None)
 
@@ -560,7 +563,10 @@ def test_register_elementwise_function_adds_rewrite_rules_per_dtype():
         new_prims = set(ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES.keys()) - prim_before
         assert len(new_prims) == 1
         new_prim = next(iter(new_prims))
-        assert ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES[new_prim] is my_fake_enclosure
+        binding = ie.get_elementwise_binding(new_prim)
+        assert binding.identity == f"custom:{new_prim.name}"
+        assert binding.provider is my_fake_enclosure
+        assert binding.static_params == ()
         # The latest rule callable must be invokable and return two jaxprs.
         rule = ie._JAXPR_REWRITE_RULES[-1]
         pattern_jaxpr, replacement_jaxpr = rule()

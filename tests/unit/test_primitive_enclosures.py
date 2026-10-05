@@ -393,10 +393,8 @@ def test_pow_enclosure_brackets_truth_on_positive_region(exponent, dtype, ulp_to
 
 _DISPATCH_MATRIX = [
     # (FunctionId, region_lo, region_hi, max_degree)
-    (ef.EXP, -1.0, 1.0, 3),
     (ef.LOG, 0.5, 3.0, 3),
     (ef.SIGMOID, -2.0, 2.0, 3),
-    (ef.SOFTPLUS, -2.0, 2.0, 3),
     (ef.SWISH, -2.0, 2.0, 2),
     (ef.RELU, -1.5, 1.5, 2),
     (ef.LEAKY_RELU, -1.5, 1.5, 2),

@@ -83,7 +83,7 @@ The existing stability, composition, public-chain and MLP tests include JAX
 degrees 1 and 3 in both float32 and float64 alongside degree 2:
 
 ```bash
-pytest tests/integration/test_softplus_enclosure_stability.py \
+pytest tests/integration/test_primitive_enclosures.py \
        tests/unit/test_composition_algorithm.py \
        tests/integration/test_taylor_bounds_jax.py \
        tests/integration/test_taylor_bounds_mlp.py -m "not warp and not slow"
@@ -108,13 +108,42 @@ The embedding regression calls these from an external Warp kernel. The new
 provider/profile suite exercises shared standalone launchers, both dtypes,
 algorithm-local capability checks, composition-only checked recovery, backend
 storage codecs and unsupported-path errors.
-Add new primitive input/reference profiles there and detailed numerical oracles
-beside the existing primitive tests. See the
+Configure primitive inputs in the shared TOML profiles described below. See the
 [Warp enclosure architecture](../src/jnp_bounds/warp_kernels/README.md).
 
 ```bash
 pytest tests/unit/test_warp_protocols.py tests/unit/test_warp_enclosures.py \
        tests/unit/test_composition_algorithm.py \
-       tests/integration/test_softplus_enclosure_stability.py \
+       tests/integration/test_primitive_enclosures.py \
        tests/integration/test_warp_enclosures.py -m warp
+```
+
+## Configuring primitive tests
+
+Edit `tests/data/primitive_cases.toml`: scalar profiles specify the primitive,
+dtypes, degrees, backends, interval midpoints/full widths and Taylor-center
+fractions. Lists form a Cartesian product within that profile. Zero width is an
+explicit point test; a positive width that rounds to zero is rejected. TOML
+numbers use ordinary binary64 parsing, then the midpoint, endpoints and center
+are cast to the selected dtype. Sampling fractions select points within the
+effective stored interval; the expansion center is always tested too.
+
+`tests/integration/test_primitive_enclosures.py` shares two checks across profiles:
+mathematical containment using exact stored coefficient/interval components, and
+fixed coefficients compared with native JAX forward/JVP. JAX providers resolve
+through the new API; exp has a small temporary legacy adapter. Warp uses the
+shared standalone enclosure launcher with endpoint storage. Existing composition
+tests cover fused kernels and both interval representations.
+
+To add a primitive, add its independent mathematical/native references and a TOML
+profile. The shared assertions do not change. Unsupported requested providers
+fail; they are not silently skipped. Native overflow has its own `native` cases,
+so exp(100) is tested as overflow in fp32 and finite enclosure accuracy in fp64.
+The file also configures the direct Softplus ratio check and quadratic composition
+inputs/dimensions. No generated case inventory or result database is required.
+
+```bash
+pytest tests/integration/test_primitive_enclosures.py -m "not warp"
+CUDA_VISIBLE_DEVICES=0 pytest tests/integration/test_primitive_enclosures.py -m warp
+pytest tests/integration/test_primitive_enclosures.py -k exp_finite
 ```
