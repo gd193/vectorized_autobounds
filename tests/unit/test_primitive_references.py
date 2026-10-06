@@ -1,0 +1,49 @@
+"""Each PrimitiveReference is internally consistent, so specs cannot weaken the suite."""
+
+from itertools import pairwise
+
+import pytest
+from mpmath import mp
+
+from tests._primitive_references import PRIMITIVES, remainder_ratio
+
+SPECS = list(PRIMITIVES.values())
+POINTS = [-3.5, -1.3, -0.2, 0.0, 0.37, 2.0, 5.0]
+
+
+@pytest.mark.parametrize("spec", SPECS, ids=lambda s: s.name)
+def test_coefficients_and_difference_match_definitions(spec):
+    with mp.workdps(50):
+        for c in map(mp.mpf, POINTS):
+            for k, value in enumerate(spec.coefficients(c)):
+                assert mp.almosteq(value, mp.diff(spec.math, c, k) / mp.factorial(k), 1e-40)
+            for x in map(mp.mpf, POINTS):
+                literal = spec.math(x) - spec.math(c)
+                assert mp.almosteq(spec.difference(c, x), literal, 1e-40, 1e-45)
+
+
+@pytest.mark.parametrize("spec", SPECS, ids=lambda s: s.name)
+def test_extrema_are_sign_changing_zeros_of_next_derivative(spec):
+    with mp.workdps(50):
+        for degree, points in spec.extrema.items():
+            derivative = lambda x, d=degree: mp.diff(spec.math, x, d + 1)
+            for p in points:
+                assert abs(derivative(p)) < mp.mpf(10) ** -35, (spec.name, degree, p)
+                assert derivative(p - 0.01) * derivative(p + 0.01) < 0, (spec.name, degree, p)
+            # No unlisted turning point on a dense grid around the origin.
+            grid = [mp.mpf(i) / 8 for i in range(-80, 81)]
+            signs = [mp.sign(derivative(x)) for x in grid]
+            changes = sum(a * b < 0 for a, b in pairwise(signs))
+            assert changes == len(points), (spec.name, degree, changes)
+
+
+@pytest.mark.parametrize("spec", [s for s in SPECS if s.reflect], ids=lambda s: s.name)
+def test_reflection_agrees_with_direct_ratio(spec):
+    with mp.workdps(60):
+        for degree in spec.extrema:
+            for c, x in [(0.5, -1.0), (2.0, 0.3), (1.0, 4.0)]:
+                c, x = mp.mpf(c), mp.mpf(x)
+                z = x - c
+                a = spec.coefficients(c)
+                direct = (spec.math(x) - sum(a[i] * z**i for i in range(degree))) / z**degree
+                assert mp.almosteq(remainder_ratio(spec, c, x, degree), direct, 1e-40)

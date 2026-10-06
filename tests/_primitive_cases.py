@@ -1,4 +1,4 @@
-"""Expand configured scalar profiles into named pytest parameters."""
+"""Expand configured scalar profiles into batched groups of named cases."""
 
 from dataclasses import dataclass
 from functools import cache
@@ -46,12 +46,41 @@ class ScalarCase:
         return center, lower, upper
 
 
-def scalar_cases() -> list:
+@dataclass(frozen=True)
+class ScalarGroup:
+    """All cases of one profile sharing primitive, dtype, degree and execution.
+
+    Checks evaluate a group with one batched call and report its worst case,
+    so pytest items scale with configuration axes, not with sample points.
+    """
+
+    profile: str
+    primitive: str
+    dtype: str
+    degree: int
+    backend: str
+    representation: str
+    cases: tuple[ScalarCase, ...]
+
+    @property
+    def id(self) -> str:
+        return f"{self.profile}-{self.dtype}-d{self.degree}-{self.backend}-{self.representation}"
+
+    def inputs(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Center, lower and upper arrays in the group dtype."""
+        columns = zip(*(case.inputs() for case in self.cases), strict=True)
+        return tuple(np.asarray(column, dtype=self.dtype) for column in columns)
+
+    def labels(self) -> list[str]:
+        return [f"m={c.midpoint} w={c.width} c={c.center_fraction}" for c in self.cases]
+
+
+def scalar_groups() -> list[ScalarGroup]:
+    """Validated groups for every profile, backend and representation."""
     config = settings()
     fractions = config["sampling"]["fractions"]
     if not {0, 1}.issubset(fractions) or any(not 0 <= f <= 1 for f in fractions):
         raise ValueError("Sampling fractions must lie in [0,1] and include both endpoints")
-    parameters, names = [], set()
     required = {
         "name",
         "primitive",
@@ -62,6 +91,7 @@ def scalar_cases() -> list:
         "widths",
         "center_fractions",
     }
+    groups, names = [], set()
     for profile in config["scalar"]:
         if set(profile) != required or profile["name"] in names:
             raise ValueError(f"Invalid or duplicate scalar profile: {profile}")
@@ -72,27 +102,46 @@ def scalar_cases() -> list:
         ]
         if any(not isinstance(axis, list) or not axis for axis in axes):
             raise ValueError("Every scalar axis must be an explicit nonempty list")
-        for dtype, degree, midpoint, width, fraction, backend in product(*axes):
+        for dtype, degree, backend in product(
+            profile["dtypes"], profile["degrees"], profile["backends"]
+        ):
             if dtype not in ("float32", "float64") or type(degree) is not int or degree < 1:
                 raise ValueError("Need float32/float64 and positive integer degrees")
-            case = ScalarCase(profile["primitive"], dtype, degree, midpoint, width, fraction)
-            case.inputs()  # Reject malformed geometry before any backend executes.
-            representations = config["executions"][backend]
-            if not representations:
-                raise ValueError("Each backend needs at least one interval representation")
+            cases = tuple(
+                ScalarCase(profile["primitive"], dtype, degree, midpoint, width, fraction)
+                for midpoint, width, fraction in product(
+                    profile["midpoints"], profile["widths"], profile["center_fractions"]
+                )
+            )
+            for case in cases:
+                case.inputs()  # Reject malformed geometry before any backend executes.
+            representations = config["executions"].get(backend)
+            if backend not in ("jax", "jax_jit", "warp") or not representations:
+                raise ValueError(f"Unknown backend or no representation: {backend}")
             for representation in representations:
-                if backend not in ("jax", "jax_jit", "warp") or representation not in (
-                    "endpoints",
-                    "midpoint_radius",
-                ):
-                    raise ValueError("Unknown backend or interval representation")
+                if representation not in ("endpoints", "midpoint_radius"):
+                    raise ValueError(f"Unknown interval representation {representation}")
                 if backend == "warp" and representation != "endpoints":
                     raise ValueError("Standalone Warp enclosures expose endpoint storage")
-                parameters.append(
-                    pytest.param(
-                        (case, backend, representation),
-                        id=f"{profile['name']}-{dtype}-d{degree}-m{midpoint}-w{width}-c{fraction}-{backend}-{representation}",
-                        marks=[pytest.mark.warp] if backend == "warp" else [],
+                groups.append(
+                    ScalarGroup(
+                        profile["name"],
+                        profile["primitive"],
+                        dtype,
+                        degree,
+                        backend,
+                        representation,
+                        cases,
                     )
                 )
-    return parameters
+    return groups
+
+
+def group_params(groups: list[ScalarGroup]) -> list:
+    """pytest parameters named by group id, Warp-marked where it runs."""
+    return [
+        pytest.param(
+            group, id=group.id, marks=[pytest.mark.warp] if group.backend == "warp" else []
+        )
+        for group in groups
+    ]

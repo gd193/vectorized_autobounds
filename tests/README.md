@@ -128,19 +128,35 @@ numbers use ordinary binary64 parsing, then the midpoint, endpoints and center
 are cast to the selected dtype. Sampling fractions select points within the
 effective stored interval; the expansion center is always tested too.
 
-`tests/integration/test_primitive_enclosures.py` shares two checks across profiles:
-mathematical containment using exact stored coefficient/interval components, and
-fixed coefficients compared with native JAX forward/JVP. JAX providers resolve
-through the new API; exp has a small temporary legacy adapter. Warp uses the
-shared standalone enclosure launcher with endpoint storage. Existing composition
-tests cover fused kernels and both interval representations.
+`tests/integration/test_primitive_enclosures.py` runs the same checks on every
+backend (`jax`, `jax_jit`, `warp`):
+
+- containment of the mathematical function, using exact stored coefficient and
+  interval components, at the sampling fractions, the center and each
+  primitive's critical points (`critical_points` in `_primitive_references.py`);
+- fixed coefficients against native JAX forward/JVP;
+- top-coefficient width against `top_coefficient_reference` (Streeter & Dillon),
+  for the primitives and degrees listed in `[sharpness]`;
+- direct remainder-ratio helpers at the `[ratio]` centers and offsets.
+
+Each pytest item is one group: a profile's cases for one dtype, degree, backend
+and representation. All groups sharing primitive/degree/dtype/backend/
+representation are evaluated in one batched call, padded to a power-of-two size so
+eager JAX reuses compilations. Each case is then checked as a pytest subtest, so
+pass/xfail/fail is reported per case (`SUBXFAIL[...]`, `SUBFAILED[...]`).
+mpmath references are cached per point and shared across backends. JAX providers
+resolve through the new API; exp has a small temporary legacy adapter.
 
 To add a primitive, add its independent mathematical/native references and a TOML
 profile. The shared assertions do not change. Unsupported requested providers
 fail; they are not silently skipped. Native overflow has its own `native` cases,
 so exp(100) is tested as overflow in fp32 and finite enclosure accuracy in fp64.
-The file also configures the direct Softplus ratio check and quadratic composition
-inputs/dimensions. No generated case inventory or result database is required.
+The file also configures quadratic composition inputs/dimensions. No generated
+case inventory or result database is required.
+
+`tests/conftest.py` enables a persistent JAX compilation cache in
+`~/.cache/jnp_bounds/jax` and disables GPU preallocation, so xdist workers share
+compiled programs and fit on one device.
 
 ```bash
 pytest tests/integration/test_primitive_enclosures.py -m "not warp"

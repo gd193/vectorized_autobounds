@@ -31,6 +31,7 @@ class ContainmentCheck:
         self, lower: ArrayLike, upper: ArrayLike, truth: ArrayLike, *, msg: str = ""
     ) -> None:
         """Fail above tolerance; defer positive misses up to and including it."""
+        __tracebackhide__ = True  # Report at the caller; skips formatting helper frames.
         arrays = [np.asarray(a) for a in (lower, upper, truth)]
         high_precision = any(a.dtype == object for a in arrays)
         if high_precision:
@@ -78,5 +79,6 @@ class ContainmentCheck:
 
     def finish(self) -> None:
         """Report any positive allowed miss as deferred exact validity, not a pass."""
+        __tracebackhide__ = True
         if self.worst_ulps > 0:
             pytest.xfail(f"Exact floating-point enclosure validity deferred: {self.worst_message}")

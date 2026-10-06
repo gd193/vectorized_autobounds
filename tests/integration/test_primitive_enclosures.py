@@ -1,5 +1,12 @@
-"""Shared scalar-provider checks at the points configured in primitive_cases.toml."""
+"""Shared scalar-provider checks at the points configured in primitive_cases.toml.
 
+Each pytest item is one ScalarGroup: every case of a profile for one dtype,
+degree, backend and interval representation, evaluated with a single batched
+call. Failures name the worst case. Mathematical reference values are cached
+per point, so backends and representations share them.
+"""
+
+from dataclasses import dataclass
 from functools import cache
 from itertools import product
 from math import factorial
@@ -14,124 +21,179 @@ from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.api import get_enclosure
 from jnp_bounds.types import Interval, MidpointRadius
 from tests._containment import ContainmentCheck
-from tests._primitive_cases import ScalarCase, scalar_cases, settings
+from tests._primitive_cases import ScalarGroup, group_params, scalar_groups, settings
 from tests._primitive_references import (
-    SMOOTH_REFERENCES,
+    PRIMITIVES,
     critical_points,
     remainder_ratio,
-    sigmoid,
-    softplus,
     top_coefficient_reference,
 )
 
 jax.config.update("jax_enable_x64", True)
-# Add an independent mathematical reference and native function for each primitive.
-REFERENCES = {
-    "softplus": (softplus, jax.nn.softplus),
-    "exp": (mp.exp, jnp.exp),
-    "tanh": (mp.tanh, jnp.tanh),
-    "sigmoid": (sigmoid, jax.nn.sigmoid),
-}
 REPRESENTATIONS = {"endpoints": Interval, "midpoint_radius": MidpointRadius}
-
-
-def exact_endpoints(interval):
-    """Decode stored components without rounded midpoint/radius subtraction."""
-    scalar = lambda x: mp.mpf(float(np.asarray(x).item()))
-    match interval:
-        case MidpointRadius():
-            m, r = scalar(interval.midpoint), scalar(interval.radius)
-            return m - r, m + r
-        case _:
-            return tuple(scalar(x) for x in ia.endpoints(interval))
+DPS = 160
+GROUPS = scalar_groups()
 
 
 @cache
-def jax_builder(primitive: str, degree: int, dtype: str, backend: str):
+def math_value(primitive: str, x: mp.mpf) -> mp.mpf:
+    """Mathematical reference at an exact point, shared by every group that samples it."""
+    with mp.workdps(DPS):
+        return +PRIMITIVES[primitive].math(x)
+
+
+@cache
+def cached_ratio(primitive: str, center: float, x: float, degree: int) -> mp.mpf:
+    with mp.workdps(180):
+        return +remainder_ratio(PRIMITIVES[primitive], center, x, degree)
+
+
+def exact_endpoints(interval) -> list[tuple[mp.mpf, mp.mpf]]:
+    """Decode stored components per element, without rounded midpoint/radius arithmetic."""
+    exact = lambda x: [mp.mpf(float(v)) for v in np.asarray(x).reshape(-1)]
+    with mp.workdps(DPS):
+        match interval:
+            case MidpointRadius():
+                m, r = exact(interval.midpoint), exact(interval.radius)
+                return [(mi - ri, mi + ri) for mi, ri in zip(m, r, strict=True)]
+            case _:
+                lo, hi = (exact(x) for x in ia.endpoints(interval))
+                return list(zip(lo, hi, strict=True))
+
+
+@dataclass(frozen=True)
+class Evaluated:
+    """One group's enclosures: inputs, fixed coefficients and exact interval endpoints."""
+
+    group: ScalarGroup
+    centers: np.ndarray
+    regions: list
+    fixed: np.ndarray
+    tops: list
+
+
+def jax_scalar(primitive: str, degree: int, dtype: str):
     if primitive == "exp":
         # Explicit temporary adapter until exp has a new-API provider.
         from jnp_bounds.primitive_enclosures import exp_enclosure
 
-        build = lambda c, r: exp_enclosure(c, r, degree)
-    else:
-        build = get_enclosure(primitive, degree, dtype=np.dtype(dtype))
-    return jax.jit(build) if backend == "jax_jit" else build
+        return lambda c, r: exp_enclosure(c, r, degree)
+    return get_enclosure(primitive, degree, dtype=np.dtype(dtype))
 
 
-def warp_enclosure(case: ScalarCase, center, lower, upper):
+def warp_batch(group: ScalarGroup, centers, lower, upper):
     import warp as wp
 
     from jnp_bounds.warp_kernels import build_enclosure_kernel
 
-    dtype = wp.float32 if case.dtype == "float32" else wp.float64
-    kernel = build_enclosure_kernel(case.primitive, dtype, case.degree)
-    inputs = [wp.array([x], dtype=dtype, device="cuda:0") for x in (center, lower, upper)]
+    dtype = wp.float32 if group.dtype == "float32" else wp.float64
+    kernel = build_enclosure_kernel(group.primitive, dtype, group.degree)
+    n = len(centers)
+    inputs = [wp.array(x, dtype=dtype, device="cuda:0") for x in (centers, lower, upper)]
     outputs = [
         wp.empty(shape, dtype=dtype, device="cuda:0")
-        for shape in ((case.degree, 1), (1, 1), (1, 1))
+        for shape in ((group.degree, n), (1, n), (1, n))
     ]
-    wp.launch(kernel, dim=1, inputs=inputs, outputs=outputs, device="cuda:0")
+    wp.launch(kernel, dim=n, inputs=inputs, outputs=outputs, device="cuda:0")
     fixed, lo, hi = (x.numpy() for x in outputs)
-    return fixed.reshape(-1), Interval(lo.squeeze(), hi.squeeze())
+    return fixed.T, Interval(lo.reshape(-1), hi.reshape(-1))
 
 
-@pytest.fixture(scope="module", params=scalar_cases())
-def scalar_enclosure(request):
-    case, backend, representation = request.param
-    center, lower, upper = case.inputs()
+def _execution(group: ScalarGroup) -> tuple:
+    return (group.primitive, group.degree, group.dtype, group.backend, group.representation)
+
+
+@cache
+def _evaluate_execution(execution: tuple) -> dict:
+    """Evaluate every group sharing one execution in a single batched call.
+
+    One eager dispatch sequence, JIT compilation or Warp launch per execution
+    instead of per profile; results are sliced back into groups.
+    """
+    groups = [g for g in GROUPS if _execution(g) == execution]
+    primitive, degree, dtype, backend, representation = execution
+    centers, lower, upper = (
+        np.concatenate(column) for column in zip(*(g.inputs() for g in groups), strict=True)
+    )
+    # Pad to a power-of-two bucket by repeating the last valid case: eager JAX ops
+    # compile per shape, so shared shapes reuse compilations across executions.
+    n = len(centers)
+    size = max(64, 1 << (n - 1).bit_length())
+    centers, lower, upper = (
+        np.concatenate([v, np.repeat(v[-1:], size - n)]) for v in (centers, lower, upper)
+    )
     region = ia.from_endpoints(
         jnp.asarray(lower), jnp.asarray(upper), like=REPRESENTATIONS[representation]
     )
+    if backend == "warp":
+        fixed, top = warp_batch(groups[0], centers, lower, upper)
+    else:
+        batched = jax.vmap(jax_scalar(primitive, degree, dtype))
+        if backend == "jax_jit":
+            batched = jax.jit(batched)
+        enclosure = batched(jnp.asarray(centers), region)
+        top = enclosure.interval_coeffs
+        assert type(top) is REPRESENTATIONS[representation]
+        fixed = np.asarray(enclosure.real_coeffs).reshape(len(centers), degree)
+    assert fixed.shape == (size, degree) and fixed.dtype == np.dtype(dtype)
+    regions, tops = exact_endpoints(region)[:n], exact_endpoints(top)[:n]
+    results, start = {}, 0
+    for g in groups:
+        stop = start + len(g.cases)
+        results[g] = Evaluated(
+            g, centers[start:stop], regions[start:stop], fixed[start:stop], tops[start:stop]
+        )
+        start = stop
+    return results
+
+
+@cache
+def evaluate(group: ScalarGroup) -> Evaluated:
+    result = _evaluate_execution(_execution(group))[group]
     # Check eligibility independently of the provider: exp overflow cannot pass
     # the finite suite merely because both its reference and bounds are infinite.
-    with mp.workdps(160):
-        lo, hi = exact_endpoints(region)
-        reference = REFERENCES[case.primitive][0]
-        for x in (lo, hi, mp.mpf(float(center))):
-            truth = reference(x)
-            assert mp.isfinite(truth) and abs(truth) <= float(np.finfo(case.dtype).max), (
-                "Use a native range case for unrepresentable values"
+    limit = float(np.finfo(group.dtype).max)
+    for label, c, (lo, hi) in zip(group.labels(), result.centers, result.regions, strict=True):
+        for x in (lo, hi, mp.mpf(float(c))):
+            truth = math_value(group.primitive, x)
+            assert mp.isfinite(truth) and abs(truth) <= limit, (
+                f"{label}: use a native range case for unrepresentable values"
             )
-    match backend:
-        case "warp":
-            fixed, top = warp_enclosure(case, center, lower, upper)
-        case "jax" | "jax_jit":
-            enclosure = jax_builder(case.primitive, case.degree, case.dtype, backend)(
-                jnp.asarray(center), region
-            )
-            assert type(enclosure.interval_coeffs) is REPRESENTATIONS[representation]
-            fixed, top = np.asarray(enclosure.real_coeffs).reshape(-1), enclosure.interval_coeffs
-    assert fixed.shape == (case.degree,) and fixed.dtype == np.dtype(case.dtype)
-    return case, center, region, fixed, top
+    return result
 
 
-def test_scalar_contains_mathematical_function(scalar_enclosure):
-    case, center, region, fixed, top = scalar_enclosure
-    check = ContainmentCheck(dtype=case.dtype, ulp_tolerance=4)
-    with mp.workdps(160):
-        lo, hi = exact_endpoints(region)
-        a, b = exact_endpoints(top)
-        center = mp.mpf(float(center))
-        samples = [lo + mp.mpf(f) * (hi - lo) for f in settings()["sampling"]["fractions"]] + [
-            center
-        ]
-        if case.primitive in SMOOTH_REFERENCES:
-            samples += critical_points(case.primitive, case.degree, center, lo, hi)
-        coefficients = [mp.mpf(float(c)) for c in fixed]
-        for x in samples:
-            z = x - center
-            p = sum(c * z**i for i, c in enumerate(coefficients))
-            remainder = (a * z**case.degree, b * z**case.degree)
+@pytest.mark.parametrize("group", group_params(GROUPS))
+def test_scalar_contains_mathematical_function(group, subtests):
+    result = evaluate(group)
+    degree, fractions = group.degree, settings()["sampling"]["fractions"]
+    for label, c, row, (lo, hi), (a, b) in zip(
+        group.labels(), result.centers, result.fixed, result.regions, result.tops, strict=True
+    ):
+        with subtests.test(msg=label), mp.workdps(DPS):
+            c = mp.mpf(float(c))
+            samples = [lo + mp.mpf(f) * (hi - lo) for f in fractions] + [c]
+            samples += critical_points(PRIMITIVES[group.primitive], degree, c, lo, hi)
+            coefficients = [mp.mpf(float(v)) for v in row]
+            polynomial = [
+                sum(v * (x - c) ** i for i, v in enumerate(coefficients)) for x in samples
+            ]
+            remainder = [(a * (x - c) ** degree, b * (x - c) ** degree) for x in samples]
+            check = ContainmentCheck(dtype=group.dtype, ulp_tolerance=4)
             check.observe(
-                p + min(remainder),
-                p + max(remainder),
-                REFERENCES[case.primitive][0](x),
-                msg=f"x={x}, center={center}",
+                np.array([p + min(r) for p, r in zip(polynomial, remainder)], dtype=object),
+                np.array([p + max(r) for p, r in zip(polynomial, remainder)], dtype=object),
+                np.array([math_value(group.primitive, x) for x in samples], dtype=object),
+                msg=f"{group.id} {label}",
             )
-    check.finish()
+            check.finish()
 
 
-def test_scalar_top_coefficient_width(scalar_enclosure):
+def _width_contract(group: ScalarGroup) -> bool:
+    return group.degree in settings()["sharpness"]["degrees"].get(group.primitive, [])
+
+
+@pytest.mark.parametrize("group", group_params([g for g in GROUPS if _width_contract(g)]))
+def test_scalar_top_coefficient_width(group, subtests):
     """Containment alone accepts [-1, 1]; bound the top coefficient from outside too.
 
     Reference: top_coefficient_reference, sharp where Streeter & Dillon give a
@@ -139,50 +201,55 @@ def test_scalar_top_coefficient_width(scalar_enclosure):
     the exact derivative range elsewhere (Corollary 1). Excess width W enters the
     bound as W*|z|**d, largest at the far endpoint; see [sharpness] for the limit.
     """
-    case, center, region, _, top = scalar_enclosure
+    result = evaluate(group)
     config = settings()["sharpness"]
-    if case.degree not in config["degrees"].get(case.primitive, []):
-        pytest.skip(f"No width contract configured for {case.primitive} degree {case.degree}")
-    function = REFERENCES[case.primitive][0]
-    with mp.workdps(160):
-        lo, hi = exact_endpoints(region)
-        a, b = exact_endpoints(top)
-        c = mp.mpf(float(center))
-        inner_lo, inner_hi, rule = top_coefficient_reference(case.primitive, case.degree, c, lo, hi)
-        reach = max(abs(lo - c), abs(hi - c)) ** case.degree
-        excess = max(inner_lo - a, b - inner_hi, 0)
-        magnitude = max(abs(function(x)) for x in (lo, hi, c))
-        ulp = mp.mpf(float(np.spacing(np.asarray(float(magnitude), dtype=case.dtype))))
-        effect, own = excess * reach, (inner_hi - inner_lo) * reach
-        allowed = config["output_ulps"] * ulp + config["width_fraction"] * own
-        assert effect <= allowed, (
-            f"top [{a}, {b}] exceeds {rule} [{inner_lo}, {inner_hi}]: excess*|z|^d = "
-            f"{float(effect / ulp):.3g} output ulp, {float(effect / own) if own else float('inf'):.3g}"
-            f" of the reference width; region=[{lo}, {hi}], center={c}"
-        )
+    for label, c, (lo, hi), (a, b) in zip(
+        group.labels(), result.centers, result.regions, result.tops, strict=True
+    ):
+        with subtests.test(msg=label), mp.workdps(DPS):
+            c = mp.mpf(float(c))
+            inner_lo, inner_hi, rule = top_coefficient_reference(
+                PRIMITIVES[group.primitive], group.degree, c, lo, hi
+            )
+            reach = max(abs(lo - c), abs(hi - c)) ** group.degree
+            excess = max(inner_lo - a, b - inner_hi, 0)
+            magnitude = max(abs(math_value(group.primitive, x)) for x in (lo, hi, c))
+            ulp = mp.mpf(float(np.spacing(np.asarray(float(magnitude), dtype=group.dtype))))
+            effect, own = excess * reach, (inner_hi - inner_lo) * reach
+            assert effect <= config["output_ulps"] * ulp + config["width_fraction"] * own, (
+                f"top [{mp.nstr(a, 17)}, {mp.nstr(b, 17)}] exceeds {rule} "
+                f"[{mp.nstr(inner_lo, 17)}, {mp.nstr(inner_hi, 17)}] by "
+                f"{float(effect / ulp):.3g} output ulp, "
+                f"{float(effect / own) if own else float('inf'):.3g} of its width"
+            )
 
 
 @cache
 def native_coefficients(primitive: str, degree: int):
     def evaluate(center):
-        derivative, values = REFERENCES[primitive][1], []
+        derivative, values = PRIMITIVES[primitive].native, []
         for order in range(degree):
             values.append(derivative(center) / factorial(order))
             previous = derivative
             derivative = lambda x, previous=previous: jax.jvp(previous, (x,), (jnp.ones_like(x),))[
                 1
             ]
-        return jnp.stack(values)
+        return jnp.stack(values, axis=-1)
 
     return jax.jit(evaluate)
 
 
-def test_scalar_native_forward_jvp_coefficients(scalar_enclosure):
-    case, center, _, fixed, _ = scalar_enclosure
-    reference = np.asarray(native_coefficients(case.primitive, case.degree)(jnp.asarray(center)))
-    check = ContainmentCheck(dtype=case.dtype, ulp_tolerance=4)
-    check.observe(fixed, fixed, reference, msg="fixed coefficients vs native JAX forward/JVP")
-    check.finish()
+@pytest.mark.parametrize("group", group_params(GROUPS))
+def test_scalar_native_forward_jvp_coefficients(group, subtests):
+    result = evaluate(group)
+    reference = np.asarray(
+        native_coefficients(group.primitive, group.degree)(jnp.asarray(result.centers))
+    )
+    for label, fixed, native in zip(group.labels(), result.fixed, reference, strict=True):
+        with subtests.test(msg=label):
+            check = ContainmentCheck(dtype=group.dtype, ulp_tolerance=4)
+            check.observe(fixed, fixed, native, msg=f"{group.id} {label}: fixed vs native JVP")
+            check.finish()
 
 
 @pytest.mark.parametrize(
@@ -190,7 +257,8 @@ def test_scalar_native_forward_jvp_coefficients(scalar_enclosure):
 )
 def test_native_range_behavior(case):
     points = np.asarray(case["points"], dtype=case["dtype"])
-    mathematical, native = REFERENCES[case["primitive"]]
+    spec = PRIMITIVES[case["primitive"]]
+    mathematical, native = spec.math, spec.native
     with mp.workdps(160):
         reference = [mathematical(mp.mpf(float(x))) for x in points]
         match case["expectation"]:
@@ -281,10 +349,14 @@ def test_remainder_ratio(backend, primitive, dtype, degree):
         [(c, c + t) for c, t in product(config["centers"], config["offsets"])], dtype=dtype
     )
     lower, upper = ratio_bounds(backend, primitive, degree, inputs[:, 0], inputs[:, 1])
-    with mp.workdps(180):
-        for (c, x), lo, hi in zip(inputs, lower, upper, strict=True):
-            value = remainder_ratio(primitive, float(c), float(x), degree)
-            assert float(lo) <= value <= float(hi), (
-                f"{backend} {primitive} {dtype} degree={degree}, center={c}, x={x}, "
-                f"ratio={value}, bounds=({lo},{hi})"
-            )
+    failures = [
+        f"center={c}, x={x}, ratio={mp.nstr(value, 17)}, bounds=({lo},{hi})"
+        for (c, x), lo, hi in zip(inputs, lower, upper, strict=True)
+        if not float(lo)
+        <= (value := cached_ratio(primitive, float(c), float(x), degree))
+        <= float(hi)
+    ]
+    assert not failures, (
+        f"{backend} {primitive} {dtype} degree={degree}: {len(failures)}/{len(inputs)} "
+        f"ratios outside bounds; first: {failures[0]}"
+    )
