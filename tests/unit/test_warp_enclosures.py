@@ -4,8 +4,6 @@ import numpy as np
 import pytest
 import warp as wp
 
-from tests._containment import ContainmentCheck
-
 pytestmark = pytest.mark.warp
 
 
@@ -29,30 +27,19 @@ def _build_launcher(wp_dtype, degree, enc_fn):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_stable_softplus_primitive(dtype):
-    """Audit the port against the existing mathematical quotient oracle."""
+def test_softplus_peak_upper(dtype):
+    """Warp-only closed-form degree-2 peak, tanh(c/2)/(4c), against mpmath.
+
+    Containment of the whole enclosure is covered for every backend by
+    tests/integration/test_primitive_enclosures.py; this audits the Warp special
+    function at subnormal, tiny and threshold-adjacent centers that profile omits.
+    """
     from mpmath import mp
 
     from jnp_bounds.warp_kernels.primitives.softplus import softplus_functions
-    from tests._primitive_references import softplus_ratio
 
-    centers = np.repeat(np.array([-120, -100, -40, -2, -0.37, 0, 0.37, 2, 40, 100, 120], dtype), 6)
-    radii = np.tile(np.array([0, 0.005, 0.02, 0.5, 2, 100], dtype), 11)
-    lo, hi = centers - radii, centers + radii
     wd = wp.float32 if dtype == np.float32 else wp.float64
     enclose, _ = softplus_functions(wd)
-    coeffs = _build_launcher(wd, 2, enclose)(len(centers), centers, lo, hi)
-    assert np.all(np.isfinite(coeffs)) and np.all(coeffs[:, 2] <= coeffs[:, 3])
-    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
-    with mp.workdps(140):
-        truths, lowers, uppers = [], [], []
-        for c, l, h, row in zip(centers, lo, hi, coeffs):
-            for x in [l, c, h, np.clip(-c, l, h)]:
-                truths.append(softplus_ratio(float(c), float(x), 2))
-                lowers.append(float(row[2]))
-                uppers.append(float(row[3]))
-        check.observe(lowers, uppers, truths, msg="Warp Softplus mathematical remainder")
-    # Closed-form oracle avoids cancellation for subnormal centers.
     threshold = dtype(2.0 ** (-12 if dtype == np.float32 else -26))
     info = np.finfo(dtype)
     positive = np.concatenate(
@@ -79,5 +66,3 @@ def test_stable_softplus_primitive(dtype):
             truth = mp.tanh(a / 2) / (4 * a) if a else mp.mpf(1) / 8
             assert mp.mpf(float(upper)) >= truth, (c, upper, truth)
     assert np.all(peaks <= dtype(0.125))
-    # Finish last: a small quotient miss must not skip the peak audit.
-    check.finish()

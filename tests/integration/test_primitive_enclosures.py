@@ -15,13 +15,22 @@ from jnp_bounds.jax_enclosures.api import get_enclosure
 from jnp_bounds.types import Interval, MidpointRadius
 from tests._containment import ContainmentCheck
 from tests._primitive_cases import ScalarCase, scalar_cases, settings
-from tests._primitive_references import softplus, softplus_ratio
+from tests._primitive_references import (
+    SMOOTH_REFERENCES,
+    critical_points,
+    remainder_ratio,
+    sigmoid,
+    softplus,
+    top_coefficient_reference,
+)
 
 jax.config.update("jax_enable_x64", True)
 # Add an independent mathematical reference and native function for each primitive.
 REFERENCES = {
     "softplus": (softplus, jax.nn.softplus),
     "exp": (mp.exp, jnp.exp),
+    "tanh": (mp.tanh, jnp.tanh),
+    "sigmoid": (sigmoid, jax.nn.sigmoid),
 }
 REPRESENTATIONS = {"endpoints": Interval, "midpoint_radius": MidpointRadius}
 
@@ -106,6 +115,8 @@ def test_scalar_contains_mathematical_function(scalar_enclosure):
         samples = [lo + mp.mpf(f) * (hi - lo) for f in settings()["sampling"]["fractions"]] + [
             center
         ]
+        if case.primitive in SMOOTH_REFERENCES:
+            samples += critical_points(case.primitive, case.degree, center, lo, hi)
         coefficients = [mp.mpf(float(c)) for c in fixed]
         for x in samples:
             z = x - center
@@ -118,6 +129,37 @@ def test_scalar_contains_mathematical_function(scalar_enclosure):
                 msg=f"x={x}, center={center}",
             )
     check.finish()
+
+
+def test_scalar_top_coefficient_width(scalar_enclosure):
+    """Containment alone accepts [-1, 1]; bound the top coefficient from outside too.
+
+    Reference: top_coefficient_reference, sharp where Streeter & Dillon give a
+    closed form (Theorem 1 on monotone pieces, Theorem 2 for even Hessians) and
+    the exact derivative range elsewhere (Corollary 1). Excess width W enters the
+    bound as W*|z|**d, largest at the far endpoint; see [sharpness] for the limit.
+    """
+    case, center, region, _, top = scalar_enclosure
+    config = settings()["sharpness"]
+    if case.degree not in config["degrees"].get(case.primitive, []):
+        pytest.skip(f"No width contract configured for {case.primitive} degree {case.degree}")
+    function = REFERENCES[case.primitive][0]
+    with mp.workdps(160):
+        lo, hi = exact_endpoints(region)
+        a, b = exact_endpoints(top)
+        c = mp.mpf(float(center))
+        inner_lo, inner_hi, rule = top_coefficient_reference(case.primitive, case.degree, c, lo, hi)
+        reach = max(abs(lo - c), abs(hi - c)) ** case.degree
+        excess = max(inner_lo - a, b - inner_hi, 0)
+        magnitude = max(abs(function(x)) for x in (lo, hi, c))
+        ulp = mp.mpf(float(np.spacing(np.asarray(float(magnitude), dtype=case.dtype))))
+        effect, own = excess * reach, (inner_hi - inner_lo) * reach
+        allowed = config["output_ulps"] * ulp + config["width_fraction"] * own
+        assert effect <= allowed, (
+            f"top [{a}, {b}] exceeds {rule} [{inner_lo}, {inner_hi}]: excess*|z|^d = "
+            f"{float(effect / ulp):.3g} output ulp, {float(effect / own) if own else float('inf'):.3g}"
+            f" of the reference width; region=[{lo}, {hi}], center={c}"
+        )
 
 
 @cache
@@ -159,31 +201,90 @@ def test_native_range_behavior(case):
                 pytest.fail(f"Unknown native expectation: {case['expectation']}")
 
 
-@pytest.mark.parametrize(
-    "dtype,degree",
-    list(product(settings()["softplus_ratio"]["dtypes"], settings()["softplus_ratio"]["degrees"])),
-)
-def test_softplus_remainder_ratio(dtype, degree):
-    """One direct helper check for all three degrees, including coincident inputs."""
-    from jnp_bounds._softplus_enclosures import (
-        softplus_cubic_ratio_bounds,
-        softplus_linear_ratio_bounds,
-        softplus_ratio_bounds,
-    )
+# Direct remainder-ratio helpers, by (primitive, degree), with signature
+# (x0, x) -> Interval in JAX and (c, x) -> vec2 as a Warp function.
+RATIO_HELPERS = {
+    ("softplus", 1): ("jnp_bounds._softplus_enclosures", "softplus_linear_ratio_bounds"),
+    ("softplus", 2): ("jnp_bounds._softplus_enclosures", "softplus_ratio_bounds"),
+    ("softplus", 3): ("jnp_bounds._softplus_enclosures", "softplus_cubic_ratio_bounds"),
+    ("tanh", 2): ("jnp_bounds._tanh_enclosures", "tanh_ratio_bounds"),
+    ("sigmoid", 2): ("jnp_bounds._tanh_enclosures", "sigmoid_ratio_bounds"),
+}
+WARP_RATIO_HELPERS = {
+    ("softplus", 1): (
+        "jnp_bounds.warp_kernels.primitives.softplus",
+        "softplus_linear_ratio_function",
+    ),
+    ("softplus", 2): (
+        "jnp_bounds.warp_kernels.primitives.softplus",
+        "softplus_quadratic_ratio_function",
+    ),
+    ("softplus", 3): (
+        "jnp_bounds.warp_kernels.primitives.softplus",
+        "softplus_cubic_ratio_function",
+    ),
+    ("tanh", 2): ("jnp_bounds.warp_kernels.primitives.tanh", "tanh_ratio_function"),
+    ("sigmoid", 2): ("jnp_bounds.warp_kernels.primitives.sigmoid", "sigmoid_ratio_function"),
+}
 
-    config = settings()["softplus_ratio"]
+
+def ratio_bounds(backend: str, primitive: str, degree: int, centers, points):
+    """Evaluate one direct ratio helper on arrays; returns (lower, upper) as numpy."""
+    from importlib import import_module
+
+    if backend == "jax":
+        module, name = RATIO_HELPERS[(primitive, degree)]
+        bounds = jax.jit(getattr(import_module(module), name))(
+            jnp.asarray(centers), jnp.asarray(points)
+        )
+        return np.asarray(bounds.lower), np.asarray(bounds.upper)
+    import warp as wp
+
+    module, name = WARP_RATIO_HELPERS[(primitive, degree)]
+    dtype = wp.float32 if centers.dtype == np.float32 else wp.float64
+    ratio = getattr(import_module(module), name)(dtype)
+    arr = wp.array(dtype=dtype)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def kernel(c: arr, x: arr, lower: arr, upper: arr):
+        i = wp.tid()
+        bounds = ratio(c[i], x[i])
+        lower[i] = bounds[0]
+        upper[i] = bounds[1]
+
+    inputs = [wp.array(v, dtype=dtype, device="cuda:0") for v in (centers, points)]
+    outputs = [wp.empty(len(centers), dtype=dtype, device="cuda:0") for _ in range(2)]
+    wp.launch(kernel, dim=len(centers), inputs=inputs, outputs=outputs, device="cuda:0")
+    return tuple(v.numpy() for v in outputs)
+
+
+@pytest.mark.parametrize(
+    "backend,primitive,dtype,degree",
+    [
+        pytest.param(
+            backend,
+            primitive,
+            dtype,
+            degree,
+            marks=[pytest.mark.warp] if backend == "warp" else [],
+        )
+        for backend in settings()["ratio"]["backends"]
+        for primitive, degrees in settings()["ratio"]["degrees"].items()
+        for dtype in settings()["ratio"]["dtypes"]
+        for degree in degrees
+    ],
+)
+def test_remainder_ratio(backend, primitive, dtype, degree):
+    """Outward ratio bounds at extreme centers and offsets down to 1e-12, incl. x = x0."""
+    config = settings()["ratio"]
     inputs = np.asarray(
         [(c, c + t) for c, t in product(config["centers"], config["offsets"])], dtype=dtype
     )
-    evaluate = (softplus_linear_ratio_bounds, softplus_ratio_bounds, softplus_cubic_ratio_bounds)[
-        degree - 1
-    ]
-    bounds = jax.jit(evaluate)(jnp.asarray(inputs[:, 0]), jnp.asarray(inputs[:, 1]))
+    lower, upper = ratio_bounds(backend, primitive, degree, inputs[:, 0], inputs[:, 1])
     with mp.workdps(180):
-        for (c, x), lo, hi in zip(
-            inputs, np.asarray(bounds.lower), np.asarray(bounds.upper), strict=True
-        ):
-            value = softplus_ratio(float(c), float(x), degree)
+        for (c, x), lo, hi in zip(inputs, lower, upper, strict=True):
+            value = remainder_ratio(primitive, float(c), float(x), degree)
             assert float(lo) <= value <= float(hi), (
-                f"{dtype} degree={degree}, center={c}, x={x}, ratio={value}, bounds=({lo},{hi})"
+                f"{backend} {primitive} {dtype} degree={degree}, center={c}, x={x}, "
+                f"ratio={value}, bounds=({lo},{hi})"
             )

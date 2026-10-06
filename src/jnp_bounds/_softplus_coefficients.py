@@ -92,6 +92,11 @@ _B_COEFFS_F32 = (
 _K_SERIES = 8
 _K_DIRECT = 512
 
+# Degree-1 secant (softplus_secant, relative to its value): 20k center/offset
+# pairs per dtype (|x0| <= 1000, 1e-12 <= |t| <= 1000) measured worst errors of
+# 3.1 eps on JAX CPU, 2.8 on JAX GPU and 2.8 on Warp GPU. Shared by both backends.
+_K_LINEAR = 8
+
 
 _CUBIC_T_SERIES = 0.5
 # B4(v) = (log1p(v)-v+v²/2-v³/3)/v⁴. Offline 100-digit

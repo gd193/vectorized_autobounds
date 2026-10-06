@@ -45,6 +45,7 @@ from jnp_bounds._softplus_coefficients import (
     _B4_F64,
     _CUBIC_T_SERIES,
     _K_DIRECT,
+    _K_LINEAR,
     _K_SERIES,
     _T_SERIES,
     _coeffs,
@@ -170,14 +171,14 @@ def softplus_secant(x: jax_NDArray, y: jax_NDArray) -> jax_NDArray:
 
 
 def softplus_linear_ratio_bounds(x0: jax_NDArray, x: jax_NDArray) -> Interval:
-    """Degree-1 endpoint slope with empirical outward/FTZ allowances.
+    """Degree-1 endpoint slope with measured outward/FTZ allowances (_K_LINEAR).
 
     The reference is the mathematical secant at stored endpoints. As with the
     quadratic evaluator, these allowances are not a formal rounding proof.
     """
     value = softplus_secant(x0, x)
     info = jnp.finfo(x0.dtype)
-    pad = 64 * info.eps * jnp.abs(value) + 8 * info.tiny
+    pad = _K_LINEAR * info.eps * jnp.abs(value) + 8 * info.tiny
     return Interval(jnp.maximum(0, value - pad), jnp.minimum(1, value + pad))
 
 
