@@ -375,6 +375,7 @@ def test_elementwise_primitive_registry_has_core_primitives():
         jax.lax.exp_p,
         jax.lax.log_p,
         jax.lax.logistic_p,
+        jax.lax.tanh_p,
         jax.lax.rsqrt_p,
         jax.lax.sqrt_p,
     }

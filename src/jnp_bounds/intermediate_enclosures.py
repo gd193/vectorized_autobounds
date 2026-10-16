@@ -23,9 +23,8 @@ _ELEMENTWISE_PRIMITIVE_ENCLOSURES = {
     ),
     jax.lax.exp_p: PrimitiveBinding(identity="exp", jax_provider="exp"),
     jax.lax.log_p: PrimitiveBinding(identity="log", provider=primitive_enclosures.log_enclosure),
-    jax.lax.logistic_p: PrimitiveBinding(
-        identity="sigmoid", provider=primitive_enclosures.sigmoid_enclosure
-    ),
+    jax.lax.logistic_p: PrimitiveBinding(identity="sigmoid", jax_provider="sigmoid"),
+    jax.lax.tanh_p: PrimitiveBinding(identity="tanh", jax_provider="tanh"),
     jax.lax.rsqrt_p: PrimitiveBinding(
         identity="pow",
         static_params=(("exponent", -0.5),),
@@ -143,7 +142,7 @@ def _register_elementwise_function(
 
 
 _register_elementwise_function(
-    jax.nn.sigmoid, primitive_enclosures.sigmoid_enclosure, identity="sigmoid"
+    jax.nn.sigmoid, _ELEMENTWISE_PRIMITIVE_ENCLOSURES[jax.lax.logistic_p]
 )
 _register_elementwise_function(
     jax.nn.softplus,

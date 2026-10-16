@@ -102,8 +102,6 @@ def _sympy_expr(name: str):
         return sp.exp(_x)
     if name == "log":
         return sp.log(_x)
-    if name == "sigmoid":
-        return 1 / (1 + sp.exp(-_x))
     if name == "softplus":
         return sp.log(1 + sp.exp(_x))
     if name == "swish":
@@ -150,7 +148,6 @@ _SAMPLE_GRIDS = {
     "abs": np.linspace(-5.0, 5.0, 21)[1:-1],  # avoid 0 and bdry
     "exp": np.linspace(-3.0, 3.0, 17),
     "log": np.linspace(0.1, 5.0, 17),
-    "sigmoid": np.linspace(-5.0, 5.0, 17),
     "softplus": np.linspace(-5.0, 5.0, 17),
     "swish": np.linspace(-5.0, 5.0, 17),
     "relu": np.linspace(-3.0, 3.0, 13),
@@ -200,7 +197,6 @@ def test_function_id_pytree_roundtrip():
 _SMOOTH_FUNCS_FOR_DERIV = [
     ("exp", 3),
     ("log", 3),
-    ("sigmoid", 3),
     ("softplus", 3),
     ("swish", 3),
     ("gelu", 3),
@@ -258,10 +254,11 @@ def test_get_function_piecewise_order_zero_matches_sympy(name, dtype):
 
 
 @pytest.mark.no_required_axes  # NotImplementedError raise path; dtype-irrelevant
-def test_get_function_unknown_name_raises():
+@pytest.mark.parametrize("name", ["not_a_real_function", "sigmoid", "tanh"])
+def test_get_function_unknown_name_raises(name):
     """Pattern E — dispatch must reject unknown FunctionIds."""
-    fid = ef.FunctionId("not_a_real_function")
-    with pytest.raises(NotImplementedError, match="not_a_real_function"):
+    fid = ef.FunctionId(name)
+    with pytest.raises(NotImplementedError, match=name):
         ef.get_function(fid)
 
 
@@ -274,8 +271,6 @@ def test_get_function_unknown_name_raises():
         ("exp", 1),
         ("exp", 2),
         ("exp", 3),
-        ("sigmoid", 1),
-        ("sigmoid", 2),
         ("softplus", 3),
         ("swish", 2),
         ("log", 1),
@@ -321,7 +316,7 @@ def test_taylor_polynomial_coefficients_match_factorial_derivative(name, degree,
 #     a slack proportional to the constants' precision, which would
 #     mask real bugs. Document as an open gap.
 #   - "swish": local min constant has more digits but still inexact.
-_RANGE_FUNCS = ["exp", "log", "sigmoid", "softplus", "relu", "leaky_relu", "abs"]
+_RANGE_FUNCS = ["exp", "log", "softplus", "relu", "leaky_relu", "abs"]
 
 
 @pytest.mark.parametrize("name", _RANGE_FUNCS)
@@ -708,7 +703,7 @@ def test_get_range_brackets_when_region_excludes_extrema(
 def test_get_range_output_dtype_matches_input(dtype):
     """Guards the fp64-widening bug fixed at lines 326-334."""
     tr = Interval(jnp.asarray([-1.0, 0.0], dtype=dtype), jnp.asarray([1.0, 2.0], dtype=dtype))
-    out = ef.get_range(ef.SIGMOID, tr)
+    out = ef.get_range(ef.SOFTPLUS, tr)
     assert out.lower.dtype == dtype, f"lower expected {dtype}, got {out.lower.dtype}"
     assert out.upper.dtype == dtype, f"upper expected {dtype}, got {out.upper.dtype}"
 

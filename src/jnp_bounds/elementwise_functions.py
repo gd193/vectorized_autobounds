@@ -154,7 +154,6 @@ class FunctionData:
 ABS = FunctionId("abs")
 EXP = FunctionId("exp")
 LOG = FunctionId("log", x_min=0.0)
-SIGMOID = FunctionId("sigmoid")
 SOFTPLUS = FunctionId("softplus")
 SWISH = FunctionId("swish")
 RELU = FunctionId("relu")
@@ -166,13 +165,12 @@ FUNCTION_NAME_MAP = {
     ABS.name: 0,
     EXP.name: 1,
     LOG.name: 2,
-    SIGMOID.name: 3,
-    SOFTPLUS.name: 4,
-    SWISH.name: 5,
-    RELU.name: 6,
-    LEAKY_RELU.name: 7,
-    GELU.name: 8,
-    HARD_SILU.name: 9,
+    SOFTPLUS.name: 3,
+    SWISH.name: 4,
+    RELU.name: 5,
+    LEAKY_RELU.name: 6,
+    GELU.name: 7,
+    HARD_SILU.name: 8,
 }
 
 
@@ -212,9 +210,6 @@ def get_function(function_id: FunctionId) -> Callable[[jnp.ndarray], jnp.ndarray
         else:
             return sign * jnp.asarray(math.factorial(k - 1), dtype=x.dtype) * jnp.power(x, -k)
 
-    def get_sigmoid_fn(x: jax_NDArray) -> jax_NDArray:
-        return _sigmoid_derivative(function_id.derivative_order, x)
-
     def get_softplus_fn(x: jax_NDArray) -> jax_NDArray:
         return _softplus_derivative(function_id.derivative_order, x)
 
@@ -225,7 +220,6 @@ def get_function(function_id: FunctionId) -> Callable[[jnp.ndarray], jnp.ndarray
         get_abs_fn,
         get_exp_fn,
         get_log_fn,
-        get_sigmoid_fn,
         get_softplus_fn,
         get_swish_fn,
         lambda x: _relu_derivative(function_id.derivative_order, x),
@@ -256,10 +250,6 @@ def get_function_data(function_id: FunctionId) -> FunctionData:
             monotonically_decreasing=(k % 2 == 1),
             monotonically_increasing=(k % 2 == 0),
         )
-    elif function_id.name == SIGMOID.name:
-        # Sigmoid is 1st derivative of softplus, so kth derivative of sigmoid is
-        # (k+1)st derivative of softplus.
-        return get_function_data(SOFTPLUS.derivative_id(1 + function_id.derivative_order))
     elif function_id in _FUNCTION_DATA:
         return _FUNCTION_DATA[function_id]
     else:
@@ -381,7 +371,7 @@ def _sigmoid(x: jnp.ndarray) -> jnp.ndarray:
 
 
 def _sigmoid_derivative(order: int, x: jnp.ndarray) -> jnp.ndarray:
-    """Returns the (elementwise) derivative of a specified order."""
+    """Shared derivative algebra for the remaining Softplus and swish helpers."""
     # Note: we could make this work for arbitrary order using autodiff, but we
     # don't because this module is backend-agnostic, and we don't have a way to
     # do autodiff in a backend-agnostic way.

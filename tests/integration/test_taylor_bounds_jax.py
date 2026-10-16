@@ -7,6 +7,9 @@ ULP deferral policy: positive misses up to the threshold xfail; larger misses fa
 
 from __future__ import annotations
 
+from importlib import import_module
+from itertools import product
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -18,6 +21,89 @@ from jnp_bounds.types import Interval
 from tests._containment import ContainmentCheck
 
 jax.config.update("jax_enable_x64", True)
+
+
+_NATIVE = {"softplus": jax.nn.softplus, "sigmoid": jax.nn.sigmoid, "tanh": jnp.tanh, "exp": jnp.exp}
+
+
+@pytest.mark.parametrize("primitive", ["softplus", "sigmoid", "tanh", "exp"])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_registered_activation_dispatch(primitive, dtype, compiled, representation, monkeypatch):
+    """Named/scalar dispatch and eager/JIT bounds all reach the new provider."""
+    from dataclasses import replace
+
+    from jnp_bounds import interval_arithmetic as ia
+    from jnp_bounds import primitive_enclosures as pe
+    from jnp_bounds.elementwise_functions import FunctionId
+    from jnp_bounds.jax_enclosures import registry
+
+    native = _NATIVE[primitive]
+    center = jnp.asarray([0.25], dtype)
+    region = ia.from_endpoints(center - 0.5, center + 0.5, like=representation)
+    spec = registry.resolve(primitive, 2, dtype)
+    expected = spec.enclosure(center, region)
+    calls = []
+
+    def selected(c, r):
+        calls.append(type(r))
+        return spec.enclosure(c, r)
+
+    monkeypatch.setitem(
+        registry._entries,
+        (primitive, 2, np.dtype(dtype), spec.provider),
+        replace(spec, enclosure=selected),
+    )
+    for scalar in (
+        getattr(
+            import_module(f"jnp_bounds.jax_enclosures.primitives.{primitive}"),
+            f"{primitive}_enclosure",
+        ),
+        lambda c, r, d: pe.get_elementwise_taylor_enclosure(FunctionId(primitive), c, r, d),
+    ):
+        jax.tree.map(np.testing.assert_array_equal, scalar(center, region, 2), expected)
+    calls.clear()
+    build = ab.taylor_bounds(
+        native,
+        2,
+        interval_representation="endpoints" if representation is Interval else "midpoint_radius",
+    )
+    evaluate = lambda x: build(x, trust_region_size=jnp.asarray(1, dtype))
+    result = (jax.jit(evaluate) if compiled else evaluate)(center).polynomial_enclosure
+    assert calls and all(t is representation for t in calls)
+    assert type(result.interval_coeffs) is representation
+    np.testing.assert_array_equal(result.real_coeffs[0], jax.jit(native)(center))
+    derivative = jax.jit(lambda x: jax.jvp(native, (x,), (jnp.ones_like(x),))[1])(center)
+    np.testing.assert_array_equal(result.real_coeffs[1], derivative)
+
+
+@pytest.mark.parametrize(
+    "primitive,degree",
+    [("softplus", 4), *product(("sigmoid", "tanh"), (0, 1, 3)), ("exp", 0), ("exp", 4)],
+)
+def test_migrated_activation_rejects_unsupported_degree(primitive, degree):
+    """An unavailable new-provider degree cannot silently use legacy mathematics."""
+    from jnp_bounds import primitive_enclosures as pe
+    from jnp_bounds.elementwise_functions import FunctionId
+
+    center = jnp.asarray([0.25], jnp.float32)
+    region = Interval(center - 0.5, center + 0.5)
+    native = _NATIVE[primitive]
+    for request in (
+        lambda: getattr(
+            import_module(f"jnp_bounds.jax_enclosures.primitives.{primitive}"),
+            f"{primitive}_enclosure",
+        )(center, region, degree),
+        lambda: pe.get_elementwise_taylor_enclosure(FunctionId(primitive), center, region, degree),
+        lambda: ab.taylor_bounds(native, degree)(
+            center, trust_region_size=jnp.asarray(1, center.dtype)
+        ),
+    ):
+        with pytest.raises(
+            NotImplementedError,
+            match=f"No JAX scalar enclosure.*{primitive}|max_degree=0 not implemented yet",
+        ):
+            request()
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])

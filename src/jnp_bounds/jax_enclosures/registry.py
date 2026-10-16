@@ -34,6 +34,11 @@ for _spec in (*_SOFTPLUS, *_TANH, *_SIGMOID, *_EXP):
     register_enclosure(_spec)
 
 
+def has_primitive(primitive: str) -> bool:
+    """Whether a primitive has migrated, independently of degree/dtype support."""
+    return any(key[0] == primitive for key in ENCLOSURES)
+
+
 def resolve(
     primitive: str, degree: int, dtype: np.dtype, provider: str | None = None
 ) -> EnclosureSpec:

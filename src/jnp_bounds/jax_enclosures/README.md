@@ -43,3 +43,18 @@ through the graph registration API, or annotate a supplied callable with
 `bind_provider`. The mathematical identity is independent of backend providers.
 Other legacy primitives keep their existing callable implementations; there is
 no migration routing table. JAX provider imports do not load Warp.
+
+Public scalar dispatch and graph bindings use the registered providers for
+Softplus (degrees 0–3), sigmoid (degree 2), and tanh (degree 2), in float32 and
+float64. Native logistic and tanh graph primitives use these bindings.
+The scalar Softplus provider supports degree 0; the public graph API still
+requires a positive degree. Requests for unsupported degrees or dtypes of a migrated
+primitive raise explicitly instead of falling back to legacy formulas.
+Remaining primitives and derivative identities retain their existing paths.
+Selection happens in Python during tracing; this adds no GPU kernel dispatch.
+Warp support remains limited to the existing Softplus providers.
+
+Sigmoid and tanh scalar entry points live only in their provider packages
+(or resolve them with `get_enclosure`). The legacy `primitive_enclosures`
+module does not re-export them. Legacy function/range dispatch no longer
+implements sigmoid; shared derivative algebra remains for Softplus and swish.

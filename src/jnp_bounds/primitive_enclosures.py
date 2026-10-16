@@ -35,7 +35,9 @@ from jnp_bounds._softplus_enclosures import (
 from jnp_bounds._softplus_enclosures import (
     softplus_ratio_bounds as softplus_ratio_bounds,
 )
-from jnp_bounds.jax_enclosures.primitives.softplus import softplus_enclosure
+from jnp_bounds.jax_enclosures import get_enclosure
+from jnp_bounds.jax_enclosures.primitives.softplus import softplus_enclosure as softplus_enclosure
+from jnp_bounds.jax_enclosures.registry import has_primitive
 from jnp_bounds.types import (
     ElementwiseTaylorEnclosure,
     IntervalRep,
@@ -101,8 +103,9 @@ def get_elementwise_taylor_enclosure(
       `function_id`. Callers are responsible for using Taylor enclosures only
       where the function is differentiable to the requested degree.
     """
-    if function_id == elementwise_functions.SOFTPLUS and degree in (1, 2, 3):
-        return softplus_enclosure(x0, trust_region, degree)
+    if function_id.derivative_order == 0 and has_primitive(function_id.name):
+        # A migrated primitive's unsupported degree/dtype must not fall back.
+        return get_enclosure(function_id.name, degree, dtype=x0.dtype)(x0, trust_region)
 
     f = elementwise_functions.get_function(function_id)
     deriv_id = function_id.derivative_id(degree)
@@ -153,9 +156,6 @@ def get_elementwise_taylor_enclosure(
 abs_enclosure = functools.partial(get_elementwise_taylor_enclosure, elementwise_functions.ABS)
 exp_enclosure = functools.partial(get_elementwise_taylor_enclosure, elementwise_functions.EXP)
 log_enclosure = functools.partial(get_elementwise_taylor_enclosure, elementwise_functions.LOG)
-sigmoid_enclosure = functools.partial(
-    get_elementwise_taylor_enclosure, elementwise_functions.SIGMOID
-)
 swish_enclosure = functools.partial(get_elementwise_taylor_enclosure, elementwise_functions.SWISH)
 relu_enclosure = functools.partial(get_elementwise_taylor_enclosure, elementwise_functions.RELU)
 leaky_relu_enclosure = functools.partial(
