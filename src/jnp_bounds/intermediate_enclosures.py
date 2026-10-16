@@ -21,7 +21,7 @@ _ELEMENTWISE_PRIMITIVE_ENCLOSURES = {
         static_params=(("exponent", 1 / 3),),
         provider=functools.partial(primitive_enclosures.pow_enclosure, 1 / 3),
     ),
-    jax.lax.exp_p: PrimitiveBinding(identity="exp", provider=primitive_enclosures.exp_enclosure),
+    jax.lax.exp_p: PrimitiveBinding(identity="exp", jax_provider="exp"),
     jax.lax.log_p: PrimitiveBinding(identity="log", provider=primitive_enclosures.log_enclosure),
     jax.lax.logistic_p: PrimitiveBinding(
         identity="sigmoid", provider=primitive_enclosures.sigmoid_enclosure

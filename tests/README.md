@@ -131,9 +131,11 @@ effective stored interval; the expansion center is always tested too.
 `tests/integration/test_primitive_enclosures.py` runs the same checks on every
 backend (`jax`, `jax_jit`, `warp`):
 
-- containment of the mathematical function, using exact stored coefficient and
-  interval components, at the sampling fractions, the center and each
-  primitive's critical points (`critical_points` in `_primitive_references.py`);
+- containment of the enclosed function, native JAX `f` compiled on the default
+  JAX backend (so backend flush-to-zero and rounding are part of the target),
+  using exact stored coefficient and interval components, at the sampling
+  fractions, the center and each primitive's critical points
+  (`critical_points` in `_primitive_references.py`), all rounded to stored inputs;
 - fixed coefficients against native JAX forward/JVP;
 - top-coefficient width against `top_coefficient_reference` (Streeter & Dillon),
   for the primitives and degrees listed in `[sharpness]`;

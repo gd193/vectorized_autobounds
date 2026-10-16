@@ -73,11 +73,6 @@ class Evaluated:
 
 
 def jax_scalar(primitive: str, degree: int, dtype: str):
-    if primitive == "exp":
-        # Explicit temporary adapter until exp has a new-API provider.
-        from jnp_bounds.primitive_enclosures import exp_enclosure
-
-        return lambda c, r: exp_enclosure(c, r, degree)
     return get_enclosure(primitive, degree, dtype=np.dtype(dtype))
 
 
@@ -162,17 +157,37 @@ def evaluate(group: ScalarGroup) -> Evaluated:
     return result
 
 
+def native_values(primitive: str, dtype: str, points: list[mp.mpf]) -> list[mp.mpf]:
+    """The enclosed function: native JAX, compiled on the default JAX backend.
+
+    Points must be representable in dtype; outputs are exact stored values.
+    """
+    x = jnp.asarray(np.asarray([float(v) for v in points], dtype=dtype))
+    return [mp.mpf(float(v)) for v in np.asarray(jax.jit(PRIMITIVES[primitive].native)(x))]
+
+
+def stored_samples(group: ScalarGroup, c, lo, hi) -> list[mp.mpf]:
+    """Sampling fractions, center and critical points, rounded to stored inputs.
+
+    Rounding is monotone, so the stored points stay inside the stored region.
+    """
+    fractions = settings()["sampling"]["fractions"]
+    points = [lo + mp.mpf(f) * (hi - lo) for f in fractions] + [c]
+    points += critical_points(PRIMITIVES[group.primitive], group.degree, c, lo, hi)
+    return [mp.mpf(float(np.asarray(float(x), dtype=group.dtype))) for x in points]
+
+
 @pytest.mark.parametrize("group", group_params(GROUPS))
-def test_scalar_contains_mathematical_function(group, subtests):
+def test_scalar_contains_native_function(group, subtests):
+    """The enclosure contains native JAX f at stored inputs, evaluated exactly in mpmath."""
     result = evaluate(group)
-    degree, fractions = group.degree, settings()["sampling"]["fractions"]
+    degree = group.degree
     for label, c, row, (lo, hi), (a, b) in zip(
         group.labels(), result.centers, result.fixed, result.regions, result.tops, strict=True
     ):
         with subtests.test(msg=label), mp.workdps(DPS):
             c = mp.mpf(float(c))
-            samples = [lo + mp.mpf(f) * (hi - lo) for f in fractions] + [c]
-            samples += critical_points(PRIMITIVES[group.primitive], degree, c, lo, hi)
+            samples = stored_samples(group, c, lo, hi)
             coefficients = [mp.mpf(float(v)) for v in row]
             polynomial = [
                 sum(v * (x - c) ** i for i, v in enumerate(coefficients)) for x in samples
@@ -182,8 +197,8 @@ def test_scalar_contains_mathematical_function(group, subtests):
             check.observe(
                 np.array([p + min(r) for p, r in zip(polynomial, remainder)], dtype=object),
                 np.array([p + max(r) for p, r in zip(polynomial, remainder)], dtype=object),
-                np.array([math_value(group.primitive, x) for x in samples], dtype=object),
-                msg=f"{group.id} {label}",
+                np.array(native_values(group.primitive, group.dtype, samples), dtype=object),
+                msg=f"{group.id} {label}: vs native",
             )
             check.finish()
 
@@ -277,6 +292,9 @@ RATIO_HELPERS = {
     ("softplus", 3): ("jnp_bounds._softplus_enclosures", "softplus_cubic_ratio_bounds"),
     ("tanh", 2): ("jnp_bounds._tanh_enclosures", "tanh_ratio_bounds"),
     ("sigmoid", 2): ("jnp_bounds._tanh_enclosures", "sigmoid_ratio_bounds"),
+    ("exp", 1): ("jnp_bounds._exp_enclosures", "exp_linear_ratio_bounds"),
+    ("exp", 2): ("jnp_bounds._exp_enclosures", "exp_ratio_bounds"),
+    ("exp", 3): ("jnp_bounds._exp_enclosures", "exp_cubic_ratio_bounds"),
 }
 WARP_RATIO_HELPERS = {
     ("softplus", 1): (
@@ -336,8 +354,8 @@ def ratio_bounds(backend: str, primitive: str, degree: int, centers, points):
             degree,
             marks=[pytest.mark.warp] if backend == "warp" else [],
         )
-        for backend in settings()["ratio"]["backends"]
         for primitive, degrees in settings()["ratio"]["degrees"].items()
+        for backend in settings()["ratio"]["backends"][primitive]
         for dtype in settings()["ratio"]["dtypes"]
         for degree in degrees
     ],

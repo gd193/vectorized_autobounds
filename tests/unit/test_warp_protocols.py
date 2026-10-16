@@ -10,7 +10,8 @@ import warp as wp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
-from jnp_bounds.primitive_enclosures import exp_enclosure, softplus_enclosure
+from jnp_bounds.jax_enclosures.primitives.exp import exp_enclosure
+from jnp_bounds.primitive_enclosures import softplus_enclosure
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from jnp_bounds.warp_kernels import (
     CompositionAlgorithm,

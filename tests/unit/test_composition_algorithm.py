@@ -297,7 +297,8 @@ def test_softplus_cheap_cap_avoids_square_first_overflow():
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
 def test_softplus_cheap_dispatch_and_growth(dim):
-    from jnp_bounds.primitive_enclosures import exp_enclosure, softplus_enclosure
+    from jnp_bounds.jax_enclosures.primitives.exp import exp_enclosure
+    from jnp_bounds.primitive_enclosures import softplus_enclosure
 
     region = Interval(-jnp.ones(dim), jnp.ones(dim))
     standard = TaylorEnclosureArithmetic(2, region)
