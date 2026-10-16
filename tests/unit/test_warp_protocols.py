@@ -80,13 +80,27 @@ def test_static_binding_and_capabilities():
     with pytest.raises(NotImplementedError, match="degree 4"):
         get_enclosure("softplus", wp.float32, 4)
     with pytest.raises(NotImplementedError, match="provider"):
-        get_enclosure("exp", wp.float32, 2)
+        get_enclosure("log", wp.float32, 2)
     with pytest.raises(ValueError, match="already registered"):
         register_provider(
             EnclosureProvider(
                 "test/identity", "test_identity", (EnclosureSpec(1, identity_factory),)
             )
         )
+
+
+def test_exp_provider_capabilities():
+    """Exp registers degrees 1-3 with generic composition only."""
+    with pytest.raises(NotImplementedError, match="degree 4"):
+        get_enclosure("exp", wp.float32, 4)
+    with pytest.raises(NotImplementedError, match="no composition algorithm 'softplus_cheap'"):
+        get_composition_functions(wp.float32, 1, degree=2, primitive="exp")
+    for dtype in [wp.float32, wp.float64]:
+        for degree, dim in [(1, 3), (2, 3), (3, 3)]:
+            stages = get_composition_functions(
+                dtype, dim, degree=degree, primitive="exp", algorithm="generic"
+            )
+            assert stages.enclose is get_enclosure("exp", dtype, degree)
 
 
 @pytest.mark.parametrize("representation", [Interval, MidpointRadius])

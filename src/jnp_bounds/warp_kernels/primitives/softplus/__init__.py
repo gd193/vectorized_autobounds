@@ -2,10 +2,12 @@
 
 from functools import cache
 
+from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
+
 from .degree1 import softplus_linear_functions, softplus_linear_ratio_function
 from .degree2 import softplus_quadratic_functions, softplus_quadratic_ratio_function
 from .degree3 import softplus_cubic_functions, softplus_cubic_ratio_function
-from .numerics import _softplus_transcendentals, softplus_secant_function
+from .numerics import softplus_secant_function
 
 ENCLOSURE_FACTORIES = {
     1: lambda dtype: softplus_linear_functions(dtype)[0],
@@ -34,7 +36,7 @@ def softplus_functions(dtype: type, degree: int = 2) -> tuple:
 @cache
 def softplus_ratio_functions(dtype: type) -> tuple:
     """All ratio evaluators for numerical audits; kernel factories select one."""
-    log1p, _ = _softplus_transcendentals(dtype)
+    log1p, _ = transcendentals(dtype)
     return (
         softplus_quadratic_ratio_function(dtype),
         softplus_cubic_ratio_function(dtype),

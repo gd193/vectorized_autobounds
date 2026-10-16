@@ -6,38 +6,12 @@ import numpy as np
 import warp as wp
 
 from jnp_bounds import _softplus_coefficients as source
-
-
-@cache
-def _softplus_transcendentals(dtype: type) -> tuple:
-    if dtype not in (wp.float32, wp.float64):
-        raise ValueError("Softplus requires float32/float64")
-    suffix = "f" if dtype == wp.float32 else ""
-
-    @wp.func_native(f"""
-        #ifdef __CUDA_ARCH__
-        return log1p{suffix}(x);
-        #else
-        return __builtin_log1p{suffix}(x);
-        #endif
-        """)
-    def log1p(x: dtype) -> dtype: ...
-
-    @wp.func_native(f"""
-        #ifdef __CUDA_ARCH__
-        return expm1{suffix}(x);
-        #else
-        return __builtin_expm1{suffix}(x);
-        #endif
-        """)
-    def expm1(x: dtype) -> dtype: ...
-
-    return log1p, expm1
+from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 
 
 @cache
 def _softplus_quadratic_core(dtype: type) -> wp.Function:
-    log1p, _ = _softplus_transcendentals(dtype)
+    log1p, _ = transcendentals(dtype)
     info = np.finfo(np.float32 if dtype == wp.float32 else np.float64)
     ac, bc = source._coeffs(np.dtype(info.dtype))
 
@@ -76,7 +50,7 @@ def _softplus_quadratic_core(dtype: type) -> wp.Function:
 
 @cache
 def softplus_secant_function(dtype: type) -> wp.Function:
-    log1p, expm1 = _softplus_transcendentals(dtype)
+    log1p, expm1 = transcendentals(dtype)
 
     @wp.func
     def secant(x: dtype, y: dtype) -> dtype:

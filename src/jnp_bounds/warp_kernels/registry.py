@@ -4,6 +4,7 @@ from functools import cache
 
 import warp as wp
 
+from .primitives.exp import provider as exp_provider
 from .primitives.softplus import provider as softplus_provider
 from .protocols import CompositionAlgorithm, CompositionFunctions, EnclosureProvider
 
@@ -109,3 +110,4 @@ def resolve_composition(
 
 
 register_provider(softplus_provider(), default=True)
+register_provider(exp_provider(), default=True)

@@ -5,15 +5,16 @@ from functools import cache
 import numpy as np
 import warp as wp
 
+from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, get_enclosure_types
 
-from .numerics import _softplus_quadratic_core, _softplus_transcendentals, softplus_secant_function
+from .numerics import _softplus_quadratic_core, softplus_secant_function
 
 
 @cache
 def softplus_quadratic_ratio_function(dtype: type) -> wp.Function:
     q_on_form = _softplus_quadratic_core(dtype)
-    log1p, _ = _softplus_transcendentals(dtype)
+    log1p, _ = transcendentals(dtype)
     info = np.finfo(np.float32 if dtype == wp.float32 else np.float64)
     eps, tiny = float(info.eps), float(info.tiny)
     interval = dtype_to_vec2_map[dtype]
@@ -35,7 +36,7 @@ def softplus_quadratic_ratio_function(dtype: type) -> wp.Function:
 @cache
 def softplus_quadratic_functions(dtype: type) -> tuple:
     quadratic = softplus_quadratic_ratio_function(dtype)
-    log1p, _ = _softplus_transcendentals(dtype)
+    log1p, _ = transcendentals(dtype)
     enclosure = get_enclosure_types(dtype)[1]
 
     info = np.finfo(np.float32 if dtype == wp.float32 else np.float64)

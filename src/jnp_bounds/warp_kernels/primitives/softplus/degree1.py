@@ -6,9 +6,10 @@ import numpy as np
 import warp as wp
 
 from jnp_bounds import _softplus_coefficients as source
+from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, get_enclosure_types
 
-from .numerics import _softplus_transcendentals, softplus_secant_function
+from .numerics import softplus_secant_function
 
 
 @cache
@@ -30,7 +31,7 @@ def softplus_linear_ratio_function(dtype: type) -> wp.Function:
 @cache
 def softplus_linear_functions(dtype: type) -> tuple:
     linear = softplus_linear_ratio_function(dtype)
-    log1p, _ = _softplus_transcendentals(dtype)
+    log1p, _ = transcendentals(dtype)
     enclosure = get_enclosure_types(dtype)[0]
 
     @wp.func

@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import warp as wp
+from mpmath import mp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
@@ -24,6 +25,7 @@ from jnp_bounds.warp_kernels import (
     register_provider,
 )
 from jnp_bounds.warp_kernels.common.types import get_enclosure_types
+from tests._containment import ContainmentCheck
 
 pytestmark = pytest.mark.warp
 jax.config.update("jax_enable_x64", True)
@@ -194,3 +196,72 @@ def test_new_primitive_uses_common_composition(dtype, degree, dim, fused, repres
         assert output_l <= reference_l
         assert output_u >= reference_u
     assert rr[0] == real[0] ** degree
+
+
+def _exact_evaluate(real, lower, upper, exponents, offset):
+    """evaluate() in mpmath, for output coefficients that are not dyadic."""
+    monomials = [mp.mpf(1) for _ in exponents]
+    for i, alpha in enumerate(exponents):
+        for z, k in zip(offset, alpha, strict=True):
+            monomials[i] *= mp.mpf(z) ** int(k)
+    fixed = len(real)
+    base = sum(mp.mpf(float(c)) * m for c, m in zip(real, monomials[:fixed], strict=True))
+    tail = list(zip(lower, upper, monomials[fixed:], strict=True))
+    low = sum((mp.mpf(float(lo if m >= 0 else hi)) * m for lo, hi, m in tail), mp.mpf(0))
+    high = sum((mp.mpf(float(hi if m >= 0 else lo)) * m for lo, hi, m in tail), mp.mpf(0))
+    return base + low, base + high
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize(
+    "degree,dim", [(1, 1), (1, 3), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2), (3, 3)]
+)
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("representation", [Interval, MidpointRadius])
+def test_exp_uses_common_composition(dtype, degree, dim, fused, representation):
+    """Registered exp with generic composition contains native exp of the inner range.
+
+    Inner coefficients are dyadic, so its pointwise range is exact in float64 and
+    representable in dtype; jnp.exp is monotone, so its values at the range
+    endpoints bound it. Output polynomials are evaluated exactly in mpmath.
+    """
+    fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
+    count = dim_degree_to_coeff_len_cache[dim, degree]
+    real = ((np.arange(fixed) % 5 - 2) / 16).astype(dtype)
+    lower, upper = (
+        np.full(count - fixed, -0.125, dtype=dtype),
+        np.full(count - fixed, 0.25, dtype=dtype),
+    )
+    inner = MixedIntervalPolynomial.create(
+        jnp.asarray(real[:, None]),
+        ia.from_endpoints(
+            jnp.asarray(lower[:, None]), jnp.asarray(upper[:, None]), like=representation
+        ),
+        dim=dim,
+    )
+    region = ia.from_endpoints(
+        jnp.full(dim, -0.5, dtype=dtype), jnp.full(dim, 0.25, dtype=dtype), like=representation
+    )
+    actual = jax.jit(
+        lambda p: compose_enclosure(
+            p, region, fused=fused, degree=degree, primitive="exp", algorithm="generic"
+        )
+    )(inner)
+    rr = np.asarray(actual.real_coeffs)[:, 0]
+    al, au = (np.asarray(x)[:, 0] for x in ia.endpoints(actual.interval_coeffs))
+    assert type(actual.interval_coeffs) is representation
+    assert np.all(al <= au)
+    native = jax.jit(jnp.exp)
+    assert rr[0] == np.asarray(native(jnp.asarray(real[0])))
+    exponents = dim_degree_to_exponents_cache.static[dim, degree][0]
+    offsets = list(product(*[[-0.5, 0.0, 0.125, 0.25]] * dim))
+    inner_ranges = [evaluate(real, lower, upper, exponents, z) for z in offsets]
+    reference = np.asarray(native(jnp.asarray(np.asarray(inner_ranges, dtype=dtype))))
+    with mp.workdps(60):
+        bounds = [_exact_evaluate(rr, al, au, exponents, z) for z in offsets]
+        check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+        output_lower, output_upper = (np.array(side, dtype=object) for side in zip(*bounds))
+        for end in (0, 1):
+            values = np.array([mp.mpf(float(v)) for v in reference[:, end]], dtype=object)
+            check.observe(output_lower, output_upper, values, msg=f"exp {degree}/{dim}D end {end}")
+        check.finish()

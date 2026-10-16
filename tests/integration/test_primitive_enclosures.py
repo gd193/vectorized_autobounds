@@ -311,6 +311,9 @@ WARP_RATIO_HELPERS = {
     ),
     ("tanh", 2): ("jnp_bounds.warp_kernels.primitives.tanh", "tanh_ratio_function"),
     ("sigmoid", 2): ("jnp_bounds.warp_kernels.primitives.sigmoid", "sigmoid_ratio_function"),
+    ("exp", 1): ("jnp_bounds.warp_kernels.primitives.exp", "exp_linear_ratio_function"),
+    ("exp", 2): ("jnp_bounds.warp_kernels.primitives.exp", "exp_quadratic_ratio_function"),
+    ("exp", 3): ("jnp_bounds.warp_kernels.primitives.exp", "exp_cubic_ratio_function"),
 }
 
 
