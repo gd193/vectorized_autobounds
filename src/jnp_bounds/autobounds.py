@@ -198,10 +198,11 @@ def taylor_bounds(
     if (
         batched
         and composition_implementation in ("warp", "warp_fused")
-        and (composition_algorithm != "softplus_cheap" or max_degree not in (1, 2, 3))
+        and (composition_algorithm not in (None, "softplus_cheap") or max_degree not in (1, 2, 3))
     ):
         raise ValueError(
-            "Coefficient-major Warp batching requires softplus_cheap degree 1, 2, or 3"
+            "Coefficient-major Warp batching requires the default or softplus_cheap "
+            "algorithm at degree 1, 2, or 3"
         )
 
     # Count how many positional params ``f`` declares; all but the last are

@@ -11,7 +11,6 @@ import warp as wp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
-from jnp_bounds.jax_enclosures.primitives.exp import exp_enclosure
 from jnp_bounds.primitive_enclosures import softplus_enclosure
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from jnp_bounds.warp_kernels import (
@@ -70,17 +69,21 @@ def test_registered_identity_kernel(dtype):
     np.testing.assert_array_equal(upper.numpy(), np.ones((1, 3)))
 
 
-# Composition algorithm -> {degree: supported dimensions}; primitive -> its algorithms.
-COMPOSITION_LAYOUTS = {
-    "softplus_cheap": {1: (1, 2, 3), 2: (1, 2, 3), 3: (1,)},
-    "generic": {1: (1, 2, 3), 2: (1, 2, 3), 3: (1, 2, 3)},
+# Primitive -> {composition algorithm: {degree: supported dimensions}}.
+_ALL = (1, 2, 3)
+WARP_COMPOSITIONS = {
+    "softplus": {
+        "softplus_cheap": {1: _ALL, 2: _ALL, 3: (1,)},
+        "generic": {1: _ALL, 2: _ALL, 3: _ALL},
+    },
+    "exp": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
+    "tanh": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
+    "sigmoid": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
+    # Scalar degrees 1-2; "standard" is the quadratic transfer.
+    "sin": {"standard": {2: _ALL}, "generic": {1: _ALL, 2: _ALL}},
+    "cos": {"standard": {2: _ALL}, "generic": {1: _ALL, 2: _ALL}},
 }
-WARP_ALGORITHMS = {
-    "softplus": ("softplus_cheap", "generic"),
-    "exp": ("generic",),
-    "tanh": ("generic",),
-    "sigmoid": ("generic",),
-}
+ALGORITHMS = sorted({a for compositions in WARP_COMPOSITIONS.values() for a in compositions})
 
 
 def test_registry_contracts():
@@ -96,16 +99,16 @@ def test_registry_contracts():
 
 @pytest.mark.parametrize("primitive", sorted(PRIMITIVES))
 def test_provider_capabilities(primitive):
-    """Every shared-suite primitive: degrees 1-3, native dtypes, its declared algorithms
-    bind its registered enclosure on their layouts and reject the others."""
-    algorithms = WARP_ALGORITHMS[primitive]
-    assert {spec.id for spec in get_provider(primitive).compositions} == set(algorithms)
+    """Every shared-suite primitive: native dtypes, its declared algorithms bind its
+    registered enclosure on their layouts and reject the others."""
+    compositions = WARP_COMPOSITIONS[primitive]
+    assert {spec.id for spec in get_provider(primitive).compositions} == set(compositions)
     with pytest.raises(NotImplementedError, match="dtype"):
         get_enclosure(primitive, wp.float16, 2)
     with pytest.raises(NotImplementedError, match="degree 4"):
         get_enclosure(primitive, wp.float32, 4)
-    for algorithm, layouts in COMPOSITION_LAYOUTS.items():
-        if algorithm not in algorithms:
+    for algorithm in ALGORITHMS:
+        if algorithm not in compositions:
             with pytest.raises(
                 NotImplementedError, match=f"no composition algorithm '{algorithm}'"
             ):
@@ -113,9 +116,10 @@ def test_provider_capabilities(primitive):
                     wp.float32, 1, degree=2, primitive=primitive, algorithm=algorithm
                 )
             continue
+        layouts = compositions[algorithm]
         for dtype, degree, dim in product((wp.float32, wp.float64), (1, 2, 3), (1, 2, 3)):
             options = {"degree": degree, "primitive": primitive, "algorithm": algorithm}
-            if dim not in layouts[degree]:
+            if dim not in layouts.get(degree, ()):
                 with pytest.raises(NotImplementedError, match=f"degree-{degree} composition"):
                     get_composition_functions(dtype, dim, **options)
                 continue
@@ -133,32 +137,52 @@ def test_storage_codec_uses_interval_backend(representation):
     jax.tree.map(np.testing.assert_array_equal, rebuilt, value)
 
 
-@pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
 @pytest.mark.parametrize(
-    "primitive,degree,dim,algorithm",
+    "primitive,degree,dim,algorithm,selected",
     [
-        (exp_enclosure, 2, 1, "softplus_cheap"),
-        (softplus_enclosure, 2, 1, None),
-        (softplus_enclosure, 3, 3, "softplus_cheap"),
+        ("softplus", 2, 1, "softplus_cheap", "softplus_cheap"),
+        ("softplus", 3, 3, "softplus_cheap", "generic"),
+        ("softplus", 2, 2, None, "generic"),
+        ("exp", 2, 1, "softplus_cheap", "generic"),
+        ("exp", 3, 2, None, "generic"),
+        ("sin", 2, 3, None, "standard"),
+        ("cos", 1, 2, None, "generic"),
+        ("cos", 2, 1, "softplus_cheap", "generic"),
+        ("sin", 3, 1, None, None),
+        ("softplus", 2, 1, lambda *args: None, None),
     ],
 )
-def test_removed_paths_raise(implementation, primitive, degree, dim, algorithm):
+def test_warp_algorithm_follows_provider_capabilities(primitive, degree, dim, algorithm, selected):
+    """The requested algorithm where supported, else generic, as JAX falls back."""
+    from jnp_bounds.intermediate_enclosures import get_elementwise_binding
+
+    lax = {"softplus": None, "exp": jax.lax.exp_p, "sin": jax.lax.sin_p, "cos": jax.lax.cos_p}
+    binding = (
+        softplus_enclosure.primitive_binding
+        if primitive == "softplus"
+        else get_elementwise_binding(lax[primitive])
+    )
     arithmetic = TaylorEnclosureArithmetic(
         degree,
         Interval(-jnp.ones(dim), jnp.ones(dim)),
-        composition_implementation=implementation,
+        composition_implementation="warp",
         composition_algorithm=algorithm,
     )
-    inner = MixedIntervalPolynomial.create(
-        jnp.zeros((dim + 1, 1)),
-        Interval(jnp.empty((0, 1)), jnp.empty((0, 1))),
-        dim=dim,
+    assert arithmetic.warp_algorithm(binding, jnp.float32) == selected
+
+
+@pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
+def test_primitive_without_warp_provider_raises(implementation):
+    from jnp_bounds.primitive_enclosures import log_enclosure
+
+    arithmetic = TaylorEnclosureArithmetic(
+        2, Interval(-jnp.ones(1), jnp.ones(1)), composition_implementation=implementation
     )
-    with pytest.raises(
-        NotImplementedError,
-        match=rf"No {implementation} composition.*degree {degree}, dimension {dim}",
-    ):
-        arithmetic.get_elementwise_fun(primitive)(inner)
+    inner = MixedIntervalPolynomial.create(
+        jnp.ones((2, 1)), Interval(jnp.zeros((1, 1)), jnp.zeros((1, 1))), dim=1
+    )
+    with pytest.raises(NotImplementedError, match=rf"No {implementation} composition.*degree 2"):
+        arithmetic.get_elementwise_fun(log_enclosure)(inner)
 
 
 @pytest.mark.parametrize("implementation", ["warp", "warp_fused"])

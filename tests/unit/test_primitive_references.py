@@ -5,7 +5,7 @@ from itertools import pairwise
 import pytest
 from mpmath import mp
 
-from tests._primitive_references import PRIMITIVES, remainder_ratio
+from tests._primitive_references import PRIMITIVES, remainder_ratio, turning_points
 
 SPECS = list(PRIMITIVES.values())
 POINTS = [-3.5, -1.3, -0.2, 0.0, 0.37, 2.0, 5.0]
@@ -25,13 +25,15 @@ def test_coefficients_and_difference_match_definitions(spec):
 @pytest.mark.parametrize("spec", SPECS, ids=lambda s: s.name)
 def test_extrema_are_sign_changing_zeros_of_next_derivative(spec):
     with mp.workdps(50):
-        for degree, points in spec.extrema.items():
+        # Dense grid around the origin, offset so no listed point is a grid node.
+        grid = [(i + mp.mpf(1) / 2) / 8 for i in range(-80, 80)]
+        for degree in spec.extrema:
+            points = turning_points(spec, degree, grid[0], grid[-1])
             derivative = lambda x, d=degree: mp.diff(spec.math, x, d + 1)
             for p in points:
                 assert abs(derivative(p)) < mp.mpf(10) ** -35, (spec.name, degree, p)
                 assert derivative(p - 0.01) * derivative(p + 0.01) < 0, (spec.name, degree, p)
-            # No unlisted turning point on a dense grid around the origin.
-            grid = [mp.mpf(i) / 8 for i in range(-80, 81)]
+            # No unlisted turning point on the grid.
             signs = [mp.sign(derivative(x)) for x in grid]
             changes = sum(a * b < 0 for a, b in pairwise(signs))
             assert changes == len(points), (spec.name, degree, changes)

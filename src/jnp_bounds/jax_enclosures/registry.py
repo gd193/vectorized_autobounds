@@ -4,8 +4,10 @@ from types import MappingProxyType
 
 import numpy as np
 
+from jnp_bounds.jax_enclosures.primitives.cos import ENCLOSURES as _COS
 from jnp_bounds.jax_enclosures.primitives.exp import ENCLOSURES as _EXP
 from jnp_bounds.jax_enclosures.primitives.sigmoid import ENCLOSURES as _SIGMOID
+from jnp_bounds.jax_enclosures.primitives.sin import ENCLOSURES as _SIN
 from jnp_bounds.jax_enclosures.primitives.softplus import ENCLOSURES as _SOFTPLUS
 from jnp_bounds.jax_enclosures.primitives.tanh import ENCLOSURES as _TANH
 from jnp_bounds.jax_enclosures.protocols import EnclosureSpec
@@ -30,7 +32,7 @@ def register_enclosure(spec: EnclosureSpec, *, default: bool = True) -> None:
             _defaults[key[:3]] = spec.provider
 
 
-for _spec in (*_SOFTPLUS, *_TANH, *_SIGMOID, *_EXP):
+for _spec in (*_SOFTPLUS, *_TANH, *_SIGMOID, *_EXP, *_SIN, *_COS):
     register_enclosure(_spec)
 
 

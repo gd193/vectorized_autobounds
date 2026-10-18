@@ -155,8 +155,10 @@ class TaylorEnclosureArithmetic:
             degree-three 1D inputs with fixed constant/linear/quadratic terms.
             Warp also specializes degree-one transfer in dimensions 1–3.
             Specialized Warp arithmetic uses native f32/f64 precision.
-            JAX uses the standard path for unsupported cases. Warp raises
-            NotImplementedError; legacy Warp kernels have been removed.
+            JAX uses the standard path for unsupported cases; Warp uses the
+            provider's algorithm of the same name, else its generic
+            composition (see ``warp_algorithm``), and raises
+            NotImplementedError for unsupported layouts.
           composition_implementation: backend for the selected algorithm:
             ``"jax"``, ``"warp"``, or ``"warp_fused"``.
           precision_mode: one of "fp32", "mixed", "fp64", or None (default,
@@ -320,6 +322,33 @@ class TaylorEnclosureArithmetic:
     def divide(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
         raise NotImplementedError("Division is not yet implemented.")
 
+    def warp_algorithm(self, binding: PrimitiveBinding | None, dtype=None) -> str | None:
+        """Warp algorithm for the selected composition, or None for no Warp route.
+
+        The requested algorithm where the primitive's Warp provider supports it
+        at this degree, dimension and dtype (None: any), else its generic
+        composition, as JAX falls back to generic arithmetic when a composer
+        declines. A custom composition callable has no Warp counterpart.
+        """
+        if self._provider_composition is None or binding is None or binding.warp_provider is None:
+            return None
+        import warp as wp
+
+        from jnp_bounds.warp_kernels.registry import get_provider
+
+        if dtype is not None and dtype not in (wp.float32, wp.float64):
+            dtype = wp.dtype_from_jax(dtype)
+        provider = get_provider(binding.identity, binding.warp_provider)
+        supported = {
+            spec.id
+            for spec in provider.compositions
+            if spec.supports(dtype, self.dim, self.max_degree)
+        }
+        for algorithm in (self._provider_composition, "generic"):
+            if algorithm in supported:
+                return algorithm
+        return None
+
     def get_elementwise_fun(
         self,
         get_elementwise_enclosure: Callable[[jax_NDArray, IntervalRep, int], TaylorEnclosure]
@@ -340,11 +369,10 @@ class TaylorEnclosureArithmetic:
             self._validate_taylor_enclosure(arg_enclosure)
 
             if (
-                self.softplus_cheap
-                and primitive_binding is not None
-                and primitive_binding.warp_provider is not None
-                and self.composition_implementation != "jax"
+                self.composition_implementation != "jax"
                 and arg_enclosure.basis == "monomial"
+                and (algorithm := self.warp_algorithm(primitive_binding, arg_enclosure.dtype))
+                is not None
             ):
                 from jnp_bounds.warp_kernels.api import (
                     compose_enclosure,
@@ -361,6 +389,7 @@ class TaylorEnclosureArithmetic:
                     self.max_degree,
                     primitive=primitive_binding.identity,
                     provider=primitive_binding.warp_provider,
+                    algorithm=algorithm,
                     dtype=arg_enclosure.dtype,
                 ):
                     return compose_enclosure(
@@ -369,6 +398,7 @@ class TaylorEnclosureArithmetic:
                         degree=self.max_degree,
                         primitive=primitive_binding.identity,
                         provider=primitive_binding.warp_provider,
+                        algorithm=algorithm,
                         batched=query_region is not None,
                         fused=self.composition_implementation == "warp_fused",
                         compute_dtype=_resolve_compute_dtype(

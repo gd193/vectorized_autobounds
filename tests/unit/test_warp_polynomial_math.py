@@ -240,9 +240,9 @@ def _exact_evaluate(real, lower, upper, exponents, offset):
 
 
 @compose_layouts
-@pytest.mark.parametrize("primitive", sorted(PRIMITIVES))
+@pytest.mark.parametrize("primitive", sorted(p for p, s in PRIMITIVES.items() if s.increasing))
 def test_primitive_uses_generic_composition(primitive, dtype, degree, dim, fused, representation):
-    """Every shared-suite primitive (all increasing) with generic composition contains
+    """Every increasing shared-suite primitive with generic composition contains
     its native function on the inner range.
 
     Inner coefficients are dyadic, so its pointwise range is exact in float64 and

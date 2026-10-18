@@ -21,15 +21,19 @@ warp_kernels/
 │       ├── arrays.py         # packed, strided and volatile access
 │       ├── coefficients.py   # coefficient buffer codecs
 │       └── intervals.py      # native interval storage codecs
-└── primitives/softplus/
-    ├── degree1.py
-    ├── degree2.py
-    ├── degree3.py
-    ├── numerics.py            # shared transcendental/secant helpers
-    └── compositions/
-        ├── linear.py
-        ├── quadratic.py
-        └── cubic_1d.py
+└── primitives/
+    ├── softplus/
+    │   ├── degree1.py
+    │   ├── degree2.py
+    │   ├── degree3.py
+    │   ├── numerics.py        # shared transcendental/secant helpers
+    │   └── compositions/
+    │       ├── linear.py
+    │       ├── quadratic.py
+    │       └── cubic_1d.py
+    ├── exp/, tanh/, sigmoid/  # scalar enclosures; generic composition
+    ├── sin/                   # periodic core shared with cos, degree-2 transfer
+    └── cos/                   # provider only: cos = sin'
 ```
 
 ## Supported behavior
@@ -42,10 +46,18 @@ alone implies no composition capability. Both launch modes use the same math.
 Storage and compute precision must match. Endpoint and midpoint/radius storage
 are supported through the interval backend registry.
 
+Exp, tanh and sigmoid support degrees 1–3 with `generic` composition. Sin and
+cos support degrees 1–2; their `standard` algorithm is the degree-2 quadratic
+transfer (dimensions 1–3) that JAX registers under the same name, and they
+also declare `generic`.
+
 `compose_enclosure(..., primitive=..., algorithm=..., fused=...)` selects an
-algorithm directly. The bound-propagation API currently routes only
-`composition_algorithm="softplus_cheap"` to Warp. Removed legacy paths raise;
-there is no implicit fallback or compatibility API.
+algorithm directly. Bound propagation (`composition_implementation="warp"` or
+`"warp_fused"`) asks each primitive's provider for the selected algorithm
+(`"standard"` by default, or `"softplus_cheap"`) where it supports the degree,
+dimension and dtype, else its `generic` algorithm: the same fallback JAX makes
+when a composer declines. A primitive without a Warp provider, or an
+unsupported layout, raises; there is no fallback to JAX inside a Warp graph.
 
 ## Adding an enclosure
 
@@ -57,9 +69,10 @@ there is no implicit fallback or compatibility API.
    To reuse common composition, attach `generic_composition_algorithm` with the
    primitive's supported degrees, dimensions and dtypes. No transfer code is
    required. Provider IDs cannot be replaced, keeping cached bindings valid.
-3. Add a reference/input `PrimitiveProfile` in `tests/unit/test_warp_protocols.py`.
-   It specifies centers, asymmetric offset endpoints and sample fractions,
-   including the exact center. The shared standalone launcher sweeps dtypes.
+3. Add the primitive's reference to `tests/_primitive_references.py`, its
+   scalar profiles (with the `warp` backend) and ratio helpers to
+   `tests/data/primitive_cases.toml`, and its algorithms to
+   `WARP_COMPOSITIONS` in `tests/unit/test_warp_protocols.py`.
    `tests/unit/test_warp_polynomial_math.py` additionally demonstrates registering
    polynomial primitives and using common composition in both launch modes and
    representations. Use the detailed Softplus tests as a model for audits of
@@ -70,7 +83,7 @@ Example registration (the scalar factory is supplied by the new primitive):
 ```python
 register_provider(
     EnclosureProvider(
-        id="example/stable",
+        id="example",
         primitive="example",
         enclosures=(EnclosureSpec(2, scalar_factory),),
         compositions=(generic_composition_algorithm(degrees=(2,)),),

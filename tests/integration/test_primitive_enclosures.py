@@ -323,6 +323,10 @@ RATIO_HELPERS = {
     ("exp", 1): ("jnp_bounds.jax_enclosures.primitives.exp.enclosures", "exp_linear_ratio_bounds"),
     ("exp", 2): ("jnp_bounds.jax_enclosures.primitives.exp.enclosures", "exp_ratio_bounds"),
     ("exp", 3): ("jnp_bounds.jax_enclosures.primitives.exp.enclosures", "exp_cubic_ratio_bounds"),
+    ("sin", 1): ("jnp_bounds.jax_enclosures.primitives.sin.enclosures", "sin_linear_ratio_bounds"),
+    ("sin", 2): ("jnp_bounds.jax_enclosures.primitives.sin.enclosures", "sin_ratio_bounds"),
+    ("cos", 1): ("jnp_bounds.jax_enclosures.primitives.cos.enclosures", "cos_linear_ratio_bounds"),
+    ("cos", 2): ("jnp_bounds.jax_enclosures.primitives.cos.enclosures", "cos_ratio_bounds"),
 }
 WARP_RATIO_HELPERS = {
     ("softplus", 1): (
@@ -346,6 +350,10 @@ WARP_RATIO_HELPERS = {
     ("exp", 1): ("jnp_bounds.warp_kernels.primitives.exp", "exp_linear_ratio_function"),
     ("exp", 2): ("jnp_bounds.warp_kernels.primitives.exp", "exp_quadratic_ratio_function"),
     ("exp", 3): ("jnp_bounds.warp_kernels.primitives.exp", "exp_cubic_ratio_function"),
+    ("sin", 1): ("jnp_bounds.warp_kernels.primitives.sin", "sin_linear_ratio_function"),
+    ("sin", 2): ("jnp_bounds.warp_kernels.primitives.sin", "sin_quadratic_ratio_function"),
+    ("cos", 1): ("jnp_bounds.warp_kernels.primitives.cos", "cos_linear_ratio_function"),
+    ("cos", 2): ("jnp_bounds.warp_kernels.primitives.cos", "cos_quadratic_ratio_function"),
 }
 
 

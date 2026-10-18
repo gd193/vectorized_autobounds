@@ -27,6 +27,4 @@ def softplus_enclosure(center, region, degree):
     return get_enclosure("softplus", degree, dtype=center.dtype)(center, region)
 
 
-bind_provider(
-    softplus_enclosure, "softplus", jax_provider="softplus", warp_provider="softplus/stable"
-)
+bind_provider(softplus_enclosure, "softplus", jax_provider="softplus", warp_provider="softplus")

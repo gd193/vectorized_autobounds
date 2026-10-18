@@ -27,7 +27,7 @@ def provider():
     from ...protocols import EnclosureProvider, EnclosureSpec
 
     return EnclosureProvider(
-        id="tanh/stable",
+        id="tanh",
         primitive="tanh",
         enclosures=tuple(
             EnclosureSpec(degree, factory) for degree, factory in ENCLOSURE_FACTORIES.items()

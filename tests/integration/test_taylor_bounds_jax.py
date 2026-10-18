@@ -24,7 +24,14 @@ jax.config.update("jax_enable_x64", True)
 
 
 # Degrees each primitive registers in JAX; softplus also has a degree-0 range.
-JAX_DEGREES = {"softplus": (0, 1, 2, 3), "exp": (1, 2, 3), "tanh": (1, 2, 3), "sigmoid": (1, 2, 3)}
+JAX_DEGREES = {
+    "softplus": (0, 1, 2, 3),
+    "exp": (1, 2, 3),
+    "tanh": (1, 2, 3),
+    "sigmoid": (1, 2, 3),
+    "sin": (1, 2),
+    "cos": (1, 2),
+}
 
 
 @pytest.mark.parametrize("primitive", sorted(PRIMITIVES))
@@ -35,8 +42,9 @@ def test_registered_degrees(primitive):
     assert registered == set(JAX_DEGREES[primitive])
 
 
-@pytest.mark.parametrize("primitive", sorted(PRIMITIVES))
-@pytest.mark.parametrize("degree", [1, 2, 3])
+@pytest.mark.parametrize(
+    "primitive,degree", [(p, d) for p in sorted(PRIMITIVES) for d in JAX_DEGREES[p] if d > 0]
+)
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("compiled", [False, True])
 def test_registered_activation_dispatch(
@@ -92,7 +100,7 @@ def test_registered_activation_dispatch(
 
 @pytest.mark.parametrize(
     "primitive,degree",
-    [(p, d) for p in sorted(PRIMITIVES) for d in (0, 4) if d not in JAX_DEGREES[p]],
+    [(p, d) for p in sorted(PRIMITIVES) for d in range(5) if d not in JAX_DEGREES[p]],
 )
 def test_migrated_activation_rejects_unsupported_degree(primitive, degree):
     """An unavailable new-provider degree cannot silently use legacy mathematics."""
@@ -278,6 +286,89 @@ def test_public_softplus_chain_evaluation(
             )
         except AssertionError as exc:
             failures.append(str(exc))
+    assert not failures, "\n".join(failures)
+    check.finish()
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("degree", [1, 2])
+@pytest.mark.parametrize("dim", [1, 2, 3])
+@pytest.mark.parametrize(
+    "implementation",
+    [
+        "jax",
+        pytest.param("warp", marks=pytest.mark.warp),
+        pytest.param("warp_fused", marks=pytest.mark.warp),
+    ],
+)
+def test_public_sin_affine_cos_contains_native(dtype, degree, dim, implementation):
+    """cos(sin(x @ W1 + b1) @ W2 + b2) through the default path: the sin/cos
+    transfer at degree 2. Signed weights mix coordinates, so cross terms and
+    sign changes enter both compositions; radii span many periods.
+
+    Reference: exact arithmetic on the stored weights and points (mpmath), not
+    native forward evaluation. Native rounding of intermediates such as
+    x @ W1 + b1 ~ 2000 at center 1000 moves sin by ~1e-5 in float32, and
+    float32 GPU matmul defaults to reduced precision; neither is under test.
+
+    Known failures (kept deliberately): misses of a few output ulps at radius
+    0.01 (float32; float64 degree 1), and ~700 ulp float32 misses at center 1000
+    and radius 0.01. Generic composition misses identically, and tanh graphs
+    show the same few-ulp misses: fixed coefficients of the affine layers are
+    rounded but not enclosed. At center 1000 the hidden pre-activation ~2000
+    rounds by ~1e-4 in float32, which sin passes on with unit slope.
+    """
+    from mpmath import mp
+
+    np_dtype = np.dtype(dtype)
+    rng = np.random.default_rng(dim)
+    w1, w2 = (rng.uniform(-2, 2, (dim, 3)), rng.uniform(-2, 2, (3, 2)))
+    b1, b2 = rng.uniform(-1, 1, 3), rng.uniform(-1, 1, 2)
+    w1, w2, b1, b2 = (jnp.asarray(v, dtype) for v in (w1, w2, b1, b2))
+    exact = [[[mp.mpf(float(v)) for v in row] for row in np.atleast_2d(m)] for m in (w1, w2)]
+    exact_b1, exact_b2 = ([mp.mpf(float(v)) for v in b] for b in (b1, b2))
+
+    def reference(x):
+        hidden = [
+            mp.sin(sum(mp.mpf(float(xi)) * exact[0][i][j] for i, xi in enumerate(x)) + exact_b1[j])
+            for j in range(3)
+        ]
+        return [
+            mp.cos(sum(h * exact[1][j][k] for j, h in enumerate(hidden)) + exact_b2[k])
+            for k in range(2)
+        ]
+
+    def forward(x):
+        return jnp.cos(jnp.sin(x @ w1 + b1) @ w2 + b2)
+
+    if implementation != "jax" and jax.default_backend() != "gpu":
+        pytest.skip("Warp JAX FFI requires CUDA")
+    bound_fn = ab.taylor_bounds(forward, degree, composition_implementation=implementation)
+    build = jax.jit(lambda x0, size: bound_fn(x0, trust_region_size=size))
+    check = ContainmentCheck(dtype=np_dtype, ulp_tolerance=4)
+    failures = []
+    offsets = rng.uniform(-1, 1, (64, dim))
+    offsets[:4] = np.sign(rng.uniform(-1, 1, (4, dim)))  # Corners.
+    with mp.workdps(50):
+        for center in (0.0, 0.37, -3.0, 1000.0):
+            for radius in (0.01, 0.5, 4.0, 40.0):
+                x0 = np.full(dim, center, np_dtype)
+                bounds = build(jnp.asarray(x0), jnp.asarray(2 * radius, dtype))
+                # Clip to the region as rounded in dtype, x0 -/+ radius.
+                r = np_dtype.type(radius)
+                points = np.clip((x0 + radius * offsets).astype(np_dtype), x0 - r, x0 + r)
+                result = jax.jit(jax.vmap(bounds))(jnp.asarray(points))
+                truth = np.array([reference(x) for x in points], dtype=object)
+                try:
+                    check.observe(
+                        np.asarray(result.lower).astype(object),
+                        np.asarray(result.upper).astype(object),
+                        truth,
+                        msg=f"{implementation} degree={degree} dim={dim} center={center} "
+                        f"radius={radius}",
+                    )
+                except AssertionError as exc:
+                    failures.append(str(exc))
     assert not failures, "\n".join(failures)
     check.finish()
 

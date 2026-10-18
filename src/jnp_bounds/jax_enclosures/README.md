@@ -27,6 +27,11 @@ A missing specialization falls back to existing generic polynomial arithmetic.
 Softplus's quadratic specialization supports every positive dimension; its cubic
 specialization supports dimension one. This is declared as
 `((2, ANY_DIMENSION), (3, 1))`, using the explicit marker from `protocols`.
+Sin and cos register their quadratic transfer under the `"standard"` algorithm,
+so ordinary `taylor_bounds` uses it at degree 2 in every dimension; its top
+coefficients obey a radius-free bound (see `sin/composition.py`). Shared
+quadratic-layout and elemental-evaluation helpers live in
+`primitives/_composition.py`.
 Capability dimensions reject `None`; actual composition requests require a
 positive integer dimension, never a wildcard. Each primitive package keeps its JAX
 numerics and per-degree constructors in `enclosures.py` (softplus also its
@@ -46,14 +51,17 @@ Other legacy primitives keep their existing callable implementations; there is
 no migration routing table. JAX provider imports do not load Warp.
 
 Public scalar dispatch and graph bindings use the registered providers for
-Softplus (degrees 0–3), sigmoid (degree 2), and tanh (degree 2), in float32 and
-float64. Native logistic and tanh graph primitives use these bindings.
+Softplus (degrees 0–3), exp, sigmoid and tanh (degrees 1–3), and sin and cos
+(degrees 1–2), in float32 and float64. Native exp, logistic, tanh, sin and cos
+graph primitives use these bindings; sin and cos share one periodic core in
+`sin/enclosures.py`.
 The scalar Softplus provider supports degree 0; the public graph API still
 requires a positive degree. Requests for unsupported degrees or dtypes of a migrated
 primitive raise explicitly instead of falling back to legacy formulas.
 Remaining primitives and derivative identities retain their existing paths.
 Selection happens in Python during tracing; this adds no GPU kernel dispatch.
-Warp support remains limited to the existing Softplus providers.
+Every migrated primitive also has a Warp provider; see `warp_kernels/README.md`
+for algorithm routing.
 
 Sigmoid and tanh scalar entry points live only in their provider packages
 (or resolve them with `get_enclosure`). The legacy `primitive_enclosures`

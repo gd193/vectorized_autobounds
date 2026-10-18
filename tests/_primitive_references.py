@@ -23,7 +23,11 @@ class PrimitiveReference:
     coefficients: Callable  # c -> (f^(k)(c)/k! for k = 0..3), without cancellation
     difference: Callable  # (c, x) -> f(x) - f(c) by an exact identity
     extrema: Mapping[int, tuple]  # degree d -> zeros of f^(d+1), where f^(d) can turn
-    even_hessian: bool = False  # f'' even and decreasing on [0, inf): Theorem 2 at degree 2
+    period: mp.mpf | None = None  # extrema repeat with this period
+    # (a, b) -> extremum p of f'' with f''(p + u) even and monotone in |u| on a
+    # window containing [a, b], else None: Theorem 2 at degree 2.
+    hessian_peak: Callable | None = None
+    increasing: bool = True
     reflect: Callable | None = None  # (R(-c, -x), d) -> R(c, x); used for c > 0
 
 
@@ -77,7 +81,8 @@ SOFTPLUS = PrimitiveReference(
     # 1 + e^x = (1 + e^c)(1 + sigmoid(c)*expm1(x - c)).
     lambda c, x: mp.log1p(sigmoid(c) * mp.expm1(x - c)),
     extrema={1: (), 2: (mp.mpf(0),), 3: _SIGMOID_TURNS},
-    even_hessian=True,
+    # f'' = sigmoid*(1 - sigmoid) is even and decreasing on [0, inf).
+    hessian_peak=lambda a, b: mp.mpf(0),
     # softplus(x) = x + softplus(-x): for c > 0, sigmoid(c) -> 1 and subtracting
     # sigmoid(c)*z would cancel exponentially many digits.
     reflect=lambda value, d: 1 - value if d == 1 else (-1) ** d * value,
@@ -106,7 +111,68 @@ EXP = PrimitiveReference(
     lambda c, x: mp.exp(c) * mp.expm1(x - c),
     extrema={1: (), 2: (), 3: ()},
 )
-PRIMITIVES = {p.name: p for p in (SOFTPLUS, TANH, SIGMOID, EXP)}
+
+
+def _periodic_peak(base):
+    """Extremum p = base + k*pi of f'' nearest the midpoint, if [a, b] lies in [p - pi, p + pi].
+
+    Translated by p and possibly negated, the Hessian of sin or cos is cos(u):
+    even, and decreasing on [0, pi].
+    """
+
+    def peak(a, b):
+        p = base + _PI * mp.nint(((a + b) / 2 - base) / _PI)
+        return p if p - _PI <= a and b <= p + _PI else None
+
+    return peak
+
+
+with mp.workdps(400):
+    _PI, _HALF_PI = +mp.pi, mp.pi / 2
+
+SIN = PrimitiveReference(
+    "sin",
+    mp.sin,
+    jnp.sin,
+    lambda c: (mp.sin(c), mp.cos(c), -mp.sin(c) / 2, -mp.cos(c) / 6),
+    lambda c, x: 2 * mp.cos((x + c) / 2) * mp.sin((x - c) / 2),
+    extrema={1: (mp.mpf(0),), 2: (_HALF_PI,)},
+    period=_PI,
+    hessian_peak=_periodic_peak(_HALF_PI),
+    increasing=False,
+)
+COS = PrimitiveReference(
+    "cos",
+    mp.cos,
+    jnp.cos,
+    lambda c: (mp.cos(c), -mp.sin(c), -mp.cos(c) / 2, mp.sin(c) / 6),
+    lambda c, x: -2 * mp.sin((x + c) / 2) * mp.sin((x - c) / 2),
+    extrema={1: (_HALF_PI,), 2: (mp.mpf(0),)},
+    period=_PI,
+    hessian_peak=_periodic_peak(mp.mpf(0)),
+    increasing=False,
+)
+PRIMITIVES = {p.name: p for p in (SOFTPLUS, TANH, SIGMOID, EXP, SIN, COS)}
+
+# Periodic turning points kept per region: consecutive ones alternate between
+# maxima and minima of f^(d), so a few at each end already give its range.
+_MAX_TURNS = 8
+
+
+def turning_points(spec: PrimitiveReference, degree: int, lower, upper) -> list:
+    """Zeros of f^(degree+1) strictly inside (lower, upper), periodic ones capped."""
+    a, b = mp.mpf(lower), mp.mpf(upper)
+    if spec.period is None:
+        return [p for p in spec.extrema[degree] if a < p < b]
+    points = []
+    for base in spec.extrema[degree]:
+        first = int(mp.floor((a - base) / spec.period)) + 1
+        last = int(mp.ceil((b - base) / spec.period)) - 1
+        ks = range(first, last + 1)
+        if len(ks) > _MAX_TURNS:
+            ks = [*ks[: _MAX_TURNS // 2], *ks[-_MAX_TURNS // 2 :]]
+        points += [base + k * spec.period for k in ks]
+    return sorted(p for p in points if a < p < b)
 
 
 def remainder_ratio(spec: PrimitiveReference, center, endpoint, degree: int):
@@ -128,35 +194,39 @@ def remainder_ratio(spec: PrimitiveReference, center, endpoint, degree: int):
     return +value
 
 
-def _theorem2(spec: PrimitiveReference, degree: int) -> bool:
-    return spec.even_hessian and degree == 2
+def _theorem2_peak(spec: PrimitiveReference, degree: int, lower, upper):
+    if degree != 2 or spec.hessian_peak is None:
+        return None
+    return spec.hessian_peak(lower, upper)
 
 
 def critical_points(spec: PrimitiveReference, degree: int, center, lower, upper):
     """Interior points where the remainder ratio is extremal or changes regime.
 
-    Theorem 2: the maximum at clip(-center). Otherwise the turning points of
-    f^(degree) inside the region.
+    Theorem 2: the extremum at the center reflected about the Hessian peak p,
+    clip(2p - center). Otherwise the turning points of f^(degree) inside the region.
     """
     c, a, b = mp.mpf(center), mp.mpf(lower), mp.mpf(upper)
-    if _theorem2(spec, degree):
-        return [min(max(-c, a), b)]
-    return [p for p in spec.extrema[degree] if a < p < b]
+    if (p := _theorem2_peak(spec, degree, a, b)) is not None:
+        return [min(max(2 * p - c, a), b)]
+    return turning_points(spec, degree, a, b)
 
 
 def top_coefficient_reference(spec: PrimitiveReference, degree: int, center, lower, upper):
     """Reference interval for the top coefficient and the rule that produced it.
 
-    Theorem 2 of Streeter & Dillon for an even-symmetric Hessian at degree 2,
-    sharp on every region. Otherwise their Corollary 1: where f^(degree) has no
+    Theorem 2 of Streeter & Dillon at degree 2 where the Hessian is even and
+    monotone about a peak on a window containing the region (softplus: every
+    region; sin/cos: within pi of an extremum of f''), sharp there. Otherwise their Corollary 1: where f^(degree) has no
     turning point in the region it is monotone and the endpoint ratios are the
     sharp interval; else (1/degree!) times the exact range of f^(degree), which
     is a valid but not sharp interval. Assumes lower <= center <= upper.
     """
     c, a, b = mp.mpf(center), mp.mpf(lower), mp.mpf(upper)
     ratio = lambda x: remainder_ratio(spec, c, x, degree)
-    if _theorem2(spec, degree):
-        return min(ratio(a), ratio(b)), ratio(min(max(-c, a), b)), "Theorem 2"
+    if (p := _theorem2_peak(spec, degree, a, b)) is not None:
+        values = [ratio(x) for x in (a, b, min(max(2 * p - c, a), b))]
+        return min(values), max(values), "Theorem 2"
     inside = critical_points(spec, degree, c, a, b)
     if not inside:
         ends = (ratio(a), ratio(b))

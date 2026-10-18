@@ -21,15 +21,19 @@ _ELEMENTWISE_PRIMITIVE_ENCLOSURES = {
         static_params=(("exponent", 1 / 3),),
         provider=functools.partial(primitive_enclosures.pow_enclosure, 1 / 3),
     ),
-    jax.lax.exp_p: PrimitiveBinding(identity="exp", jax_provider="exp"),
+    jax.lax.cos_p: PrimitiveBinding(identity="cos", jax_provider="cos", warp_provider="cos"),
+    jax.lax.exp_p: PrimitiveBinding(identity="exp", jax_provider="exp", warp_provider="exp"),
     jax.lax.log_p: PrimitiveBinding(identity="log", provider=primitive_enclosures.log_enclosure),
-    jax.lax.logistic_p: PrimitiveBinding(identity="sigmoid", jax_provider="sigmoid"),
-    jax.lax.tanh_p: PrimitiveBinding(identity="tanh", jax_provider="tanh"),
+    jax.lax.logistic_p: PrimitiveBinding(
+        identity="sigmoid", jax_provider="sigmoid", warp_provider="sigmoid"
+    ),
+    jax.lax.tanh_p: PrimitiveBinding(identity="tanh", jax_provider="tanh", warp_provider="tanh"),
     jax.lax.rsqrt_p: PrimitiveBinding(
         identity="pow",
         static_params=(("exponent", -0.5),),
         provider=functools.partial(primitive_enclosures.pow_enclosure, -0.5),
     ),
+    jax.lax.sin_p: PrimitiveBinding(identity="sin", jax_provider="sin", warp_provider="sin"),
     jax.lax.sqrt_p: PrimitiveBinding(
         identity="pow",
         static_params=(("exponent", 0.5),),
@@ -146,7 +150,7 @@ _register_elementwise_function(
 )
 _register_elementwise_function(
     jax.nn.softplus,
-    PrimitiveBinding(identity="softplus", jax_provider="softplus", warp_provider="softplus/stable"),
+    PrimitiveBinding(identity="softplus", jax_provider="softplus", warp_provider="softplus"),
 )
 _register_elementwise_function(jax.nn.swish, primitive_enclosures.swish_enclosure, identity="swish")
 _register_elementwise_function(jax.nn.relu, primitive_enclosures.relu_enclosure, identity="relu")
@@ -329,10 +333,7 @@ def batched_elementwise_funs(arithmetic, query_region):
     Registered Warp providers declare their supported layouts. Other rules
     retain the ordinary single-query interpreter path.
     """
-    if not (
-        arithmetic.softplus_cheap
-        and arithmetic.composition_implementation in ("warp", "warp_fused")
-    ):
+    if arithmetic.composition_implementation not in ("warp", "warp_fused"):
         return {}
     from jnp_bounds.warp_kernels.api import supported_composition_layouts
 
@@ -341,13 +342,14 @@ def batched_elementwise_funs(arithmetic, query_region):
             arithmetic, get_enclosure, query_region=query_region
         )
         for primitive, get_enclosure in _ELEMENTWISE_PRIMITIVE_ENCLOSURES.items()
-        if get_enclosure.warp_provider is not None
-        and not get_enclosure.static_params
+        if not get_enclosure.static_params
+        and (algorithm := arithmetic.warp_algorithm(get_enclosure)) is not None
         and supported_composition_layouts(
             arithmetic.dim,
             arithmetic.max_degree,
             primitive=get_enclosure.identity,
             provider=get_enclosure.warp_provider,
+            algorithm=algorithm,
         )
     }
 

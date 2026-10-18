@@ -21,4 +21,4 @@ def tanh_enclosure(center, region, degree):
     return get_enclosure("tanh", degree, dtype=center.dtype)(center, region)
 
 
-bind_provider(tanh_enclosure, "tanh", jax_provider="tanh")
+bind_provider(tanh_enclosure, "tanh", jax_provider="tanh", warp_provider="tanh")

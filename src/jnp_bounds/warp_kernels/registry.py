@@ -4,8 +4,10 @@ from functools import cache
 
 import warp as wp
 
+from .primitives.cos import provider as cos_provider
 from .primitives.exp import provider as exp_provider
 from .primitives.sigmoid import provider as sigmoid_provider
+from .primitives.sin import provider as sin_provider
 from .primitives.softplus import provider as softplus_provider
 from .primitives.tanh import provider as tanh_provider
 from .protocols import CompositionAlgorithm, CompositionFunctions, EnclosureProvider
@@ -115,3 +117,5 @@ register_provider(softplus_provider(), default=True)
 register_provider(exp_provider(), default=True)
 register_provider(tanh_provider(), default=True)
 register_provider(sigmoid_provider(), default=True)
+register_provider(sin_provider(), default=True)
+register_provider(cos_provider(), default=True)

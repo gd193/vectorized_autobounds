@@ -4,6 +4,8 @@ from types import MappingProxyType
 
 import numpy as np
 
+from jnp_bounds.jax_enclosures.primitives.cos.composition import COMPOSITION as _COS
+from jnp_bounds.jax_enclosures.primitives.sin.composition import COMPOSITION as _SIN
 from jnp_bounds.jax_enclosures.primitives.softplus.composition import COMPOSITION as _SOFTPLUS
 from jnp_bounds.jax_enclosures.protocols import ANY_DIMENSION, CompositionSpec
 
@@ -19,7 +21,8 @@ def register_composition(spec: CompositionSpec) -> None:
     _compositions[key] = spec
 
 
-register_composition(_SOFTPLUS)
+for _spec in (_SOFTPLUS, _SIN, _COS):
+    register_composition(_spec)
 
 
 def resolve_composition(primitive, algorithm, *, degree, dim, dtype):

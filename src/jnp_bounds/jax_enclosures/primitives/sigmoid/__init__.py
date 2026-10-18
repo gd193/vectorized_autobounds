@@ -21,4 +21,4 @@ def sigmoid_enclosure(center, region, degree):
     return get_enclosure("sigmoid", degree, dtype=center.dtype)(center, region)
 
 
-bind_provider(sigmoid_enclosure, "sigmoid", jax_provider="sigmoid")
+bind_provider(sigmoid_enclosure, "sigmoid", jax_provider="sigmoid", warp_provider="sigmoid")

@@ -21,4 +21,4 @@ def exp_enclosure(center, region, degree):
     return get_enclosure("exp", degree, dtype=center.dtype)(center, region)
 
 
-bind_provider(exp_enclosure, "exp", jax_provider="exp")
+bind_provider(exp_enclosure, "exp", jax_provider="exp", warp_provider="exp")

@@ -22,45 +22,63 @@ from jnp_bounds.types import (
     TaylorEnclosure,
 )
 from tests._primitive_cases import settings
+from tests._primitive_references import PRIMITIVES
 
-_COMPOSITION = settings()["softplus_quadratic"]
+_COMPOSITION = settings()["quadratic_composition"]
+# Backends for each algorithm. On Warp, "standard" is the provider's algorithm of
+# that name (sin/cos transfer) or its generic composition (softplus).
+_IMPLEMENTATIONS = {
+    "standard": ("jax", "warp", "warp_fused"),
+    "softplus_cheap": ("jax", "warp", "warp_fused"),
+}
+
+
+def _has_standard(primitive: str) -> bool:
+    """Whether the default path has a registered specialization (else generic)."""
+    from jnp_bounds.jax_enclosures.composition import COMPOSITIONS
+
+    return (primitive, "standard") in COMPOSITIONS
 
 
 @pytest.mark.parametrize("dtype", [np.dtype(d).type for d in _COMPOSITION["dtypes"]])
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize(
-    "dim,algorithm,implementation",
+    "primitive,dim,algorithm,implementation",
     [
         pytest.param(
+            primitive,
             dim,
             algorithm,
             implementation,
             # Generic multivariate composition produces a large XLA graph,
             # including in eager mode through its internally jitted operations.
             marks=(
-                [pytest.mark.slow]
-                if algorithm is None and dim >= 2
-                else [pytest.mark.warp]
+                [pytest.mark.warp]
                 if implementation != "jax"
+                else [pytest.mark.slow]
+                if algorithm == "standard" and dim >= 2 and not _has_standard(primitive)
                 else []
             ),
         )
+        for primitive, algorithms in _COMPOSITION["algorithms"].items()
         for dim in _COMPOSITION["dimensions"]
-        for algorithm, implementation in (
-            (None, "jax"),
-            ("softplus_cheap", "jax"),
-            ("softplus_cheap", "warp"),
-            ("softplus_cheap", "warp_fused"),
-        )
+        for algorithm in algorithms
+        for implementation in _IMPLEMENTATIONS[algorithm]
     ],
 )
-def test_softplus_cheap_quotient(dtype, compiled, algorithm, implementation, dim):
-    """Exact mathematical quotient of stored inputs, not rounded JAX softplus."""
+def test_quadratic_composition_quotient(primitive, dtype, compiled, algorithm, implementation, dim):
+    """Exact mathematical quotient of stored inputs, not the rounded native function."""
+    from importlib import import_module
+
     from mpmath import mp
 
-    from jnp_bounds.primitive_enclosures import softplus_enclosure
     from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
     from tests._containment import ContainmentCheck
+
+    spec = PRIMITIVES[primitive]
+    enclosure = getattr(
+        import_module(f"jnp_bounds.jax_enclosures.primitives.{primitive}"), f"{primitive}_enclosure"
+    )
 
     if implementation != "jax" and jax.default_backend() != "gpu":
         pytest.skip("Warp JAX FFI requires CUDA")
@@ -78,9 +96,12 @@ def test_softplus_cheap_quotient(dtype, compiled, algorithm, implementation, dim
 
     def compose(inner, region):
         arithmetic = TaylorEnclosureArithmetic(
-            2, region, composition_algorithm=algorithm, composition_implementation=implementation
+            2,
+            region,
+            composition_algorithm=None if algorithm == "standard" else algorithm,
+            composition_implementation=implementation,
         )
-        return arithmetic.get_elementwise_fun(softplus_enclosure)(inner)
+        return arithmetic.get_elementwise_fun(enclosure)(inner)
 
     # Box endpoints are runtime inputs: compile once, not once per box.
     f = jax.jit(compose) if compiled else compose
@@ -113,11 +134,11 @@ def test_softplus_cheap_quotient(dtype, compiled, algorithm, implementation, dim
                 weights = np.prod(direction ** exponents[dim + 1 :], axis=1)
                 for i, row in enumerate(np.asarray(data).tolist()):
                     c = mp.mpf(row[0])
+                    _, slope, curvature = spec.coefficients(c)[:3]
                     g = sum(
                         mp.mpf(float(v)) * int(w)
                         for v, w in zip(np.asarray(inner.real_coeffs[1:, i]), linear_weights)
                     )
-                    s = 1 / (1 + mp.exp(-c))
 
                     def project(lo, hi, upper):
                         return sum(
@@ -140,13 +161,13 @@ def test_softplus_cheap_quotient(dtype, compiled, algorithm, implementation, dim
                             z = mp.mpf(float(z))
                             v = z * (g + a * z)
                             psi = (
-                                (mp.log1p(mp.exp(c + v)) - mp.log1p(mp.exp(c)) - s * v) / z**2
+                                (spec.difference(c, c + v) - slope * v) / z**2
                                 if z
-                                else s * (1 - s) * g * g / 2
+                                else curvature * g * g
                             )
                             lows.append(low)
                             highs.append(high)
-                            truths.append(s * a + psi)
+                            truths.append(slope * a + psi)
             try:
                 # Check the whole region before raising: one earlier <=4-ULP
                 # miss cannot hide a larger miss later in the batch.
@@ -154,7 +175,7 @@ def test_softplus_cheap_quotient(dtype, compiled, algorithm, implementation, dim
                     lows,
                     highs,
                     truths,
-                    msg=f"{implementation} {algorithm or 'standard'} quotient dim={dim} {dtype} Z=({zl},{zh}); "
+                    msg=f"{primitive} {implementation} {algorithm} quotient dim={dim} {dtype} Z=({zl},{zh}); "
                     f"index=(ray*states+state)*{2 * _COMPOSITION['samples']}+a_endpoint*{_COMPOSITION['samples']}+z_index",
                 )
             except AssertionError as exc:
@@ -384,6 +405,45 @@ def test_softplus_cheap_uses_standard_fallback():
     arithmetic.compose_standard_enclosures = fallback
     arithmetic.get_elementwise_fun(softplus_enclosure)(inner, None)
     fallback.assert_called_once()
+
+
+@pytest.mark.parametrize("primitive", ["sin", "cos"])
+@pytest.mark.parametrize("dim", [1, 2, 3])
+@pytest.mark.parametrize("case", ["signed", "interval_top", "zero_linear", "affine"])
+def test_sincos_transfer_coefficients_are_radius_free(primitive, dim, case):
+    """|B_ij| <= gamma_ij*|g_i*g_j|/2 + max|A_ij| at every radius, as the transfer
+    promises in exact reals; generic expansion grows like A**2*r**2 instead."""
+    from importlib import import_module
+
+    from jnp_bounds.enclosure_arithmetic import _standard_composition_algorithm
+    from jnp_bounds.polynomial_layout import quadratic_layout
+
+    enclosure = getattr(
+        import_module(f"jnp_bounds.jax_enclosures.primitives.{primitive}"), f"{primitive}_enclosure"
+    )
+    axes, pairs = quadratic_layout(dim)
+    g = np.array([1.5, -2.0, 0.75][:dim]) * (case != "zero_linear")
+    n = 0 if case == "affine" else len(pairs)
+    a_lo = np.array([-3.0, 1.0, -0.5, 2.0, -1.25, 0.25][:n])
+    a_hi = a_lo + (0.5 if case == "interval_top" else 0.0)
+    inner = MixedIntervalPolynomial.create(
+        jnp.asarray(np.concatenate(([0.7], g[list(axes)]))[:, None]),
+        Interval(jnp.asarray(a_lo[:, None]), jnp.asarray(a_hi[:, None])),
+        dim=dim,
+    )
+    i, j = (np.asarray(x) for x in zip(*pairs, strict=False))
+    a_max = np.maximum(np.abs(a_lo), np.abs(a_hi)) if n else np.zeros(len(pairs))
+    bound = np.where(i == j, 1, 2) * np.abs(g[i] * g[j]) / 2 + a_max
+    for radius in (1e-2, 1.0, 1e2, 1e4):
+        region = Interval(jnp.full((dim,), -radius), jnp.full((dim,), radius))
+        out = TaylorEnclosureArithmetic(2, region).get_elementwise_fun(enclosure)(inner)
+        top = np.maximum(np.abs(out.interval_coeffs.lower), np.abs(out.interval_coeffs.upper))
+        assert np.all(top[:, 0] <= bound * (1 + 1e-12) + 1e-300), (radius, top[:, 0], bound)
+    if case == "signed":
+        generic = TaylorEnclosureArithmetic(
+            2, region, composition_algorithm=_standard_composition_algorithm
+        ).get_elementwise_fun(enclosure)(inner)
+        assert np.max(np.abs(generic.interval_coeffs.upper)) > 1e3 * np.max(bound)
 
 
 @pytest.mark.parametrize("dim", [1, 2, 3])

@@ -58,7 +58,7 @@ def provider():
     from .compositions import composition_factory
 
     return EnclosureProvider(
-        id="softplus/stable",
+        id="softplus",
         primitive="softplus",
         enclosures=tuple(
             EnclosureSpec(degree, factory) for degree, factory in ENCLOSURE_FACTORIES.items()

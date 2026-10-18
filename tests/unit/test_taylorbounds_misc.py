@@ -227,10 +227,17 @@ def test_batched_bounds_rejects_invalid_shapes(argument: str, shape: tuple[int, 
 
 
 @pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
-def test_batched_bounds_rejects_standard_warp_at_factory(implementation: str) -> None:
+@pytest.mark.parametrize("degree,algorithm", [(4, None), (2, lambda *args: None)])
+def test_batched_bounds_rejects_unsupported_warp_at_factory(implementation, degree, algorithm):
     # A constant function must reject too, before any Warp code is needed.
-    with pytest.raises(ValueError, match="degree-2 softplus_cheap"):
-        taylor_bounds(lambda x: 1.0, 2, batched=True, composition_implementation=implementation)
+    with pytest.raises(ValueError, match="Coefficient-major Warp batching"):
+        taylor_bounds(
+            lambda x: 1.0,
+            degree,
+            batched=True,
+            composition_algorithm=algorithm,
+            composition_implementation=implementation,
+        )
 
 
 @pytest.mark.parametrize("batched", [False, True])
