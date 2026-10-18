@@ -8,7 +8,6 @@ ULP deferral policy: positive misses up to the threshold xfail; larger misses fa
 from __future__ import annotations
 
 from importlib import import_module
-from itertools import product
 
 import jax
 import jax.numpy as jnp
@@ -19,17 +18,30 @@ from jnp_bounds import autobounds as ab
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.types import Interval
 from tests._containment import ContainmentCheck
+from tests._primitive_references import PRIMITIVES
 
 jax.config.update("jax_enable_x64", True)
 
 
-_NATIVE = {"softplus": jax.nn.softplus, "sigmoid": jax.nn.sigmoid, "tanh": jnp.tanh, "exp": jnp.exp}
+# Degrees each primitive registers in JAX; softplus also has a degree-0 range.
+JAX_DEGREES = {"softplus": (0, 1, 2, 3), "exp": (1, 2, 3), "tanh": (1, 2, 3), "sigmoid": (1, 2, 3)}
 
 
-@pytest.mark.parametrize("primitive", ["softplus", "sigmoid", "tanh", "exp"])
+@pytest.mark.parametrize("primitive", sorted(PRIMITIVES))
+def test_registered_degrees(primitive):
+    from jnp_bounds.jax_enclosures import registry
+
+    registered = {degree for name, degree, _, _ in registry._entries if name == primitive}
+    assert registered == set(JAX_DEGREES[primitive])
+
+
+@pytest.mark.parametrize("primitive", sorted(PRIMITIVES))
+@pytest.mark.parametrize("degree", [1, 2, 3])
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("compiled", [False, True])
-def test_registered_activation_dispatch(primitive, dtype, compiled, representation, monkeypatch):
+def test_registered_activation_dispatch(
+    primitive, degree, dtype, compiled, representation, monkeypatch
+):
     """Named/scalar dispatch and eager/JIT bounds all reach the new provider."""
     from dataclasses import replace
 
@@ -38,10 +50,10 @@ def test_registered_activation_dispatch(primitive, dtype, compiled, representati
     from jnp_bounds.elementwise_functions import FunctionId
     from jnp_bounds.jax_enclosures import registry
 
-    native = _NATIVE[primitive]
+    native = PRIMITIVES[primitive].native
     center = jnp.asarray([0.25], dtype)
     region = ia.from_endpoints(center - 0.5, center + 0.5, like=representation)
-    spec = registry.resolve(primitive, 2, dtype)
+    spec = registry.resolve(primitive, degree, dtype)
     expected = spec.enclosure(center, region)
     calls = []
 
@@ -51,7 +63,7 @@ def test_registered_activation_dispatch(primitive, dtype, compiled, representati
 
     monkeypatch.setitem(
         registry._entries,
-        (primitive, 2, np.dtype(dtype), spec.provider),
+        (primitive, degree, np.dtype(dtype), spec.provider),
         replace(spec, enclosure=selected),
     )
     for scalar in (
@@ -61,11 +73,11 @@ def test_registered_activation_dispatch(primitive, dtype, compiled, representati
         ),
         lambda c, r, d: pe.get_elementwise_taylor_enclosure(FunctionId(primitive), c, r, d),
     ):
-        jax.tree.map(np.testing.assert_array_equal, scalar(center, region, 2), expected)
+        jax.tree.map(np.testing.assert_array_equal, scalar(center, region, degree), expected)
     calls.clear()
     build = ab.taylor_bounds(
         native,
-        2,
+        degree,
         interval_representation="endpoints" if representation is Interval else "midpoint_radius",
     )
     evaluate = lambda x: build(x, trust_region_size=jnp.asarray(1, dtype))
@@ -73,13 +85,14 @@ def test_registered_activation_dispatch(primitive, dtype, compiled, representati
     assert calls and all(t is representation for t in calls)
     assert type(result.interval_coeffs) is representation
     np.testing.assert_array_equal(result.real_coeffs[0], jax.jit(native)(center))
-    derivative = jax.jit(lambda x: jax.jvp(native, (x,), (jnp.ones_like(x),))[1])(center)
-    np.testing.assert_array_equal(result.real_coeffs[1], derivative)
+    if degree >= 2:
+        derivative = jax.jit(lambda x: jax.jvp(native, (x,), (jnp.ones_like(x),))[1])(center)
+        np.testing.assert_array_equal(result.real_coeffs[1], derivative)
 
 
 @pytest.mark.parametrize(
     "primitive,degree",
-    [("softplus", 4), *product(("sigmoid", "tanh"), (0, 1, 3)), ("exp", 0), ("exp", 4)],
+    [(p, d) for p in sorted(PRIMITIVES) for d in (0, 4) if d not in JAX_DEGREES[p]],
 )
 def test_migrated_activation_rejects_unsupported_degree(primitive, degree):
     """An unavailable new-provider degree cannot silently use legacy mathematics."""
@@ -88,7 +101,7 @@ def test_migrated_activation_rejects_unsupported_degree(primitive, degree):
 
     center = jnp.asarray([0.25], jnp.float32)
     region = Interval(center - 0.5, center + 0.5)
-    native = _NATIVE[primitive]
+    native = PRIMITIVES[primitive].native
     for request in (
         lambda: getattr(
             import_module(f"jnp_bounds.jax_enclosures.primitives.{primitive}"),

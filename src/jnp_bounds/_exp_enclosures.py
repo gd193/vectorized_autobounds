@@ -26,29 +26,14 @@ _tanh_enclosures). The budgets are checked against high-precision references;
 they are not a formal rounding-error proof.
 """
 
-from fractions import Fraction
-from functools import cache
 from math import factorial
 
 import jax.numpy as jnp
 import numpy as np
 
-from jnp_bounds._softplus_enclosures import _horner
+from jnp_bounds._enclosure_numerics import _horner
+from jnp_bounds._exp_coefficients import _EXP_T_SERIES, _K_EXP, _series
 from jnp_bounds.types import Interval, jax_NDArray
-
-_EXP_T_SERIES = 1.0
-
-# Terms keep the truncation tail at |t| = 1 below eps/16 of E_d(-1) >= 0.13/d!.
-_TERMS = {np.dtype("float32"): 13, np.dtype("float64"): 20}
-
-# Outward widening in multiples of eps of the summed term magnitudes.
-_K_EXP = 8
-
-
-@cache
-def _series(degree: int, dtype: np.dtype) -> tuple[float, ...]:
-    """1/(d+j)! from exact rationals, rounded once to binary64."""
-    return tuple(float(Fraction(1, factorial(degree + j))) for j in range(_TERMS[dtype]))
 
 
 def _ratio_bounds(x0: jax_NDArray, x: jax_NDArray, degree: int) -> Interval:

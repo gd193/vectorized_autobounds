@@ -1,9 +1,11 @@
-"""Backend-neutral tanh series tables and error-budget constants."""
+"""Backend-neutral tanh series tables, error-budget constants and turning points."""
 
 from fractions import Fraction
 from math import comb, factorial
 
 import numpy as np
+
+# --- Series --------------------------------------------------------------------
 
 _TANH_T_SERIES = 0.5
 
@@ -35,6 +37,14 @@ def _tail_coefficients(count: int) -> tuple[float, ...]:
 _P_F32 = _tail_coefficients(9)
 _P_F64 = _tail_coefficients(17)
 
+
+def _series(dtype: np.dtype) -> tuple[float, ...]:
+    """P table for the working dtype, resolved at trace time."""
+    return _P_F32 if dtype == np.float32 else _P_F64
+
+
+# --- Padding -------------------------------------------------------------------
+
 # Outward widening in multiples of eps, applied to the summed magnitudes of the
 # contributing terms rather than to |R|: the ratio has genuine zeros, where the
 # tangent at x0 crosses the inflected curve. A sweep of 33k center/offset pairs
@@ -44,12 +54,18 @@ _P_F64 = _tail_coefficients(17)
 _K_TANH_SERIES = 8
 _K_TANH_DIRECT = 8
 
-# Zeros of tanh''': +/- atanh(1/sqrt(3)). tanh'' is decreasing between them and
-# increasing outside. The peak of tanh''/2 = -tanh*sech**2 is 2/(3*sqrt(3)) at -alpha.
+# --- Turning points of the top-coefficient derivative ----------------------------
+# The decimals are rounded; callers pad outward.
+
+# Degree 2: zeros of tanh''' are +/- atanh(1/sqrt(3)) = +/- alpha. tanh'' is
+# decreasing between them and increasing outside. The peak of tanh''/2 =
+# -tanh*sech**2 is 2/(3*sqrt(3)) at -alpha.
 _TANH_ALPHA = 0.6584789484624084
 _TANH_PEAK = 0.3849001794597505
 
-
-def _series(dtype: np.dtype) -> tuple[float, ...]:
-    """P table for the working dtype, resolved at trace time."""
-    return _P_F32 if dtype == np.float32 else _P_F64
+# Degree 3: nonzero zeros of the fourth derivative are +/- atanh(sqrt(2/3)) =
+# +/- beta. The third derivative over 3! ranges over [-1/3, 1/9]: -1/3 at 0 and
+# 1/9 at +/- beta.
+_TANH_BETA = 1.1462158347805889
+_TANH_CUBIC_PEAK = 1 / 9
+_TANH_CUBIC_TROUGH = -1 / 3

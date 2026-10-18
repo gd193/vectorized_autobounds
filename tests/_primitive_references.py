@@ -64,6 +64,10 @@ with mp.workdps(400):
     _ALPHA = mp.atanh(1 / mp.sqrt(3))
     _TANH_TURNS = (-_ALPHA, _ALPHA)
     _SIGMOID_TURNS = (-2 * _ALPHA, 2 * _ALPHA)
+    # atanh(sqrt(2/3)) zeroes 3*tanh**2 - 2, the nonzero turning points of tanh's third derivative.
+    _BETA = mp.atanh(mp.sqrt(mp.mpf(2) / 3))
+    _TANH_CUBIC_TURNS = (-_BETA, mp.mpf(0), _BETA)
+    _SIGMOID_CUBIC_TURNS = (-2 * _BETA, mp.mpf(0), 2 * _BETA)
 
 SOFTPLUS = PrimitiveReference(
     "softplus",
@@ -84,7 +88,7 @@ TANH = PrimitiveReference(
     jnp.tanh,
     _tanh_coefficients,
     _tanh_difference,
-    extrema={2: _TANH_TURNS},
+    extrema={1: (mp.mpf(0),), 2: _TANH_TURNS, 3: _TANH_CUBIC_TURNS},
 )
 SIGMOID = PrimitiveReference(
     "sigmoid",
@@ -92,7 +96,7 @@ SIGMOID = PrimitiveReference(
     jax.nn.sigmoid,
     _sigmoid_coefficients,
     lambda c, x: _tanh_difference(c / 2, x / 2) / 2,
-    extrema={2: _SIGMOID_TURNS},
+    extrema={1: (mp.mpf(0),), 2: _SIGMOID_TURNS, 3: _SIGMOID_CUBIC_TURNS},
 )
 EXP = PrimitiveReference(
     "exp",

@@ -26,6 +26,7 @@ from jnp_bounds.warp_kernels import (
 )
 from jnp_bounds.warp_kernels.common.types import get_enclosure_types
 from tests._containment import ContainmentCheck
+from tests._primitive_references import PRIMITIVES
 
 pytestmark = pytest.mark.warp
 jax.config.update("jax_enable_x64", True)
@@ -150,80 +151,27 @@ def test_common_reduction(dtype, dim, degree):
         assert actual_hi >= expected_hi
 
 
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-@pytest.mark.parametrize(
-    "degree,dim", [(1, 1), (1, 3), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2), (3, 3)]
-)
-@pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("representation", [Interval, MidpointRadius])
-def test_new_primitive_uses_common_composition(dtype, degree, dim, fused, representation):
-    fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
-    count = dim_degree_to_coeff_len_cache[dim, degree]
-    real = ((np.arange(fixed) % 5 - 2) / 16).astype(dtype)
-    lower, upper = (
-        np.full(count - fixed, -0.125, dtype=dtype),
-        np.full(count - fixed, 0.25, dtype=dtype),
-    )
-    inner = MixedIntervalPolynomial.create(
-        jnp.asarray(real[:, None]),
-        ia.from_endpoints(
-            jnp.asarray(lower[:, None]), jnp.asarray(upper[:, None]), like=representation
-        ),
-        dim=dim,
-    )
-    region = ia.from_endpoints(
-        jnp.full(dim, -0.5, dtype=dtype), jnp.full(dim, 0.25, dtype=dtype), like=representation
-    )
-    actual = jax.jit(
-        lambda p: compose_enclosure(
-            p, region, fused=fused, degree=degree, primitive="test_polynomial", algorithm="generic"
+def compose_layouts(test):
+    """Every generic-composition layout: dtype, degree/dimension, fused, representation."""
+    for mark in reversed(
+        (
+            pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64]),
+            pytest.mark.parametrize(
+                "degree,dim", [(1, 1), (1, 3), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2), (3, 3)]
+            ),
+            pytest.mark.parametrize("fused", [False, True]),
+            pytest.mark.parametrize("representation", [Interval, MidpointRadius]),
         )
-    )(inner)
-    rr = np.asarray(actual.real_coeffs)[:, 0]
-    al, au = (np.asarray(x)[:, 0] for x in ia.endpoints(actual.interval_coeffs))
-    assert type(actual.interval_coeffs) is representation
-    assert np.all(al <= au)
-    exponents = dim_degree_to_exponents_cache.static[dim, degree][0]
-    for z in product(*[[-0.5, 0.0, 0.125, 0.25]] * dim):
-        value_l, value_u = evaluate(real, lower, upper, exponents, z)
-        output_l, output_u = evaluate(rr, al, au, exponents, z)
-        # For the polynomial primitive, range of endpoints (and zero for square).
-        reference_l, reference_u = value_l**degree, value_u**degree
-        if degree == 2:
-            reference_l, reference_u = min(reference_l, reference_u), max(reference_l, reference_u)
-            if value_l <= 0 <= value_u:
-                reference_l = 0.0
-        assert output_l <= reference_l
-        assert output_u >= reference_u
-    assert rr[0] == real[0] ** degree
+    ):
+        test = mark(test)
+    return test
 
 
-def _exact_evaluate(real, lower, upper, exponents, offset):
-    """evaluate() in mpmath, for output coefficients that are not dyadic."""
-    monomials = [mp.mpf(1) for _ in exponents]
-    for i, alpha in enumerate(exponents):
-        for z, k in zip(offset, alpha, strict=True):
-            monomials[i] *= mp.mpf(z) ** int(k)
-    fixed = len(real)
-    base = sum(mp.mpf(float(c)) * m for c, m in zip(real, monomials[:fixed], strict=True))
-    tail = list(zip(lower, upper, monomials[fixed:], strict=True))
-    low = sum((mp.mpf(float(lo if m >= 0 else hi)) * m for lo, hi, m in tail), mp.mpf(0))
-    high = sum((mp.mpf(float(hi if m >= 0 else lo)) * m for lo, hi, m in tail), mp.mpf(0))
-    return base + low, base + high
+def compose_dyadic(primitive, dtype, degree, dim, fused, representation):
+    """Compose a dyadic inner polynomial over [-0.5, 0.25]^dim with the generic algorithm.
 
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-@pytest.mark.parametrize(
-    "degree,dim", [(1, 1), (1, 3), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2), (3, 3)]
-)
-@pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("representation", [Interval, MidpointRadius])
-def test_exp_uses_common_composition(dtype, degree, dim, fused, representation):
-    """Registered exp with generic composition contains native exp of the inner range.
-
-    Inner coefficients are dyadic, so its pointwise range is exact in float64 and
-    representable in dtype; jnp.exp is monotone, so its values at the range
-    endpoints bound it. Output polynomials are evaluated exactly in mpmath.
+    Returns the inner (real, lower, upper), the output (real, lower, upper) and the
+    exponents; asserts the output keeps the representation and ordered endpoints.
     """
     fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
     count = dim_degree_to_coeff_len_cache[dim, degree]
@@ -244,17 +192,69 @@ def test_exp_uses_common_composition(dtype, degree, dim, fused, representation):
     )
     actual = jax.jit(
         lambda p: compose_enclosure(
-            p, region, fused=fused, degree=degree, primitive="exp", algorithm="generic"
+            p, region, fused=fused, degree=degree, primitive=primitive, algorithm="generic"
         )
     )(inner)
     rr = np.asarray(actual.real_coeffs)[:, 0]
     al, au = (np.asarray(x)[:, 0] for x in ia.endpoints(actual.interval_coeffs))
     assert type(actual.interval_coeffs) is representation
     assert np.all(al <= au)
-    native = jax.jit(jnp.exp)
-    assert rr[0] == np.asarray(native(jnp.asarray(real[0])))
     exponents = dim_degree_to_exponents_cache.static[dim, degree][0]
-    offsets = list(product(*[[-0.5, 0.0, 0.125, 0.25]] * dim))
+    return (real, lower, upper), (rr, al, au), exponents
+
+
+OFFSETS = [-0.5, 0.0, 0.125, 0.25]
+
+
+@compose_layouts
+def test_new_primitive_uses_common_composition(dtype, degree, dim, fused, representation):
+    inner, output, exponents = compose_dyadic(
+        "test_polynomial", dtype, degree, dim, fused, representation
+    )
+    for z in product(*[OFFSETS] * dim):
+        value_l, value_u = evaluate(*inner, exponents, z)
+        output_l, output_u = evaluate(*output, exponents, z)
+        # For the polynomial primitive, range of endpoints (and zero for square).
+        reference_l, reference_u = value_l**degree, value_u**degree
+        if degree == 2:
+            reference_l, reference_u = min(reference_l, reference_u), max(reference_l, reference_u)
+            if value_l <= 0 <= value_u:
+                reference_l = 0.0
+        assert output_l <= reference_l
+        assert output_u >= reference_u
+    assert output[0][0] == inner[0][0] ** degree
+
+
+def _exact_evaluate(real, lower, upper, exponents, offset):
+    """evaluate() in mpmath, for output coefficients that are not dyadic."""
+    monomials = [mp.mpf(1) for _ in exponents]
+    for i, alpha in enumerate(exponents):
+        for z, k in zip(offset, alpha, strict=True):
+            monomials[i] *= mp.mpf(z) ** int(k)
+    fixed = len(real)
+    base = sum(mp.mpf(float(c)) * m for c, m in zip(real, monomials[:fixed], strict=True))
+    tail = list(zip(lower, upper, monomials[fixed:], strict=True))
+    low = sum((mp.mpf(float(lo if m >= 0 else hi)) * m for lo, hi, m in tail), mp.mpf(0))
+    high = sum((mp.mpf(float(hi if m >= 0 else lo)) * m for lo, hi, m in tail), mp.mpf(0))
+    return base + low, base + high
+
+
+@compose_layouts
+@pytest.mark.parametrize("primitive", sorted(PRIMITIVES))
+def test_primitive_uses_generic_composition(primitive, dtype, degree, dim, fused, representation):
+    """Every shared-suite primitive (all increasing) with generic composition contains
+    its native function on the inner range.
+
+    Inner coefficients are dyadic, so its pointwise range is exact in float64 and
+    representable in dtype; the native function is monotone, so its values at the
+    range endpoints bound it. Output polynomials are evaluated exactly in mpmath.
+    """
+    (real, lower, upper), (rr, al, au), exponents = compose_dyadic(
+        primitive, dtype, degree, dim, fused, representation
+    )
+    native = jax.jit(PRIMITIVES[primitive].native)
+    assert rr[0] == np.asarray(native(jnp.asarray(real[0])))
+    offsets = list(product(*[OFFSETS] * dim))
     inner_ranges = [evaluate(real, lower, upper, exponents, z) for z in offsets]
     reference = np.asarray(native(jnp.asarray(np.asarray(inner_ranges, dtype=dtype))))
     with mp.workdps(60):
@@ -263,5 +263,7 @@ def test_exp_uses_common_composition(dtype, degree, dim, fused, representation):
         output_lower, output_upper = (np.array(side, dtype=object) for side in zip(*bounds))
         for end in (0, 1):
             values = np.array([mp.mpf(float(v)) for v in reference[:, end]], dtype=object)
-            check.observe(output_lower, output_upper, values, msg=f"exp {degree}/{dim}D end {end}")
+            check.observe(
+                output_lower, output_upper, values, msg=f"{primitive} {degree}/{dim}D end {end}"
+            )
         check.finish()

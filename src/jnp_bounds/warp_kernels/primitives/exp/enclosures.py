@@ -1,6 +1,6 @@
 """Exp scalar device functions; numerics mirror ``jnp_bounds._exp_enclosures``.
 
-Branches, series tables, term counts and padding come from the JAX module, so
+Series tables, term counts and padding come from ``_exp_coefficients``, so
 both backends share one numerical source. Real branches replace the JAX selects,
 so unused arms need no benign arguments.
 """
@@ -11,7 +11,7 @@ from math import factorial
 import numpy as np
 import warp as wp
 
-from jnp_bounds import _exp_enclosures as source
+from jnp_bounds import _exp_coefficients as source
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, get_enclosure_types
 

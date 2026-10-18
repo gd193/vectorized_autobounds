@@ -1,6 +1,7 @@
 """Static extension contracts and shared primitive input/reference profiles."""
 
 from functools import cache
+from itertools import product
 
 import jax
 import jax.numpy as jnp
@@ -24,10 +25,12 @@ from jnp_bounds.warp_kernels import (
     generic_composition_algorithm,
     get_composition_functions,
     get_enclosure,
+    get_provider,
     register_provider,
 )
 from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
 from jnp_bounds.warp_kernels.common.types import get_enclosure_types
+from tests._primitive_references import PRIMITIVES
 
 pytestmark = pytest.mark.warp
 jax.config.update("jax_enable_x64", True)
@@ -67,18 +70,20 @@ def test_registered_identity_kernel(dtype):
     np.testing.assert_array_equal(upper.numpy(), np.ones((1, 3)))
 
 
-def test_static_binding_and_capabilities():
-    for dtype in [wp.float32, wp.float64]:
-        for degree, dim in [(1, 3), (2, 3), (3, 1)]:
-            stages = get_composition_functions(dtype, dim, degree=degree)
-            assert stages is get_composition_functions(dtype, dim, degree=degree)
-            assert stages.enclose is get_enclosure("softplus", dtype, degree)
-    with pytest.raises(NotImplementedError, match="degree-3 composition"):
-        get_composition_functions(wp.float32, 3, degree=3)
-    with pytest.raises(NotImplementedError, match="dtype"):
-        get_enclosure("softplus", wp.float16, 2)
-    with pytest.raises(NotImplementedError, match="degree 4"):
-        get_enclosure("softplus", wp.float32, 4)
+# Composition algorithm -> {degree: supported dimensions}; primitive -> its algorithms.
+COMPOSITION_LAYOUTS = {
+    "softplus_cheap": {1: (1, 2, 3), 2: (1, 2, 3), 3: (1,)},
+    "generic": {1: (1, 2, 3), 2: (1, 2, 3), 3: (1, 2, 3)},
+}
+WARP_ALGORITHMS = {
+    "softplus": ("softplus_cheap", "generic"),
+    "exp": ("generic",),
+    "tanh": ("generic",),
+    "sigmoid": ("generic",),
+}
+
+
+def test_registry_contracts():
     with pytest.raises(NotImplementedError, match="provider"):
         get_enclosure("log", wp.float32, 2)
     with pytest.raises(ValueError, match="already registered"):
@@ -89,18 +94,34 @@ def test_static_binding_and_capabilities():
         )
 
 
-def test_exp_provider_capabilities():
-    """Exp registers degrees 1-3 with generic composition only."""
+@pytest.mark.parametrize("primitive", sorted(PRIMITIVES))
+def test_provider_capabilities(primitive):
+    """Every shared-suite primitive: degrees 1-3, native dtypes, its declared algorithms
+    bind its registered enclosure on their layouts and reject the others."""
+    algorithms = WARP_ALGORITHMS[primitive]
+    assert {spec.id for spec in get_provider(primitive).compositions} == set(algorithms)
+    with pytest.raises(NotImplementedError, match="dtype"):
+        get_enclosure(primitive, wp.float16, 2)
     with pytest.raises(NotImplementedError, match="degree 4"):
-        get_enclosure("exp", wp.float32, 4)
-    with pytest.raises(NotImplementedError, match="no composition algorithm 'softplus_cheap'"):
-        get_composition_functions(wp.float32, 1, degree=2, primitive="exp")
-    for dtype in [wp.float32, wp.float64]:
-        for degree, dim in [(1, 3), (2, 3), (3, 3)]:
-            stages = get_composition_functions(
-                dtype, dim, degree=degree, primitive="exp", algorithm="generic"
-            )
-            assert stages.enclose is get_enclosure("exp", dtype, degree)
+        get_enclosure(primitive, wp.float32, 4)
+    for algorithm, layouts in COMPOSITION_LAYOUTS.items():
+        if algorithm not in algorithms:
+            with pytest.raises(
+                NotImplementedError, match=f"no composition algorithm '{algorithm}'"
+            ):
+                get_composition_functions(
+                    wp.float32, 1, degree=2, primitive=primitive, algorithm=algorithm
+                )
+            continue
+        for dtype, degree, dim in product((wp.float32, wp.float64), (1, 2, 3), (1, 2, 3)):
+            options = {"degree": degree, "primitive": primitive, "algorithm": algorithm}
+            if dim not in layouts[degree]:
+                with pytest.raises(NotImplementedError, match=f"degree-{degree} composition"):
+                    get_composition_functions(dtype, dim, **options)
+                continue
+            stages = get_composition_functions(dtype, dim, **options)
+            assert stages is get_composition_functions(dtype, dim, **options)
+            assert stages.enclose is get_enclosure(primitive, dtype, degree)
 
 
 @pytest.mark.parametrize("representation", [Interval, MidpointRadius])

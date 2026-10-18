@@ -40,6 +40,7 @@ import math
 
 import jax.numpy as jnp
 
+from jnp_bounds._enclosure_numerics import _horner
 from jnp_bounds._softplus_coefficients import (
     _B4_F32,
     _B4_F64,
@@ -63,14 +64,6 @@ def _reflect(
     """
     e = jnp.exp(-jnp.abs(x0))
     return e / (1 + e), jnp.log1p(e), x0 > 0
-
-
-def _horner(coeffs: tuple[float, ...], z: jax_NDArray) -> jax_NDArray:
-    """sum_j coeffs[j] * z**j, unrolled at trace time into a plain FMA chain."""
-    acc = jnp.full_like(z, coeffs[-1])
-    for c in reversed(coeffs[:-1]):
-        acc = acc * z + c
-    return acc
 
 
 def _q_on_form(
