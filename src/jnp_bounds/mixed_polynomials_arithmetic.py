@@ -563,7 +563,8 @@ def multiply_interval_polynomials(
         poly_a,
         poly_b,
         bilinear_form=interval_arithmetic.multiply,
-        output_data_shape=poly_a.data_shape,
+        # Elementwise products broadcast; e.g. a scalar constant times a field.
+        output_data_shape=jnp.broadcast_shapes(poly_a.data_shape, poly_b.data_shape),
         dim=dim,
     )  # type: ignore
 

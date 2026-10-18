@@ -896,6 +896,23 @@ def test_multiply_interval_polynomials_real_only_structural(
     )
 
 
+def test_multiply_interval_polynomials_broadcasts_empty_blocks():
+    """A constant times a data-shaped polynomial keeps the broadcast data shape,
+    also in coefficient blocks that are empty (Warp checks them at the FFI)."""
+    empty = jnp.zeros((0,), jnp.float32)
+    constant = MixedIntervalPolynomial.create(
+        real_coeffs=jnp.asarray([2.0], jnp.float32), interval_coeffs=Interval(empty, empty), dim=1
+    )
+    data = jnp.zeros((0, 4, 3), jnp.float32)
+    field = MixedIntervalPolynomial.create(
+        real_coeffs=jnp.ones((2, 4, 3), jnp.float32), interval_coeffs=Interval(data, data), dim=1
+    )
+    for a, b in ((constant, field), (field, constant)):
+        product = ipoly.multiply_interval_polynomials(a, b, dim=1)
+        assert product.real_coeffs.shape[1:] == (4, 3)
+        assert product.interval_coeffs.shape[1:] == (4, 3)
+
+
 def test_multiply_interval_polynomials_routes_coefficients_to_product_slots():
     """Regression for pair-to-output-slot routing in polynomial products."""
     real_a = jnp.asarray([[1.0], [2.0]], jnp.float32)
