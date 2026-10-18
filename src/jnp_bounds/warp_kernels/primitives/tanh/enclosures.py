@@ -1,6 +1,6 @@
-"""Tanh scalar device functions; numerics mirror ``jnp_bounds._tanh_enclosures``.
+"""Tanh scalar device functions; numerics mirror ``jax_enclosures.primitives.tanh.enclosures``.
 
-Series tables, thresholds, turning points and padding come from the JAX modules.
+Series tables, thresholds, turning points and padding come from ``primitive_constants.tanh``.
 Real branches replace the JAX selects, so unused arms need no benign arguments.
 Fixed coefficients repeat the native JAX JVP chain with XLA's GPU rounding
 (``common.native_jax``): T = tanh(c), (1 + T)*(1 - T), and the product rule.
@@ -11,7 +11,7 @@ from functools import cache
 import numpy as np
 import warp as wp
 
-from jnp_bounds import _tanh_coefficients as source
+from jnp_bounds.primitive_constants import tanh as source
 from jnp_bounds.warp_kernels.common.native_jax import native_jax
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, get_enclosure_types

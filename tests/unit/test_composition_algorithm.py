@@ -190,7 +190,9 @@ def test_audit_coordinates_and_subnormal_ulp():
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 def test_softplus_cheap_argument_range_hulls_all_paths(dtype):
     from jnp_bounds import interval_arithmetic as ia
-    from jnp_bounds._softplus_composition import softplus_cheap_argument_range
+    from jnp_bounds.jax_enclosures.primitives.softplus.composition import (
+        softplus_cheap_argument_range,
+    )
 
     region = Interval(jnp.array([0.5], dtype), jnp.array([1.0], dtype))
     inner = MixedIntervalPolynomial.create(
@@ -216,7 +218,9 @@ def test_softplus_cheap_argument_range_hulls_all_paths(dtype):
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 def test_softplus_cheap_formula_and_upper_cap(dtype):
-    from jnp_bounds._softplus_composition import compose_softplus_cheap
+    from jnp_bounds.jax_enclosures.primitives.softplus.composition import (
+        compose_softplus_cheap,
+    )
     from tests._helpers import assert_close
 
     inner = MixedIntervalPolynomial.create(
@@ -252,7 +256,7 @@ def test_softplus_secant_limits(dtype):
     """Audit the new scalar operation against real Softplus, using shared ULP policy."""
     from mpmath import mp
 
-    from jnp_bounds._softplus_composition import softplus_secant
+    from jnp_bounds.jax_enclosures.primitives.softplus.composition import softplus_secant
     from tests._containment import ContainmentCheck
 
     maximum = np.finfo(np.dtype(dtype)).max
@@ -274,7 +278,9 @@ def test_softplus_secant_limits(dtype):
 
 
 def test_softplus_cheap_cap_avoids_square_first_overflow():
-    from jnp_bounds._softplus_composition import compose_softplus_cheap
+    from jnp_bounds.jax_enclosures.primitives.softplus.composition import (
+        compose_softplus_cheap,
+    )
 
     dtype = jnp.float32
     g = jnp.asarray(2.0**66, dtype)
@@ -384,7 +390,7 @@ def test_softplus_cheap_uses_standard_fallback():
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
 def test_public_api_reaches_softplus_cheap(monkeypatch, dim, dtype, representation):
-    from jnp_bounds import _softplus_composition as sc
+    from jnp_bounds.jax_enclosures.primitives.softplus import composition as sc
 
     name = "compose_softplus_cheap" if dim == 1 else "compose_softplus_secant"
     implementation = Mock(wraps=getattr(sc, name))

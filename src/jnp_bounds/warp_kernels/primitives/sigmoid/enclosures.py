@@ -1,7 +1,7 @@
 """Sigmoid scalar device functions: tanh at halved arguments, as in JAX.
 
 sigmoid(x) = (1 + tanh(x/2))/2 gives R_sigmoid(x0, x) = R_tanh(x0/2, x/2) /
-2**(d+1); see ``_tanh_enclosures._sigmoid_from_tanh``. Fixed coefficients repeat
+2**(d+1); see ``jax_enclosures.primitives.sigmoid.enclosures``. Fixed coefficients repeat
 native JAX: s = 1/(1 + exp(-c)), s*(1 - s), and the product rule.
 """
 

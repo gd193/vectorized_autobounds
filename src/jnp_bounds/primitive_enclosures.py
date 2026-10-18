@@ -26,17 +26,17 @@ import jax.numpy as jnp
 
 from jnp_bounds import elementwise_functions as elementwise_functions
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds._softplus_enclosures import (
-    softplus_cubic_coefficient_bounds as softplus_cubic_coefficient_bounds,
-)
-from jnp_bounds._softplus_enclosures import (
-    softplus_linear_ratio_bounds as softplus_linear_ratio_bounds,
-)
-from jnp_bounds._softplus_enclosures import (
-    softplus_ratio_bounds as softplus_ratio_bounds,
-)
 from jnp_bounds.jax_enclosures import get_enclosure
 from jnp_bounds.jax_enclosures.primitives.softplus import softplus_enclosure as softplus_enclosure
+from jnp_bounds.jax_enclosures.primitives.softplus.enclosures import (
+    softplus_cubic_coefficient_bounds as softplus_cubic_coefficient_bounds,
+)
+from jnp_bounds.jax_enclosures.primitives.softplus.enclosures import (
+    softplus_linear_ratio_bounds as softplus_linear_ratio_bounds,
+)
+from jnp_bounds.jax_enclosures.primitives.softplus.enclosures import (
+    softplus_ratio_bounds as softplus_ratio_bounds,
+)
 from jnp_bounds.jax_enclosures.registry import has_primitive
 from jnp_bounds.types import (
     ElementwiseTaylorEnclosure,

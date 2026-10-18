@@ -28,9 +28,10 @@ Softplus's quadratic specialization supports every positive dimension; its cubic
 specialization supports dimension one. This is declared as
 `((2, ANY_DIMENSION), (3, 1))`, using the explicit marker from `protocols`.
 Capability dimensions reject `None`; actual composition requests require a
-positive integer dimension, never a wildcard. Numerical formulas remain canonical in
-`_softplus_enclosures.py` and `_softplus_composition.py` during this staged
-architecture change.
+positive integer dimension, never a wildcard. Each primitive package keeps its JAX
+numerics and per-degree constructors in `enclosures.py` (softplus also its
+softplus_cheap algorithm in `composition.py`); constants shared with Warp live in
+`jnp_bounds.primitive_constants`.
 
 To add a primitive, put its scalar construction and optional composition adapter
 in a primitive package. Create frozen `EnclosureSpec`/`CompositionSpec` records

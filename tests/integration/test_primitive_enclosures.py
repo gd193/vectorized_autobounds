@@ -287,18 +287,42 @@ def test_native_range_behavior(case):
 # Direct remainder-ratio helpers, by (primitive, degree), with signature
 # (x0, x) -> Interval in JAX and (c, x) -> vec2 as a Warp function.
 RATIO_HELPERS = {
-    ("softplus", 1): ("jnp_bounds._softplus_enclosures", "softplus_linear_ratio_bounds"),
-    ("softplus", 2): ("jnp_bounds._softplus_enclosures", "softplus_ratio_bounds"),
-    ("softplus", 3): ("jnp_bounds._softplus_enclosures", "softplus_cubic_ratio_bounds"),
-    ("tanh", 1): ("jnp_bounds._tanh_enclosures", "tanh_linear_ratio_bounds"),
-    ("tanh", 2): ("jnp_bounds._tanh_enclosures", "tanh_ratio_bounds"),
-    ("tanh", 3): ("jnp_bounds._tanh_enclosures", "tanh_cubic_ratio_bounds"),
-    ("sigmoid", 1): ("jnp_bounds._tanh_enclosures", "sigmoid_linear_ratio_bounds"),
-    ("sigmoid", 2): ("jnp_bounds._tanh_enclosures", "sigmoid_ratio_bounds"),
-    ("sigmoid", 3): ("jnp_bounds._tanh_enclosures", "sigmoid_cubic_ratio_bounds"),
-    ("exp", 1): ("jnp_bounds._exp_enclosures", "exp_linear_ratio_bounds"),
-    ("exp", 2): ("jnp_bounds._exp_enclosures", "exp_ratio_bounds"),
-    ("exp", 3): ("jnp_bounds._exp_enclosures", "exp_cubic_ratio_bounds"),
+    ("softplus", 1): (
+        "jnp_bounds.jax_enclosures.primitives.softplus.enclosures",
+        "softplus_linear_ratio_bounds",
+    ),
+    ("softplus", 2): (
+        "jnp_bounds.jax_enclosures.primitives.softplus.enclosures",
+        "softplus_ratio_bounds",
+    ),
+    ("softplus", 3): (
+        "jnp_bounds.jax_enclosures.primitives.softplus.enclosures",
+        "softplus_cubic_ratio_bounds",
+    ),
+    ("tanh", 1): (
+        "jnp_bounds.jax_enclosures.primitives.tanh.enclosures",
+        "tanh_linear_ratio_bounds",
+    ),
+    ("tanh", 2): ("jnp_bounds.jax_enclosures.primitives.tanh.enclosures", "tanh_ratio_bounds"),
+    ("tanh", 3): (
+        "jnp_bounds.jax_enclosures.primitives.tanh.enclosures",
+        "tanh_cubic_ratio_bounds",
+    ),
+    ("sigmoid", 1): (
+        "jnp_bounds.jax_enclosures.primitives.sigmoid.enclosures",
+        "sigmoid_linear_ratio_bounds",
+    ),
+    ("sigmoid", 2): (
+        "jnp_bounds.jax_enclosures.primitives.sigmoid.enclosures",
+        "sigmoid_ratio_bounds",
+    ),
+    ("sigmoid", 3): (
+        "jnp_bounds.jax_enclosures.primitives.sigmoid.enclosures",
+        "sigmoid_cubic_ratio_bounds",
+    ),
+    ("exp", 1): ("jnp_bounds.jax_enclosures.primitives.exp.enclosures", "exp_linear_ratio_bounds"),
+    ("exp", 2): ("jnp_bounds.jax_enclosures.primitives.exp.enclosures", "exp_ratio_bounds"),
+    ("exp", 3): ("jnp_bounds.jax_enclosures.primitives.exp.enclosures", "exp_cubic_ratio_bounds"),
 }
 WARP_RATIO_HELPERS = {
     ("softplus", 1): (

@@ -5,7 +5,7 @@ from functools import cache
 import numpy as np
 import warp as wp
 
-from jnp_bounds import _softplus_coefficients as source
+from jnp_bounds.primitive_constants import softplus as source
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 
 

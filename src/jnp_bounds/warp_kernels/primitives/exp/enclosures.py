@@ -1,6 +1,6 @@
-"""Exp scalar device functions; numerics mirror ``jnp_bounds._exp_enclosures``.
+"""Exp scalar device functions; numerics mirror ``jax_enclosures.primitives.exp.enclosures``.
 
-Series tables, term counts and padding come from ``_exp_coefficients``, so
+Series tables, term counts and padding come from ``primitive_constants.exp``, so
 both backends share one numerical source. Real branches replace the JAX selects,
 so unused arms need no benign arguments.
 """
@@ -11,7 +11,7 @@ from math import factorial
 import numpy as np
 import warp as wp
 
-from jnp_bounds import _exp_coefficients as source
+from jnp_bounds.primitive_constants import exp as source
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, get_enclosure_types
 
@@ -20,7 +20,7 @@ from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, get_enclosur
 def exp_ratio_function(dtype: type, degree: int) -> wp.Function:
     """ratio(c, x) -> vec2: outward bound for the degree-d remainder ratio.
 
-    Same branches, constants and padding as ``_exp_enclosures._ratio_bounds``.
+    Same branches, constants and padding as ``jax_enclosures.primitives.exp.enclosures._ratio_bounds``.
     """
     if degree not in (1, 2, 3):
         raise ValueError("Warp exp ratios support degrees 1, 2, 3")

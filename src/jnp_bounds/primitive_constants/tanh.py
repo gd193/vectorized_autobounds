@@ -1,20 +1,15 @@
 """Backend-neutral tanh series tables, error-budget constants and turning points."""
 
 from fractions import Fraction
-from math import comb, factorial
+from math import factorial
 
 import numpy as np
+
+from jnp_bounds.primitive_constants._exact import bernoulli
 
 # --- Series --------------------------------------------------------------------
 
 _TANH_T_SERIES = 0.5
-
-
-def _bernoulli(m: int) -> list[Fraction]:
-    numbers = [Fraction(1)]
-    for n in range(1, m + 1):
-        numbers.append(-sum(comb(n + 1, k) * numbers[k] for k in range(n)) / (n + 1))
-    return numbers
 
 
 def _tail_coefficients(count: int) -> tuple[float, ...]:
@@ -22,9 +17,9 @@ def _tail_coefficients(count: int) -> tuple[float, ...]:
 
     Exact rationals, rounded once to binary64. The radius of convergence is pi/2,
     so at |t| <= _TANH_T_SERIES each term shrinks by about (2t/pi)**2 ~ 0.1.
-    Unlike the log1p tail in _softplus_coefficients, plain Taylor is short here.
+    Unlike the log1p tail in primitive_constants.softplus, plain Taylor is short here.
     """
-    numbers = _bernoulli(2 * count + 4)
+    numbers = bernoulli(2 * count + 4)
     return tuple(
         float(Fraction(4**k * (4**k - 1)) * numbers[2 * k] / factorial(2 * k))
         for k in range(2, count + 2)
