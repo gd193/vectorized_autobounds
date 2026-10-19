@@ -3,7 +3,7 @@
 ## Scope and implementation
 
 - Develop AutoBound primitives: mathematics, numerical behavior, and performance.
-  Root finding is downstream. Never suggest branch-and-bound for this approach.
+  Interval-aware root solving belongs in jnp_bounds. Never suggest branch-and-bound for this approach.
 - Keep code/file growth controlled; consolidate existing implementations and
   tests. This is research code with only us as users: no compatibility shims.
 - Keep coefficients below degree d fixed (`real_coeffs`); only degree d has

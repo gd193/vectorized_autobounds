@@ -6,6 +6,7 @@ import jax.numpy as jnp
 from jax.sharding import NamedSharding
 
 from jnp_bounds import interval_arithmetic
+from jnp_bounds.polynomial_layout import layout_from_coeff_len
 from jnp_bounds.types import *
 from jnp_bounds.utils.bilinear import bilinear_exponents_cache
 from jnp_bounds.utils.degree_reduction import degree_reduction_cache
@@ -82,6 +83,99 @@ def range_over_box(
     if batched:
         return jax.vmap(lambda lo, hi: eval(poly, Interval(lower=lo, upper=hi)))(lower, upper)
     return eval(poly, Interval(lower=lower, upper=upper))
+
+
+@functools.cache
+def _coefficient_exponents(basis: str, dim: int, count: int) -> tuple[tuple[int, ...], ...]:
+    layout = layout_from_coeff_len(basis, dim, count)
+    return tuple(tuple(e) for e in layout.exponents_static[0])
+
+
+def coefficient(poly: MixedIntervalPolynomial, exponent: tuple[int, ...]) -> IntervalInput:
+    """Coefficient of a monomial; preserve its fixed/interval representation and shape."""
+    exponents = _coefficient_exponents(poly.basis, len(exponent), poly.num_coeffs)
+    try:
+        index = exponents.index(tuple(exponent))
+    except ValueError:
+        raise ValueError(f"Monomial {exponent} is outside the polynomial layout") from None
+    return poly[index]
+
+
+def _top_degree_layout(poly: MixedIntervalPolynomial, dim: int):
+    exponents = _coefficient_exponents(poly.basis, dim, poly.num_coeffs)
+    degree = max(map(sum, exponents))
+    fixed = sum(sum(e) < degree for e in exponents)
+    if poly.num_real_coeffs not in (fixed, poly.num_coeffs):
+        raise NotImplementedError("Operation requires fixed coefficients below the top degree")
+    return exponents, degree
+
+
+def _from_coefficient_list(values, fixed: int, like: MixedIntervalPolynomial):
+    shape = like.data_shape
+    empty = jnp.empty((0, *shape), dtype=like.dtype)
+    real = jnp.stack(values[:fixed]) if fixed else empty
+    intervals = (
+        interval_arithmetic.stack(
+            [interval_arithmetic.from_point(v, like=like.interval_coeffs) for v in values[fixed:]]
+        )
+        if fixed < len(values)
+        else interval_arithmetic.from_endpoints(empty, empty, like=like.interval_coeffs)
+    )
+    return MixedIntervalPolynomial(real, intervals, basis=like.basis)
+
+
+def differentiate(poly: MixedIntervalPolynomial, *, dim: int, axis: int) -> MixedIntervalPolynomial:
+    """Differentiate the polynomial family, NOT a function enclosed by that family.
+
+    Coefficients are treated as constants. A value enclosure alone does not imply
+    a derivative enclosure for its underlying function.
+    """
+    exponents, degree = _top_degree_layout(poly, dim)
+    if not 0 <= axis < dim:
+        raise ValueError(f"Invalid derivative axis {axis} for dimension {dim}")
+    zero = jnp.zeros(poly.data_shape, dtype=poly.dtype)
+    if degree == 0:
+        return _from_coefficient_list([zero], 1, poly)
+    out_exponents = _coefficient_exponents(
+        poly.basis,
+        dim,
+        layout_from_coeff_len(poly.basis, dim, poly.num_coeffs).num_coeffs_leq(degree - 1),
+    )
+    values = []
+    for beta in out_exponents:
+        alpha = list(beta)
+        alpha[axis] += 1
+        value = poly[exponents.index(tuple(alpha))]
+        values.append(interval_arithmetic.multiply(value, jnp.asarray(alpha[axis], poly.dtype)))
+    fixed = (
+        len(values)
+        if not poly.num_interval_coeffs
+        else sum(sum(e) < degree - 1 for e in out_exponents)
+    )
+    return _from_coefficient_list(values, fixed, poly)
+
+
+def restrict_to_line(
+    poly: MixedIntervalPolynomial, direction: jax_NDArray
+) -> MixedIntervalPolynomial:
+    """Substitute z=t*direction, without shifting the center or normalizing direction.
+
+    Direction is [D], or [D, *data_shape] for paired coefficient columns. To
+    use a function enclosure, the caller must stay inside its original domain.
+    """
+    if direction.ndim < 1 or direction.dtype != poly.dtype:
+        raise TypeError("Direction must have axis zero for dimension and match coefficient dtype")
+    exponents, degree = _top_degree_layout(poly, direction.shape[0])
+    values = [jnp.zeros(poly.data_shape, dtype=poly.dtype) for _ in range(degree + 1)]
+    for index, exponent in enumerate(exponents):
+        scale = jnp.asarray(1, poly.dtype)
+        for axis, power in enumerate(exponent):
+            if power:
+                scale = scale * direction[axis] ** power
+        term = interval_arithmetic.multiply(poly[index], scale)
+        order = sum(exponent)
+        values[order] = interval_arithmetic.add(values[order], term)
+    return _from_coefficient_list(values, degree if poly.num_interval_coeffs else degree + 1, poly)
 
 
 def _add_real_prefix(coeffs: jax_NDArray, prefix: jax_NDArray) -> jax_NDArray:
