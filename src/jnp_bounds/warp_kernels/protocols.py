@@ -34,6 +34,20 @@ class CompositionFunctions:
     unchecked: TransferStages | None = None
 
 
+@dataclass(frozen=True)
+class RegisterStage:
+    """Register-local array operation for build_stage_kernel; no launch or storage code.
+
+    function(real_1, top_1[, real_2, top_2], offset_lower, offset_upper) receives
+    each operand in its `operands` (fixed, interval) layout and returns
+    (real, top) in the `output` layout, or one interval when output is None.
+    """
+
+    function: wp.Function
+    operands: tuple[tuple[int, int], ...]
+    output: tuple[int, int] | None
+
+
 class CompositionFactory(Protocol):
     def __call__(
         self, dtype: type, dim: int, degree: int, enclose: wp.Function

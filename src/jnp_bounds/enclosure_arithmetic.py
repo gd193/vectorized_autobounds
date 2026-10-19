@@ -160,7 +160,8 @@ class TaylorEnclosureArithmetic:
             composition (see ``warp_algorithm``), and raises
             NotImplementedError for unsupported layouts.
           composition_implementation: backend for the selected algorithm:
-            ``"jax"``, ``"warp"``, or ``"warp_fused"``.
+            ``"jax"``, ``"warp"``, or ``"warp_fused"``. Warp settings also
+            route supported products (see ``multiply``).
           precision_mode: one of "fp32", "mixed", "fp64", or None (default,
             compute_dtype = storage_dtype — no behavioural change). "mixed"
             is rejected by the optimized Warp kernels, which require matching
@@ -505,11 +506,33 @@ class TaylorEnclosureArithmetic:
         a: TaylorEnclosure,
         b: TaylorEnclosure,
     ) -> TaylorEnclosure:
-        """Returns elementwise product of two TaylorEnclosures."""
+        """Returns elementwise product of two TaylorEnclosures.
+
+        A point operand scales the other; Warp implementations multiply
+        supported pairs in one kernel; otherwise the generic JAX product.
+        """
         self._validate_taylor_enclosure(a)
         self._validate_taylor_enclosure(b)
+        for point, poly in ((a, b), (b, a)):
+            if (
+                point.num_coeffs == point.num_real_coeffs == 1
+                and jnp.broadcast_shapes(point.data_shape, poly.data_shape) == poly.data_shape
+            ):
+                return ipoly.scalar_multiply(poly, point.real_coeffs[0])
+        if self.composition_implementation != "jax" and self._warp_product(a, b):
+            from jnp_bounds.warp_kernels.api import multiply_enclosures
+
+            return multiply_enclosures(a, b, self.trust_region, degree=self.max_degree)
         product = ipoly.multiply_interval_polynomials(a, b, self.dim)
         return self._truncate_if_necessary(product)
+
+    def _warp_product(self, a: TaylorEnclosure, b: TaylorEnclosure) -> bool:
+        from jnp_bounds.warp_kernels.api import supported_product
+
+        compute = _resolve_compute_dtype(self.precision_mode, a.dtype)
+        return jnp.dtype(compute) == jnp.dtype(a.dtype) and supported_product(
+            a, b, self.dim, self.max_degree
+        )
 
     def negative(self, a: TaylorEnclosure) -> TaylorEnclosure:
         """Returns the negative of a TaylorEnclosure."""

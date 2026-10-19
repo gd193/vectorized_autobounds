@@ -59,6 +59,31 @@ def eval(poly: MixedIntervalPolynomial, x: IntervalInput) -> IntervalInput:
     return result
 
 
+def range_over_box(
+    poly: MixedIntervalPolynomial,
+    lower: jax_NDArray,
+    upper: jax_NDArray,
+    *,
+    implementation: str = "jax",
+    batched: bool = False,
+) -> IntervalInput:
+    """Range of poly over the offset box [lower, upper] ([D], or [B, D] batched).
+
+    Warp implementations use the Warp range stage where supported; else ``eval``.
+    """
+    if implementation not in ("jax", "warp", "warp_fused"):
+        raise ValueError(f"unknown range implementation {implementation!r}")
+    dim = lower.shape[-1] if batched else lower.shape[0]
+    if implementation != "jax":
+        from jnp_bounds.warp_kernels.api import polynomial_range, supported_range
+
+        if supported_range(poly, dim):
+            return polynomial_range(poly, lower, upper, batched=batched)
+    if batched:
+        return jax.vmap(lambda lo, hi: eval(poly, Interval(lower=lo, upper=hi)))(lower, upper)
+    return eval(poly, Interval(lower=lower, upper=upper))
+
+
 def _add_real_prefix(coeffs: jax_NDArray, prefix: jax_NDArray) -> jax_NDArray:
     """Add known leading coefficients without a scatter or padded zero block."""
     n = prefix.shape[0]
@@ -215,7 +240,12 @@ def scalar_multiply(
     """Multiplies a mixed interval polynomial by a scalar (which can be real or an interval)."""
     if isinstance(scalar, jnp.ndarray):
         new_real_coeffs = poly.real_coeffs * scalar
-        new_intv_coeffs = interval_arithmetic.multiply(poly.interval_coeffs, scalar)
+        if poly.num_interval_coeffs:
+            new_intv_coeffs = interval_arithmetic.multiply(poly.interval_coeffs, scalar)
+        else:
+            # Skip directed rounding of an empty block; it only inflates the trace.
+            empty = jnp.zeros((0, *new_real_coeffs.shape[1:]), dtype=poly.dtype)
+            new_intv_coeffs = interval_arithmetic.from_point(empty, like=poly.interval_coeffs)
     else:
         new_real_coeffs = jnp.empty((0, *poly.data_shape), dtype=poly.dtype)
         new_intv_coeffs = interval_arithmetic.concatenate(

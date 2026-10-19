@@ -10,7 +10,7 @@ warp_kernels/
 ├── api.py                    # entry points for JAX/bound propagation
 ├── protocols.py              # immutable Python factory contracts
 ├── registry.py               # algorithm/capability selection and caches
-├── orchestration.py          # standalone, fused and unfused array launchers
+├── orchestration.py          # composition, stage and enclosure launchers
 ├── common/
 │   ├── composition.py        # reusable multiply/reduce and composition
 │   ├── degree_reduction.py   # monomial factoring, polynomial box range
@@ -20,6 +20,7 @@ warp_kernels/
 │   └── io/
 │       ├── arrays.py         # packed, strided and volatile access
 │       ├── coefficients.py   # coefficient buffer codecs
+│       ├── enclosures.py     # layout-normalizing readers, region reader, writer
 │       └── intervals.py      # native interval storage codecs
 └── primitives/
     ├── softplus/
@@ -58,6 +59,25 @@ algorithm directly. Bound propagation (`composition_implementation="warp"` or
 dimension and dtype, else its `generic` algorithm: the same fallback JAX makes
 when a composer declines. A primitive without a Warp provider, or an
 unsupported layout, raises; there is no fallback to JAX inside a Warp graph.
+
+## Register stages: products and box ranges
+
+Polynomial arithmetic without a scalar enclosure is not a primitive. Its
+register function is packaged as a `RegisterStage(function, operands, output)`
+and launched by `build_stage_kernel`, which only adds the shared readers (stored
+operand layouts are normalized in registers), the region reader and an
+enclosure or interval writer. A launch is needed only because a JAX graph
+equation cannot call a register function. Input columns are `("shared", f)`
+(f consecutive outputs per column) or `("tiled", c)` (cycling, one polynomial
+for many boxes).
+
+- `product_stage` (`reduced_product_function`): `multiply_enclosures`, used by
+  both Warp implementations for `mul` of two non-point enclosures in degrees
+  1–2, dimensions 1–3. Point operands scale in JAX; unsupported products and
+  matmuls keep the JAX path.
+- `range_stage` (`polynomial_range_function`, the algorithm of JAX `eval`):
+  `polynomial_range`, degrees 1–3, dimensions 1–3, optionally [B, D] boxes.
+  Selected through `mixed_polynomials_arithmetic.range_over_box`.
 
 ## Adding an enclosure
 

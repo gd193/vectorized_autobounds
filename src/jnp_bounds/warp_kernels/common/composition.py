@@ -14,6 +14,7 @@ from ..protocols import (
     CompositionAlgorithm,
     CompositionCapability,
     CompositionFunctions,
+    RegisterStage,
     TransferStages,
 )
 from .degree_reduction import monomial_function, polynomial_range_function, reduction_layout
@@ -134,6 +135,14 @@ def reduced_product_function(dtype: type, dim: int, degree: int):
         return r, a
 
     return product
+
+
+@cache
+def product_stage(dtype: type, dim: int, degree: int) -> RegisterStage:
+    """Elementwise enclosure product reduced to degree, as an array stage."""
+    fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
+    layout = (fixed, dim_degree_to_coeff_len_cache[(dim, degree)] - fixed)
+    return RegisterStage(reduced_product_function(dtype, dim, degree), (layout, layout), layout)
 
 
 @cache

@@ -8,9 +8,12 @@ import warp as wp
 
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 from jnp_bounds.warp_kernels.common.ffi import wrap_ffi
-from jnp_bounds.warp_kernels.common.io.coefficients import (
-    create_mixed_coeff_io,
-    create_real_coeff_io,
+from jnp_bounds.warp_kernels.common.io.coefficients import create_mixed_coeff_io
+from jnp_bounds.warp_kernels.common.io.enclosures import (
+    coefficient_reader,
+    coefficient_writer,
+    interval_writer,
+    region_reader,
 )
 from jnp_bounds.warp_kernels.common.types import (
     dtype_to_vec2_map,
@@ -19,7 +22,44 @@ from jnp_bounds.warp_kernels.common.types import (
 )
 
 from .common.io.intervals import interval_codec
+from .protocols import RegisterStage
 from .registry import resolve_composition
+
+
+def shared_columns(batch: int, name: str, features: int) -> int:
+    """Column count of an input shared by `features` consecutive outputs."""
+    if features < 1 or batch % features:
+        raise ValueError(f"{name} must be a positive divisor of the output count")
+    return batch // features
+
+
+@cache
+def shared_column(features: int):
+    """Thread -> input column, `features` consecutive outputs per column."""
+
+    @wp.func
+    def column(tid: wp.int32) -> wp.int32:
+        return tid / wp.int32(wp.static(features))
+
+    return column
+
+
+@cache
+def tiled_column(columns: int, batch: int):
+    """Thread -> input column, cycling through `columns` per launch of `batch`
+    outputs (outer FFI vmap stacks complete launches)."""
+
+    @wp.func
+    def column(tid: wp.int32) -> wp.int32:
+        launch = tid / wp.int32(wp.static(batch))
+        return launch * wp.int32(wp.static(columns)) + tid % wp.int32(wp.static(columns))
+
+    return column
+
+
+def allocated_kernel(kernel, batch: int, shapes: dict, return_jax_ffi_flag: bool):
+    """FFI wrapper with FFI-allocated outputs, never aliased to inputs."""
+    return wrap_ffi(kernel, (batch,), list(shapes), return_jax_ffi_flag, output_only_shapes=shapes)
 
 
 @cache
@@ -90,8 +130,7 @@ def build_kernel(
     pack, unpack = codec.device_functions(dtype)
     interval = dtype_to_vec2_map[dtype]
     batch = (prod(data_shape),)
-    if region_features < 1 or batch[0] % region_features:
-        raise ValueError("region_features must be a positive divisor of the output count")
+    region_batch = shared_columns(batch[0], "region_features", region_features)
     num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
     n = dim_degree_to_coeff_len_cache[(dim, degree)] - num_real
     # JAX FFI guarantees packed row-major arrays (any dtype/dim): compile-time
@@ -100,51 +139,32 @@ def build_kernel(
     contiguous = return_jax_ffi_flag
     # The selected stage factory decides whether a checked retry exists.
     two_pass = functions.unchecked is not None
-    io = create_mixed_coeff_io(2, num_real, n, dtype, batch, contiguous=contiguous)
     outer_io = create_mixed_coeff_io(2, degree, 1, dtype, batch, contiguous=contiguous)
-    # Features of the same query share region addresses; no (dim, outputs)
-    # broadcast buffer is needed.
-    region_batch = (batch[0] // region_features,)
-    region_io = create_real_coeff_io(2, dim, dtype, region_batch, contiguous=contiguous)
-    # The checked fallback re-reads inputs with volatile loads: nothing from the
-    # fast pass (or its inputs) has to stay live for it, keeping registers low.
-    io_v = create_mixed_coeff_io(2, num_real, n, dtype, batch, volatile=True)
-    region_v = create_real_coeff_io(2, dim, dtype, region_batch, volatile=True)
-    r_t, a_t, z_t = io.real_t, io.intv_t, region_io.vec_t
     or_t, oa_t = outer_io.real_t, outer_io.intv_t
-    wr, wa, wb = io.write_real, io.write_intv_l, io.write_intv_u
     ro, rol, rou = outer_io.read_real, outer_io.read_intv_l, outer_io.read_intv_u
     wo, wol, wou = outer_io.write_real, outer_io.write_intv_l, outer_io.write_intv_u
+    layout = (num_real, n)
+    storage = {"interval_representation": interval_representation}
 
-    @wp.func
-    def region_tid(tid: wp.int32) -> wp.int32:
-        return tid / wp.int32(wp.static(region_features))
+    # Features of the same query share region addresses; no (dim, outputs)
+    # broadcast buffer is needed.
+    region_tid = shared_column(region_features)
 
     arr = wp.array2d(dtype=dtype)
     bias_arr = wp.array(dtype=dtype)
     outer_t = get_enclosure_types(dtype)[degree - 1]
     to_coefficients, from_coefficients = enclosure_coefficient_functions(dtype, degree)
 
-    def loader(io, region_io):
-        rr, ra, rb, rz = io.read_real, io.read_intv_l, io.read_intv_u, region_io.reader
+    def loader(**access):
+        read_coefficients = coefficient_reader(
+            dtype, (num_real, 0 if affine else n), layout, batch[0], **storage, **access
+        )
+        read_region = region_reader(dtype, dim, region_batch, **storage, **access)
 
         @wp.func
         def load(zl: arr, zu: arr, r: arr, al: arr, au: arr, bias: bias_arr, tid: wp.int32):
-            q = region_tid(tid)
-            top = a_t()
-            if wp.static(not affine):
-                top = rb(au, ra(al, top, tid), tid)
-            lo, hi = rz(zl, z_t(), q), rz(zu, z_t(), q)
-            if wp.static(converted_storage):
-                for k in range(wp.static(n)):
-                    value = unpack(interval(top[2 * k], top[2 * k + 1]))
-                    top[2 * k] = value[0]
-                    top[2 * k + 1] = value[1]
-                for i in range(wp.static(dim)):
-                    value = unpack(interval(lo[i], hi[i]))
-                    lo[i] = value[0]
-                    hi[i] = value[1]
-            real = rr(r, r_t(), tid)
+            real, top = read_coefficients(r, al, au, tid)
+            lo, hi = read_region(zl, zu, region_tid(tid))
             if wp.static(bias_size > 0):
                 # FFI outer vmap stacks complete launches, including bias buffers.
                 group = tid / wp.int32(wp.static(batch[0]))
@@ -154,23 +174,17 @@ def build_kernel(
 
         return load
 
-    load, reload = loader(io, region_io), loader(io_v, region_v)
-
-    @wp.func
-    def store(r: arr, al: arr, au: arr, real: r_t, top: a_t, tid: wp.int32):
-        wr(r, real, tid)
-        if wp.static(converted_storage):
-            for k in range(wp.static(n)):
-                value = pack(interval(top[2 * k], top[2 * k + 1]))
-                top[2 * k] = value[0]
-                top[2 * k + 1] = value[1]
-                if wp.static(prepare_matmul > 0):
-                    top[2 * k + 1] = (
-                        dtype(wp.static(alpha)) * wp.abs(value[0])
-                        + dtype(wp.static(beta)) * value[1]
-                    )
-        wa(al, top, tid)
-        wb(au, top, tid)
+    # The checked fallback re-reads inputs with volatile loads: nothing from the
+    # fast pass (or its inputs) has to stay live for it, keeping registers low.
+    load, reload = loader(contiguous=contiguous), loader(volatile=True)
+    store = coefficient_writer(
+        dtype,
+        layout,
+        batch[0],
+        **storage,
+        contiguous=contiguous,
+        prepared_matmul=(alpha, beta) if prepare_matmul else None,
+    )
 
     @wp.func
     def outer_vectors(outer: outer_t):
@@ -293,6 +307,107 @@ def build_kernel(
     return wrap_ffi(
         kernel, batch, outputs, return_jax_ffi_flag, output_only_shapes=output_only_shapes
     )
+
+
+def input_columns(batch: int, columns: tuple[str, int]):
+    """(stored column count, thread->column map) of one input of a stage kernel.
+
+    ("shared", f): f consecutive outputs share a column (f == batch broadcasts one).
+    ("tiled", c): each launch cycles through c columns, e.g. one polynomial per box.
+    """
+    kind, count = columns
+    if kind == "shared":
+        return shared_columns(batch, "shared column count", count), shared_column(count)
+    if kind == "tiled":
+        if count < 1 or batch % count:
+            raise ValueError("tiled column count must be a positive divisor of the output count")
+        return count, tiled_column(count, batch)
+    raise ValueError(f"unknown column mapping {kind!r}")
+
+
+@cache
+def build_stage_kernel(
+    stage: RegisterStage,
+    jnp_dtype,
+    dim: int,
+    batch: int,
+    stored: tuple[tuple[int, int], ...],
+    columns: tuple[tuple[str, int], ...],
+    region_columns: tuple[str, int] = ("shared", 1),
+    *,
+    interval_representation="endpoints",
+    return_jax_ffi_flag=True,
+):
+    """Array kernel for one register stage: read operands and box, apply, write.
+
+    Operands are [coefficients, columns] buffers in their stored layouts,
+    normalized to the stage's layouts in registers; regions are [D, columns].
+    Outputs are FFI-allocated: the stage's enclosure layout, or one interval.
+    """
+    if (len(stage.operands), stage.output is None) not in ((2, False), (1, True)):
+        raise NotImplementedError("Stage kernels exist for binary enclosure and unary range stages")
+    if not len(stored) == len(columns) == len(stage.operands):
+        raise ValueError("Each stage operand needs a stored layout and a column mapping")
+    dtype = wp.dtype_from_jax(jnp_dtype)
+    storage = {
+        "interval_representation": interval_representation,
+        "contiguous": return_jax_ffi_flag,
+    }
+    reads, maps = [], []
+    for layout, target, mapping in zip(stored, stage.operands, columns, strict=True):
+        count, column = input_columns(batch, mapping)
+        reads.append(coefficient_reader(dtype, layout, target, count, **storage))
+        maps.append(column)
+    count, region_column = input_columns(batch, region_columns)
+    read_region = region_reader(dtype, dim, count, **storage)
+    apply = stage.function
+    arr = wp.array2d(dtype=dtype)
+    read_a, column_a = reads[0], maps[0]
+    # Kernel signatures are fixed, so each operand count/output kind needs a
+    # template; add one when a stage needs it.
+    if stage.output is None:
+        write = interval_writer(dtype, batch, **storage)
+        shapes = {"lower": (1, batch), "upper": (1, batch)}
+
+        @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
+        def unary_interval_stage(
+            zl: arr, zu: arr, ar: arr, al: arr, au: arr, lower: arr, upper: arr
+        ):
+            tid = wp.tid()
+            r1, a1 = read_a(ar, al, au, column_a(tid))
+            lo, hi = read_region(zl, zu, region_column(tid))
+            write(lower, upper, apply(r1, a1, lo, hi), tid)
+
+        kernel = unary_interval_stage
+    else:
+        read_b, column_b = reads[1], maps[1]
+        write = coefficient_writer(dtype, stage.output, batch, **storage)
+        fixed, count = stage.output
+        shapes = {"out_r": (fixed, batch), "out_l": (count, batch), "out_u": (count, batch)}
+
+        @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
+        def binary_enclosure_stage(
+            zl: arr,
+            zu: arr,
+            ar: arr,
+            al: arr,
+            au: arr,
+            br: arr,
+            bl: arr,
+            bu: arr,
+            out_r: arr,
+            out_l: arr,
+            out_u: arr,
+        ):
+            tid = wp.tid()
+            r1, a1 = read_a(ar, al, au, column_a(tid))
+            r2, a2 = read_b(br, bl, bu, column_b(tid))
+            lo, hi = read_region(zl, zu, region_column(tid))
+            real, top = apply(r1, a1, r2, a2, lo, hi)
+            write(out_r, out_l, out_u, real, top, tid)
+
+        kernel = binary_enclosure_stage
+    return allocated_kernel(kernel, batch, shapes, return_jax_ffi_flag)
 
 
 @cache

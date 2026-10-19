@@ -5,12 +5,14 @@ from math import prod
 from numbers import Integral
 
 import jax.numpy as jnp
+import warp as wp
 
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
 from .common.io.intervals import interval_codec
 from .orchestration import build_enclosure_kernel as build_enclosure_kernel
 from .orchestration import build_kernel as build_kernel
+from .orchestration import build_stage_kernel as build_stage_kernel
 from .registry import get_enclosure as get_enclosure
 from .registry import resolve_composition
 
@@ -38,6 +40,173 @@ def supported_composition_layouts(
     fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
     top = dim_degree_to_coeff_len_cache[(dim, degree)] - fixed
     return frozenset(((fixed, top), (fixed, 0), (dim + 1, 0)))
+
+
+def _region_columns(lower, upper, shape):
+    """(outputs per region column, lower, upper) as [D, columns] buffers.
+
+    A region shared by every output stays one column; otherwise it is
+    broadcast over the coefficient data shape.
+    """
+    dim, batch = lower.shape[0], prod(shape)
+    if prod(lower.shape[1:]) == 1:
+        return batch, lower.reshape(dim, 1), upper.reshape(dim, 1)
+    region_shape = (dim,) + (1,) * (len(shape) + 1 - lower.ndim) + lower.shape[1:]
+    return 1, *(
+        jnp.broadcast_to(z.reshape(region_shape), (dim, *shape)).reshape(dim, batch)
+        for z in (lower, upper)
+    )
+
+
+STAGE_DIMENSIONS = (1, 2, 3)
+PRODUCT_DEGREES = (1, 2)
+RANGE_DEGREES = (1, 2, 3)
+
+
+def _degree(poly, dim: int):
+    from jnp_bounds.polynomial_layout import layout_from_coeff_len
+
+    try:
+        return layout_from_coeff_len(poly.basis, dim, poly.num_coeffs).degree
+    except (KeyError, ValueError):
+        return None
+
+
+def _readable(poly, dim: int, degree: int) -> bool:
+    """Whether stage readers load poly in the layout of degree: a monomial f32/f64
+    non-point of at most that degree, with intervals exactly in the top block or none."""
+    fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
+    layout = (fixed, dim_degree_to_coeff_len_cache[(dim, degree)] - fixed)
+    own = _degree(poly, dim)
+    return (
+        poly.basis == "monomial"
+        and poly.dtype in (jnp.dtype("float32"), jnp.dtype("float64"))
+        and own is not None
+        and 0 < own <= degree
+        and (
+            not poly.num_interval_coeffs
+            or (poly.num_real_coeffs, poly.num_interval_coeffs) == layout
+        )
+    )
+
+
+def _operand(poly, codec, width: int):
+    """Coefficient buffers as [coefficients, width], and their stored layout."""
+    arrays = (poly.real_coeffs, *codec.components(poly.interval_coeffs))
+    layout = (poly.num_real_coeffs, poly.num_interval_coeffs)
+    return tuple(v.reshape(v.shape[0], width) for v in arrays), layout
+
+
+def supported_product(a, b, dim: int, degree: int) -> bool:
+    """Whether multiply_enclosures accepts the operands. Data shapes must match,
+    or one operand is a single column shared by every output."""
+    if degree not in PRODUCT_DEGREES or dim not in STAGE_DIMENSIONS:
+        return False
+    if a.dtype != b.dtype or type(a.interval_coeffs) is not type(b.interval_coeffs):
+        return False
+    shape = a.data_shape if prod(b.data_shape) == 1 else b.data_shape
+    return all(
+        _readable(x, dim, degree) and (x.data_shape == shape or prod(x.data_shape) == 1)
+        for x in (a, b)
+    )
+
+
+def multiply_enclosures(a, b, region, *, degree):
+    """Elementwise product of two enclosures over an offset region; JAX only reshapes.
+
+    Operands stay in their stored layouts and one-column operands are shared,
+    so no normalized or broadcast operand copy is materialized.
+    """
+    from jnp_bounds import interval_arithmetic as ia
+    from jnp_bounds.types import MixedIntervalPolynomial
+
+    from .common.composition import product_stage
+
+    dim = region.shape[0]
+    if not supported_product(a, b, dim, degree):
+        raise ValueError("Unsupported Warp product operands; check supported_product first")
+    ia.validate(region)
+    if region.dtype != a.dtype:
+        raise TypeError("Coefficients and region must share a dtype")
+    shape = jnp.broadcast_shapes(a.data_shape, b.data_shape)
+    batch = prod(shape)
+    codec = interval_codec(type(a.interval_coeffs))
+    region_features, zl, zu = _region_columns(
+        *codec.components(ia.convert(region, codec.representation)), shape
+    )
+    (arrays_a, layout_a), (arrays_b, layout_b) = (
+        _operand(x, codec, prod(x.data_shape)) for x in (a, b)
+    )
+    kernel = build_stage_kernel(
+        product_stage(wp.dtype_from_jax(a.dtype), dim, degree),
+        a.dtype,
+        dim,
+        batch,
+        (layout_a, layout_b),
+        (("shared", batch // prod(a.data_shape)), ("shared", batch // prod(b.data_shape))),
+        ("shared", region_features),
+        interval_representation=codec.representation,
+    )
+    r, lo, hi = kernel(zl, zu, *arrays_a, *arrays_b)
+    return MixedIntervalPolynomial.create(
+        r.reshape(r.shape[0], *shape),
+        codec.rebuild(lo.reshape(lo.shape[0], *shape), hi.reshape(hi.shape[0], *shape)),
+        dim=dim,
+    )
+
+
+def supported_range(poly, dim: int) -> bool:
+    """Whether polynomial_range accepts poly, at its own degree."""
+    degree = _degree(poly, dim)
+    return dim in STAGE_DIMENSIONS and degree in RANGE_DEGREES and _readable(poly, dim, degree)
+
+
+def polynomial_range(poly, lower, upper, *, batched=False):
+    """Interval range of each coefficient column over an offset box; JAX only reshapes.
+
+    Box endpoints are [D] (or [D, ...] broadcasting over the data shape), or
+    [B, D] with batched=True: every column over every box, [B, *data_shape],
+    without broadcasting the polynomial.
+    """
+    from jnp_bounds import interval_arithmetic as ia
+    from jnp_bounds.types import Interval
+
+    from .common.degree_reduction import range_stage
+
+    dim = lower.shape[-1] if batched else lower.shape[0]
+    if not supported_range(poly, dim):
+        raise ValueError("Unsupported Warp range polynomial; check supported_range first")
+    if lower.shape != upper.shape or (batched and lower.ndim != 2):
+        raise ValueError("Box endpoints must match, as [B, D] when batched")
+    if lower.dtype != poly.dtype or upper.dtype != poly.dtype:
+        raise TypeError("Coefficients and box must share a dtype")
+    shape, columns = poly.data_shape, prod(poly.data_shape)
+    codec = interval_codec(type(poly.interval_coeffs))
+    zl, zu = codec.components(ia.convert(Interval(lower, upper), codec.representation))
+    if batched:
+        batch, poly_columns, region = (
+            lower.shape[0] * columns,
+            ("tiled", columns),
+            ("shared", columns),
+        )
+        zl, zu = zl.T, zu.T
+    else:
+        region_features, zl, zu = _region_columns(zl, zu, shape)
+        batch, poly_columns, region = columns, ("shared", 1), ("shared", region_features)
+    arrays, layout = _operand(poly, codec, columns)
+    kernel = build_stage_kernel(
+        range_stage(wp.dtype_from_jax(poly.dtype), dim, _degree(poly, dim)),
+        poly.dtype,
+        dim,
+        batch,
+        (layout,),
+        (poly_columns,),
+        region,
+        interval_representation=codec.representation,
+    )
+    lo, hi = kernel(zl, zu, *arrays)
+    out_shape = (lower.shape[0], *shape) if batched else shape
+    return codec.rebuild(lo.reshape(out_shape), hi.reshape(out_shape))
 
 
 def get_composition_functions(
@@ -167,16 +336,8 @@ def compose_enclosure(
             raise ValueError("Query regions must be [B,D] for coefficients [C,B,...]")
         region_features = prod(shape[1:])
         zl, zu = region_lower.T, region_upper.T
-    elif prod(region.shape[1:]) == 1:
-        region_features = batch
-        zl, zu = region_lower.reshape(dim, 1), region_upper.reshape(dim, 1)
     else:
-        region_features = 1
-        region_shape = (dim,) + (1,) * (len(shape) + 1 - region.ndim) + region.shape[1:]
-        zl, zu = (
-            jnp.broadcast_to(z.reshape(region_shape), (dim, *shape)).reshape(dim, batch)
-            for z in (region_lower, region_upper)
-        )
+        region_features, zl, zu = _region_columns(region_lower, region_upper, shape)
     build = partial(
         build_kernel,
         primitive=primitive,

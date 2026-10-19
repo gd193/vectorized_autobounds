@@ -10,6 +10,7 @@ from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_to_exponents_cache,
 )
 
+from ..protocols import RegisterStage
 from .interval_arithmetic import corrected_interval_arithmetic, integer_power_function
 from .types import dtype_to_vec2_map
 
@@ -147,3 +148,11 @@ def polynomial_range_function(dtype: type, dim: int, degree: int):
         return value
 
     return evaluate
+
+
+@cache
+def range_stage(dtype: type, dim: int, degree: int) -> RegisterStage:
+    """Box range of a degree-`degree` polynomial, as an array stage."""
+    fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
+    layout = (fixed, dim_degree_to_coeff_len_cache[(dim, degree)] - fixed)
+    return RegisterStage(polynomial_range_function(dtype, dim, degree), (layout,), None)
