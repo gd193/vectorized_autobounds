@@ -1,12 +1,10 @@
-"""Cos Warp provider: cos = sin', on the periodic core in ``primitives.sin``."""
+"""Cos Warp implementation: cos = sin', on the periodic core in ``primitives.sin``."""
 
-from ..sin.enclosures import cos_linear_ratio_function, cos_quadratic_ratio_function
-
-__all__ = ["cos_linear_ratio_function", "cos_quadratic_ratio_function", "provider"]
+__all__ = ["implementation"]
 
 
-def provider():
+def implementation():
     """Describe this primitive without importing launch orchestration."""
-    from ..sin import sincos_provider
+    from ..sin import sincos_implementation
 
-    return sincos_provider(1, "cos")
+    return sincos_implementation(1)

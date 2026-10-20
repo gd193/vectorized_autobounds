@@ -7,7 +7,7 @@ import time
 def _bench_softplus(args):
     """Device-only throughput; copies reset in-place inputs outside timing.
 
-    Nsight Compute can target regex:softplus_fused with --launch-skip=WARMUP
+    Nsight Compute can target regex:fused_kernel with --launch-skip=WARMUP
     --launch-count=1. Block-size experiments here use raw Warp; the installed
     JAX FFI adapter fixes its block size at 256. Use its packed kernel here,
     with coefficient-major (coefficients, queries * hidden features) buffers.
@@ -60,7 +60,12 @@ def _bench_softplus(args):
         originals = [wp.clone(x) for x in buffers[3:]]
         start = time.perf_counter()
         kernel = build_kernel(
-            (batch,), np.dtype(dtype), dim, region_features=features if shared else 1
+            (batch,),
+            np.dtype(dtype),
+            dim,
+            region_features=features if shared else 1,
+            primitive="softplus",
+            algorithm="softplus_cheap",
         ).kernel
         kernel.module.load(device, block_dim=args.block_dim)
         compile_ms = (time.perf_counter() - start) * 1000

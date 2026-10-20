@@ -221,6 +221,18 @@ def test_point_operand_scales_without_pairwise_product():
                 np.testing.assert_array_equal(x, y)
 
 
+@pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
+def test_unsupported_warp_product_raises(implementation):
+    """Warp never falls back to the JAX product; degree 3 has no product kernel."""
+    dim, dtype = 3, np.float32
+    arithmetic = TaylorEnclosureArithmetic(
+        3, region(dim, dtype, Interval), composition_implementation=implementation
+    )
+    poly = operand(layouts(dim, 3)["top"], dtype, Interval, 0, shape=(4,))
+    with pytest.raises(NotImplementedError, match=f"No {implementation} product at degree 3"):
+        arithmetic.multiply(poly, poly)
+
+
 def test_taylor_bounds_routes_products_to_warp():
     import jnp_bounds.autobounds as jb
 

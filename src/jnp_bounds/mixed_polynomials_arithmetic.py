@@ -70,7 +70,8 @@ def range_over_box(
 ) -> IntervalInput:
     """Range of poly over the offset box [lower, upper] ([D], or [B, D] batched).
 
-    Warp implementations use the Warp range stage where supported; else ``eval``.
+    JAX uses ``eval``. Warp implementations use the Warp range stage and raise
+    for polynomials it does not support; they never fall back to JAX.
     """
     if implementation not in ("jax", "warp", "warp_fused"):
         raise ValueError(f"unknown range implementation {implementation!r}")
@@ -78,8 +79,12 @@ def range_over_box(
     if implementation != "jax":
         from jnp_bounds.warp_kernels.api import polynomial_range, supported_range
 
-        if supported_range(poly, dim):
-            return polynomial_range(poly, lower, upper, batched=batched)
+        if not supported_range(poly, dim):
+            raise NotImplementedError(
+                f"No {implementation} range for dimension {dim} and coefficient layout "
+                f"{(poly.num_real_coeffs, poly.num_interval_coeffs)} (see supported_range)"
+            )
+        return polynomial_range(poly, lower, upper, batched=batched)
     if batched:
         return jax.vmap(lambda lo, hi: eval(poly, Interval(lower=lo, upper=hi)))(lower, upper)
     return eval(poly, Interval(lower=lower, upper=upper))

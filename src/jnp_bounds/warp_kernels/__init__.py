@@ -9,7 +9,6 @@ from .api import (
     get_enclosure,
     multiply_enclosures,
     polynomial_range,
-    supported_composition_layouts,
     supported_product,
     supported_range,
 )
@@ -21,12 +20,11 @@ from .protocols import (
     CompositionFactory,
     CompositionFunctions,
     EnclosureFactory,
-    EnclosureProvider,
-    EnclosureSpec,
     RegisterStage,
     TransferStages,
+    WarpEnclosureSpec,
+    WarpImplementation,
 )
-from .registry import get_provider, register_provider
 
 __all__ = [
     "CompositionAlgorithm",
@@ -34,10 +32,10 @@ __all__ = [
     "CompositionFactory",
     "CompositionFunctions",
     "EnclosureFactory",
-    "EnclosureProvider",
-    "EnclosureSpec",
     "RegisterStage",
     "TransferStages",
+    "WarpEnclosureSpec",
+    "WarpImplementation",
     "build_enclosure_kernel",
     "build_kernel",
     "build_stage_kernel",
@@ -46,12 +44,9 @@ __all__ = [
     "generic_composition_algorithm",
     "get_composition_functions",
     "get_enclosure",
-    "get_provider",
     "multiply_enclosures",
     "polynomial_range",
     "polynomial_range_function",
-    "register_provider",
-    "supported_composition_layouts",
     "supported_product",
     "supported_range",
 ]

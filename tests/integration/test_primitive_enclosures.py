@@ -18,7 +18,7 @@ import pytest
 from mpmath import mp
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.jax_enclosures.api import get_enclosure
+from jnp_bounds.primitives import catalog
 from jnp_bounds.types import Interval, MidpointRadius
 from tests._containment import ContainmentCheck
 from tests._primitive_cases import ScalarGroup, group_params, scalar_groups, settings
@@ -73,7 +73,7 @@ class Evaluated:
 
 
 def jax_scalar(primitive: str, degree: int, dtype: str):
-    return get_enclosure(primitive, degree, dtype=np.dtype(dtype))
+    return catalog.jax_enclosure(catalog.get(primitive), degree, np.dtype(dtype))
 
 
 def warp_batch(group: ScalarGroup, centers, lower, upper):
@@ -284,94 +284,19 @@ def test_native_range_behavior(case):
                 pytest.fail(f"Unknown native expectation: {case['expectation']}")
 
 
-# Direct remainder-ratio helpers, by (primitive, degree), with signature
-# (x0, x) -> Interval in JAX and (c, x) -> vec2 as a Warp function.
-RATIO_HELPERS = {
-    ("softplus", 1): (
-        "jnp_bounds.jax_enclosures.primitives.softplus.enclosures",
-        "softplus_linear_ratio_bounds",
-    ),
-    ("softplus", 2): (
-        "jnp_bounds.jax_enclosures.primitives.softplus.enclosures",
-        "softplus_ratio_bounds",
-    ),
-    ("softplus", 3): (
-        "jnp_bounds.jax_enclosures.primitives.softplus.enclosures",
-        "softplus_cubic_ratio_bounds",
-    ),
-    ("tanh", 1): (
-        "jnp_bounds.jax_enclosures.primitives.tanh.enclosures",
-        "tanh_linear_ratio_bounds",
-    ),
-    ("tanh", 2): ("jnp_bounds.jax_enclosures.primitives.tanh.enclosures", "tanh_ratio_bounds"),
-    ("tanh", 3): (
-        "jnp_bounds.jax_enclosures.primitives.tanh.enclosures",
-        "tanh_cubic_ratio_bounds",
-    ),
-    ("sigmoid", 1): (
-        "jnp_bounds.jax_enclosures.primitives.sigmoid.enclosures",
-        "sigmoid_linear_ratio_bounds",
-    ),
-    ("sigmoid", 2): (
-        "jnp_bounds.jax_enclosures.primitives.sigmoid.enclosures",
-        "sigmoid_ratio_bounds",
-    ),
-    ("sigmoid", 3): (
-        "jnp_bounds.jax_enclosures.primitives.sigmoid.enclosures",
-        "sigmoid_cubic_ratio_bounds",
-    ),
-    ("exp", 1): ("jnp_bounds.jax_enclosures.primitives.exp.enclosures", "exp_linear_ratio_bounds"),
-    ("exp", 2): ("jnp_bounds.jax_enclosures.primitives.exp.enclosures", "exp_ratio_bounds"),
-    ("exp", 3): ("jnp_bounds.jax_enclosures.primitives.exp.enclosures", "exp_cubic_ratio_bounds"),
-    ("sin", 1): ("jnp_bounds.jax_enclosures.primitives.sin.enclosures", "sin_linear_ratio_bounds"),
-    ("sin", 2): ("jnp_bounds.jax_enclosures.primitives.sin.enclosures", "sin_ratio_bounds"),
-    ("cos", 1): ("jnp_bounds.jax_enclosures.primitives.cos.enclosures", "cos_linear_ratio_bounds"),
-    ("cos", 2): ("jnp_bounds.jax_enclosures.primitives.cos.enclosures", "cos_ratio_bounds"),
-}
-WARP_RATIO_HELPERS = {
-    ("softplus", 1): (
-        "jnp_bounds.warp_kernels.primitives.softplus",
-        "softplus_linear_ratio_function",
-    ),
-    ("softplus", 2): (
-        "jnp_bounds.warp_kernels.primitives.softplus",
-        "softplus_quadratic_ratio_function",
-    ),
-    ("softplus", 3): (
-        "jnp_bounds.warp_kernels.primitives.softplus",
-        "softplus_cubic_ratio_function",
-    ),
-    ("tanh", 1): ("jnp_bounds.warp_kernels.primitives.tanh", "tanh_linear_ratio_function"),
-    ("tanh", 2): ("jnp_bounds.warp_kernels.primitives.tanh", "tanh_ratio_function"),
-    ("tanh", 3): ("jnp_bounds.warp_kernels.primitives.tanh", "tanh_cubic_ratio_function"),
-    ("sigmoid", 1): ("jnp_bounds.warp_kernels.primitives.sigmoid", "sigmoid_linear_ratio_function"),
-    ("sigmoid", 2): ("jnp_bounds.warp_kernels.primitives.sigmoid", "sigmoid_ratio_function"),
-    ("sigmoid", 3): ("jnp_bounds.warp_kernels.primitives.sigmoid", "sigmoid_cubic_ratio_function"),
-    ("exp", 1): ("jnp_bounds.warp_kernels.primitives.exp", "exp_linear_ratio_function"),
-    ("exp", 2): ("jnp_bounds.warp_kernels.primitives.exp", "exp_quadratic_ratio_function"),
-    ("exp", 3): ("jnp_bounds.warp_kernels.primitives.exp", "exp_cubic_ratio_function"),
-    ("sin", 1): ("jnp_bounds.warp_kernels.primitives.sin", "sin_linear_ratio_function"),
-    ("sin", 2): ("jnp_bounds.warp_kernels.primitives.sin", "sin_quadratic_ratio_function"),
-    ("cos", 1): ("jnp_bounds.warp_kernels.primitives.cos", "cos_linear_ratio_function"),
-    ("cos", 2): ("jnp_bounds.warp_kernels.primitives.cos", "cos_quadratic_ratio_function"),
-}
-
-
 def ratio_bounds(backend: str, primitive: str, degree: int, centers, points):
-    """Evaluate one direct ratio helper on arrays; returns (lower, upper) as numpy."""
-    from importlib import import_module
+    """Evaluate the provider's registered ratio helper on arrays; returns (lower, upper).
 
+    The helper is (x0, x) -> Interval in JAX and a (c, x) -> vec2 Warp function.
+    """
+    provider = catalog.get(primitive)
     if backend == "jax":
-        module, name = RATIO_HELPERS[(primitive, degree)]
-        bounds = jax.jit(getattr(import_module(module), name))(
-            jnp.asarray(centers), jnp.asarray(points)
-        )
+        bounds = jax.jit(provider.jax.spec(degree).ratio)(jnp.asarray(centers), jnp.asarray(points))
         return np.asarray(bounds.lower), np.asarray(bounds.upper)
     import warp as wp
 
-    module, name = WARP_RATIO_HELPERS[(primitive, degree)]
     dtype = wp.float32 if centers.dtype == np.float32 else wp.float64
-    ratio = getattr(import_module(module), name)(dtype)
+    ratio = catalog.warp_implementation(provider).spec(degree).ratio(dtype)
     arr = wp.array(dtype=dtype)
 
     @wp.kernel(enable_backward=False, module="unique")

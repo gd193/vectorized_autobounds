@@ -75,18 +75,6 @@ def exp_ratio_function(dtype: type, degree: int) -> wp.Function:
     return ratio
 
 
-def exp_linear_ratio_function(dtype: type) -> wp.Function:
-    return exp_ratio_function(dtype, 1)
-
-
-def exp_quadratic_ratio_function(dtype: type) -> wp.Function:
-    return exp_ratio_function(dtype, 2)
-
-
-def exp_cubic_ratio_function(dtype: type) -> wp.Function:
-    return exp_ratio_function(dtype, 3)
-
-
 @cache
 def exp_enclosure_function(dtype: type, degree: int) -> wp.Function:
     """enclose(c, lo, hi) -> degree struct from ``get_enclosure_types(dtype)``.

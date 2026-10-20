@@ -47,14 +47,6 @@ def sigmoid_ratio_function(dtype: type, degree: int = 2) -> wp.Function:
     return _scaled(dtype, degree, tanh_ratio_function(dtype, degree), 2)
 
 
-def sigmoid_linear_ratio_function(dtype: type) -> wp.Function:
-    return sigmoid_ratio_function(dtype, 1)
-
-
-def sigmoid_cubic_ratio_function(dtype: type) -> wp.Function:
-    return sigmoid_ratio_function(dtype, 3)
-
-
 @cache
 def sigmoid_native_coefficients(dtype: type) -> wp.Function:
     """(p0, p1, p2) = native JAX sigmoid, its JVP and half its second JVP at c."""

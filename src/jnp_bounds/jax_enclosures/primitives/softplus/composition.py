@@ -20,7 +20,6 @@ operations retain the native floating-point limitations documented in
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.primitives._composition import (
@@ -29,9 +28,8 @@ from jnp_bounds.jax_enclosures.primitives._composition import (
     _point,
     _quadratic_parts,
 )
-from jnp_bounds.jax_enclosures.primitives.softplus import softplus_enclosure
 from jnp_bounds.jax_enclosures.primitives.softplus.enclosures import softplus_secant
-from jnp_bounds.jax_enclosures.protocols import ANY_DIMENSION, CompositionSpec
+from jnp_bounds.jax_enclosures.protocols import ANY_DIMENSION, JaxComposition
 from jnp_bounds.types import (
     ElementwiseEnclosureGeneratingFunction,
     IntervalRep,
@@ -200,9 +198,7 @@ def compose_softplus_secant(inner, region, softplus_enclosure):
     return MixedIntervalPolynomial.create(fixed, top, dim=region.shape[0])
 
 
-def compose_softplus(
-    inner, region, *, degree, dim, supplied_range=None, elemental_provider=softplus_enclosure
-):
+def compose_softplus(inner, region, *, degree, dim, supplied_range=None, elemental_provider):
     """Return a specialized enclosure, or None for the generic polynomial path."""
     if inner.basis != "monomial":
         return None
@@ -225,10 +221,4 @@ def compose_softplus(
             return None
 
 
-COMPOSITION = CompositionSpec(
-    "softplus",
-    "softplus_cheap",
-    ((2, ANY_DIMENSION), (3, 1)),
-    compose_softplus,
-    (np.dtype("float32"), np.dtype("float64")),
-)
+COMPOSITION = JaxComposition("softplus_cheap", ((2, ANY_DIMENSION), (3, 1)), compose_softplus)

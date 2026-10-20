@@ -17,7 +17,7 @@
 import dataclasses
 import inspect
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any, Literal, cast
 
@@ -35,6 +35,7 @@ from jnp_bounds import (
 
 # from vectorized_autobounds import polynomials_jnp as polynomials
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+from jnp_bounds.primitives import bindings, catalog, dispatch
 from jnp_bounds.types import (
     DtypePolicy,
     IntermediateEnclosure,
@@ -110,12 +111,11 @@ def taylor_bounds(
     max_degree: int,
     precision_mode: str | None = None,
     trace_hook: Callable[..., None] | None = None,
-    composition_algorithm: enclosure_arithmetic.CompositionAlgorithm
-    | Literal["softplus_cheap"]
-    | None = None,
+    composition_algorithm: Literal["softplus_cheap"] | None = None,
     composition_implementation: enclosure_arithmetic.CompositionImplementation | None = None,
     batched: bool = False,
     interval_representation: Literal["endpoints", "midpoint_radius"] | None = None,
+    providers: Mapping[str, str] | None = None,
 ) -> Callable[..., TaylorBounds]:
     """Returns version of f that returns a TaylorBounds object.
 
@@ -172,6 +172,8 @@ def taylor_bounds(
       interval_representation: Static storage choice, "endpoints" or
         "midpoint_radius". None preserves an explicit region's representation,
         or uses endpoints when constructing a region from its width.
+      providers: primitive -> provider id for every primitive in this bound;
+        primitives left out use their default provider (``primitives.catalog``).
 
     Returns:
       A function ``bound_fn`` whose positional args mirror those of ``f``
@@ -198,12 +200,10 @@ def taylor_bounds(
     if (
         batched
         and composition_implementation in ("warp", "warp_fused")
-        and (composition_algorithm not in (None, "softplus_cheap") or max_degree not in (1, 2, 3))
+        and max_degree not in (1, 2, 3)
     ):
-        raise ValueError(
-            "Coefficient-major Warp batching requires the default or softplus_cheap "
-            "algorithm at degree 1, 2, or 3"
-        )
+        raise ValueError("Coefficient-major Warp batching requires degree 1, 2, or 3")
+    providers = catalog.providers(providers)
 
     # Count how many positional params ``f`` declares; all but the last are
     # runtime constants (``params``) of the bound walk. ``n_f_param_args=0``
@@ -305,6 +305,7 @@ def taylor_bounds(
                 policy=policy,
                 composition_algorithm=composition_algorithm,
                 composition_implementation=composition_implementation,
+                providers=providers,
             )
 
         # Validate configuration even when the graph returns an input or constant.
@@ -414,8 +415,11 @@ def taylor_bounds(
             from jnp_bounds.warp_kernels.api import compose_enclosure
 
             activation = jaxpr.eqns[index]
-            binding = intermediate_enclosures.get_elementwise_binding(activation.primitive)
-            assert binding is not None and binding.warp_provider is not None
+            binding = bindings.ELEMENTWISE[activation.primitive]
+            selected = dispatch.plan(
+                binding.primitive, inner, base_arithmetic.selection, binding.params
+            )
+            assert isinstance(selected, dispatch.WarpPlan)
             consumer = producer_fusions.get(index)
             prepare_size = 0
             contract = None
@@ -456,11 +460,13 @@ def taylor_bounds(
             result = compose_enclosure(
                 inner,
                 trust_region,
-                primitive=binding.identity,
-                provider=binding.warp_provider,
+                primitive=binding.primitive,
+                provider=selected.provider,
+                algorithm=selected.algorithm,
+                params=selected.params,
                 bias=bias,
                 batched=mapped,
-                fused=composition_implementation == "warp_fused",
+                fused=selected.fused,
                 prepare_matmul=prepare_size,
             )
             if contract is not None:
@@ -624,7 +630,7 @@ def taylor_bounds(
 
 def _rewrite_jaxpr(jaxpr: jex.core.Jaxpr) -> jex.core.Jaxpr:
     """Rewrite a Jaxpr to make is suitable for use by taylor_bounds()."""
-    for rule_generator in intermediate_enclosures._JAXPR_REWRITE_RULES:  # type: ignore
+    for rule_generator in bindings.REWRITE_RULES:
         pattern, replacement = rule_generator()
         jaxpr = jaxpr_editor.replace(pattern, replacement, jaxpr)
     return jaxpr

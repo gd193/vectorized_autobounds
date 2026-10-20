@@ -11,18 +11,18 @@ import warp as wp
 from mpmath import mp
 
 from jnp_bounds import interval_arithmetic as ia
+from jnp_bounds.primitives import catalog
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_to_coeff_len_cache,
     dim_degree_to_exponents_cache,
 )
 from jnp_bounds.warp_kernels import (
-    EnclosureProvider,
-    EnclosureSpec,
+    WarpEnclosureSpec,
+    WarpImplementation,
     compose_enclosure,
     degree_reduction_function,
     generic_composition_algorithm,
-    register_provider,
 )
 from jnp_bounds.warp_kernels.common.types import get_enclosure_types
 from tests._containment import ContainmentCheck
@@ -66,16 +66,18 @@ def cube_factory(dtype):
     return polynomial_factory(dtype, 3)
 
 
-register_provider(
-    EnclosureProvider(
-        "test/polynomial",
+catalog.register(
+    catalog.Provider(
         "test_polynomial",
-        (
-            EnclosureSpec(1, linear_factory),
-            EnclosureSpec(2, square_factory),
-            EnclosureSpec(3, cube_factory),
+        "test/polynomial",
+        warp=lambda: WarpImplementation(
+            enclosures=(
+                WarpEnclosureSpec(1, linear_factory),
+                WarpEnclosureSpec(2, square_factory),
+                WarpEnclosureSpec(3, cube_factory),
+            ),
+            compositions=(generic_composition_algorithm(),),
         ),
-        (generic_composition_algorithm(),),
     ),
     default=True,
 )

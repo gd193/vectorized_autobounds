@@ -9,7 +9,7 @@ register-local implementations using the current JAX monomial metadata.
 warp_kernels/
 ├── api.py                    # entry points for JAX/bound propagation
 ├── protocols.py              # immutable Python factory contracts
-├── registry.py               # algorithm/capability selection and caches
+├── registry.py               # binds catalog providers to device functions, cached
 ├── orchestration.py          # composition, stage and enclosure launchers
 ├── common/
 │   ├── composition.py        # reusable multiply/reduce and composition
@@ -73,11 +73,12 @@ for many boxes).
 
 - `product_stage` (`reduced_product_function`): `multiply_enclosures`, used by
   both Warp implementations for `mul` of two non-point enclosures in degrees
-  1–2, dimensions 1–3. Point operands scale in JAX; unsupported products and
-  matmuls keep the JAX path.
+  1–2, dimensions 1–3. Point operands scale in JAX and matmuls use JAX; other
+  products the kernel does not support raise.
 - `range_stage` (`polynomial_range_function`, the algorithm of JAX `eval`):
   `polynomial_range`, degrees 1–3, dimensions 1–3, optionally [B, D] boxes.
-  Selected through `mixed_polynomials_arithmetic.range_over_box`.
+  Selected through `mixed_polynomials_arithmetic.range_over_box`, which raises
+  for unsupported polynomials under a Warp implementation.
 
 ## Adding an enclosure
 
@@ -85,14 +86,16 @@ for many boxes).
    `enclose(center, absolute_lower, absolute_upper)`. The result uses the degree's
    struct from `common.types.get_enclosure_types(dtype)`. The current adapter
    family supports degrees 1–3; extending it is explicit.
-2. Register immutable scalar `EnclosureSpec` entries in an `EnclosureProvider`.
-   To reuse common composition, attach `generic_composition_algorithm` with the
-   primitive's supported degrees, dimensions and dtypes. No transfer code is
-   required. Provider IDs cannot be replaced, keeping cached bindings valid.
+2. Describe it in an `implementation()` returning a `WarpImplementation` of
+   `WarpEnclosureSpec` entries, and register it in `jnp_bounds.primitives.catalog`
+   (see `primitives/README.md`). To reuse common composition, attach
+   `generic_composition_algorithm` with the primitive's supported degrees,
+   dimensions and dtypes. No transfer code is required.
 3. Add the primitive's reference to `tests/_primitive_references.py`, its
-   scalar profiles (with the `warp` backend) and ratio helpers to
+   scalar and ratio profiles (with the `warp` backend) to
    `tests/data/primitive_cases.toml`, and its algorithms to
-   `WARP_COMPOSITIONS` in `tests/unit/test_warp_protocols.py`.
+   `WARP_COMPOSITIONS` in `tests/unit/test_warp_protocols.py`. Ratio tests use
+   each spec's `ratio` factory.
    `tests/unit/test_warp_polynomial_math.py` additionally demonstrates registering
    polynomial primitives and using common composition in both launch modes and
    representations. Use the detailed Softplus tests as a model for audits of
@@ -101,16 +104,18 @@ for many boxes).
 Example registration (the scalar factory is supplied by the new primitive):
 
 ```python
-register_provider(
-    EnclosureProvider(
-        id="example",
-        primitive="example",
-        enclosures=(EnclosureSpec(2, scalar_factory),),
+def implementation():
+    return WarpImplementation(
+        enclosures=(WarpEnclosureSpec(2, scalar_factory),),
         compositions=(generic_composition_algorithm(degrees=(2,)),),
-    ),
-    default=True,
-)
+    )
 ```
+
+A parameterized primitive declares `WarpEnclosureSpec(degree, factory,
+params=("exponent",))`; the factory is called as `factory(dtype, exponent=...)`
+and should compile the value in (`dtype(wp.static(exponent))`). Composition
+factories receive the parameters they declare in `CompositionAlgorithm.params`
+as keyword arguments, and an `enclose` already bound to all of them.
 
 For a specialized transfer, attach a `CompositionAlgorithm` with its own
 `CompositionCapability(degree, dimensions, dtypes)` rows. Its cached factory

@@ -409,8 +409,8 @@ def apply_elementwise_fn(
     ``fn`` MUST be monotone in the specified direction over the entire
     input range — caller's responsibility. Non-monotone ``fn`` produces
     an unsound bound (the function silently uses endpoint values, missing
-    interior extrema). For non-monotone functions, build a
-    function-specific enclosure via ``primitive_enclosures.py``.
+    interior extrema). For non-monotone functions, register a
+    primitive provider in ``jnp_bounds.primitives``.
 
     Args:
       a: interval or plain array input.
@@ -428,8 +428,8 @@ def apply_elementwise_fn(
         return Interval(fn(a.upper), fn(a.lower))
     raise ValueError(
         f"monotone must be 'increasing' or 'decreasing'; got {monotone!r}. "
-        f"For non-monotone functions, build an enclosure via "
-        f"primitive_enclosures.py instead."
+        f"For non-monotone functions, register a primitive provider in "
+        f"jnp_bounds.primitives instead."
     )
 
 

@@ -126,14 +126,6 @@ def tanh_ratio_function(dtype: type, degree: int = 2) -> wp.Function:
     return ratio
 
 
-def tanh_linear_ratio_function(dtype: type) -> wp.Function:
-    return tanh_ratio_function(dtype, 1)
-
-
-def tanh_cubic_ratio_function(dtype: type) -> wp.Function:
-    return tanh_ratio_function(dtype, 3)
-
-
 @cache
 def tanh_coefficient_function(dtype: type, degree: int) -> wp.Function:
     """top(c, lower, upper) -> vec2: the JAX tanh*_coefficient_bounds rule."""

@@ -17,31 +17,6 @@ from .registry import get_enclosure as get_enclosure
 from .registry import resolve_composition
 
 
-def supported_composition_layouts(
-    dim: int,
-    degree: int,
-    *,
-    primitive="softplus",
-    provider=None,
-    algorithm="softplus_cheap",
-    dtype=None,
-):
-    """Supported coefficient counts, resolved before constructing GPU kernels."""
-    from .registry import get_algorithm, get_provider
-
-    if dtype is not None:
-        import warp as wp
-
-        if dtype not in (wp.float32, wp.float64):
-            dtype = wp.dtype_from_jax(dtype)
-    selected = get_provider(primitive, provider)
-    if not get_algorithm(selected, algorithm).supports(dtype, dim, degree):
-        return frozenset()
-    fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
-    top = dim_degree_to_coeff_len_cache[(dim, degree)] - fixed
-    return frozenset(((fixed, top), (fixed, 0), (dim + 1, 0)))
-
-
 def _region_columns(lower, upper, shape):
     """(outputs per region column, lower, upper) as [D, columns] buffers.
 
@@ -210,15 +185,9 @@ def polynomial_range(poly, lower, upper, *, batched=False):
 
 
 def get_composition_functions(
-    dtype,
-    dim,
-    degree=2,
-    *,
-    primitive="softplus",
-    algorithm="softplus_cheap",
-    provider=None,
+    dtype, dim, degree=2, *, primitive, algorithm, provider=None, params=()
 ):
-    return resolve_composition(primitive, dtype, dim, degree, algorithm, provider)
+    return resolve_composition(primitive, dtype, dim, degree, algorithm, provider, params)
 
 
 def compose_enclosure(
@@ -231,9 +200,10 @@ def compose_enclosure(
     bias=None,
     prepare_matmul=0,
     degree=2,
-    primitive="softplus",
-    algorithm="softplus_cheap",
+    primitive,
+    algorithm,
     provider=None,
+    params=(),
 ):
     """JAX-facing adapter; reshape/broadcast only, no duplicate device math.
 
@@ -271,7 +241,7 @@ def compose_enclosure(
     if (batched and region.ndim != 2) or (not batched and region.ndim < 1):
         raise ValueError("Regions must be [B,D] when batched, or [D,...] otherwise")
     if prepare_matmul and not fused:
-        raise ValueError("Prepared matmul output requires fused Softplus")
+        raise ValueError("Prepared matmul output requires fused composition")
     dtype = inner.real_coeffs.dtype
     dim = region.shape[1] if batched else region.shape[0]
     shape = inner.real_coeffs.shape[1:]
@@ -319,7 +289,7 @@ def compose_enclosure(
     feature_shape = shape[1:] if batched else shape
     if bias is not None:
         if bias.dtype != dtype:
-            raise TypeError("Softplus bias must have the coefficient dtype")
+            raise TypeError("Bias must have the coefficient dtype")
         bias = (bias if bias.ndim == 0 else jnp.broadcast_to(bias, feature_shape)).reshape(-1)
     else:
         bias = jnp.empty((0,), dtype=dtype)
@@ -343,6 +313,7 @@ def compose_enclosure(
         primitive=primitive,
         algorithm=algorithm,
         provider=provider,
+        params=params,
         compute_dtype=compute_dtype,
         region_features=region_features,
         affine=affine,

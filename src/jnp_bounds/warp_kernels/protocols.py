@@ -1,5 +1,6 @@
 """Python construction contracts; instances never enter GPU execution."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -9,9 +10,12 @@ NATIVE_DTYPES = (wp.float32, wp.float64)
 
 
 class EnclosureFactory(Protocol):
-    """Build enclose(center, absolute_lower, absolute_upper) -> Taylor struct."""
+    """Build enclose(center, absolute_lower, absolute_upper) -> Taylor struct.
 
-    def __call__(self, dtype: type, /) -> wp.Function: ...
+    Declared static parameters arrive as keyword arguments (compile-time constants).
+    """
+
+    def __call__(self, dtype: type, /, **params) -> wp.Function: ...
 
 
 @dataclass(frozen=True)
@@ -49,8 +53,11 @@ class RegisterStage:
 
 
 class CompositionFactory(Protocol):
+    """enclose is already bound to every static parameter; declared ones also
+    arrive as keyword arguments."""
+
     def __call__(
-        self, dtype: type, dim: int, degree: int, enclose: wp.Function
+        self, dtype: type, dim: int, degree: int, enclose: wp.Function, **params
     ) -> CompositionFunctions: ...
 
 
@@ -73,23 +80,76 @@ class CompositionAlgorithm:
     id: str
     factory: CompositionFactory
     capabilities: tuple[CompositionCapability, ...]
+    # Static parameter names the factory needs; it must not need others.
+    params: tuple[str, ...] = ()
 
-    def supports(self, dtype: type | None, dim: int, degree: int) -> bool:
-        return any(row.supports(dtype, dim, degree) for row in self.capabilities)
+    def supports(
+        self, dtype: type | None, dim: int, degree: int, params: frozenset[str] = frozenset()
+    ) -> bool:
+        return set(self.params) <= params and any(
+            row.supports(dtype, dim, degree) for row in self.capabilities
+        )
 
 
 @dataclass(frozen=True)
-class EnclosureSpec:
+class WarpEnclosureSpec:
     degree: int
     factory: EnclosureFactory
     dtypes: tuple[type, ...] = NATIVE_DTYPES
+    # Static parameter names the factory requires, exactly.
+    params: tuple[str, ...] = ()
+    # For audits: ratio(dtype, **params) -> wp.Function (x0, x) -> vec2, a direct
+    # outward bound on the degree's remainder ratio.
+    ratio: Callable[..., wp.Function] | None = None
 
 
 @dataclass(frozen=True)
-class EnclosureProvider:
-    """Immutable scalar specifications and independent composition algorithms."""
+class WarpImplementation:
+    """Scalar factories by degree and independent composition algorithms."""
 
-    id: str
-    primitive: str
-    enclosures: tuple[EnclosureSpec, ...]
+    enclosures: tuple[WarpEnclosureSpec, ...]
     compositions: tuple[CompositionAlgorithm, ...] = ()
+
+    def __post_init__(self) -> None:
+        degrees = [spec.degree for spec in self.enclosures]
+        if not degrees or len(degrees) != len(set(degrees)) or any(d < 1 for d in degrees):
+            raise ValueError("Enclosure factories require distinct positive degrees")
+        if any(not spec.dtypes for spec in self.enclosures):
+            raise ValueError("Enclosure specifications require supported dtypes")
+        algorithms = [algorithm.id for algorithm in self.compositions]
+        if len(algorithms) != len(set(algorithms)):
+            raise ValueError("Composition algorithms must be distinct")
+        scalar_types = {spec.degree: spec.dtypes for spec in self.enclosures}
+        scalar_params = {spec.degree: set(spec.params) for spec in self.enclosures}
+        for algorithm in self.compositions:
+            if not algorithm.capabilities:
+                raise ValueError("Composition algorithms require explicit capabilities")
+            if any(
+                row.degree in scalar_params
+                and not set(algorithm.params) <= scalar_params[row.degree]
+                for row in algorithm.capabilities
+            ):
+                raise ValueError("Composition parameters must be scalar enclosure parameters")
+            coordinates = set()
+            for row in algorithm.capabilities:
+                if row.degree not in scalar_types or not row.dimensions or not row.dtypes:
+                    raise ValueError(
+                        "Composition capability requires an available degree/dimensions/dtypes"
+                    )
+                for dim in row.dimensions:
+                    for dtype in row.dtypes:
+                        key = (row.degree, dim, dtype)
+                        if dim < 1 or dtype not in scalar_types[row.degree] or key in coordinates:
+                            raise ValueError("Invalid or overlapping composition capability")
+                        coordinates.add(key)
+
+    def algorithm(self, algorithm: str) -> CompositionAlgorithm | None:
+        return next((spec for spec in self.compositions if spec.id == algorithm), None)
+
+    def spec(self, degree: int) -> WarpEnclosureSpec | None:
+        return next((spec for spec in self.enclosures if spec.degree == degree), None)
+
+
+def as_warp_dtype(dtype) -> type:
+    """Warp scalar type for a Warp or JAX/numpy dtype."""
+    return dtype if dtype in NATIVE_DTYPES else wp.dtype_from_jax(dtype)

@@ -241,19 +241,3 @@ def sincos_enclosure_function(dtype: type, order: int, degree: int) -> wp.Functi
             return enclosure(s, k, bounds[0], bounds[1])
 
     return enclose
-
-
-def sin_linear_ratio_function(dtype: type) -> wp.Function:
-    return sincos_ratio_function(dtype, 0, 1)
-
-
-def sin_quadratic_ratio_function(dtype: type) -> wp.Function:
-    return sincos_ratio_function(dtype, 0, 2)
-
-
-def cos_linear_ratio_function(dtype: type) -> wp.Function:
-    return sincos_ratio_function(dtype, 1, 1)
-
-
-def cos_quadratic_ratio_function(dtype: type) -> wp.Function:
-    return sincos_ratio_function(dtype, 1, 2)

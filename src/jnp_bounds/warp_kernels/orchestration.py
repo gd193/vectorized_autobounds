@@ -76,11 +76,16 @@ def build_kernel(
     bias_size: int = 0,
     prepare_matmul: int = 0,
     degree: int = 2,
-    primitive: str = "softplus",
-    algorithm: str = "softplus_cheap",
+    *,
+    primitive: str,
+    algorithm: str,
     provider: str | None = None,
+    params: tuple = (),
 ):
     """Coefficient-axis-first wrappers: enclose, compose, or fused.
+
+    primitive/algorithm/provider select registered device functions; params are
+    the primitive's static parameters, sorted (name, value) pairs compiled in.
 
     Arrays are flattened to (coefficients, prod(data_shape)) by the caller.
     Region arrays have the same trailing query shape, including under vmap,
@@ -99,9 +104,9 @@ def build_kernel(
     through storage, unlike fused, so coefficient bits can differ.
     """
     if compute_dtype is not None and jnp.dtype(compute_dtype) != jnp.dtype(jnp_dtype):
-        raise ValueError("Opt-in Warp Softplus has not been audited for mixed precision")
+        raise ValueError("Warp composition has not been audited for mixed precision")
     if mode not in ("enclose", "compose", "fused"):
-        raise ValueError(f"Unknown Softplus kernel mode {mode!r}")
+        raise ValueError(f"Unknown composition kernel mode {mode!r}")
     codec = interval_codec(interval_representation)
     converted_storage = codec.requires_conversion
     if prepare_matmul and not (
@@ -122,7 +127,7 @@ def build_kernel(
         else (0.0, 1.0)
     )
     dtype = wp.dtype_from_jax(jnp_dtype)
-    functions = resolve_composition(primitive, dtype, dim, degree, algorithm, provider)
+    functions = resolve_composition(primitive, dtype, dim, degree, algorithm, provider, params)
     prepare, compose = functions.checked.prepare, functions.checked.compose
     enclose = functions.enclose
     fast = functions.unchecked or functions.checked
@@ -206,7 +211,7 @@ def build_kernel(
     if mode == "enclose":
 
         @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-        def softplus_enclose(
+        def enclose_kernel(
             zl: arr,
             zu: arr,
             bias: bias_arr,
@@ -230,12 +235,12 @@ def build_kernel(
             wol(out_l, otop, tid)
             wou(out_u, otop, tid)
 
-        kernel = softplus_enclose
+        kernel = enclose_kernel
         outputs = ["out_r", "out_l", "out_u"]
     elif mode == "compose":
 
         @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-        def softplus_compose(
+        def compose_kernel(
             zl: arr,
             zu: arr,
             bias: bias_arr,
@@ -265,7 +270,7 @@ def build_kernel(
                 else:
                     store(r, al, au, fast_real, fast_top, tid)
 
-        kernel = softplus_compose
+        kernel = compose_kernel
         outputs = ["r", "al", "au"]
     else:
 
@@ -289,10 +294,10 @@ def build_kernel(
                     store(r, al, au, fast_real, fast_top, tid)
 
         @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-        def softplus_fused(zl: arr, zu: arr, bias: bias_arr, r: arr, al: arr, au: arr):
+        def fused_kernel(zl: arr, zu: arr, bias: bias_arr, r: arr, al: arr, au: arr):
             fused_thread(zl, zu, bias, r, al, au, wp.tid())
 
-        kernel = softplus_fused
+        kernel = fused_kernel
         outputs = ["r", "al", "au"]
     if mode == "enclose":
         output_only_shapes = {
@@ -411,7 +416,7 @@ def build_stage_kernel(
 
 
 @cache
-def build_enclosure_kernel(primitive, dtype, degree, provider=None):
+def build_enclosure_kernel(primitive, dtype, degree, provider=None, params=()):
     """Standalone array wrapper for any registered scalar enclosure factory.
 
     Raw Warp arrays: center/lower/upper [N], fixed coefficients [degree,N],
@@ -419,7 +424,7 @@ def build_enclosure_kernel(primitive, dtype, degree, provider=None):
     """
     from .registry import get_enclosure
 
-    enclose = get_enclosure(primitive, dtype, degree, provider)
+    enclose = get_enclosure(primitive, dtype, degree, provider, params)
     to_coefficients, _ = enclosure_coefficient_functions(dtype, degree)
     arr = wp.array(dtype=dtype)
     matrix = wp.array2d(dtype=dtype)

@@ -11,21 +11,19 @@ import warp as wp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
-from jnp_bounds.primitive_enclosures import softplus_enclosure
+from jnp_bounds.primitives import catalog, dispatch
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from jnp_bounds.warp_kernels import (
     CompositionAlgorithm,
     CompositionCapability,
     CompositionFunctions,
-    EnclosureProvider,
-    EnclosureSpec,
     TransferStages,
+    WarpEnclosureSpec,
+    WarpImplementation,
     build_enclosure_kernel,
     generic_composition_algorithm,
     get_composition_functions,
     get_enclosure,
-    get_provider,
-    register_provider,
 )
 from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
 from jnp_bounds.warp_kernels.common.types import get_enclosure_types
@@ -46,15 +44,21 @@ def identity_factory(dtype):
     return enclose
 
 
-register_provider(
-    EnclosureProvider(
-        id="test/identity",
-        primitive="test_identity",
-        enclosures=(EnclosureSpec(1, identity_factory),),
-        compositions=(generic_composition_algorithm(degrees=(1,)),),
-    ),
-    default=True,
-)
+def register_warp_only(primitive, provider, *compositions):
+    """Default Warp-only test provider with the identity scalar enclosure."""
+    catalog.register(
+        catalog.Provider(
+            primitive,
+            provider,
+            warp=lambda: WarpImplementation(
+                enclosures=(WarpEnclosureSpec(1, identity_factory),), compositions=compositions
+            ),
+        ),
+        default=True,
+    )
+
+
+register_warp_only("test_identity", "test/identity", generic_composition_algorithm(degrees=(1,)))
 
 
 @pytest.mark.parametrize("dtype", [wp.float32, wp.float64])
@@ -67,6 +71,58 @@ def test_registered_identity_kernel(dtype):
     np.testing.assert_array_equal(real.numpy()[0], center.numpy())
     np.testing.assert_array_equal(lower.numpy(), np.ones((1, 3)))
     np.testing.assert_array_equal(upper.numpy(), np.ones((1, 3)))
+
+
+@cache
+def scaled_factory(dtype, scale):
+    """f(x) = scale*x, with scale a compile-time static parameter."""
+    enclosure = get_enclosure_types(dtype)[0]
+
+    @wp.func
+    def enclose(center: dtype, lower: dtype, upper: dtype) -> enclosure:
+        s = dtype(wp.static(scale))
+        return enclosure(s * center, s, s)
+
+    return enclose
+
+
+catalog.register(
+    catalog.Provider(
+        "test_scaled",
+        "test/scaled",
+        warp=lambda: WarpImplementation(
+            enclosures=(WarpEnclosureSpec(1, scaled_factory, params=("scale",)),),
+            compositions=(generic_composition_algorithm(degrees=(1,)),),
+        ),
+    ),
+    default=True,
+)
+
+
+@pytest.mark.parametrize("dtype", [wp.float32, wp.float64])
+def test_static_parameters_reach_warp_factories(dtype):
+    for scale in (2.0, -0.5):
+        params = (("scale", scale),)
+        kernel = build_enclosure_kernel("test_scaled", dtype, 1, params=params)
+        assert kernel is build_enclosure_kernel("test_scaled", dtype, 1, params=params)
+        center = wp.array([-2.0, 0.0, 2.0], dtype=dtype)
+        real = wp.empty((1, 3), dtype=dtype)
+        lower, upper = (wp.empty((1, 3), dtype=dtype) for _ in range(2))
+        wp.launch(kernel, dim=3, inputs=[center, center, center], outputs=[real, lower, upper])
+        np.testing.assert_array_equal(real.numpy()[0], scale * center.numpy())
+        np.testing.assert_array_equal(lower.numpy(), np.full((1, 3), scale))
+        np.testing.assert_array_equal(upper.numpy(), np.full((1, 3), scale))
+        functions = get_composition_functions(
+            dtype, 1, degree=1, primitive="test_scaled", algorithm="generic", params=params
+        )
+        assert functions.enclose is get_enclosure("test_scaled", dtype, 1, params=params)
+    for params in ((), (("exponent", 2.0),)):
+        with pytest.raises(NotImplementedError, match="parameters"):
+            get_enclosure("test_scaled", dtype, 1, params=params)
+        with pytest.raises(NotImplementedError, match="parameters"):
+            get_composition_functions(
+                dtype, 1, degree=1, primitive="test_scaled", algorithm="generic", params=params
+            )
 
 
 # Primitive -> {composition algorithm: {degree: supported dimensions}}.
@@ -90,11 +146,7 @@ def test_registry_contracts():
     with pytest.raises(NotImplementedError, match="provider"):
         get_enclosure("log", wp.float32, 2)
     with pytest.raises(ValueError, match="already registered"):
-        register_provider(
-            EnclosureProvider(
-                "test/identity", "test_identity", (EnclosureSpec(1, identity_factory),)
-            )
-        )
+        register_warp_only("test_identity", "test/identity")
 
 
 @pytest.mark.parametrize("primitive", sorted(PRIMITIVES))
@@ -102,7 +154,8 @@ def test_provider_capabilities(primitive):
     """Every shared-suite primitive: native dtypes, its declared algorithms bind its
     registered enclosure on their layouts and reject the others."""
     compositions = WARP_COMPOSITIONS[primitive]
-    assert {spec.id for spec in get_provider(primitive).compositions} == set(compositions)
+    implementation = catalog.warp_implementation(catalog.get(primitive))
+    assert {spec.id for spec in implementation.compositions} == set(compositions)
     with pytest.raises(NotImplementedError, match="dtype"):
         get_enclosure(primitive, wp.float16, 2)
     with pytest.raises(NotImplementedError, match="degree 4"):
@@ -149,44 +202,33 @@ def test_storage_codec_uses_interval_backend(representation):
         ("cos", 1, 2, None, "generic"),
         ("cos", 2, 1, "softplus_cheap", "generic"),
         ("sin", 3, 1, None, None),
-        ("softplus", 2, 1, lambda *args: None, None),
     ],
 )
 def test_warp_algorithm_follows_provider_capabilities(primitive, degree, dim, algorithm, selected):
     """The requested algorithm where supported, else generic, as JAX falls back."""
-    from jnp_bounds.intermediate_enclosures import get_elementwise_binding
-
-    lax = {"softplus": None, "exp": jax.lax.exp_p, "sin": jax.lax.sin_p, "cos": jax.lax.cos_p}
-    binding = (
-        softplus_enclosure.primitive_binding
-        if primitive == "softplus"
-        else get_elementwise_binding(lax[primitive])
-    )
     arithmetic = TaylorEnclosureArithmetic(
         degree,
         Interval(-jnp.ones(dim), jnp.ones(dim)),
         composition_implementation="warp",
         composition_algorithm=algorithm,
     )
-    assert arithmetic.warp_algorithm(binding, jnp.float32) == selected
+    assert dispatch.warp_algorithm(primitive, arithmetic.selection, jnp.float32) == selected
 
 
 @pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
-def test_primitive_without_warp_provider_raises(implementation):
-    from jnp_bounds.primitive_enclosures import log_enclosure
-
+def test_unsupported_warp_composition_raises(implementation):
     arithmetic = TaylorEnclosureArithmetic(
-        2, Interval(-jnp.ones(1), jnp.ones(1)), composition_implementation=implementation
+        3, Interval(-jnp.ones(1), jnp.ones(1)), composition_implementation=implementation
     )
     inner = MixedIntervalPolynomial.create(
         jnp.ones((2, 1)), Interval(jnp.zeros((1, 1)), jnp.zeros((1, 1))), dim=1
     )
-    with pytest.raises(NotImplementedError, match=rf"No {implementation} composition.*degree 2"):
-        arithmetic.get_elementwise_fun(log_enclosure)(inner)
+    with pytest.raises(NotImplementedError, match=rf"No {implementation} composition.*degree 3"):
+        arithmetic.get_elementwise_fun("sin")(inner)
 
 
 @pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
-def test_removed_generic_composition_raises(implementation):
+def test_jax_polynomial_composition_rejects_warp_configuration(implementation):
     region = Interval(-jnp.ones(1), jnp.ones(1))
     arithmetic = TaylorEnclosureArithmetic(1, region, composition_implementation=implementation)
     inner = MixedIntervalPolynomial.create(
@@ -194,10 +236,8 @@ def test_removed_generic_composition_raises(implementation):
         Interval(jnp.ones((1, 1)), jnp.ones((1, 1))),
         dim=1,
     )
-    with pytest.raises(
-        NotImplementedError, match="Generic Warp polynomial composition was removed"
-    ):
-        arithmetic.compose_standard_enclosures(inner, inner, 1)
+    with pytest.raises(NotImplementedError, match="never falls back to JAX"):
+        arithmetic.compose_enclosures(inner, inner, 1)
 
 
 def test_unregistered_storage_is_rejected():
@@ -293,8 +333,9 @@ def test_registered_storage_composes_without_primitive_changes(dtype, fused):
         ia.from_endpoints(lower, upper, like=ReflectedStorage),
         dim=1,
     )
-    actual = jax.jit(lambda p: compose_enclosure(p, region, fused=fused))(encoded)
-    expected = jax.jit(lambda p: compose_enclosure(p, region, fused=fused))(endpoint)
+    options = {"fused": fused, "primitive": "softplus", "algorithm": "softplus_cheap"}
+    actual = jax.jit(lambda p: compose_enclosure(p, region, **options))(encoded)
+    expected = jax.jit(lambda p: compose_enclosure(p, region, **options))(endpoint)
     assert type(actual.interval_coeffs) is ReflectedStorage
     np.testing.assert_array_equal(actual.real_coeffs, expected.real_coeffs)
     jax.tree.map(
@@ -305,33 +346,25 @@ def test_registered_storage_composes_without_primitive_changes(dtype, fused):
 
 
 def test_algorithms_declare_independent_capabilities():
-    from jnp_bounds.warp_kernels import supported_composition_layouts
     from jnp_bounds.warp_kernels.common.composition import generic_composition_functions
 
-    provider = EnclosureProvider(
-        "test/capabilities",
+    register_warp_only(
         "test_capabilities",
-        (EnclosureSpec(1, identity_factory),),
-        (
-            CompositionAlgorithm(
-                "one",
-                generic_composition_functions,
-                (CompositionCapability(1, (1,), (wp.float32,)),),
-            ),
-            CompositionAlgorithm(
-                "two",
-                generic_composition_functions,
-                (CompositionCapability(1, (2,), (wp.float64,)),),
-            ),
+        "test/capabilities",
+        CompositionAlgorithm(
+            "one",
+            generic_composition_functions,
+            (CompositionCapability(1, (1,), (wp.float32,)),),
+        ),
+        CompositionAlgorithm(
+            "two",
+            generic_composition_functions,
+            (CompositionCapability(1, (2,), (wp.float64,)),),
         ),
     )
-    register_provider(provider, default=True)
     for algorithm, dim, dtype in [("one", 1, wp.float32), ("two", 2, wp.float64)]:
         assert get_composition_functions(
             dtype, dim, degree=1, primitive="test_capabilities", algorithm=algorithm
-        )
-        assert supported_composition_layouts(
-            dim, 1, primitive="test_capabilities", algorithm=algorithm, dtype=dtype
         )
     for algorithm, dim, dtype in [
         ("one", 2, wp.float32),
@@ -342,11 +375,13 @@ def test_algorithms_declare_independent_capabilities():
             get_composition_functions(
                 dtype, dim, degree=1, primitive="test_capabilities", algorithm=algorithm
             )
-        assert not supported_composition_layouts(
-            dim, 1, primitive="test_capabilities", algorithm=algorithm, dtype=dtype
-        )
     # The generic and cheap Softplus algorithms have different dimension support.
-    assert get_composition_functions(wp.float64, 3, degree=3, algorithm="generic").unchecked is None
+    assert (
+        get_composition_functions(
+            wp.float64, 3, degree=3, primitive="softplus", algorithm="generic"
+        ).unchecked
+        is None
+    )
 
 
 @cache
@@ -386,18 +421,12 @@ def composition_only_retry_factory(dtype, dim, degree, enclose):
     )
 
 
-register_provider(
-    EnclosureProvider(
-        "test/retry",
-        "test_retry",
-        (EnclosureSpec(1, identity_factory),),
-        (
-            CompositionAlgorithm(
-                "retry", composition_only_retry_factory, (CompositionCapability(1, (1,)),)
-            ),
-        ),
+register_warp_only(
+    "test_retry",
+    "test/retry",
+    CompositionAlgorithm(
+        "retry", composition_only_retry_factory, (CompositionCapability(1, (1,)),)
     ),
-    default=True,
 )
 
 

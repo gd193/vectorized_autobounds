@@ -1,12 +1,13 @@
 # JAX enclosure providers
 
-JAX scalar enclosure providers live in `src/jnp_bounds/jax_enclosures`. Resolve a
-provider during Python setup, before tracing array computation:
+JAX implementations of primitive providers live in `src/jnp_bounds/jax_enclosures`.
+Providers are registered and selected in `jnp_bounds.primitives` (see its README).
+Resolve a scalar enclosure during Python setup, before tracing array computation:
 
 ```python
-from jnp_bounds.jax_enclosures.api import get_enclosure
+from jnp_bounds.primitives import catalog
 
-scalar = get_enclosure("softplus", 2, dtype="float32")
+scalar = catalog.jax_enclosure(catalog.get("softplus"), 2, "float32")
 enclosure = scalar(center, absolute_region)
 ```
 
@@ -19,9 +20,9 @@ endpoints must be scalar or match the center shape and share its dtype. Interval
 representations are checked at the Python/trace boundary and preserved through
 `interval_arithmetic.endpoints` and `from_endpoints(..., like=region)`.
 
-Composition providers take an inner polynomial and a region of offsets from the
-original input center. Their supplied argument range, when present, is absolute.
-The composition registry selects an algorithm by primitive identity, degree,
+Composers take an inner polynomial and a region of offsets from the original
+input center. Their supplied argument range, when present, is absolute.
+`primitives.dispatch` selects a `JaxComposition` by provider, algorithm, degree,
 dimension and dtype; the primitive package owns coefficient-layout eligibility.
 A missing specialization falls back to existing generic polynomial arithmetic.
 Softplus's quadratic specialization supports every positive dimension; its cubic
@@ -38,17 +39,10 @@ numerics and per-degree constructors in `enclosures.py` (softplus also its
 softplus_cheap algorithm in `composition.py`); constants shared with Warp live in
 `jnp_bounds.primitive_constants`.
 
-To add a primitive, put its scalar construction and optional composition adapter
-in a primitive package. Create frozen `EnclosureSpec`/`CompositionSpec` records
-and call `register_enclosure(spec, default=True)` and
-`register_composition(spec)` before tracing. Scalar providers may have explicit
-provider names; only one default is allowed per primitive/degree/dtype. Duplicate
-registrations and implicit replacement are rejected. Bind its graph primitive to
-a `PrimitiveBinding(identity, static_params, provider, jax_provider, warp_provider)`
-through the graph registration API, or annotate a supplied callable with
-`bind_provider`. The mathematical identity is independent of backend providers.
-Other legacy primitives keep their existing callable implementations; there is
-no migration routing table. JAX provider imports do not load Warp.
+To add a primitive, put its scalar construction and optional composer in a
+primitive package exporting `IMPLEMENTATION = JaxImplementation(...)`, then
+register and bind it in `jnp_bounds.primitives`. JAX implementations do not
+load Warp.
 
 Public scalar dispatch and graph bindings use the registered providers for
 Softplus (degrees 0–3), exp, sigmoid and tanh (degrees 1–3), and sin and cos
@@ -58,12 +52,11 @@ graph primitives use these bindings; sin and cos share one periodic core in
 The scalar Softplus provider supports degree 0; the public graph API still
 requires a positive degree. Requests for unsupported degrees or dtypes of a migrated
 primitive raise explicitly instead of falling back to legacy formulas.
-Remaining primitives and derivative identities retain their existing paths.
+Legacy primitives in `primitive_enclosures` are not bound.
 Selection happens in Python during tracing; this adds no GPU kernel dispatch.
 Every migrated primitive also has a Warp provider; see `warp_kernels/README.md`
 for algorithm routing.
 
-Sigmoid and tanh scalar entry points live only in their provider packages
-(or resolve them with `get_enclosure`). The legacy `primitive_enclosures`
-module does not re-export them. Legacy function/range dispatch no longer
+Scalar entry points are resolved through `primitives.catalog`. The legacy
+`primitive_enclosures` module neither re-exports nor routes to them. Legacy function/range dispatch no longer
 implements sigmoid; shared derivative algebra remains for Softplus and swish.

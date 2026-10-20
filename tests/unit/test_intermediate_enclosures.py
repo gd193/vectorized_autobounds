@@ -3,12 +3,9 @@
 The module's main contributions:
   - ``constant_intermediate_enclosure``: builds a degenerate-interval
     intermediate from a scalar/array literal. Dtype contract + structural.
-  - ``register_elementwise_primitive`` / ``_register_elementwise_function``:
-    state-mutating registry. Test that the expected primitives are
-    registered after import (no production code edits — just inspection).
   - ``pushforward_funs``: returns a dispatch dict from primitive →
     enclosure-generating function. Structural test: every elementwise
-    primitive in the project's registry must appear, plus the bilinear
+    primitive in ``primitives.bindings`` must appear, plus the bilinear
     + pass-through groups.
   - ``_broadcast_in_dim_pushforward_fun``: smoke + soundness via
     map_over_enclosure on a small fixture.
@@ -35,6 +32,7 @@ import jax.numpy as jnp
 
 from jnp_bounds import enclosure_arithmetic as ea
 from jnp_bounds import intermediate_enclosures as ie
+from jnp_bounds.primitives import bindings
 from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
 _DTYPES = [jnp.float32, jnp.float64]
@@ -360,52 +358,21 @@ def test_constant_intermediate_enclosure_scalar_input(dtype):
     assert inter.trust_region.lower.dtype == dtype
 
 
-# ─── 2. _ELEMENTWISE_PRIMITIVE_ENCLOSURES registry ────────────────────
+# ─── 2. graph bindings ─────────────────────────────────────────────────
 
 
-@pytest.mark.no_required_axes  # registry membership; dtype-irrelevant
-def test_elementwise_primitive_registry_has_core_primitives():
-    """The module must register enclosure functions for every JAX
-    primitive that the autobounds engine knows how to push through.
-    Locks in the dispatch surface so a regression that drops one of
-    these surfaces loudly."""
+@pytest.mark.no_required_axes  # binding membership; dtype-irrelevant
+def test_graph_bindings_have_core_primitives():
+    """Locks in the elementwise dispatch surface so a regression that drops
+    one of these surfaces loudly."""
     expected = {
-        jax.lax.abs_p,
-        jax.lax.cbrt_p,
-        jax.lax.exp_p,
-        jax.lax.log_p,
-        jax.lax.logistic_p,
-        jax.lax.tanh_p,
-        jax.lax.rsqrt_p,
-        jax.lax.sqrt_p,
+        jax.lax.cos_p: bindings.Binding("cos"),
+        jax.lax.exp_p: bindings.Binding("exp"),
+        jax.lax.logistic_p: bindings.Binding("sigmoid"),
+        jax.lax.sin_p: bindings.Binding("sin"),
+        jax.lax.tanh_p: bindings.Binding("tanh"),
     }
-    registered = set(ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES.keys())
-    missing = expected - registered
-    assert not missing, f"missing primitives: {missing}"
-
-
-@pytest.mark.no_required_axes  # registry mutation; dtype-irrelevant
-def test_register_elementwise_primitive_adds_entry():
-    """Adding a fresh primitive should appear in the registry. Use a
-    throwaway primitive name to avoid leaking state into other tests."""
-    import jax.extend as jex
-
-    name = "_test_only_throwaway_prim"
-    p = jex.core.Primitive(name)
-    p.def_abstract_eval(lambda x: jax.core.ShapedArray(x.shape, x.dtype))
-
-    def fake_enclosure(x0, trust_region, degree):
-        # Not actually called, just registered.
-        return None
-
-    try:
-        ie.register_elementwise_primitive(p, fake_enclosure)
-        binding = ie.get_elementwise_binding(p)
-        assert binding.identity == f"custom:{name}"
-        assert binding.provider is fake_enclosure
-        assert binding.static_params == ()
-    finally:
-        ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES.pop(p, None)
+    assert expected.items() <= dict(bindings.ELEMENTWISE).items()
 
 
 # ─── 3. pushforward_funs dispatch dict ────────────────────────────────
@@ -442,7 +409,7 @@ def test_pushforward_funs_includes_arithmetic_and_elementwise():
     assert jax.lax.broadcast_in_dim_p in funs
 
     # All registered elementwise primitives must be present.
-    for prim in ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES:
+    for prim in bindings.ELEMENTWISE:
         assert prim in funs, f"missing elementwise primitive {prim}"
 
     # All pass-through primitives must be present.
@@ -537,51 +504,24 @@ def test_pass_thru_primitives_registry_locked_in():
     assert not missing, f"missing pass-thru primitives: {missing}"
 
 
-# ─── 8. _register_elementwise_function adds a rewrite rule ─────────────
+# ─── 8. jax.nn wrapper rewrite rules ───────────────────────────────────
 
 
-@pytest.mark.no_required_axes  # registry mutation; dtype-irrelevant
-def test_register_elementwise_function_adds_rewrite_rules_per_dtype():
-    """``_register_elementwise_function`` must (a) register the primitive
-    in ``_ELEMENTWISE_PRIMITIVE_ENCLOSURES`` and (b) append rewrite-rule
-    callables that yield jaxpr-pattern pairs for both fp32 and fp64
-    (mixed-precision dispatch depends on dtype-aware rules)."""
-    rules_before = len(ie._JAXPR_REWRITE_RULES)
-    prim_before = set(ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES.keys())
-    names_before = set(ie._PRIMITIVE_NAMES)
+@pytest.mark.no_required_axes  # binding inspection; dtype-irrelevant
+def test_jax_nn_wrappers_have_rewrite_rules_per_dtype():
+    """Each bound jitted jax.nn wrapper gets its own primitive and one rewrite
+    rule per dtype (mixed-precision dispatch depends on dtype-aware rules)."""
+    import jax.extend as jex
 
-    def my_unique_fn_for_test(x):
-        return x * x
-
-    def my_fake_enclosure(x0, trust_region, degree):
-        return None
-
-    try:
-        ie._register_elementwise_function(my_unique_fn_for_test, my_fake_enclosure)
-        # Two rewrite rules added (one per dtype).
-        assert len(ie._JAXPR_REWRITE_RULES) == rules_before + 2
-        # One new primitive registered.
-        new_prims = set(ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES.keys()) - prim_before
-        assert len(new_prims) == 1
-        new_prim = next(iter(new_prims))
-        binding = ie.get_elementwise_binding(new_prim)
-        assert binding.identity == f"custom:{new_prim.name}"
-        assert binding.provider is my_fake_enclosure
-        assert binding.static_params == ()
-        # The latest rule callable must be invokable and return two jaxprs.
-        rule = ie._JAXPR_REWRITE_RULES[-1]
+    wrapped = [
+        b.primitive for p, b in bindings.ELEMENTWISE.items() if p.name.startswith("__autobound_")
+    ]
+    assert sorted(wrapped) == ["sigmoid", "softplus"]
+    assert len(bindings.REWRITE_RULES) == 2 * len(wrapped)
+    for rule in bindings.REWRITE_RULES:
         pattern_jaxpr, replacement_jaxpr = rule()
-        import jax.extend as jex
-
         assert isinstance(pattern_jaxpr, jex.core.Jaxpr)
         assert isinstance(replacement_jaxpr, jex.core.Jaxpr)
-    finally:
-        # Restore state — never leak registry mutations.
-        ie._JAXPR_REWRITE_RULES[:] = ie._JAXPR_REWRITE_RULES[:rules_before]
-        for p in set(ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES.keys()) - prim_before:
-            ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES.pop(p, None)
-        ie._PRIMITIVE_NAMES.clear()
-        ie._PRIMITIVE_NAMES.update(names_before)
 
 
 # ─── 9. _pass_thru_pushforward_fun on squeeze/transpose ────────────────
@@ -800,8 +740,7 @@ def test_elementwise_pushforward_fun_exp_bracket_holds_on_trust_region(dtype):
     )
     inter = ie.IntermediateEnclosure(enclosure=enc_x, trust_region=tr)
 
-    get_exp = ie._ELEMENTWISE_PRIMITIVE_ENCLOSURES[jax.lax.exp_p]
-    fn = ie._elementwise_pushforward_fun(arithmetic, get_exp)
+    fn = ie._elementwise_pushforward_fun(arithmetic, bindings.Binding("exp"))
     out_enc = fn(inter)
 
     # Bracket-check at sampled points x ∈ [-radius, radius] (the trust region).

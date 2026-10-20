@@ -1,32 +1,22 @@
-"""Sin Warp provider, and the periodic core shared with cos."""
+"""Sin Warp implementation, and the periodic core shared with cos."""
 
-from .enclosures import (
-    sin_linear_ratio_function,
-    sin_quadratic_ratio_function,
-    sincos_enclosure_function,
-)
+from .enclosures import sincos_enclosure_function, sincos_ratio_function
 
-__all__ = [
-    "provider",
-    "sin_linear_ratio_function",
-    "sin_quadratic_ratio_function",
-    "sincos_provider",
-]
+__all__ = ["implementation", "sincos_implementation"]
 
 
-def sincos_provider(order: int, name: str):
+def sincos_implementation(order: int):
     """Scalar degrees 1-2; the degree-2 transfer as "standard"; generic composition."""
     from ...common.composition import generic_composition_algorithm
-    from ...protocols import EnclosureProvider, EnclosureSpec
+    from ...protocols import WarpEnclosureSpec, WarpImplementation
     from .composition import transfer_algorithm
 
-    return EnclosureProvider(
-        id=name,
-        primitive=name,
+    return WarpImplementation(
         enclosures=tuple(
-            EnclosureSpec(
+            WarpEnclosureSpec(
                 degree,
                 lambda dtype, degree=degree: sincos_enclosure_function(dtype, order, degree),
+                ratio=lambda dtype, degree=degree: sincos_ratio_function(dtype, order, degree),
             )
             for degree in (1, 2)
         ),
@@ -34,6 +24,6 @@ def sincos_provider(order: int, name: str):
     )
 
 
-def provider():
+def implementation():
     """Describe this primitive without importing launch orchestration."""
-    return sincos_provider(0, "sin")
+    return sincos_implementation(0)

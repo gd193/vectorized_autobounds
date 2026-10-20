@@ -25,7 +25,6 @@ the floating-point limitations documented in interval_arithmetic.
 import functools
 
 import jax.numpy as jnp
-import numpy as np
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.primitives._composition import (
@@ -34,9 +33,8 @@ from jnp_bounds.jax_enclosures.primitives._composition import (
     _point,
     _quadratic_parts,
 )
-from jnp_bounds.jax_enclosures.primitives.sin import sin_enclosure
 from jnp_bounds.jax_enclosures.primitives.sin.enclosures import _derivative_range
-from jnp_bounds.jax_enclosures.protocols import ANY_DIMENSION, CompositionSpec
+from jnp_bounds.jax_enclosures.protocols import ANY_DIMENSION, JaxComposition
 from jnp_bounds.types import MixedIntervalPolynomial
 
 
@@ -73,11 +71,4 @@ def compose(order, inner, region, *, degree, dim, supplied_range=None, elemental
     return compose_transfer(order, inner, region, elemental_provider)
 
 
-_FLOATS = (np.dtype("float32"), np.dtype("float64"))
-COMPOSITION = CompositionSpec(
-    "sin",
-    "standard",
-    ((2, ANY_DIMENSION),),
-    functools.partial(compose, 0, elemental_provider=sin_enclosure),
-    _FLOATS,
-)
+COMPOSITION = JaxComposition("standard", ((2, ANY_DIMENSION),), functools.partial(compose, 0))

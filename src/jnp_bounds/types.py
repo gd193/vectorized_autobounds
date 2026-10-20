@@ -378,8 +378,7 @@ TaylorEnclosure = MixedIntervalPolynomial
 
 # Type for functions that generate enclosures for primitive elementwise
 # functions. The callable takes arguments x0, trust_region, and degree,
-# and returns an ElementwiseTaylorEnclosure (see examples in
-# primitive_enclosures.py).
+# and returns an ElementwiseTaylorEnclosure (see primitives.catalog.jax_elemental).
 ElementwiseEnclosureGeneratingFunction = Callable[
     [jnp.ndarray, IntervalRep, int], ElementwiseTaylorEnclosure
 ]

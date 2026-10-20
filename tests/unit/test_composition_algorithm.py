@@ -16,15 +16,15 @@ from jnp_bounds.enclosure_arithmetic import (
     TaylorEnclosureArithmetic,
 )
 from jnp_bounds.types import (
-    ElementwiseTaylorEnclosure,
     Interval,
     MixedIntervalPolynomial,
-    TaylorEnclosure,
 )
 from tests._primitive_cases import settings
 from tests._primitive_references import PRIMITIVES
 
 _COMPOSITION = settings()["quadratic_composition"]
+# Explicit Warp composition selection for the optimized Softplus kernels.
+SOFTPLUS = {"primitive": "softplus", "algorithm": "softplus_cheap"}
 # Backends for each algorithm. On Warp, "standard" is the provider's algorithm of
 # that name (sin/cos transfer) or its generic composition (softplus).
 _IMPLEMENTATIONS = {
@@ -35,9 +35,9 @@ _IMPLEMENTATIONS = {
 
 def _has_standard(primitive: str) -> bool:
     """Whether the default path has a registered specialization (else generic)."""
-    from jnp_bounds.jax_enclosures.composition import COMPOSITIONS
+    from jnp_bounds.primitives import catalog
 
-    return (primitive, "standard") in COMPOSITIONS
+    return any(c.algorithm == "standard" for c in catalog.get(primitive).jax.compositions)
 
 
 @pytest.mark.parametrize("dtype", [np.dtype(d).type for d in _COMPOSITION["dtypes"]])
@@ -68,7 +68,6 @@ def _has_standard(primitive: str) -> bool:
 )
 def test_quadratic_composition_quotient(primitive, dtype, compiled, algorithm, implementation, dim):
     """Exact mathematical quotient of stored inputs, not the rounded native function."""
-    from importlib import import_module
 
     from mpmath import mp
 
@@ -76,9 +75,6 @@ def test_quadratic_composition_quotient(primitive, dtype, compiled, algorithm, i
     from tests._containment import ContainmentCheck
 
     spec = PRIMITIVES[primitive]
-    enclosure = getattr(
-        import_module(f"jnp_bounds.jax_enclosures.primitives.{primitive}"), f"{primitive}_enclosure"
-    )
 
     if implementation != "jax" and jax.default_backend() != "gpu":
         pytest.skip("Warp JAX FFI requires CUDA")
@@ -101,7 +97,7 @@ def test_quadratic_composition_quotient(primitive, dtype, compiled, algorithm, i
             composition_algorithm=None if algorithm == "standard" else algorithm,
             composition_implementation=implementation,
         )
-        return arithmetic.get_elementwise_fun(enclosure)(inner)
+        return arithmetic.get_elementwise_fun(primitive)(inner)
 
     # Box endpoints are runtime inputs: compile once, not once per box.
     f = jax.jit(compose) if compiled else compose
@@ -324,9 +320,6 @@ def test_softplus_cheap_cap_avoids_square_first_overflow():
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
 def test_softplus_cheap_dispatch_and_growth(dim):
-    from jnp_bounds.jax_enclosures.primitives.exp import exp_enclosure
-    from jnp_bounds.primitive_enclosures import softplus_enclosure
-
     region = Interval(-jnp.ones(dim), jnp.ones(dim))
     standard = TaylorEnclosureArithmetic(2, region)
     cheap = TaylorEnclosureArithmetic(2, region, composition_algorithm="softplus_cheap")
@@ -336,32 +329,36 @@ def test_softplus_cheap_dispatch_and_growth(dim):
         Interval(jnp.full((n, 1), 512.0), jnp.full((n, 1), 513.0)),
         dim=dim,
     )
-    a = cheap.get_elementwise_fun(softplus_enclosure)(inner, None)
-    b = standard.get_elementwise_fun(softplus_enclosure)(inner, None)
+    a = cheap.get_elementwise_fun("softplus")(inner, None)
+    b = standard.get_elementwise_fun("softplus")(inner, None)
     assert float(a.interval_coeffs.upper[0, 0]) < float(b.interval_coeffs.upper[0, 0]) / 10
     np.testing.assert_array_equal(a.real_coeffs, b.real_coeffs)
     # The same selection must not apply Softplus algebra to another primitive.
     for ar in (standard, cheap):
-        ar.compose_standard_enclosures = Mock(return_value=inner)
-        ar.get_elementwise_fun(exp_enclosure)(inner, None)
-        ar.compose_standard_enclosures.assert_called_once()
+        ar._compose_generic = Mock(return_value=inner)
+        ar.get_elementwise_fun("exp")(inner, None)
+        ar._compose_generic.assert_called_once()
 
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
 @pytest.mark.parametrize("affine", [False, True])
-def test_softplus_cheap_evaluates_one_elemental_enclosure(dim, affine):
-    from jnp_bounds import primitive_enclosures
-    from jnp_bounds.primitive_registry import binding_for_provider
+def test_softplus_cheap_evaluates_one_elemental_enclosure(dim, affine, monkeypatch):
+    from jnp_bounds.primitives import catalog
 
-    original = primitive_enclosures.softplus_enclosure
-    binding = binding_for_provider(original)
-    assert binding is not None
+    original = catalog.jax_elemental
     calls = 0
 
-    def counted(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return original(*args, **kwargs)
+    def counted_elemental(provider, params=()):
+        enclose = original(provider, params)
+
+        def counted(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return enclose(*args, **kwargs)
+
+        return counted
+
+    monkeypatch.setattr(catalog, "jax_elemental", counted_elemental)
 
     region = Interval(jnp.full((dim,), 0.5), jnp.ones(dim))
     n = 0 if affine else dim * (dim + 1) // 2
@@ -376,10 +373,10 @@ def test_softplus_cheap_evaluates_one_elemental_enclosure(dim, affine):
     )
     # An optional full-path range must not replace the linear-path domain.
     supplied = Interval(jnp.array([-100.0]), jnp.array([100.0]))
-    result = arithmetic.get_elementwise_fun(counted, binding=binding)(inner, supplied)
+    result = arithmetic.get_elementwise_fun("softplus")(inner, supplied)
     assert calls == 1
     if dim > 1:
-        without_hint = arithmetic.get_elementwise_fun(counted, binding=binding)(inner)
+        without_hint = arithmetic.get_elementwise_fun("softplus")(inner)
         jax.tree.map(np.testing.assert_array_equal, result, without_hint)
         assert result.num_real_coeffs == dim + 1
         assert result.num_interval_coeffs == dim * (dim + 1) // 2
@@ -387,8 +384,6 @@ def test_softplus_cheap_evaluates_one_elemental_enclosure(dim, affine):
 
 def test_softplus_cheap_uses_standard_fallback():
     implementation = "jax"
-    from jnp_bounds.primitive_enclosures import softplus_enclosure
-
     region = Interval(jnp.array([-1.0]), jnp.array([1.0]))
     arithmetic = TaylorEnclosureArithmetic(
         3,
@@ -402,8 +397,8 @@ def test_softplus_cheap_uses_standard_fallback():
         dim=1,
     )
     fallback = Mock(return_value=inner)
-    arithmetic.compose_standard_enclosures = fallback
-    arithmetic.get_elementwise_fun(softplus_enclosure)(inner, None)
+    arithmetic._compose_generic = fallback
+    arithmetic.get_elementwise_fun("softplus")(inner, None)
     fallback.assert_called_once()
 
 
@@ -413,14 +408,9 @@ def test_softplus_cheap_uses_standard_fallback():
 def test_sincos_transfer_coefficients_are_radius_free(primitive, dim, case):
     """|B_ij| <= gamma_ij*|g_i*g_j|/2 + max|A_ij| at every radius, as the transfer
     promises in exact reals; generic expansion grows like A**2*r**2 instead."""
-    from importlib import import_module
-
-    from jnp_bounds.enclosure_arithmetic import _standard_composition_algorithm
     from jnp_bounds.polynomial_layout import quadratic_layout
+    from jnp_bounds.primitives import catalog
 
-    enclosure = getattr(
-        import_module(f"jnp_bounds.jax_enclosures.primitives.{primitive}"), f"{primitive}_enclosure"
-    )
     axes, pairs = quadratic_layout(dim)
     g = np.array([1.5, -2.0, 0.75][:dim]) * (case != "zero_linear")
     n = 0 if case == "affine" else len(pairs)
@@ -436,13 +426,12 @@ def test_sincos_transfer_coefficients_are_radius_free(primitive, dim, case):
     bound = np.where(i == j, 1, 2) * np.abs(g[i] * g[j]) / 2 + a_max
     for radius in (1e-2, 1.0, 1e2, 1e4):
         region = Interval(jnp.full((dim,), -radius), jnp.full((dim,), radius))
-        out = TaylorEnclosureArithmetic(2, region).get_elementwise_fun(enclosure)(inner)
+        out = TaylorEnclosureArithmetic(2, region).get_elementwise_fun(primitive)(inner)
         top = np.maximum(np.abs(out.interval_coeffs.lower), np.abs(out.interval_coeffs.upper))
         assert np.all(top[:, 0] <= bound * (1 + 1e-12) + 1e-300), (radius, top[:, 0], bound)
     if case == "signed":
-        generic = TaylorEnclosureArithmetic(
-            2, region, composition_algorithm=_standard_composition_algorithm
-        ).get_elementwise_fun(enclosure)(inner)
+        elemental = catalog.jax_elemental(catalog.get(primitive))
+        generic = TaylorEnclosureArithmetic(2, region)._compose_generic(elemental, inner, None)
         assert np.max(np.abs(generic.interval_coeffs.upper)) > 1e3 * np.max(bound)
 
 
@@ -489,7 +478,6 @@ def test_softplus_cubic_cheap_quotient(dtype, compiled, without_top, implementat
     """Signed cubic quotient in exact arithmetic on stored inner parameters."""
     from mpmath import mp
 
-    from jnp_bounds.primitive_enclosures import softplus_enclosure
     from tests._containment import ContainmentCheck
 
     states = jnp.asarray(
@@ -510,7 +498,7 @@ def test_softplus_cubic_cheap_quotient(dtype, compiled, without_top, implementat
             composition_algorithm="softplus_cheap",
             composition_implementation=implementation,
         )
-        return arithmetic.get_elementwise_fun(softplus_enclosure)(inner)
+        return arithmetic.get_elementwise_fun("softplus")(inner)
 
     f = jax.jit(compose) if compiled else compose
     check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
@@ -685,7 +673,7 @@ def test_softplus_modular_thread_embedding(dtype, degree, dim):
     from jnp_bounds.warp_kernels.primitives.softplus import softplus_functions
 
     scalar = wp.dtype_from_jax(dtype)
-    stages = get_composition_functions(scalar, dim, degree=degree)
+    stages = get_composition_functions(scalar, dim, degree=degree, **SOFTPLUS)
     prepare, enclose, compose = stages.checked.prepare, stages.enclose, stages.checked.compose
     assert enclose is softplus_functions(scalar, degree)[0]
     assert stages.unchecked is None
@@ -732,7 +720,11 @@ def test_softplus_modular_thread_embedding(dtype, degree, dim):
         dim=dim,
     )
     expected = compose_enclosure(
-        inner, Interval(jnp.asarray(lower), jnp.asarray(upper)), degree=degree, fused=True
+        inner,
+        Interval(jnp.asarray(lower), jnp.asarray(upper)),
+        degree=degree,
+        fused=True,
+        **SOFTPLUS,
     )
     # Different compilation contexts may contract FMAs differently. This is
     # coefficient agreement, while separate quotient tests check containment.
@@ -775,37 +767,6 @@ def test_unknown_composition_implementation_is_rejected():
         _arithmetic(composition_implementation="unknown")
 
 
-def test_noncallable_composition_algorithm_is_rejected():
-    with pytest.raises(TypeError, match="composition_algorithm"):
-        _arithmetic(composition_algorithm="not-callable")
-
-
-def test_custom_composition_algorithm_is_called():
-    calls: list[
-        tuple[
-            TaylorEnclosureArithmetic,
-            ElementwiseTaylorEnclosure,
-            TaylorEnclosure,
-            int,
-        ]
-    ] = []
-
-    def custom(
-        arithmetic: TaylorEnclosureArithmetic,
-        outer: ElementwiseTaylorEnclosure,
-        inner: TaylorEnclosure,
-        dim: int,
-    ) -> MixedIntervalPolynomial:
-        calls.append((arithmetic, outer, inner, dim))
-        return inner
-
-    arithmetic = _arithmetic(composition_algorithm=custom)
-    empty = jnp.array([], dtype=jnp.float32)
-    inner = MixedIntervalPolynomial.create(
-        real_coeffs=jnp.array([0.0, 1.0], dtype=jnp.float32),
-        interval_coeffs=Interval(empty, empty),
-        dim=1,
-    )
-    result = arithmetic.compose_enclosures(inner, inner, 1)
-    assert result is inner
-    assert calls == [(arithmetic, inner, inner, 1)]
+def test_unknown_composition_algorithm_is_rejected():
+    with pytest.raises(ValueError, match="composition algorithm"):
+        _arithmetic(composition_algorithm="unknown")

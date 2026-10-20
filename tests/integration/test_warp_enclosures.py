@@ -13,6 +13,9 @@ from jnp_bounds.types import Interval, MixedIntervalPolynomial
 jax.config.update("jax_enable_x64", True)
 pytestmark = pytest.mark.warp
 
+# Explicit Warp composition selection for the optimized Softplus kernels.
+SOFTPLUS = {"primitive": "softplus", "algorithm": "softplus_cheap"}
+
 
 @pytest.mark.parametrize(
     "dtype,dim,features",
@@ -26,7 +29,6 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
     """Production dispatch, separate/fused identity, native AD and query layout."""
     from jnp_bounds import interval_arithmetic as ia
     from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
-    from jnp_bounds.primitive_enclosures import softplus_enclosure
     from jnp_bounds.types import MidpointRadius
 
     iv = Interval if representation == "endpoints" else MidpointRadius
@@ -57,7 +59,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
             composition_algorithm="softplus_cheap",
             composition_implementation=implementation,
         )
-        return arithmetic.get_elementwise_fun(softplus_enclosure)(inner)
+        return arithmetic.get_elementwise_fun("softplus")(inner)
 
     results = []
     for implementation in ("warp", "warp_fused"):
@@ -81,7 +83,9 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
         )
 
         def direct_call(p, z):
-            return compose_enclosure(p, z, fused=implementation == "warp_fused", batched=True)
+            return compose_enclosure(
+                p, z, fused=implementation == "warp_fused", batched=True, **SOFTPLUS
+            )
 
         direct = jax.jit(direct_call)(inner_batch, iv(zl, zu))
         # Bias is applied once to c0 by both modular and fused loaders.
@@ -94,7 +98,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
             )
             with_bias = jax.jit(
                 lambda p, z, b: compose_enclosure(
-                    p, z, fused=implementation == "warp_fused", batched=True, bias=b
+                    p, z, fused=implementation == "warp_fused", batched=True, bias=b, **SOFTPLUS
                 )
             )(inner_batch, iv(zl, zu), bias)
             jax.tree.map(
@@ -178,8 +182,8 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
     for fused in (False, True):
         jax.tree.map(
             np.testing.assert_array_equal,
-            compose_enclosure(inner, iv(zl[0], zu[0]), fused=fused),
-            compose_enclosure(inner, wide, fused=fused),
+            compose_enclosure(inner, iv(zl[0], zu[0]), fused=fused, **SOFTPLUS),
+            compose_enclosure(inner, wide, fused=fused, **SOFTPLUS),
         )
     result = results[0]
     if dtype == jnp.float32 and dim == 3 and not affine:
@@ -200,6 +204,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
             dim,
             return_jax_ffi_flag=False,
             interval_representation=representation,
+            **SOFTPLUS,
         )
         wp.launch(
             native,
@@ -245,7 +250,7 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
     if not wp.is_cuda_available():
         pytest.skip("CUDA required")
     wd = wp.dtype_from_jax(dtype)
-    stages = get_composition_functions(wd, dim)
+    stages = get_composition_functions(wd, dim, **SOFTPLUS)
     prepare, enclose, compose = stages.checked.prepare, stages.enclose, stages.checked.compose
     n, features, queries = dim * (dim + 1) // 2, 32, 64
     r_t, a_t, z_t = (wp.types.vector(length=k, dtype=wd) for k in (dim + 1, 2 * n, dim))
@@ -383,10 +388,10 @@ def test_softplus_opt_in_rejects_mixed_precision(dtype):
 
     other = jnp.float64 if dtype == jnp.float32 else jnp.float32
     with pytest.raises(ValueError, match="mixed precision"):
-        build_kernel((1,), dtype, 2, compute_dtype=other)
+        build_kernel((1,), dtype, 2, compute_dtype=other, **SOFTPLUS)
 
     with pytest.raises(ValueError, match="Prepared matmul output"):
-        build_kernel((1,), dtype, 3, prepare_matmul=4)
+        build_kernel((1,), dtype, 3, prepare_matmul=4, **SOFTPLUS)
     with pytest.raises(ValueError, match="Prepared matmul output"):
         build_kernel(
             (1,),
@@ -395,11 +400,17 @@ def test_softplus_opt_in_rejects_mixed_precision(dtype):
             mode="compose",
             interval_representation="midpoint_radius",
             prepare_matmul=4,
+            **SOFTPLUS,
         )
     if dtype == jnp.float64:
         with pytest.raises(ValueError, match="Prepared matmul output"):
             build_kernel(
-                (1,), dtype, 3, interval_representation="midpoint_radius", prepare_matmul=4
+                (1,),
+                dtype,
+                3,
+                interval_representation="midpoint_radius",
+                prepare_matmul=4,
+                **SOFTPLUS,
             )
 
 

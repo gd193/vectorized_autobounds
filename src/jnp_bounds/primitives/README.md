@@ -1,0 +1,61 @@
+# Primitive providers
+
+```text
+primitives/
+├── catalog.py    # providers: (primitive, id) -> JAX and/or Warp implementation
+├── bindings.py   # jaxpr primitive -> catalog primitive; jax.nn rewrite rules
+└── dispatch.py   # Selection -> WarpPlan | JaxPlan, before tracing
+```
+
+A **provider** is one mathematical formulation of a primitive, identified by
+`(primitive, id)`. It carries a `JaxImplementation`
+(`jax_enclosures/protocols.py`), a lazily loaded `WarpImplementation`
+(`warp_kernels/protocols.py`), or both. Each primitive has one default provider,
+which must cover every backend any of its providers covers. Registrations are
+permanent, so caches keyed on providers stay valid.
+
+`taylor_bounds(..., providers={"softplus": "<id>"})` selects providers for one
+bound computation; other primitives use their default. The selection is static
+and part of every cache key. `composition_algorithm` (`None` or
+`"softplus_cheap"`) and `composition_implementation` (`"jax"`, `"warp"`,
+`"warp_fused"`) complete the `dispatch.Selection`.
+
+Dispatch, per elementwise equation:
+
+- JAX: the provider's composer for the requested algorithm where it declares
+  the degree, dimension and dtype; generic polynomial composition where it does
+  not, or where the composer returns `None`.
+- Warp: the provider's requested algorithm where supported, else its `generic`
+  algorithm; otherwise `NotImplementedError`. Warp never falls back to JAX.
+
+**Static parameters** (e.g. a pow exponent) are sorted `(name, value)` pairs.
+A graph binding fixes them: `Binding("pow", (("exponent", 0.5),))` for `sqrt_p`.
+They travel through `dispatch.plan` into the selected implementation and are
+part of every selection and cache key. A scalar enclosure spec declares the
+names it requires (`params=("exponent",)`) and is selected only for exactly
+those names; it receives them as keyword arguments. A composition declares the
+names it needs, receives only those, and gets an elemental enclosure already
+bound to all of them. A Warp factory compiles them in as constants.
+
+Only catalog primitives are bound. `primitive_enclosures.py` and
+`elementwise_functions.py` are legacy mathematical references and are not wired
+into bound propagation.
+
+## Adding a primitive
+
+1. JAX: a package in `jax_enclosures/primitives/<name>/` exporting
+   `IMPLEMENTATION = JaxImplementation(enclosures=(JaxEnclosureSpec(degree, fn,
+   ratio=ratio_fn), ...), compositions=(...))`. Composers receive
+   `elemental_provider` from dispatch; `ratio` is the direct remainder-ratio
+   helper the shared ratio tests evaluate.
+2. Warp: a package in `warp_kernels/primitives/<name>/` whose `implementation()`
+   returns a `WarpImplementation` of `WarpEnclosureSpec(degree, factory,
+   ratio=ratio_factory)` (see `warp_kernels/README.md`).
+3. Register it in `catalog.py`:
+   `register(Provider("<name>", "<id>", <jax>.IMPLEMENTATION, _warp("<name>")), default=True)`.
+4. Bind its jaxpr primitive in `bindings.py` with a `Binding(primitive, params)`
+   (`_elementwise`, or `_bind_function` for a jitted `jax.nn` wrapper).
+5. Tests: reference in `tests/_primitive_references.py`; scalar and ratio
+   profiles in `tests/data/primitive_cases.toml`; expected capabilities in
+   `JAX_DEGREES` (`tests/integration/test_taylor_bounds_jax.py`) and
+   `WARP_COMPOSITIONS` (`tests/unit/test_warp_protocols.py`).

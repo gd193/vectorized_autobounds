@@ -7,8 +7,6 @@ ULP deferral policy: positive misses up to the threshold xfail; larger misses fa
 
 from __future__ import annotations
 
-from importlib import import_module
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -36,9 +34,9 @@ JAX_DEGREES = {
 
 @pytest.mark.parametrize("primitive", sorted(PRIMITIVES))
 def test_registered_degrees(primitive):
-    from jnp_bounds.jax_enclosures import registry
+    from jnp_bounds.primitives import catalog
 
-    registered = {degree for name, degree, _, _ in registry._entries if name == primitive}
+    registered = {spec.degree for spec in catalog.get(primitive).jax.enclosures}
     assert registered == set(JAX_DEGREES[primitive])
 
 
@@ -50,38 +48,30 @@ def test_registered_degrees(primitive):
 def test_registered_activation_dispatch(
     primitive, degree, dtype, compiled, representation, monkeypatch
 ):
-    """Named/scalar dispatch and eager/JIT bounds all reach the new provider."""
-    from dataclasses import replace
-
+    """Scalar dispatch and eager/JIT bounds all reach the catalog provider."""
     from jnp_bounds import interval_arithmetic as ia
-    from jnp_bounds import primitive_enclosures as pe
-    from jnp_bounds.elementwise_functions import FunctionId
-    from jnp_bounds.jax_enclosures import registry
+    from jnp_bounds.primitives import catalog
 
     native = PRIMITIVES[primitive].native
     center = jnp.asarray([0.25], dtype)
     region = ia.from_endpoints(center - 0.5, center + 0.5, like=representation)
-    spec = registry.resolve(primitive, degree, dtype)
-    expected = spec.enclosure(center, region)
+    provider = catalog.get(primitive)
+    expected = catalog.jax_enclosure(provider, degree, dtype)(center, region)
+    original = catalog.jax_enclosure
     calls = []
 
-    def selected(c, r):
-        calls.append(type(r))
-        return spec.enclosure(c, r)
+    def selected(provider, degree, dtype, params=()):
+        enclosure = original(provider, degree, dtype, params)
 
-    monkeypatch.setitem(
-        registry._entries,
-        (primitive, degree, np.dtype(dtype), spec.provider),
-        replace(spec, enclosure=selected),
-    )
-    for scalar in (
-        getattr(
-            import_module(f"jnp_bounds.jax_enclosures.primitives.{primitive}"),
-            f"{primitive}_enclosure",
-        ),
-        lambda c, r, d: pe.get_elementwise_taylor_enclosure(FunctionId(primitive), c, r, d),
-    ):
-        jax.tree.map(np.testing.assert_array_equal, scalar(center, region, degree), expected)
+        def recorded(c, r):
+            calls.append(type(r))
+            return enclosure(c, r)
+
+        return recorded
+
+    monkeypatch.setattr(catalog, "jax_enclosure", selected)
+    scalar = catalog.jax_elemental(provider)
+    jax.tree.map(np.testing.assert_array_equal, scalar(center, region, degree), expected)
     calls.clear()
     build = ab.taylor_bounds(
         native,
@@ -103,26 +93,21 @@ def test_registered_activation_dispatch(
     [(p, d) for p in sorted(PRIMITIVES) for d in range(5) if d not in JAX_DEGREES[p]],
 )
 def test_migrated_activation_rejects_unsupported_degree(primitive, degree):
-    """An unavailable new-provider degree cannot silently use legacy mathematics."""
-    from jnp_bounds import primitive_enclosures as pe
-    from jnp_bounds.elementwise_functions import FunctionId
+    """An unavailable provider degree raises instead of falling back."""
+    from jnp_bounds.primitives import catalog
 
     center = jnp.asarray([0.25], jnp.float32)
     region = Interval(center - 0.5, center + 0.5)
     native = PRIMITIVES[primitive].native
     for request in (
-        lambda: getattr(
-            import_module(f"jnp_bounds.jax_enclosures.primitives.{primitive}"),
-            f"{primitive}_enclosure",
-        )(center, region, degree),
-        lambda: pe.get_elementwise_taylor_enclosure(FunctionId(primitive), center, region, degree),
+        lambda: catalog.jax_elemental(catalog.get(primitive))(center, region, degree),
         lambda: ab.taylor_bounds(native, degree)(
             center, trust_region_size=jnp.asarray(1, center.dtype)
         ),
     ):
         with pytest.raises(
             NotImplementedError,
-            match=f"No JAX scalar enclosure.*{primitive}|max_degree=0 not implemented yet",
+            match=f"{primitive} has no JAX degree-{degree} enclosure|max_degree=0 not implemented yet",
         ):
             request()
 

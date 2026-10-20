@@ -26,18 +26,6 @@ import jax.numpy as jnp
 
 from jnp_bounds import elementwise_functions as elementwise_functions
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.jax_enclosures import get_enclosure
-from jnp_bounds.jax_enclosures.primitives.softplus import softplus_enclosure as softplus_enclosure
-from jnp_bounds.jax_enclosures.primitives.softplus.enclosures import (
-    softplus_cubic_coefficient_bounds as softplus_cubic_coefficient_bounds,
-)
-from jnp_bounds.jax_enclosures.primitives.softplus.enclosures import (
-    softplus_linear_ratio_bounds as softplus_linear_ratio_bounds,
-)
-from jnp_bounds.jax_enclosures.primitives.softplus.enclosures import (
-    softplus_ratio_bounds as softplus_ratio_bounds,
-)
-from jnp_bounds.jax_enclosures.registry import has_primitive
 from jnp_bounds.types import (
     ElementwiseTaylorEnclosure,
     IntervalRep,
@@ -103,10 +91,6 @@ def get_elementwise_taylor_enclosure(
       `function_id`. Callers are responsible for using Taylor enclosures only
       where the function is differentiable to the requested degree.
     """
-    if function_id.derivative_order == 0 and has_primitive(function_id.name):
-        # A migrated primitive's unsupported degree/dtype must not fall back.
-        return get_enclosure(function_id.name, degree, dtype=x0.dtype)(x0, trust_region)
-
     f = elementwise_functions.get_function(function_id)
     deriv_id = function_id.derivative_id(degree)
     deriv_data = elementwise_functions.get_function_data(deriv_id)

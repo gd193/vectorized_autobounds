@@ -114,21 +114,20 @@ def test_supported_range_rejections():
 
 
 @pytest.mark.parametrize("batched", [False, True])
-def test_range_over_box_routes_and_falls_back(batched):
+def test_range_over_box_routes_or_raises(batched):
     dim, dtype = 3, np.float32
     lower, upper = box(dim, dtype)
     if batched:
         lower, upper = jnp.stack([lower, lower / 2]), jnp.stack([upper, upper / 2])
     poly = operand(layouts(dim, 2)["top"], dtype, Interval, 0, shape=(2,))
     unsupported = operand((1, 9), dtype, Interval, 0, shape=(2,))
-    for p in (poly, unsupported):
-        jax_result = endpoints(ipoly.range_over_box(p, lower, upper, batched=batched))
-        warp_result = endpoints(
-            ipoly.range_over_box(p, lower, upper, implementation="warp", batched=batched)
-        )
-        assert jax_result[0].shape == warp_result[0].shape
-        if p is unsupported:
-            for x, y in zip(jax_result, warp_result, strict=True):
-                np.testing.assert_array_equal(x, y)
+    jax_result = endpoints(ipoly.range_over_box(poly, lower, upper, batched=batched))
+    warp_result = endpoints(
+        ipoly.range_over_box(poly, lower, upper, implementation="warp", batched=batched)
+    )
+    assert jax_result[0].shape == warp_result[0].shape
+    ipoly.range_over_box(unsupported, lower, upper, batched=batched)
+    with pytest.raises(NotImplementedError, match="No warp range"):
+        ipoly.range_over_box(unsupported, lower, upper, implementation="warp", batched=batched)
     with pytest.raises(ValueError, match="unknown range implementation"):
         ipoly.range_over_box(poly, lower, upper, implementation="cuda")
