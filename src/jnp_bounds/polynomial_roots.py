@@ -297,3 +297,41 @@ def quadratic_distance_root(
         mu = mu - value / (derivative + 1e-12)
     radius = jnp.sqrt(jnp.sum(v**2 / (4 * (lam + mu) ** 2)))
     return jnp.where(jnp.linalg.norm(v) > 1e-12, radius, jnp.inf)
+
+
+def ray_envelope_roots(
+    poly: MixedIntervalPolynomial,
+    direction: jnp.ndarray,
+    *,
+    side: jnp.ndarray,
+    domain: tuple = (0.0, jnp.inf),
+    lower_open: bool = True,
+    level: jnp.ndarray = 0.0,
+    implementation: str = "jax",
+) -> RootResult:
+    """Envelope roots after z=t*direction; Warp fuses degree 1/2 queries.
+
+    The JAX path is the readable reference. Warp uses native directed interval
+    arithmetic, so endpoint widths and near-boundary root decisions can differ.
+    Neither path certifies root isolation. Domain parameters broadcast over the
+    coefficient data shape; direction uses [D] or [D, *data_shape].
+    """
+    match implementation:
+        case "jax":
+            from jnp_bounds.mixed_polynomials_arithmetic import restrict_to_line
+
+            return envelope_roots(
+                restrict_to_line(poly, direction),
+                side=side,
+                domain=domain,
+                lower_open=lower_open,
+                level=level,
+            )
+        case "warp":
+            from jnp_bounds.warp_kernels.api import ray_envelope_roots as warp_roots
+
+            return warp_roots(
+                poly, direction, side=side, domain=domain, lower_open=lower_open, level=level
+            )
+        case _:
+            raise ValueError(f"Unknown ray-root implementation {implementation!r}")

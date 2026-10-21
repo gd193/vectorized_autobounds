@@ -172,14 +172,25 @@ def restrict_to_line(
         raise TypeError("Direction must have axis zero for dimension and match coefficient dtype")
     exponents, degree = _top_degree_layout(poly, direction.shape[0])
     values = [jnp.zeros(poly.data_shape, dtype=poly.dtype) for _ in range(degree + 1)]
+    interval_scales = []
     for index, exponent in enumerate(exponents):
         scale = jnp.asarray(1, poly.dtype)
         for axis, power in enumerate(exponent):
             if power:
                 scale = scale * direction[axis] ** power
-        term = interval_arithmetic.multiply(poly[index], scale)
-        order = sum(exponent)
-        values[order] = interval_arithmetic.add(values[order], term)
+        if index < poly.num_real_coeffs:
+            order = sum(exponent)
+            values[order] = values[order] + poly.real_coeffs[index] * scale
+        else:
+            interval_scales.append(jnp.broadcast_to(scale, poly.data_shape))
+    if interval_scales:
+        # All interval coefficients have the same (top) degree. Apply the
+        # endpoint corrections once to the coefficient array, rather than
+        # tracing a separate generic interval product for every monomial.
+        terms = interval_arithmetic.multiply_interval_by_point(
+            poly.interval_coeffs, jnp.stack(interval_scales)
+        )
+        values[degree] = interval_arithmetic.sum(terms, axis=0)
     return _from_coefficient_list(values, degree if poly.num_interval_coeffs else degree + 1, poly)
 
 

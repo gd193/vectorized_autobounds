@@ -338,3 +338,40 @@ def compose_enclosure(
         codec.rebuild(lo.reshape(n, *shape), hi.reshape(n, *shape)),
         dim=dim,
     )
+
+
+def ray_envelope_roots(poly, direction, *, side, domain, lower_open, level):
+    """Fused degree 1/2 ray restriction and roots, with no coefficient intermediates."""
+    from jnp_bounds.polynomial_roots import RootResult
+
+    from .orchestration import build_ray_roots_kernel
+
+    direction = jnp.asarray(direction)
+    if direction.ndim < 1 or direction.dtype != poly.dtype:
+        raise TypeError("Direction must have a dimension axis and match coefficient dtype")
+    dim = direction.shape[0]
+    degree = _degree(poly, dim)
+    if degree not in (1, 2) or not _readable(poly, dim, degree):
+        raise NotImplementedError(
+            "Warp ray roots require monomial degree 1/2 with fixed lower coefficients"
+        )
+    shape, batch = poly.data_shape, prod(poly.data_shape)
+    features, directions, _ = _region_columns(direction, direction, shape)
+    codec = interval_codec(type(poly.interval_coeffs))
+    arrays, stored = _operand(poly, codec, batch)
+    queries = jnp.stack(
+        [jnp.broadcast_to(jnp.asarray(x, poly.dtype), shape) for x in (side, *domain, level)]
+    ).reshape(4, batch)
+    kernel = build_ray_roots_kernel(
+        wp.dtype_from_jax(poly.dtype),
+        dim,
+        degree,
+        batch,
+        stored,
+        features,
+        codec.representation,
+        lower_open,
+    )
+    roots, status = kernel(*arrays, directions, queries)
+    roots = roots.reshape(3, *shape)
+    return RootResult(roots, jnp.isfinite(roots), status.reshape(shape))

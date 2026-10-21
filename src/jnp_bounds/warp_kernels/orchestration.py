@@ -446,3 +446,68 @@ def build_enclosure_kernel(primitive, dtype, degree, provider=None, params=()):
         top_upper[0, tid] = top[1]
 
     return enclosure_kernel
+
+
+@cache
+def build_ray_roots_kernel(
+    dtype, dim, degree, batch, stored, direction_features, interval_representation, lower_open
+):
+    """Load once, restrict and solve in registers, store only root results."""
+    from jnp_bounds.polynomial_roots import RootStatus
+
+    from .common.io.coefficients import create_real_coeff_io
+    from .common.polynomial_roots import quadratic_root_function, restriction_function
+
+    fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
+    count = dim_degree_to_coeff_len_cache[dim, degree] - fixed
+    read = coefficient_reader(
+        dtype,
+        stored,
+        (fixed, count),
+        batch,
+        interval_representation=interval_representation,
+        contiguous=True,
+    )
+    direction_columns = shared_columns(batch, "direction_features", direction_features)
+    direction_column = shared_column(direction_features)
+    direction_io = create_real_coeff_io(2, dim, dtype, (direction_columns,), contiguous=True)
+    query_io = create_real_coeff_io(2, 4, dtype, (batch,), contiguous=True)
+    root_io = create_real_coeff_io(2, 3, dtype, (batch,), contiguous=True)
+    status_io = create_real_coeff_io(2, 1, wp.int32, (batch,), contiguous=True)
+    read_direction, direction_t = direction_io.reader, direction_io.vec_t
+    read_query, query_t = query_io.reader, query_io.vec_t
+    write_roots, write_status, status_t = root_io.writer, status_io.writer, status_io.vec_t
+    restrict = restriction_function(dtype, dim, degree, stored[1] > 0)
+    solve = quadratic_root_function(dtype, lower_open)
+    arr = wp.array2d(dtype=dtype)
+    invalid_status = int(RootStatus.INVALID_INPUT)
+
+    @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
+    def ray_roots(
+        real: arr,
+        lower: arr,
+        upper: arr,
+        directions: arr,
+        queries: arr,
+        roots: arr,
+        status: wp.array2d(dtype=wp.int32),
+    ):
+        tid = wp.tid()
+        r, top = read(real, lower, upper, tid)
+        direction = read_direction(directions, direction_t(), direction_column(tid))
+        query = read_query(queries, query_t(), tid)
+        line, endpoint = restrict(r, top, direction)
+        selected = endpoint[0]
+        if query[0] == dtype(1):
+            selected = endpoint[1]
+        d, e, b = line[0] - query[3], selected, dtype(0)
+        if wp.static(degree == 2):
+            e, b = line[1], selected
+        result, code = solve(d, e, b, query[1], query[2])
+        if not (query[1] >= dtype(0) and (query[0] == dtype(1) or query[0] == dtype(-1))):
+            result = root_io.vec_t(dtype(wp.nan))
+            code = wp.int32(wp.static(invalid_status))
+        write_roots(roots, result, tid)
+        write_status(status, status_t(code), tid)
+
+    return allocated_kernel(ray_roots, batch, {"roots": (3, batch), "status": (1, batch)}, True)

@@ -2350,6 +2350,53 @@ def test_line_restriction_and_polynomial_derivative(dim, degree, dtype, represen
     check.finish()
 
 
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("representation_name", ["endpoints", "midpoint_radius"])
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("interval_top", [False, True])
+def test_line_restriction_columns(dtype, representation_name, paired, interval_top):
+    """Shared/paired directions preserve independent exact dyadic coefficient hulls."""
+    from fractions import Fraction
+
+    from jnp_bounds import interval_arithmetic as ia
+    from jnp_bounds.types import MidpointRadius
+
+    representation = Interval if representation_name == "endpoints" else MidpointRadius
+    exponents = [tuple(e) for e in _exponents(3, 2)]
+    fixed = 4 if interval_top else len(exponents)
+    lo = (np.arange(20).reshape(10, 2) - 9) / 8
+    hi = lo.copy()
+    hi[fixed:] += 1 / 8
+    poly = MixedIntervalPolynomial(
+        jnp.asarray(lo[:fixed], dtype),
+        ia.from_endpoints(
+            jnp.asarray(lo[fixed:], dtype), jnp.asarray(hi[fixed:], dtype), like=representation
+        ),
+    )
+    direction = (
+        np.array([[1.0, -0.25], [-0.5, 0.0], [0.0, 1.0]]) if paired else np.array([1.0, -0.5, 0.0])
+    )
+    line = jax.jit(ipoly.restrict_to_line)(poly, jnp.asarray(direction, dtype))
+    assert type(line.interval_coeffs) is representation
+    assert line.data_shape == (2,) and line.dtype == dtype
+    for order in range(3):
+        lower, upper = map(np.asarray, ia.endpoints(ipoly.coefficient(line, (order,))))
+        for column in range(2):
+            expected_lo = expected_hi = Fraction(0)
+            for i, exponent in enumerate(exponents):
+                if sum(exponent) != order:
+                    continue
+                scale = Fraction(1)
+                for axis, power in enumerate(exponent):
+                    value = direction[axis, column] if paired else direction[axis]
+                    scale *= Fraction(float(value)) ** int(power)
+                ends = [Fraction(float(c[i, column])) * scale for c in (lo, hi)]
+                expected_lo += min(ends)
+                expected_hi += max(ends)
+            assert float(lower[column]) <= float(expected_lo)
+            assert float(upper[column]) >= float(expected_hi)
+
+
 def test_polynomial_derivative_is_not_a_function_derivative_bound():
     from jnp_bounds import interval_arithmetic as ia
 

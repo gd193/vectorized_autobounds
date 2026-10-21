@@ -170,3 +170,122 @@ def test_quadratic_distance_secular_equation():
     assert jnp.isinf(
         quadratic_distance_root(jnp.array(1.0), jnp.zeros(3), jnp.zeros(3), jnp.array(0.0))
     )
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("representation", [Interval, MidpointRadius])
+@pytest.mark.parametrize("degree", [1, 2])
+@pytest.mark.parametrize("dim", [1, 2, 3])
+def test_warp_ray_roots(dtype, representation, degree, dim):
+    from jnp_bounds.polynomial_roots import ray_envelope_roots
+    from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
+
+    if jax.default_backend() != "gpu":
+        pytest.skip("Warp FFI requires CUDA")
+    exponents = np.asarray(dim_degree_to_exponents_cache.static[dim, degree][0])
+    fixed = int(np.sum(exponents.sum(axis=1) < degree))
+    # Mixed signs and nontrivial cross terms, independent coefficient columns.
+    coefficients = np.arange(len(exponents) * 3).reshape(-1, 3) / 32 + 0.25
+    coefficients[0] = [-1, -2, -3]
+    lower = jnp.asarray(coefficients[fixed:], dtype)
+    poly = MixedIntervalPolynomial(
+        jnp.asarray(coefficients[:fixed], dtype),
+        ia.from_endpoints(lower, lower + dtype(0.125), like=representation),
+    )
+    directions = jnp.asarray([[1, -0.5, 0.25], [-0.25, 1, 0], [0.5, 0.25, 1]][:dim], dtype)
+    sides = jnp.asarray([1, -1, 1])
+
+    def query(p, direction, side, implementation):
+        return ray_envelope_roots(
+            p, direction, side=side, domain=(0.0, 20.0), implementation=implementation
+        )
+
+    actual = jax.jit(lambda p, d, s: query(p, d, s, "warp"))(poly, directions, sides)
+    reference = jax.jit(lambda p, d, s: query(p, d, s, "jax"))(poly, directions, sides)
+    np.testing.assert_array_equal(actual.status, reference.status)
+    np.testing.assert_array_equal(actual.valid, reference.valid)
+    np.testing.assert_allclose(
+        actual.roots, reference.roots, rtol=16 * np.finfo(dtype).eps, atol=0, equal_nan=True
+    )
+    # Exercise the FFI's outer vmap layout, including a direction shared across columns.
+    mapped = jax.jit(jax.vmap(lambda d: query(poly, d, sides, "warp")))(directions.T)
+    expected = jax.jit(jax.vmap(lambda d: query(poly, d, sides, "jax")))(directions.T)
+    np.testing.assert_array_equal(mapped.valid, expected.valid)
+    np.testing.assert_allclose(
+        mapped.roots, expected.roots, rtol=32 * np.finfo(dtype).eps, atol=0, equal_nan=True
+    )
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("all_fixed", [False, True])
+def test_warp_ray_root_statuses(dtype, all_fixed):
+    from jnp_bounds.polynomial_roots import ray_envelope_roots
+
+    if jax.default_backend() != "gpu":
+        pytest.skip("Warp FFI requires CUDA")
+    # Repeated root, linear degeneration, zero/constant, invalid inputs, and no real roots.
+    coefficients = jnp.asarray(
+        [[1, -2, 0, 1, jnp.nan, 1, 0, -1], [-2, 1, 0, 0, 1, 0, -1, 0], [1, 0, 0, 0, 1, 1, 1, 1]],
+        dtype,
+    )
+    split = 3 if all_fixed else 2
+    poly = MixedIntervalPolynomial(
+        coefficients[:split], Interval(coefficients[split:], coefficients[split:])
+    )
+    for lower_open in (False, True):
+        for side, domain in [
+            (1, (0.0, 2.0)),
+            (-1, (0.0, 0.5)),
+            (0, (0.0, 2.0)),
+            (1, (-1.0, 2.0)),
+            (1, (2.0, 1.0)),
+        ]:
+            call = lambda implementation: jax.jit(
+                lambda p: ray_envelope_roots(
+                    p,
+                    jnp.ones(1, dtype),
+                    side=side,
+                    domain=domain,
+                    lower_open=lower_open,
+                    implementation=implementation,
+                )
+            )(poly)
+            actual, expected = call("warp"), call("jax")
+            np.testing.assert_array_equal(actual.status, expected.status)
+            np.testing.assert_array_equal(actual.valid, expected.valid)
+            np.testing.assert_allclose(
+                actual.roots, expected.roots, rtol=8 * np.finfo(dtype).eps, atol=0, equal_nan=True
+            )
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_warp_ray_roots_fixed_polynomial(dtype):
+    from jnp_bounds.polynomial_roots import ray_envelope_roots
+
+    if jax.default_backend() != "gpu":
+        pytest.skip("Warp FFI requires CUDA")
+    poly = MixedIntervalPolynomial(
+        jnp.asarray([-1.0, 0.2, -0.4, 0.3, 0.5, -0.2, 0.7, 0.1, -0.1, 0.9], dtype),
+        Interval(jnp.empty(0, dtype), jnp.empty(0, dtype)),
+    )
+
+    def solve(implementation):
+        return jax.jit(
+            lambda p: ray_envelope_roots(
+                p,
+                jnp.asarray([0.7, -0.3, 0.2], dtype),
+                side=1,
+                level=0.125,
+                implementation=implementation,
+            )
+        )(poly)
+
+    actual, expected = solve("warp"), solve("jax")
+    np.testing.assert_array_equal(actual.status, expected.status)
+    np.testing.assert_array_equal(actual.valid, expected.valid)
+    np.testing.assert_allclose(
+        actual.roots, expected.roots, rtol=8 * np.finfo(dtype).eps, atol=0, equal_nan=True
+    )
