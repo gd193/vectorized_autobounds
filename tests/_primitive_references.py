@@ -22,12 +22,14 @@ class PrimitiveReference:
     native: Callable  # JAX implementation the fixed coefficients follow
     coefficients: Callable  # c -> (f^(k)(c)/k! for k = 0..3), without cancellation
     difference: Callable  # (c, x) -> f(x) - f(c) by an exact identity
-    extrema: Mapping[int, tuple]  # degree d -> zeros of f^(d+1), where f^(d) can turn
+    # Degree d -> zeros of f^(d+1), where f^(d) can turn; degree 0 (zeros of f')
+    # only for primitives that are not monotone.
+    extrema: Mapping[int, tuple]
     period: mp.mpf | None = None  # extrema repeat with this period
     # (a, b) -> extremum p of f'' with f''(p + u) even and monotone in |u| on a
     # window containing [a, b], else None: Theorem 2 at degree 2.
     hessian_peak: Callable | None = None
-    increasing: bool = True
+    increasing: bool = True  # monotone; else extrema[0] lists where f turns
     reflect: Callable | None = None  # (R(-c, -x), d) -> R(c, x); used for c > 0
 
 
@@ -113,6 +115,56 @@ EXP = PrimitiveReference(
 )
 
 
+def swish(x):
+    return x * sigmoid(x)
+
+
+def _swish_coefficients(c):
+    # swish = x*sigmoid gives f^(k)/k! = c*s_k + s_(k-1) from the sigmoid coefficients s_k.
+    s = _sigmoid_coefficients(c)
+    return (c * s[0], c * s[1] + s[0], c * s[2] + s[1], c * s[3] + s[2])
+
+
+def _swish_turns(g, seeds):
+    """Zeros of f^(d+1) = d_s*g(x), with d_s = sigmoid(x)*sigmoid(-x) > 0, near seeds."""
+    return tuple(mp.findroot(g, mp.mpf(seed)) for seed in seeds)
+
+
+# With u = -tanh(x/2) and d_s = sigmoid(x)*sigmoid(-x): f'' = d_s*(2 + x*u),
+# f''' = d_s*(3*u + x*(1 - 6*d_s)) and f'''' = d_s*(4*(1 - 6*d_s) + x*u*(1 - 12*d_s)).
+with mp.workdps(400):
+    _u = lambda x: -mp.tanh(x / 2)
+    _d = lambda x: sigmoid(x) * sigmoid(-x)
+    # f' = sigmoid(x)*(1 + x*sigmoid(-x)): the minimum of swish.
+    _SWISH_MINIMUM = (mp.findroot(lambda x: 1 + x * sigmoid(-x), mp.mpf(-1.2785)),)
+    _SWISH_TURNS = _swish_turns(lambda x: 2 + x * _u(x), (-2.3994, 2.3994))
+    _SWISH_HESSIAN_TURNS = _swish_turns(
+        lambda x: 3 * _u(x) + x * (1 - 6 * _d(x)), (-3.4358, 0.0, 3.4358)
+    )
+    _SWISH_CUBIC_TURNS = _swish_turns(
+        lambda x: 4 * (1 - 6 * _d(x)) + x * _u(x) * (1 - 12 * _d(x)),
+        (-4.4292, -1.0320, 1.0320, 4.4292),
+    )
+    # f'' is even and decreasing on [0, b]: Theorem 2 about 0 inside [-b, b].
+    _SWISH_HESSIAN_WINDOW = _SWISH_HESSIAN_TURNS[-1]
+
+SWISH = PrimitiveReference(
+    "swish",
+    swish,
+    jax.nn.silu,
+    _swish_coefficients,
+    # x*s(x) - c*s(c) = (x - c)*s(x) + c*(s(x) - s(c)).
+    lambda c, x: (x - c) * sigmoid(x) + c * _tanh_difference(c / 2, x / 2) / 2,
+    extrema={0: _SWISH_MINIMUM, 1: _SWISH_TURNS, 2: _SWISH_HESSIAN_TURNS, 3: _SWISH_CUBIC_TURNS},
+    hessian_peak=lambda a, b: (
+        mp.mpf(0) if abs(a) <= _SWISH_HESSIAN_WINDOW and abs(b) <= _SWISH_HESSIAN_WINDOW else None
+    ),
+    increasing=False,
+    # swish(x) = x + swish(-x), as for softplus.
+    reflect=lambda value, d: 1 - value if d == 1 else (-1) ** d * value,
+)
+
+
 def _periodic_peak(base):
     """Extremum p = base + k*pi of f'' nearest the midpoint, if [a, b] lies in [p - pi, p + pi].
 
@@ -152,7 +204,7 @@ COS = PrimitiveReference(
     hessian_peak=_periodic_peak(mp.mpf(0)),
     increasing=False,
 )
-PRIMITIVES = {p.name: p for p in (SOFTPLUS, TANH, SIGMOID, EXP, SIN, COS)}
+PRIMITIVES = {p.name: p for p in (SOFTPLUS, TANH, SIGMOID, EXP, SIN, COS, SWISH)}
 
 # Periodic turning points kept per region: consecutive ones alternate between
 # maxima and minima of f^(d), so a few at each end already give its range.

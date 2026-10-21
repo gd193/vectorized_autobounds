@@ -16,7 +16,15 @@ from typing import Any
 
 import numpy as np
 
-from jnp_bounds.jax_enclosures.primitives import cos, exp, sigmoid, sin, softplus, tanh
+from jnp_bounds.jax_enclosures.primitives import (
+    cos,
+    exp,
+    sigmoid,
+    sin,
+    softplus,
+    swish,
+    tanh,
+)
 from jnp_bounds.jax_enclosures.protocols import JaxImplementation, ScalarEnclosure
 
 # Hashable provider selection: sorted (primitive, provider id) pairs.
@@ -153,3 +161,4 @@ register(Provider("tanh", "tanh", tanh.IMPLEMENTATION, _warp("tanh")), default=T
 register(Provider("sigmoid", "sigmoid", sigmoid.IMPLEMENTATION, _warp("sigmoid")), default=True)
 register(Provider("sin", "sin", sin.IMPLEMENTATION, _warp("sin")), default=True)
 register(Provider("cos", "cos", cos.IMPLEMENTATION, _warp("cos")), default=True)
+register(Provider("swish", "swish", swish.IMPLEMENTATION, _warp("swish")), default=True)

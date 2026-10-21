@@ -45,10 +45,12 @@ register and bind it in `jnp_bounds.primitives`. JAX implementations do not
 load Warp.
 
 Public scalar dispatch and graph bindings use the registered providers for
-Softplus (degrees 0–3), exp, sigmoid and tanh (degrees 1–3), and sin and cos
-(degrees 1–2), in float32 and float64. Native exp, logistic, tanh, sin and cos
-graph primitives use these bindings; sin and cos share one periodic core in
-`sin/enclosures.py`.
+Softplus (degrees 0–3), exp, sigmoid, tanh and swish (degrees 1–3), and sin
+and cos (degrees 1–2), in float32 and float64. Native exp, logistic, tanh, sin
+and cos graph primitives and the jitted `jax.nn.sigmoid`, `jax.nn.softplus` and
+`jax.nn.silu` (= `jax.nn.swish`) wrappers use these bindings; sin and cos share
+one periodic core in `sin/enclosures.py`. Swish is built on the sigmoid
+remainder ratios (`swish/enclosures.py`).
 The scalar Softplus provider supports degree 0; the public graph API still
 requires a positive degree. Requests for unsupported degrees or dtypes of a migrated
 primitive raise explicitly instead of falling back to legacy formulas.
@@ -59,4 +61,5 @@ for algorithm routing.
 
 Scalar entry points are resolved through `primitives.catalog`. The legacy
 `primitive_enclosures` module neither re-exports nor routes to them. Legacy function/range dispatch no longer
-implements sigmoid; shared derivative algebra remains for Softplus and swish.
+implements sigmoid; its shared derivative algebra remains as the legacy Softplus
+and swish reference.

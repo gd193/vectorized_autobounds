@@ -42,7 +42,8 @@ def test_extrema_are_sign_changing_zeros_of_next_derivative(spec):
 @pytest.mark.parametrize("spec", [s for s in SPECS if s.reflect], ids=lambda s: s.name)
 def test_reflection_agrees_with_direct_ratio(spec):
     with mp.workdps(60):
-        for degree in spec.extrema:
+        # Remainder ratios have degree >= 1; extrema[0] locates turns of f itself.
+        for degree in (d for d in spec.extrema if d > 0):
             for c, x in [(0.5, -1.0), (2.0, 0.3), (1.0, 4.0)]:
                 c, x = mp.mpf(c), mp.mpf(x)
                 z = x - c

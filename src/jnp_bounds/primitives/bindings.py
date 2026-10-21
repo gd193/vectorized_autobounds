@@ -58,6 +58,9 @@ def _bind_function(f: Callable[[jnp.ndarray], jnp.ndarray], binding: Binding) ->
     _elementwise[p] = binding
 
 
+# Rules apply in order. silu calls sigmoid, so it must match before sigmoid
+# is rewritten; jax.nn.swish is the same function.
+_bind_function(jax.nn.silu, Binding("swish"))
 _bind_function(jax.nn.sigmoid, Binding("sigmoid"))
 _bind_function(jax.nn.softplus, Binding("softplus"))
 if unbound := {b.primitive for b in _elementwise.values()} - catalog.primitives():

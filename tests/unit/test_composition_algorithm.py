@@ -26,7 +26,7 @@ _COMPOSITION = settings()["quadratic_composition"]
 # Explicit Warp composition selection for the optimized Softplus kernels.
 SOFTPLUS = {"primitive": "softplus", "algorithm": "softplus_cheap"}
 # Backends for each algorithm. On Warp, "standard" is the provider's algorithm of
-# that name (sin/cos transfer) or its generic composition (softplus).
+# that name (sin/cos transfer) or its generic composition (softplus, swish).
 _IMPLEMENTATIONS = {
     "standard": ("jax", "warp", "warp_fused"),
     "softplus_cheap": ("jax", "warp", "warp_fused"),

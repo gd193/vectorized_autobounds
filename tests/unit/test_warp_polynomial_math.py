@@ -26,7 +26,7 @@ from jnp_bounds.warp_kernels import (
 )
 from jnp_bounds.warp_kernels.common.types import get_enclosure_types
 from tests._containment import ContainmentCheck
-from tests._primitive_references import PRIMITIVES
+from tests._primitive_references import PRIMITIVES, turning_points
 
 pytestmark = pytest.mark.warp
 jax.config.update("jax_enable_x64", True)
@@ -169,19 +169,27 @@ def compose_layouts(test):
     return test
 
 
-def compose_dyadic(primitive, dtype, degree, dim, fused, representation):
+def compose_dyadic(primitive, dtype, degree, dim, fused, representation, target=None):
     """Compose a dyadic inner polynomial over [-0.5, 0.25]^dim with the generic algorithm.
 
-    Returns the inner (real, lower, upper), the output (real, lower, upper) and the
-    exponents; asserts the output keeps the representation and ordered endpoints.
+    With a target, the inner constant term moves by a multiple of 1/64 so the
+    widest inner range at OFFSETS is centered on it; every layout's widest range
+    exceeds 1/64, so it contains the target. Returns the inner (real, lower,
+    upper), the output (real, lower, upper) and the exponents; asserts the output
+    keeps the representation and ordered endpoints.
     """
     fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
     count = dim_degree_to_coeff_len_cache[dim, degree]
+    exponents = dim_degree_to_exponents_cache.static[dim, degree][0]
     real = ((np.arange(fixed) % 5 - 2) / 16).astype(dtype)
     lower, upper = (
         np.full(count - fixed, -0.125, dtype=dtype),
         np.full(count - fixed, 0.25, dtype=dtype),
     )
+    if target is not None:
+        ranges = [evaluate(real, lower, upper, exponents, z) for z in product(*[OFFSETS] * dim)]
+        lo, hi = max(ranges, key=lambda r: r[1] - r[0])
+        real[0] += dtype(round(64 * (target - (lo + hi) / 2)) / 64)
     inner = MixedIntervalPolynomial.create(
         jnp.asarray(real[:, None]),
         ia.from_endpoints(
@@ -201,7 +209,6 @@ def compose_dyadic(primitive, dtype, degree, dim, fused, representation):
     al, au = (np.asarray(x)[:, 0] for x in ia.endpoints(actual.interval_coeffs))
     assert type(actual.interval_coeffs) is representation
     assert np.all(al <= au)
-    exponents = dim_degree_to_exponents_cache.static[dim, degree][0]
     return (real, lower, upper), (rr, al, au), exponents
 
 
@@ -242,17 +249,28 @@ def _exact_evaluate(real, lower, upper, exponents, offset):
 
 
 @compose_layouts
-@pytest.mark.parametrize("primitive", sorted(p for p, s in PRIMITIVES.items() if s.increasing))
+@pytest.mark.parametrize(
+    "primitive", sorted(p for p, s in PRIMITIVES.items() if s.increasing or 0 in s.extrema)
+)
 def test_primitive_uses_generic_composition(primitive, dtype, degree, dim, fused, representation):
-    """Every increasing shared-suite primitive with generic composition contains
-    its native function on the inner range.
+    """Every shared-suite primitive with generic composition and known turns of f
+    contains its native function on the inner range.
 
     Inner coefficients are dyadic, so its pointwise range is exact in float64 and
-    representable in dtype; the native function is monotone, so its values at the
-    range endpoints bound it. Output polynomials are evaluated exactly in mpmath.
+    representable in dtype. Native values at the range endpoints and, for a
+    non-monotone f, at its turns inside the range (extrema[0]) bound it; the inner
+    polynomial of a non-monotone f is shifted onto its first turn. Output polynomials
+    are evaluated exactly in mpmath.
     """
+    spec = PRIMITIVES[primitive]
     (real, lower, upper), (rr, al, au), exponents = compose_dyadic(
-        primitive, dtype, degree, dim, fused, representation
+        primitive,
+        dtype,
+        degree,
+        dim,
+        fused,
+        representation,
+        None if spec.increasing else float(spec.extrema[0][0]),
     )
     native = jax.jit(PRIMITIVES[primitive].native)
     assert rr[0] == np.asarray(native(jnp.asarray(real[0])))
@@ -267,5 +285,22 @@ def test_primitive_uses_generic_composition(primitive, dtype, degree, dim, fused
             values = np.array([mp.mpf(float(v)) for v in reference[:, end]], dtype=object)
             check.observe(
                 output_lower, output_upper, values, msg=f"{primitive} {degree}/{dim}D end {end}"
+            )
+        if not spec.increasing:
+            # Stored turns of f inside each inner range, with that range's offset index.
+            turns = [
+                (i, stored)
+                for i, (lo, hi) in enumerate(inner_ranges)
+                for p in turning_points(spec, 0, lo, hi)
+                if lo <= (stored := float(np.asarray(float(p), dtype=dtype))) <= hi
+            ]
+            assert turns, f"{primitive}: no inner range reaches a turn of f"
+            index = [i for i, _ in turns]
+            values = native(jnp.asarray(np.asarray([p for _, p in turns], dtype=dtype)))
+            check.observe(
+                output_lower[index],
+                output_upper[index],
+                np.array([mp.mpf(float(v)) for v in np.asarray(values)], dtype=object),
+                msg=f"{primitive} {degree}/{dim}D turns",
             )
         check.finish()

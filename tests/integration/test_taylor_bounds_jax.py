@@ -29,6 +29,7 @@ JAX_DEGREES = {
     "sigmoid": (1, 2, 3),
     "sin": (1, 2),
     "cos": (1, 2),
+    "swish": (1, 2, 3),
 }
 
 

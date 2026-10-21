@@ -2317,13 +2317,15 @@ def test_line_restriction_and_polynomial_derivative(dim, degree, dtype, represen
     exponents = [tuple(e) for e in _exponents(dim, degree)]
     fixed = sum(sum(e) < degree for e in exponents)
     lo = jnp.arange(1, len(exponents) + 1, dtype=dtype) / 8
-    hi = lo + jnp.asarray(.125, dtype)
-    poly = MixedIntervalPolynomial(lo[:fixed], ia.from_endpoints(lo[fixed:], hi[fixed:], like=representation))
-    direction = jnp.array([1., -.5, .25][:dim], dtype)
+    hi = lo + jnp.asarray(0.125, dtype)
+    poly = MixedIntervalPolynomial(
+        lo[:fixed], ia.from_endpoints(lo[fixed:], hi[fixed:], like=representation)
+    )
+    direction = jnp.array([1.0, -0.5, 0.25][:dim], dtype)
     line = jax.jit(ipoly.restrict_to_line)(poly, direction)
     assert type(line.interval_coeffs) is representation and line.dtype == dtype
     check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
-    for t in [-.5, 0., .5]:
+    for t in [-0.5, 0.0, 0.5]:
         truth_lo = Fraction(0)
         truth_hi = Fraction(0)
         for i, exponent in enumerate(exponents):
@@ -2336,13 +2338,16 @@ def test_line_restriction_and_polynomial_derivative(dim, degree, dtype, represen
             truth_hi += max(l, h)
         for result in (ipoly.eval(poly, direction * t), ipoly.eval(line, jnp.array([t], dtype))):
             low, high = (np.asarray(x) for x in ia.endpoints(result))
-            check.observe(np.repeat(low, 2), np.repeat(high, 2),
-                          np.array([float(truth_lo), float(truth_hi)]))
+            check.observe(
+                np.repeat(low, 2), np.repeat(high, 2), np.array([float(truth_lo), float(truth_hi)])
+            )
     for axis in range(dim):
         derivative = jax.jit(lambda p: ipoly.differentiate(p, dim=dim, axis=axis))(poly)
         for beta in [tuple(e) for e in _exponents(dim, degree - 1)]:
             alpha = tuple(v + int(i == axis) for i, v in enumerate(beta))
-            expected = ia.endpoints(ia.multiply(ipoly.coefficient(poly, alpha), jnp.asarray(alpha[axis], dtype)))
+            expected = ia.endpoints(
+                ia.multiply(ipoly.coefficient(poly, alpha), jnp.asarray(alpha[axis], dtype))
+            )
             actual = ia.endpoints(ipoly.coefficient(derivative, beta))
             for x, y in zip(actual, expected):
                 np.testing.assert_array_equal(x, y)
@@ -2401,11 +2406,11 @@ def test_polynomial_derivative_is_not_a_function_derivative_bound():
     from jnp_bounds import interval_arithmetic as ia
 
     # x^3 in [-1,1]*x^2, but 3*x^2 is not in [-2,2] at x=1.
-    p = MixedIntervalPolynomial(jnp.zeros(2), Interval(jnp.array([-1.]), jnp.array([1.])))
+    p = MixedIntervalPolynomial(jnp.zeros(2), Interval(jnp.array([-1.0]), jnp.array([1.0])))
     dp = ipoly.differentiate(p, dim=1, axis=0)
-    _, high = ia.endpoints(ipoly.range_over_box(dp, jnp.array([-1.]), jnp.array([1.])))
+    _, high = ia.endpoints(ipoly.range_over_box(dp, jnp.array([-1.0]), jnp.array([1.0])))
     assert high == 2 and high < 3
-    const = MixedIntervalPolynomial(jnp.array([2.]), Interval(jnp.empty(0), jnp.empty(0)))
+    const = MixedIntervalPolynomial(jnp.array([2.0]), Interval(jnp.empty(0), jnp.empty(0)))
     assert ipoly.coefficient(ipoly.differentiate(const, dim=1, axis=0), (0,)) == 0
     with pytest.raises(ValueError):
         ipoly.coefficient(p, (3,))

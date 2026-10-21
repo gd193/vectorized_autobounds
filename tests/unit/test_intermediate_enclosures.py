@@ -516,7 +516,7 @@ def test_jax_nn_wrappers_have_rewrite_rules_per_dtype():
     wrapped = [
         b.primitive for p, b in bindings.ELEMENTWISE.items() if p.name.startswith("__autobound_")
     ]
-    assert sorted(wrapped) == ["sigmoid", "softplus"]
+    assert sorted(wrapped) == ["sigmoid", "softplus", "swish"]
     assert len(bindings.REWRITE_RULES) == 2 * len(wrapped)
     for rule in bindings.REWRITE_RULES:
         pattern_jaxpr, replacement_jaxpr = rule()
