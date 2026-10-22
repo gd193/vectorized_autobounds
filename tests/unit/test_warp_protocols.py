@@ -359,6 +359,14 @@ def test_registered_storage_composes_without_primitive_changes(dtype, fused):
         ia.endpoints(actual.interval_coeffs),
         ia.endpoints(expected.interval_coeffs),
     )
+    # The terminal root stage must use this registered codec as well; it cannot
+    # assume endpoint or midpoint/radius storage fields after either launch mode.
+    from jnp_bounds.polynomial_roots import ray_envelope_roots
+
+    roots = jax.jit(
+        lambda p: ray_envelope_roots(p, jnp.ones(1, dtype), side=1, level=1, implementation="warp")
+    )
+    jax.tree.map(np.testing.assert_array_equal, roots(actual), roots(expected))
 
 
 def test_algorithms_declare_independent_capabilities():

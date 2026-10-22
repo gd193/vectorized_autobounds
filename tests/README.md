@@ -108,6 +108,16 @@ The embedding regression calls these from an external Warp kernel. The new
 provider/profile suite exercises shared standalone launchers, both dtypes,
 algorithm-local capability checks, composition-only checked recovery, backend
 storage codecs and unsupported-path errors.
+
+`tests/unit/test_polynomial_roots.py` also compares raw Warp root launchers on
+strided input/output buffers with their JAX FFI paths. The composition-to-roots
+regression in `tests/integration/test_warp_enclosures.py` covers both existing
+composition launch modes and a single embedded kernel, using representative
+3D quadratic and 1D cubic layouts, f32/f64 and both interval representations.
+Its JAXPR check counts composition
+and root FFI calls separately; it does not assume automatic cross-call fusion.
+The embedding matrix is marked slow because cold compilation combines generic
+composition and root solvers in one kernel; run it with `--runslow`.
 Configure primitive inputs in the shared TOML profiles described below. See the
 [Warp enclosure architecture](../src/jnp_bounds/warp_kernels/README.md).
 

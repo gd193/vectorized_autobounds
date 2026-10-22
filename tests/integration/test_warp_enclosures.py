@@ -1,4 +1,4 @@
-"""Optimized Softplus launch, representation, fusion and fallback tests."""
+"""Warp enclosure launch, representation, fusion, fallback and root integration."""
 
 from __future__ import annotations
 
@@ -573,3 +573,160 @@ def test_softplus_prepared_parameters(representation, batched, shared):
         got = bound(prepared, x, trust_region_size=jnp.float32(0.04))
         want = bound(current, x, trust_region_size=jnp.float32(0.04))
         jax.tree.map(np.testing.assert_array_equal, got, want)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("degree,dim", [(2, 3), (3, 1)])
+@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
+def test_composition_and_roots_share_register_functions(dtype, degree, dim, representation):
+    """Compare existing two/one-FFI composition modes with one embedded raw kernel."""
+    from jnp_bounds import interval_arithmetic as ia
+    from jnp_bounds.mixed_polynomials_arithmetic import restrict_to_line
+    from jnp_bounds.polynomial_roots import ray_envelope_roots, solve_3rd_order_bound
+    from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
+    from jnp_bounds.warp_kernels import (
+        compose_enclosure,
+        cubic_bound_function,
+        get_composition_functions,
+        real_root_function,
+        restriction_function,
+    )
+    from jnp_bounds.warp_kernels.common.io.coefficients import create_real_coeff_io
+    from jnp_bounds.warp_kernels.common.io.enclosures import coefficient_reader, region_reader
+    from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
+
+    batch, wd = 3, wp.dtype_from_jax(dtype)
+    fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
+    count = dim_degree_to_coeff_len_cache[dim, degree] - fixed
+    codec = interval_codec(representation)
+    options = {
+        "primitive": "pow",
+        "algorithm": "generic",
+        "degree": degree,
+        "params": (("exponent", float(degree)), ("native", "pow")),
+    }
+    # Exact dyadic coefficients: f(z)=(c+g.z)**degree crosses each selected level
+    # at t=1/2 along direction (1,...,1). Storage does not round these coefficients.
+    real = jnp.zeros((fixed, batch), dtype).at[0].set(jnp.asarray([0.25, 0.5, 0.75], dtype))
+    gradient = jnp.asarray([0.5, 0.25, 0.125][:dim], dtype)
+    real = real.at[1 : dim + 1].set(jnp.broadcast_to(gradient[:, None], (dim, batch)))
+    inner = MixedIntervalPolynomial.create(
+        real, ia.from_point(jnp.zeros((count, batch), dtype), like=codec.representation), dim=dim
+    )
+    region = ia.from_endpoints(
+        jnp.full(dim, -0.25, dtype), jnp.full(dim, 0.75, dtype), like=codec.representation
+    )
+    directions = jnp.ones((dim, batch), dtype)
+    level = (real[0] + jnp.sum(gradient) / 2) ** degree
+    queries = jnp.stack(
+        [jnp.ones(batch, dtype), jnp.zeros(batch, dtype), jnp.ones(batch, dtype), level]
+    )
+
+    functions = get_composition_functions(wd, dim, **options)
+    prepare, compose = functions.checked.prepare, functions.checked.compose
+    enclose = functions.enclose
+    restrict = restriction_function(wd, dim, degree, True)
+    solve = real_root_function(wd, degree, False)
+    radius = cubic_bound_function(wd, 6)
+    read = coefficient_reader(
+        wd, (fixed, count), (fixed, count), batch, interval_representation=representation
+    )
+    read_region = region_reader(wd, dim, 1, interval_representation=representation)
+    direction_io = create_real_coeff_io(2, dim, wd, (batch,))
+    query_io = create_real_coeff_io(2, 4, wd, (batch,))
+    root_io = create_real_coeff_io(2, 3, wd, (batch,))
+    status_io = create_real_coeff_io(2, 1, wp.int32, (batch,))
+    radius_io = create_real_coeff_io(2, 1, wd, (batch,))
+    read_direction, direction_t = direction_io.reader, direction_io.vec_t
+    read_query, query_t = query_io.reader, query_io.vec_t
+    write_roots = root_io.writer
+    write_status, status_t = status_io.writer, status_io.vec_t
+    write_radius, radius_t = radius_io.writer, radius_io.vec_t
+
+    @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
+    def embedded(
+        zl: wp.array2d(dtype=wd),
+        zu: wp.array2d(dtype=wd),
+        r: wp.array2d(dtype=wd),
+        al: wp.array2d(dtype=wd),
+        au: wp.array2d(dtype=wd),
+        direction: wp.array2d(dtype=wd),
+        query: wp.array2d(dtype=wd),
+        roots: wp.array2d(dtype=wd),
+        status: wp.array2d(dtype=wp.int32),
+        radii: wp.array2d(dtype=wd),
+    ):
+        tid = wp.tid()
+        real, top = read(r, al, au, tid)
+        lo, hi = read_region(zl, zu, wp.int32(0))
+        context = prepare(real, top, lo, hi)
+        outer = enclose(real[0], context.domain[0], context.domain[1])
+        result_real, result_top, _ = compose(real, top, lo, hi, outer, context)
+        line, endpoint = restrict(
+            result_real, result_top, read_direction(direction, direction_t(), tid)
+        )
+        q = read_query(query, query_t(), tid)
+        d, e, b, a = line[0] - q[3], line[1], endpoint[1], wd(0)
+        if wp.static(degree == 3):
+            b, a = line[2], endpoint[1]
+        values, code = solve(d, e, b, a, q[1], q[2])
+        write_roots(roots, values, tid)
+        write_status(status, status_t(code), tid)
+        write_radius(radii, radius_t(radius(wp.abs(d), wp.abs(e), wp.abs(b), wp.abs(a))), tid)
+
+    inputs = [x.reshape(dim, 1) for x in codec.components(region)] + [
+        inner.real_coeffs,
+        *codec.components(inner.interval_coeffs),
+        directions,
+        queries,
+    ]
+    buffers = [wp.array(np.asarray(x), dtype=wd, device="cuda:0") for x in inputs]
+    outputs = [
+        wp.empty((rows, batch), dtype=kind, device="cuda:0")
+        for rows, kind in [(3, wd), (1, wp.int32), (1, wd)]
+    ]
+    wp.launch(embedded, batch, inputs=buffers, outputs=outputs, device="cuda:0")
+    embedded_roots, embedded_status, embedded_radii = (x.numpy() for x in outputs)
+
+    for fused in (False, True):
+
+        def query(p):
+            composed = compose_enclosure(p, region, fused=fused, **options)
+            roots = ray_envelope_roots(
+                composed,
+                directions,
+                side=1,
+                domain=(0.0, 1.0),
+                lower_open=False,
+                level=level,
+                implementation="warp",
+            )
+            line = restrict_to_line(composed, directions)
+            coefficients = jnp.concatenate([line.real_coeffs, ia.upper(line.interval_coeffs)])
+            k0 = jnp.abs(coefficients[0] - level)
+            k1, k2 = jnp.abs(coefficients[1]), jnp.abs(coefficients[2])
+            k3 = jnp.abs(coefficients[3]) if degree == 3 else jnp.zeros_like(k0)
+            radii = solve_3rd_order_bound(k0, k1, k2, k3, implementation="warp")
+            return composed, roots, radii
+
+        composed, actual, actual_radii = jax.jit(query)(inner)
+        reference = jax.jit(
+            lambda p: ray_envelope_roots(
+                p, directions, side=1, domain=(0.0, 1.0), lower_open=False, level=level
+            )
+        )(composed)
+        np.testing.assert_array_equal(actual.valid, reference.valid)
+        np.testing.assert_array_equal(actual.status, reference.status)
+        np.testing.assert_array_equal(embedded_status[0], actual.status)
+        np.testing.assert_allclose(
+            actual.roots, reference.roots, rtol=4 * np.finfo(dtype).eps, atol=0, equal_nan=True
+        )
+        np.testing.assert_array_equal(embedded_roots, actual.roots)
+        np.testing.assert_array_max_ulp(actual.roots[0], np.full(batch, 0.5, dtype), maxulp=4)
+        np.testing.assert_array_max_ulp(embedded_radii[0], np.full(batch, 0.5, dtype), maxulp=4)
+        np.testing.assert_array_max_ulp(np.asarray(actual_radii), embedded_radii[0], maxulp=4)
+        calls = [
+            eq for eq in jax.make_jaxpr(query)(inner).jaxpr.eqns if eq.primitive.name == "ffi_call"
+        ]
+        assert len(calls) == (3 if fused else 4)
