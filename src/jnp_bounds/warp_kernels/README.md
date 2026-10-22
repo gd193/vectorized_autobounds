@@ -14,6 +14,7 @@ warp_kernels/
 ├── common/
 │   ├── composition.py        # reusable multiply/reduce and composition
 │   ├── degree_reduction.py   # monomial factoring, polynomial box range
+│   ├── scalar_enclosures.py  # scalar assembly, constant guards, turning-point rules
 │   ├── interval_arithmetic.py # endpoint math, integer powers, conversion
 │   ├── types.py              # enclosure structs/coefficient adapters
 │   ├── ffi.py                # JAX FFI binding

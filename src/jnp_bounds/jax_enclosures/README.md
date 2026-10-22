@@ -38,6 +38,8 @@ positive integer dimension, never a wildcard. Each primitive package keeps its J
 numerics and per-degree constructors in `enclosures.py` (softplus also its
 softplus_cheap algorithm in `composition.py`); constants shared with Warp live in
 `jnp_bounds.primitive_constants`.
+Shared scalar validation/assembly lives in `primitives/_scalar.py`; numerical
+guards and reusable turning-point rules live in `primitives/_numerics.py`.
 
 To add a primitive, put its scalar construction and optional composer in a
 primitive package exporting `IMPLEMENTATION = JaxImplementation(...)`, then

@@ -13,11 +13,8 @@ import numpy as np
 import warp as wp
 
 from jnp_bounds.primitive_constants import sincos as source
+from jnp_bounds.warp_kernels.common.scalar_enclosures import numpy_dtype
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, get_enclosure_types
-
-
-def _numpy(dtype: type) -> np.dtype:
-    return np.dtype(np.float32 if dtype == wp.float32 else np.float64)
 
 
 @cache
@@ -41,7 +38,7 @@ def derivative_function(dtype: type, order: int) -> wp.Function:
 @cache
 def ulp_function(dtype: type) -> wp.Function:
     """eps * 2**(e-1) for x = m * 2**e, m in [1/2, 1): one ulp of |x| (eps/2 at 0)."""
-    eps = float(np.finfo(_numpy(dtype)).eps)
+    eps = float(np.finfo(numpy_dtype(dtype)).eps)
     suffix = "f" if dtype == wp.float32 else ""
 
     @wp.func_native(f"""
@@ -66,7 +63,7 @@ def _ratio_functions(dtype: type, degree: int) -> tuple:
     endpoint(s, k, t, fx) uses native fx = f(x0 + t) beyond the series range;
     offset(s, k, t) uses the sinc forms at t itself (the Theorem 2 point).
     """
-    np_dtype = _numpy(dtype)
+    np_dtype = numpy_dtype(dtype)
     info = np.finfo(np_dtype)
     eps, tiny = float(info.eps), float(info.tiny)
     c_table, s_table = source._series(np_dtype)
@@ -143,7 +140,7 @@ def derivative_range_function(dtype: type, order: int, degree: int) -> wp.Functi
     Same angle test and endpoint padding as the JAX ``_derivative_range``.
     """
     n = order + degree
-    eps = float(np.finfo(_numpy(dtype)).eps)
+    eps = float(np.finfo(numpy_dtype(dtype)).eps)
     f = derivative_function(dtype, n)
     ulp = ulp_function(dtype)
     peak = math.remainder(math.pi / 2 - (n % 4) * math.pi / 2, 2 * math.pi)

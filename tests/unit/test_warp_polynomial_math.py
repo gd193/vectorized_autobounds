@@ -200,9 +200,19 @@ def compose_dyadic(primitive, dtype, degree, dim, fused, representation, target=
     region = ia.from_endpoints(
         jnp.full(dim, -0.5, dtype=dtype), jnp.full(dim, 0.25, dtype=dtype), like=representation
     )
+    # Shared-suite references name their catalog primitive and static parameters.
+    reference = PRIMITIVES.get(primitive)
+    params = () if reference is None else reference.params
+    primitive = primitive if reference is None else reference.primitive
     actual = jax.jit(
         lambda p: compose_enclosure(
-            p, region, fused=fused, degree=degree, primitive=primitive, algorithm="generic"
+            p,
+            region,
+            fused=fused,
+            degree=degree,
+            primitive=primitive,
+            algorithm="generic",
+            params=params,
         )
     )(inner)
     rr = np.asarray(actual.real_coeffs)[:, 0]
@@ -259,8 +269,9 @@ def test_primitive_uses_generic_composition(primitive, dtype, degree, dim, fused
     Inner coefficients are dyadic, so its pointwise range is exact in float64 and
     representable in dtype. Native values at the range endpoints and, for a
     non-monotone f, at its turns inside the range (extrema[0]) bound it; the inner
-    polynomial of a non-monotone f is shifted onto its first turn. Output polynomials
-    are evaluated exactly in mpmath.
+    polynomial of a non-monotone f is shifted onto its first turn, that of a
+    positive-domain reference onto its origin. Output polynomials are evaluated
+    exactly in mpmath.
     """
     spec = PRIMITIVES[primitive]
     (real, lower, upper), (rr, al, au), exponents = compose_dyadic(
@@ -270,7 +281,7 @@ def test_primitive_uses_generic_composition(primitive, dtype, degree, dim, fused
         dim,
         fused,
         representation,
-        None if spec.increasing else float(spec.extrema[0][0]),
+        float(spec.extrema[0][0]) if not spec.increasing else spec.origin or None,
     )
     native = jax.jit(PRIMITIVES[primitive].native)
     assert rr[0] == np.asarray(native(jnp.asarray(real[0])))

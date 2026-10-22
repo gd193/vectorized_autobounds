@@ -81,59 +81,72 @@ def scalar_groups() -> list[ScalarGroup]:
     fractions = config["sampling"]["fractions"]
     if not {0, 1}.issubset(fractions) or any(not 0 <= f <= 1 for f in fractions):
         raise ValueError("Sampling fractions must lie in [0,1] and include both endpoints")
-    required = {
-        "name",
-        "primitive",
-        "dtypes",
-        "degrees",
-        "backends",
-        "midpoints",
-        "widths",
-        "center_fractions",
-    }
+    axes_keys = {"dtypes", "degrees", "backends", "midpoints", "widths", "center_fractions"}
     groups, names = [], set()
-    for profile in config["scalar"]:
-        if set(profile) != required or profile["name"] in names:
-            raise ValueError(f"Invalid or duplicate scalar profile: {profile}")
-        names.add(profile["name"])
-        axes = [
-            profile[key]
-            for key in ("dtypes", "degrees", "midpoints", "widths", "center_fractions", "backends")
-        ]
-        if any(not isinstance(axis, list) or not axis for axis in axes):
-            raise ValueError("Every scalar axis must be an explicit nonempty list")
-        for dtype, degree, backend in product(
-            profile["dtypes"], profile["degrees"], profile["backends"]
+    for entry in config["scalar"]:
+        # One primitive, or the same geometry for several: "name[primitive]" each.
+        keys = set(entry) - axes_keys
+        if keys not in ({"name", "primitive"}, {"name", "primitives"}) or (
+            set(entry) - keys != axes_keys
         ):
-            if dtype not in ("float32", "float64") or type(degree) is not int or degree < 1:
-                raise ValueError("Need float32/float64 and positive integer degrees")
-            cases = tuple(
-                ScalarCase(profile["primitive"], dtype, degree, midpoint, width, fraction)
-                for midpoint, width, fraction in product(
-                    profile["midpoints"], profile["widths"], profile["center_fractions"]
+            raise ValueError(f"Invalid scalar profile: {entry}")
+        if "primitive" in entry:
+            profiles = [entry]
+        else:
+            if not isinstance(entry["primitives"], list) or not entry["primitives"]:
+                raise ValueError(f"Invalid scalar profile primitives: {entry}")
+            profiles = [
+                {**entry, "name": f"{entry['name']}[{primitive}]", "primitive": primitive}
+                for primitive in entry["primitives"]
+            ]
+        for profile in profiles:
+            if profile["name"] in names:
+                raise ValueError(f"Duplicate scalar profile: {profile['name']}")
+            names.add(profile["name"])
+            groups += _profile_groups(config, profile)
+    return groups
+
+
+def _profile_groups(config: dict, profile: dict) -> list[ScalarGroup]:
+    groups = []
+    axes = [
+        profile[key]
+        for key in ("dtypes", "degrees", "midpoints", "widths", "center_fractions", "backends")
+    ]
+    if any(not isinstance(axis, list) or not axis for axis in axes):
+        raise ValueError("Every scalar axis must be an explicit nonempty list")
+    for dtype, degree, backend in product(
+        profile["dtypes"], profile["degrees"], profile["backends"]
+    ):
+        if dtype not in ("float32", "float64") or type(degree) is not int or degree < 1:
+            raise ValueError("Need float32/float64 and positive integer degrees")
+        cases = tuple(
+            ScalarCase(profile["primitive"], dtype, degree, midpoint, width, fraction)
+            for midpoint, width, fraction in product(
+                profile["midpoints"], profile["widths"], profile["center_fractions"]
+            )
+        )
+        for case in cases:
+            case.inputs()  # Reject malformed geometry before any backend executes.
+        representations = config["executions"].get(backend)
+        if backend not in ("jax", "jax_jit", "warp") or not representations:
+            raise ValueError(f"Unknown backend or no representation: {backend}")
+        for representation in representations:
+            if representation not in ("endpoints", "midpoint_radius"):
+                raise ValueError(f"Unknown interval representation {representation}")
+            if backend == "warp" and representation != "endpoints":
+                raise ValueError("Standalone Warp enclosures expose endpoint storage")
+            groups.append(
+                ScalarGroup(
+                    profile["name"],
+                    profile["primitive"],
+                    dtype,
+                    degree,
+                    backend,
+                    representation,
+                    cases,
                 )
             )
-            for case in cases:
-                case.inputs()  # Reject malformed geometry before any backend executes.
-            representations = config["executions"].get(backend)
-            if backend not in ("jax", "jax_jit", "warp") or not representations:
-                raise ValueError(f"Unknown backend or no representation: {backend}")
-            for representation in representations:
-                if representation not in ("endpoints", "midpoint_radius"):
-                    raise ValueError(f"Unknown interval representation {representation}")
-                if backend == "warp" and representation != "endpoints":
-                    raise ValueError("Standalone Warp enclosures expose endpoint storage")
-                groups.append(
-                    ScalarGroup(
-                        profile["name"],
-                        profile["primitive"],
-                        dtype,
-                        degree,
-                        backend,
-                        representation,
-                        cases,
-                    )
-                )
     return groups
 
 

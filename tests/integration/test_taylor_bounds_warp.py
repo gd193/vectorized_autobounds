@@ -22,13 +22,14 @@ jax.config.update("jax_enable_x64", True)
 
 DIM, FEATURES = 2, 3
 # Pre-activations span about [-3, 3]: turning points of every primitive's
-# derivatives and swish's minimum lie inside.
+# derivatives and swish's minimum lie inside. Positive-domain references
+# shift them by their origin.
 W = np.asarray([[1.25, -0.75, 0.5], [-0.5, 1.0, 1.5]])
 BIAS = np.asarray([-0.25, 0.5, -1.25])
 
 
 def _warp_degrees(primitive: str) -> list[int]:
-    implementation = catalog.warp_implementation(catalog.get(primitive))
+    implementation = catalog.warp_implementation(catalog.get(PRIMITIVES[primitive].primitive))
     return sorted(spec.degree for spec in implementation.enclosures)
 
 
@@ -36,8 +37,9 @@ CASES = [(p, d) for p in sorted(PRIMITIVES) for d in _warp_degrees(p)]
 
 
 def _build(primitive, degree, dtype, batched, implementation):
-    native = PRIMITIVES[primitive].native
-    w, bias = jnp.asarray(W, dtype), jnp.asarray(BIAS, dtype)
+    spec = PRIMITIVES[primitive]
+    native = spec.native
+    w, bias = jnp.asarray(W, dtype), jnp.asarray(BIAS + spec.origin, dtype)
     forward = lambda x: native(jnp.dot(x, w, precision="highest") + bias)
     build = ab.taylor_bounds(
         forward, degree, batched=batched, composition_implementation=implementation

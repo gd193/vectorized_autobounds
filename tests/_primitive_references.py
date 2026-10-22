@@ -7,7 +7,7 @@ forward/JVP values the fixed coefficients must match. Generic rules below read
 only these fields; no primitive is special-cased by name.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
 
 import jax
@@ -31,6 +31,17 @@ class PrimitiveReference:
     hessian_peak: Callable | None = None
     increasing: bool = True  # monotone; else extrema[0] lists where f turns
     reflect: Callable | None = None  # (R(-c, -x), d) -> R(c, x); used for c > 0
+    # Catalog primitive and static parameters, when they differ from (name, ()).
+    primitive: str | None = None
+    params: tuple[tuple[str, Hashable], ...] = ()
+    # Open interval where generic checks may sample; its extrema lists cover it.
+    domain: tuple[float, float] = (-float("inf"), float("inf"))
+    # Generic checks built around 0 (dispatch, end-to-end graphs) shift by this.
+    origin: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.primitive is None:
+            object.__setattr__(self, "primitive", self.name)
 
 
 def softplus(x):

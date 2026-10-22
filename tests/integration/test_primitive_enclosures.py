@@ -6,6 +6,7 @@ call. Failures name the worst case. Mathematical reference values are cached
 per point, so backends and representations share them.
 """
 
+import functools
 from dataclasses import dataclass
 from functools import cache
 from itertools import product
@@ -73,7 +74,8 @@ class Evaluated:
 
 
 def jax_scalar(primitive: str, degree: int, dtype: str):
-    return catalog.jax_enclosure(catalog.get(primitive), degree, np.dtype(dtype))
+    spec = PRIMITIVES[primitive]
+    return catalog.jax_enclosure(catalog.get(spec.primitive), degree, np.dtype(dtype), spec.params)
 
 
 def warp_batch(group: ScalarGroup, centers, lower, upper):
@@ -82,7 +84,8 @@ def warp_batch(group: ScalarGroup, centers, lower, upper):
     from jnp_bounds.warp_kernels import build_enclosure_kernel
 
     dtype = wp.float32 if group.dtype == "float32" else wp.float64
-    kernel = build_enclosure_kernel(group.primitive, dtype, group.degree)
+    spec = PRIMITIVES[group.primitive]
+    kernel = build_enclosure_kernel(spec.primitive, dtype, group.degree, params=spec.params)
     n = len(centers)
     inputs = [wp.array(x, dtype=dtype, device="cuda:0") for x in (centers, lower, upper)]
     outputs = [
@@ -287,16 +290,19 @@ def test_native_range_behavior(case):
 def ratio_bounds(backend: str, primitive: str, degree: int, centers, points):
     """Evaluate the provider's registered ratio helper on arrays; returns (lower, upper).
 
-    The helper is (x0, x) -> Interval in JAX and a (c, x) -> vec2 Warp function.
+    The helper is (x0, x) -> Interval in JAX and a (c, x) -> vec2 Warp function,
+    both bound to the reference's static parameters.
     """
-    provider = catalog.get(primitive)
+    spec = PRIMITIVES[primitive]
+    provider, params = catalog.get(spec.primitive), dict(spec.params)
     if backend == "jax":
-        bounds = jax.jit(provider.jax.spec(degree).ratio)(jnp.asarray(centers), jnp.asarray(points))
+        helper = functools.partial(provider.jax.spec(degree).ratio, **params)
+        bounds = jax.jit(helper)(jnp.asarray(centers), jnp.asarray(points))
         return np.asarray(bounds.lower), np.asarray(bounds.upper)
     import warp as wp
 
     dtype = wp.float32 if centers.dtype == np.float32 else wp.float64
-    ratio = catalog.warp_implementation(provider).spec(degree).ratio(dtype)
+    ratio = catalog.warp_implementation(provider).spec(degree).ratio(dtype, **params)
     arr = wp.array(dtype=dtype)
 
     @wp.kernel(enable_backward=False, module="unique")
@@ -331,9 +337,27 @@ def ratio_bounds(backend: str, primitive: str, degree: int, centers, points):
 def test_remainder_ratio(backend, primitive, dtype, degree):
     """Outward ratio bounds at extreme centers and offsets down to 1e-12, incl. x = x0."""
     config = settings()["ratio"]
-    inputs = np.asarray(
-        [(c, c + t) for c, t in product(config["centers"], config["offsets"])], dtype=dtype
-    )
+    if relative := config.get("relative", {}).get(primitive):
+        # Positive domains: x = c*(1 + r), kept where both are in range and domain.
+        with np.errstate(over="ignore", under="ignore"):
+            pairs = np.asarray(
+                [(c, c * (1 + r)) for c, r in product(relative["centers"], relative["ratios"])]
+                + relative.get("pairs", [])
+            ).astype(dtype)
+        spec = PRIMITIVES[primitive]
+        keep = [
+            all(np.isfinite(v) and spec.domain[0] < mp.mpf(float(v)) < spec.domain[1] for v in pair)
+            for pair in pairs
+        ]
+        inputs = pairs[keep]
+    else:
+        inputs = np.asarray(
+            [(c, c + t) for c, t in product(config["centers"], config["offsets"])], dtype=dtype
+        )
+    _check_ratios(backend, primitive, degree, dtype, inputs)
+
+
+def _check_ratios(backend, primitive, degree, dtype, inputs):
     lower, upper = ratio_bounds(backend, primitive, degree, inputs[:, 0], inputs[:, 1])
     failures = [
         f"center={c}, x={x}, ratio={mp.nstr(value, 17)}, bounds=({lo},{hi})"
@@ -346,3 +370,91 @@ def test_remainder_ratio(backend, primitive, dtype, degree):
         f"{backend} {primitive} {dtype} degree={degree}: {len(failures)}/{len(inputs)} "
         f"ratios outside bounds; first: {failures[0]}"
     )
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_turning_point_tables_keep_distinct_values(dtype):
+    """Shared range factories must retain every value in a static turning-point table."""
+    import warp as wp
+
+    from jnp_bounds.warp_kernels.common.scalar_enclosures import turning_point_range_function
+    from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
+
+    wd = wp.float32 if dtype == np.float32 else wp.float64
+    interval = dtype_to_vec2_map[wd]
+
+    @wp.func
+    def ratio(c: wd, x: wd) -> interval:
+        return interval(wd(0), wd(0))
+
+    first = turning_point_range_function(wd, ratio, ((-1.0, 2.0), (1.0, 1.0)))
+    second = turning_point_range_function(wd, ratio, ((-1.0, 3.0), (1.0, 1.0)))
+    arr = wp.array(dtype=wd)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def kernel(output: arr):
+        output[0] = first(wd(0), wd(-2), wd(2))[1]
+        output[1] = second(wd(0), wd(-2), wd(2))[1]
+        output[2] = first(wd(0), wd(-2), wd(2))[1]
+
+    output = wp.empty(3, dtype=wd, device="cuda:0")
+    wp.launch(kernel, dim=1, outputs=[output], device="cuda:0")
+    actual = output.numpy()
+    expected = np.asarray([2, 3, 2], dtype=dtype)
+    assert np.all(actual >= expected)
+    np.testing.assert_allclose(actual, expected, rtol=64 * np.finfo(dtype).eps, atol=0)
+
+
+def _invalid_params():
+    for case in settings().get("invalid", []):
+        for dtype, degree, backend in product(case["dtypes"], case["degrees"], case["backends"]):
+            for representation in settings()["executions"][backend]:
+                yield pytest.param(
+                    case,
+                    dtype,
+                    degree,
+                    backend,
+                    representation,
+                    id=f"{case['primitive']}-{dtype}-d{degree}-{backend}-{representation}",
+                    marks=[pytest.mark.warp] if backend == "warp" else [],
+                )
+
+
+@pytest.mark.parametrize("case,dtype,degree,backend,representation", list(_invalid_params()))
+def test_invalid_domain_lanes_are_nan(case, dtype, degree, backend, representation):
+    """Invalid lanes have NaN top endpoints, and fixed coefficients where required.
+
+    The valid regions share the batch and must stay finite: invalidity is per
+    lane, not a batch-wide fallback. Ratio helpers also return NaN off the domain.
+    """
+    invalid, valid = case["regions"], case.get("valid", [])
+    centers, lower, upper = np.asarray(invalid + valid, dtype=dtype).T
+    if backend == "warp":
+        group = ScalarGroup("invalid", case["primitive"], dtype, degree, backend, "endpoints", ())
+        fixed, top = warp_batch(group, centers, lower, upper)
+    else:
+        region = ia.from_endpoints(
+            jnp.asarray(lower), jnp.asarray(upper), like=REPRESENTATIONS[representation]
+        )
+        batched = jax.vmap(jax_scalar(case["primitive"], degree, dtype))
+        if backend == "jax_jit":
+            batched = jax.jit(batched)
+        enclosure = batched(jnp.asarray(centers), region)
+        top = enclosure.interval_coeffs
+        assert type(top) is REPRESENTATIONS[representation]
+        fixed = np.asarray(enclosure.real_coeffs).reshape(len(centers), degree)
+    lo, hi = (np.asarray(x).reshape(-1) for x in ia.endpoints(top))
+    values = np.column_stack([fixed, lo, hi])
+    invalid_values = values if case.get("all_coefficients", False) else np.column_stack([lo, hi])
+    n = len(invalid)
+    assert np.all(np.isnan(invalid_values[:n])), (
+        f"plausible bounds for invalid lanes:\n{values[:n]}"
+    )
+    assert np.all(np.isfinite(values[n:])), f"invalid lanes leaked into valid ones:\n{values[n:]}"
+    if case.get("ratio_points") and backend != "jax_jit" and representation == "endpoints":
+        c, x = np.asarray(case["ratio_points"], dtype=dtype).T
+        ratio = ratio_bounds(
+            "warp" if backend == "warp" else "jax", case["primitive"], degree, c, x
+        )
+        assert np.all(np.isnan(ratio)), f"ratio bounds off the domain: {ratio}"

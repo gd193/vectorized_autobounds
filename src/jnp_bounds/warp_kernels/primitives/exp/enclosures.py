@@ -12,8 +12,9 @@ import numpy as np
 import warp as wp
 
 from jnp_bounds.primitive_constants import exp as source
+from jnp_bounds.warp_kernels.common.scalar_enclosures import enclosure_from, numpy_dtype
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
-from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, get_enclosure_types
+from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
 
 
 @cache
@@ -25,7 +26,7 @@ def exp_ratio_function(dtype: type, degree: int) -> wp.Function:
     if degree not in (1, 2, 3):
         raise ValueError("Warp exp ratios support degrees 1, 2, 3")
     _, expm1 = transcendentals(dtype)
-    np_dtype = np.dtype(np.float32 if dtype == wp.float32 else np.float64)
+    np_dtype = numpy_dtype(dtype)
     info = np.finfo(np_dtype)
     eps, tiny = float(info.eps), float(info.tiny)
     floor = float(info.max * (1 - np_dtype.type(source._K_EXP) * info.eps))
@@ -83,26 +84,15 @@ def exp_enclosure_function(dtype: type, degree: int) -> wp.Function:
     the top coefficient is [ratio(c, lo)[0], ratio(c, hi)[1]] (Theorem 1).
     """
     ratio = exp_ratio_function(dtype, degree)
-    enclosure = get_enclosure_types(dtype)[degree - 1]
+    interval = dtype_to_vec2_map[dtype]
 
-    if degree == 1:
+    @wp.func
+    def coefficients(c: dtype):
+        e = wp.exp(c)
+        return e, e, e / dtype(2)
 
-        @wp.func
-        def enclose(c: dtype, lo: dtype, hi: dtype) -> enclosure:
-            return enclosure(wp.exp(c), ratio(c, lo)[0], ratio(c, hi)[1])
+    @wp.func
+    def top(c: dtype, lo: dtype, hi: dtype) -> interval:
+        return interval(ratio(c, lo)[0], ratio(c, hi)[1])
 
-    elif degree == 2:
-
-        @wp.func
-        def enclose(c: dtype, lo: dtype, hi: dtype) -> enclosure:
-            e = wp.exp(c)
-            return enclosure(e, e, ratio(c, lo)[0], ratio(c, hi)[1])
-
-    else:
-
-        @wp.func
-        def enclose(c: dtype, lo: dtype, hi: dtype) -> enclosure:
-            e = wp.exp(c)
-            return enclosure(e, e, e / dtype(2), ratio(c, lo)[0], ratio(c, hi)[1])
-
-    return enclose
+    return enclosure_from(dtype, degree, coefficients, top)

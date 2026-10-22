@@ -11,16 +11,16 @@ import numpy as np
 import warp as wp
 
 from jnp_bounds.warp_kernels.common.native_jax import native_jax
-from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, get_enclosure_types
+from jnp_bounds.warp_kernels.common.scalar_enclosures import enclosure_from, numpy_dtype
+from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
 from jnp_bounds.warp_kernels.primitives.tanh.enclosures import (
-    enclosure_from,
     tanh_coefficient_function,
     tanh_ratio_function,
 )
 
 
 def _scaled(dtype: type, degree: int, tanh_function: wp.Function, arity: int) -> wp.Function:
-    tiny = float(np.finfo(np.float32 if dtype == wp.float32 else np.float64).tiny)
+    tiny = float(np.finfo(numpy_dtype(dtype)).tiny)
     factor = float(2 ** (degree + 1))
     interval = dtype_to_vec2_map[dtype]
 
@@ -66,5 +66,4 @@ def sigmoid_native_coefficients(dtype: type) -> wp.Function:
 def sigmoid_enclosure_function(dtype: type, degree: int) -> wp.Function:
     """enclose(c, lo, hi) -> degree struct from ``get_enclosure_types(dtype)``."""
     top = _scaled(dtype, degree, tanh_coefficient_function(dtype, degree), 3)
-    enclosure = get_enclosure_types(dtype)[degree - 1]
-    return enclosure_from(dtype, degree, sigmoid_native_coefficients(dtype), top, enclosure)
+    return enclosure_from(dtype, degree, sigmoid_native_coefficients(dtype), top)

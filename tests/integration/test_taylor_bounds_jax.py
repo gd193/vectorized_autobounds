@@ -37,7 +37,8 @@ JAX_DEGREES = {
 def test_registered_degrees(primitive):
     from jnp_bounds.primitives import catalog
 
-    registered = {spec.degree for spec in catalog.get(primitive).jax.enclosures}
+    provider = catalog.get(PRIMITIVES[primitive].primitive)
+    registered = {spec.degree for spec in provider.jax.enclosures}
     assert registered == set(JAX_DEGREES[primitive])
 
 
@@ -53,11 +54,12 @@ def test_registered_activation_dispatch(
     from jnp_bounds import interval_arithmetic as ia
     from jnp_bounds.primitives import catalog
 
-    native = PRIMITIVES[primitive].native
-    center = jnp.asarray([0.25], dtype)
+    spec = PRIMITIVES[primitive]
+    native = spec.native
+    center = jnp.asarray([0.25 + spec.origin], dtype)
     region = ia.from_endpoints(center - 0.5, center + 0.5, like=representation)
-    provider = catalog.get(primitive)
-    expected = catalog.jax_enclosure(provider, degree, dtype)(center, region)
+    provider = catalog.get(spec.primitive)
+    expected = catalog.jax_enclosure(provider, degree, dtype, spec.params)(center, region)
     original = catalog.jax_enclosure
     calls = []
 
@@ -71,7 +73,7 @@ def test_registered_activation_dispatch(
         return recorded
 
     monkeypatch.setattr(catalog, "jax_enclosure", selected)
-    scalar = catalog.jax_elemental(provider)
+    scalar = catalog.jax_elemental(provider, spec.params)
     jax.tree.map(np.testing.assert_array_equal, scalar(center, region, degree), expected)
     calls.clear()
     build = ab.taylor_bounds(
@@ -83,9 +85,12 @@ def test_registered_activation_dispatch(
     result = (jax.jit(evaluate) if compiled else evaluate)(center).polynomial_enclosure
     assert calls and all(t is representation for t in calls)
     assert type(result.interval_coeffs) is representation
-    np.testing.assert_array_equal(result.real_coeffs[0], jax.jit(native)(center))
+    # Native AD is context-dependent: XLA may simplify the compiled JVP (sqrt
+    # uses rsqrt) differently from eager evaluation of its division by sqrt.
+    reference = jax.jit if compiled else lambda f: f
+    np.testing.assert_array_equal(result.real_coeffs[0], reference(native)(center))
     if degree >= 2:
-        derivative = jax.jit(lambda x: jax.jvp(native, (x,), (jnp.ones_like(x),))[1])(center)
+        derivative = reference(lambda x: jax.jvp(native, (x,), (jnp.ones_like(x),))[1])(center)
         np.testing.assert_array_equal(result.real_coeffs[1], derivative)
 
 
@@ -97,18 +102,22 @@ def test_migrated_activation_rejects_unsupported_degree(primitive, degree):
     """An unavailable provider degree raises instead of falling back."""
     from jnp_bounds.primitives import catalog
 
-    center = jnp.asarray([0.25], jnp.float32)
+    spec = PRIMITIVES[primitive]
+    center = jnp.asarray([0.25 + spec.origin], jnp.float32)
     region = Interval(center - 0.5, center + 0.5)
-    native = PRIMITIVES[primitive].native
+    native = spec.native
     for request in (
-        lambda: catalog.jax_elemental(catalog.get(primitive))(center, region, degree),
+        lambda: catalog.jax_elemental(catalog.get(spec.primitive), spec.params)(
+            center, region, degree
+        ),
         lambda: ab.taylor_bounds(native, degree)(
             center, trust_region_size=jnp.asarray(1, center.dtype)
         ),
     ):
         with pytest.raises(
             NotImplementedError,
-            match=f"{primitive} has no JAX degree-{degree} enclosure|max_degree=0 not implemented yet",
+            match=f"{spec.primitive} has no JAX degree-{degree} enclosure"
+            "|max_degree=0 not implemented yet",
         ):
             request()
 

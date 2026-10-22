@@ -13,18 +13,13 @@ import warp as wp
 
 from jnp_bounds.primitive_constants import tanh as source
 from jnp_bounds.warp_kernels.common.native_jax import native_jax
+from jnp_bounds.warp_kernels.common.scalar_enclosures import (
+    enclosure_from,
+    numpy_dtype,
+    stored_neighbors,
+)
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
-from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, get_enclosure_types
-
-
-def _numpy(dtype: type) -> np.dtype:
-    return np.dtype(np.float32 if dtype == wp.float32 else np.float64)
-
-
-def _neighbors(value: float, dtype: type) -> tuple[float, float]:
-    """Stored neighbors below and above a rounded constant, as in the JAX guards."""
-    v = _numpy(dtype).type(value)
-    return float(np.nextafter(v, -np.inf)), float(np.nextafter(v, np.inf))
+from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
 
 
 @cache
@@ -51,9 +46,9 @@ def tanh_ratio_function(dtype: type, degree: int = 2) -> wp.Function:
         raise ValueError("Warp tanh ratios support degrees 1, 2, 3")
     _, expm1 = transcendentals(dtype)
     center = tanh_center_function(dtype)
-    info = np.finfo(_numpy(dtype))
+    info = np.finfo(numpy_dtype(dtype))
     eps, tiny = float(info.eps), float(info.tiny)
-    coeffs = source._series(_numpy(dtype))
+    coeffs = source._series(numpy_dtype(dtype))
     interval = dtype_to_vec2_map[dtype]
 
     @wp.func
@@ -131,11 +126,11 @@ def tanh_coefficient_function(dtype: type, degree: int) -> wp.Function:
     """top(c, lower, upper) -> vec2: the JAX tanh*_coefficient_bounds rule."""
     ratio = tanh_ratio_function(dtype, degree)
     center = tanh_center_function(dtype)
-    info = np.finfo(_numpy(dtype))
+    info = np.finfo(numpy_dtype(dtype))
     eps, tiny = float(info.eps), float(info.tiny)
     interval = dtype_to_vec2_map[dtype]
-    al, au = _neighbors(source._TANH_ALPHA, dtype)
-    bl, bu = _neighbors(source._TANH_BETA, dtype)
+    al, au = stored_neighbors(source._TANH_ALPHA, dtype)
+    bl, bu = stored_neighbors(source._TANH_BETA, dtype)
 
     if degree == 1:
 
@@ -239,34 +234,4 @@ def tanh_enclosure_function(dtype: type, degree: int) -> wp.Function:
     """enclose(c, lo, hi) -> degree struct from ``get_enclosure_types(dtype)``."""
     top = tanh_coefficient_function(dtype, degree)
     coefficients = tanh_native_coefficients(dtype)
-    enclosure = get_enclosure_types(dtype)[degree - 1]
-    return enclosure_from(dtype, degree, coefficients, top, enclosure)
-
-
-def enclosure_from(dtype, degree, coefficients, top, enclosure) -> wp.Function:
-    """Assemble native fixed coefficients and a top interval into a degree struct."""
-    if degree == 1:
-
-        @wp.func
-        def enclose(c: dtype, lo: dtype, hi: dtype) -> enclosure:
-            p0, _, _ = coefficients(c)
-            r = top(c, lo, hi)
-            return enclosure(p0, r[0], r[1])
-
-    elif degree == 2:
-
-        @wp.func
-        def enclose(c: dtype, lo: dtype, hi: dtype) -> enclosure:
-            p0, p1, _ = coefficients(c)
-            r = top(c, lo, hi)
-            return enclosure(p0, p1, r[0], r[1])
-
-    else:
-
-        @wp.func
-        def enclose(c: dtype, lo: dtype, hi: dtype) -> enclosure:
-            p0, p1, p2 = coefficients(c)
-            r = top(c, lo, hi)
-            return enclosure(p0, p1, p2, r[0], r[1])
-
-    return enclose
+    return enclosure_from(dtype, degree, coefficients, top)
