@@ -95,17 +95,15 @@ def test_replace_does_not_match_interrupted_noncontiguous_ops() -> None:
     assert primitive_names(rewritten) == primitive_names(subject)
 
 
-@pytest.mark.xfail(
-    raises=TypeError,
-    reason="current jaxpr_editor limitation: literal vars are not matchable",
-    strict=False,
-)
-def test_replace_literal_pattern_documents_current_literal_limitation() -> None:
+def test_replace_matches_array_literal_patterns() -> None:
+    """Typed-array literals (e.g. jax.nn.gelu's sqrt(1/2)) are hashable and matchable."""
     pattern = jaxpr_of(add_literal, X)
     replacement = jaxpr_of(neg_neg, X)
-    subject = jaxpr_of(add_literal, X)
 
-    jaxpr_editor.replace(pattern, replacement, subject)
+    rewritten = jaxpr_editor.replace(pattern, replacement, jaxpr_of(add_literal, X))
+    assert primitive_names(rewritten) == ["neg", "neg"]
+    other = jaxpr_of(lambda x: x + 2.0, X)
+    assert primitive_names(jaxpr_editor.replace(pattern, replacement, other)) == ["add"]
 
 
 def test_replace_replacement_with_internal_intermediate_uses_fresh_variables() -> None:

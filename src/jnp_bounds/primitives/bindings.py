@@ -58,10 +58,20 @@ def _bind_function(f: Callable[[jnp.ndarray], jnp.ndarray], binding: Binding) ->
     _elementwise[p] = binding
 
 
+def gelu(x):
+    """Exact GELU x*Phi(x): the pattern is jax.nn.gelu's call with approximate=False.
+
+    The tanh-based approximate GELU (JAX's default) traces to a different call. It
+    is not rewritten and composes from its tanh, mul and integer_pow equations.
+    """
+    return jax.nn.gelu(x, approximate=False)
+
+
 # Rules apply in order. silu calls sigmoid, so it must match before sigmoid
 # is rewritten; jax.nn.swish is the same function.
 _bind_function(jax.nn.silu, Binding("swish"))
 _bind_function(jax.nn.sigmoid, Binding("sigmoid"))
 _bind_function(jax.nn.softplus, Binding("softplus"))
+_bind_function(gelu, Binding("gelu"))
 if unbound := {b.primitive for b in _elementwise.values()} - catalog.primitives():
     raise ValueError(f"Graph bindings name unregistered primitives: {sorted(unbound)}")

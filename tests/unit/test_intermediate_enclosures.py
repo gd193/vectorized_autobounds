@@ -516,12 +516,38 @@ def test_jax_nn_wrappers_have_rewrite_rules_per_dtype():
     wrapped = [
         b.primitive for p, b in bindings.ELEMENTWISE.items() if p.name.startswith("__autobound_")
     ]
-    assert sorted(wrapped) == ["sigmoid", "softplus", "swish"]
+    assert sorted(wrapped) == ["gelu", "sigmoid", "softplus", "swish"]
     assert len(bindings.REWRITE_RULES) == 2 * len(wrapped)
     for rule in bindings.REWRITE_RULES:
         pattern_jaxpr, replacement_jaxpr = rule()
         assert isinstance(pattern_jaxpr, jex.core.Jaxpr)
         assert isinstance(replacement_jaxpr, jex.core.Jaxpr)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_only_exact_gelu_is_rewritten(dtype):
+    """Exact GELU binds the gelu provider; JAX's default tanh approximation is a
+    different function, keeps its call and composes from tanh, mul and integer_pow."""
+    from jnp_bounds import autobounds as ab
+    from jnp_bounds import interval_arithmetic as ia
+    from tests._containment import ContainmentCheck
+
+    x = jnp.zeros((2,), dtype)
+    names = lambda f: [e.primitive.name for e in ab._rewrite_jaxpr(jax.make_jaxpr(f)(x).jaxpr).eqns]
+    assert names(lambda v: jax.nn.gelu(v, approximate=False)) == ["__autobound_gelu__"]
+    approximate = names(jax.nn.gelu)
+    assert approximate and "__autobound_gelu__" not in approximate
+
+    center, width = jnp.asarray([0.3, -1.2], dtype), jnp.asarray(1.0, dtype)
+    approximate_gelu = lambda v: jax.nn.gelu(v)  # taylor_bounds reads positional parameters
+    build = ab.taylor_bounds(approximate_gelu, 2)
+    bound = jax.jit(lambda c: build(c, trust_region_size=width))(center)
+    check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
+    for t in np.linspace(-0.5, 0.5, 11):
+        points = center + dtype(t) * width
+        lower, upper = (np.asarray(v) for v in ia.endpoints(bound(points)))
+        check.observe(lower, upper, np.asarray(jax.nn.gelu(points)), msg=f"approximate t={t}")
+    check.finish()
 
 
 # ─── 9. _pass_thru_pushforward_fun on squeeze/transpose ────────────────

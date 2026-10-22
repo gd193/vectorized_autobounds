@@ -46,13 +46,20 @@ primitive package exporting `IMPLEMENTATION = JaxImplementation(...)`, then
 register and bind it in `jnp_bounds.primitives`. JAX implementations do not
 load Warp.
 
-Public scalar dispatch and graph bindings use the registered providers for
-Softplus (degrees 0–3), exp, sigmoid, tanh and swish (degrees 1–3), and sin
-and cos (degrees 1–2), in float32 and float64. Native exp, logistic, tanh, sin
-and cos graph primitives and the jitted `jax.nn.sigmoid`, `jax.nn.softplus` and
-`jax.nn.silu` (= `jax.nn.swish`) wrappers use these bindings; sin and cos share
-one periodic core in `sin/enclosures.py`. Swish is built on the sigmoid
-remainder ratios (`swish/enclosures.py`).
+Public scalar dispatch and graph bindings use registered providers for Softplus
+(degrees 0–3), exp, sigmoid, tanh, swish and exact GELU (degrees 1–3), and
+sin and cos (degrees 1–2), in float32 and float64. Native exp, logistic,
+tanh, sin and cos graph primitives and the `jax.nn.sigmoid`, `jax.nn.softplus`,
+`jax.nn.silu` (= `jax.nn.swish`) and exact `jax.nn.gelu(..., approximate=False)`
+wrappers use these bindings. The default approximate GELU composes from its
+existing tanh and polynomial operations. Sin and cos share one periodic core;
+swish uses sigmoid remainder ratios and exact GELU uses Gaussian-CDF ratios.
+
+These providers retain numerical limitations in the shared containment tests:
+native GELU tail rounding. Ratio containment and successful dispatch do not
+certify enclosure containment; the tests keep these failures visible under
+the repository's output-ULP policy.
+
 The scalar Softplus provider supports degree 0; the public graph API still
 requires a positive degree. Requests for unsupported degrees or dtypes of a migrated
 primitive raise explicitly instead of falling back to legacy formulas.

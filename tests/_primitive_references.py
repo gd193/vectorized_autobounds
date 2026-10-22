@@ -7,6 +7,7 @@ forward/JVP values the fixed coefficients must match. Generic rules below read
 only these fields; no primitive is special-cased by name.
 """
 
+import functools
 from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
 
@@ -176,6 +177,48 @@ SWISH = PrimitiveReference(
 )
 
 
+def gelu(x):
+    return x * mp.ncdf(x)
+
+
+def _gelu_coefficients(c):
+    # f' = Phi + x*phi, f'' = (2 - x**2)*phi, f''' = x*(x**2 - 4)*phi.
+    p = mp.npdf(c)
+    return (gelu(c), mp.ncdf(c) + c * p, (2 - c**2) * p / 2, c * (c**2 - 4) * p / 6)
+
+
+def _cdf_difference(c, x):
+    """Phi(x) - Phi(c) from the erfc tails on one side of 0, without cancellation."""
+    if c > 0 and x > 0:
+        return (mp.erfc(c / mp.sqrt(2)) - mp.erfc(x / mp.sqrt(2))) / 2
+    return (mp.erfc(-x / mp.sqrt(2)) - mp.erfc(-c / mp.sqrt(2))) / 2
+
+
+with mp.workdps(400):
+    # f' = Phi(x) + x*phi(x): the minimum of gelu.
+    _GELU_MINIMUM = (mp.findroot(lambda x: mp.ncdf(x) + x * mp.npdf(x), mp.mpf(-0.7518)),)
+    _GELU_TURNS = (-mp.sqrt(2), mp.sqrt(2))
+    _GELU_HESSIAN_TURNS = (mp.mpf(-2), mp.mpf(0), mp.mpf(2))
+    # Zeros of f'''' = (-x**4 + 7*x**2 - 4)*phi: x**2 = (7 -/+ sqrt(33))/2.
+    _c1, _c2 = (mp.sqrt((7 + s * mp.sqrt(33)) / 2) for s in (-1, 1))
+    _GELU_CUBIC_TURNS = (-_c2, -_c1, _c1, _c2)
+
+GELU = PrimitiveReference(
+    "gelu",
+    gelu,
+    functools.partial(jax.nn.gelu, approximate=False),
+    _gelu_coefficients,
+    # x*Phi(x) - c*Phi(c) = (x - c)*Phi(x) + c*(Phi(x) - Phi(c)).
+    lambda c, x: (x - c) * mp.ncdf(x) + c * _cdf_difference(c, x),
+    extrema={0: _GELU_MINIMUM, 1: _GELU_TURNS, 2: _GELU_HESSIAN_TURNS, 3: _GELU_CUBIC_TURNS},
+    # f'' = (2 - x**2)*phi is even and decreasing on [0, 2]: Theorem 2 about 0.
+    hessian_peak=lambda a, b: mp.mpf(0) if abs(a) <= 2 and abs(b) <= 2 else None,
+    increasing=False,
+    # gelu(x) = x + gelu(-x), as for swish.
+    reflect=lambda value, d: 1 - value if d == 1 else (-1) ** d * value,
+)
+
+
 def _periodic_peak(base):
     """Extremum p = base + k*pi of f'' nearest the midpoint, if [a, b] lies in [p - pi, p + pi].
 
@@ -215,7 +258,7 @@ COS = PrimitiveReference(
     hessian_peak=_periodic_peak(mp.mpf(0)),
     increasing=False,
 )
-PRIMITIVES = {p.name: p for p in (SOFTPLUS, TANH, SIGMOID, EXP, SIN, COS, SWISH)}
+PRIMITIVES = {p.name: p for p in (SOFTPLUS, TANH, SIGMOID, EXP, SIN, COS, SWISH, GELU)}
 
 # Periodic turning points kept per region: consecutive ones alternate between
 # maxima and minima of f^(d), so a few at each end already give its range.

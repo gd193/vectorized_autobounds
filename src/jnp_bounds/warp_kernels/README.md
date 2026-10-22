@@ -35,6 +35,7 @@ warp_kernels/
     │       └── cubic_1d.py
     ├── exp/, tanh/, sigmoid/  # scalar enclosures; generic composition
     ├── swish/                 # on sigmoid's ratios; generic composition
+    ├── gelu/                  # exact GELU; generic composition
     ├── sin/                   # periodic core shared with cos, degree-2 transfer
     └── cos/                   # provider only: cos = sin'
 ```
@@ -49,7 +50,7 @@ alone implies no composition capability. Both launch modes use the same math.
 Storage and compute precision must match. Endpoint and midpoint/radius storage
 are supported through the interval backend registry.
 
-Exp, tanh, sigmoid and swish support degrees 1–3 with `generic` composition. Sin and
+Exp, tanh, sigmoid, swish and exact GELU support degrees 1–3 with `generic` composition. Sin and
 cos support degrees 1–2; their `standard` algorithm is the degree-2 quadratic
 transfer (dimensions 1–3) that JAX registers under the same name, and they
 also declare `generic`.

@@ -18,6 +18,8 @@ import itertools
 import types
 from typing import Any, Union
 
+import numpy as np
+
 from jnp_bounds.utils import graph_editor
 import jax
 import jax.extend as jex
@@ -115,6 +117,33 @@ _IntermediateVariable = Union[
 _var_id_counter = itertools.count()
 
 
+class _ArrayLiteral:
+  """An unhashable literal value (a numpy or typed array, e.g. the sqrt(1/2)
+  constant in jax.nn.gelu), hashed and compared by dtype, shape and bytes.
+
+  Matching keys pattern vertices in a dict, so every literal must be hashable.
+  """
+
+  def __init__(self, val):
+    self.val = val
+    array = np.asarray(val)
+    self._key = (array.dtype.str, array.shape, array.tobytes())
+
+  def __eq__(self, other):
+    return isinstance(other, _ArrayLiteral) and self._key == other._key
+
+  def __hash__(self):
+    return hash(self._key)
+
+
+def _hashable_literal(val):
+  try:
+    hash(val)
+  except TypeError:
+    return _ArrayLiteral(val)
+  return val
+
+
 def _jaxpr_to_graph(jaxpr: jex.core.Jaxpr) -> graph_editor.ComputationGraph:
   """Returns a ComputationGraph that represents a Jaxpr.
 
@@ -137,7 +166,7 @@ def _jaxpr_to_graph(jaxpr: jex.core.Jaxpr) -> graph_editor.ComputationGraph:
       return (True, var_to_id[key], var.aval)
     elif isinstance(var_or_literal, jex.core.Literal):
       literal = var_or_literal
-      return (False, literal.val, literal.aval)
+      return (False, _hashable_literal(literal.val), literal.aval)
     else:
       raise NotImplementedError()
 
@@ -173,6 +202,8 @@ def _graph_to_jaxpr(h: graph_editor.ComputationGraph) -> jex.core.Jaxpr:
       return count_to_var[count]
     else:
       _, val, aval = vertex
+      if isinstance(val, _ArrayLiteral):
+        val = val.val
       return jex.core.Literal(val, aval)
 
   eqns = []

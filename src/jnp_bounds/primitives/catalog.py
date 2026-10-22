@@ -19,6 +19,7 @@ import numpy as np
 from jnp_bounds.jax_enclosures.primitives import (
     cos,
     exp,
+    gelu,
     sigmoid,
     sin,
     softplus,
@@ -162,3 +163,4 @@ register(Provider("sigmoid", "sigmoid", sigmoid.IMPLEMENTATION, _warp("sigmoid")
 register(Provider("sin", "sin", sin.IMPLEMENTATION, _warp("sin")), default=True)
 register(Provider("cos", "cos", cos.IMPLEMENTATION, _warp("cos")), default=True)
 register(Provider("swish", "swish", swish.IMPLEMENTATION, _warp("swish")), default=True)
+register(Provider("gelu", "gelu", gelu.IMPLEMENTATION, _warp("gelu")), default=True)
