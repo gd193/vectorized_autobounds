@@ -29,7 +29,7 @@ import jax.numpy as jnp
 # before any jax computation; conftest GPU pin still applies.
 jax.config.update("jax_enable_x64", True)
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.types import Interval, MidpointRadius
+from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from tests._helpers import assert_close, assert_dtype
 
 
@@ -2736,3 +2736,175 @@ def test_midpoint_radius_conversion(dtype):
         jnp.asarray([1.0], dtype), jnp.asarray([-1.0], dtype), like=MidpointRadius
     )
     assert np.isnan(invalid.midpoint[0]) and np.isnan(invalid.radius[0])
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("compiled", [False, True])
+def test_scalar_radius_native_box_containment(dtype, compiled):
+    """Exact stored-parameter boxes, independently for each query vector."""
+    from jnp_bounds.types import ScalarRadius
+
+    m = jnp.asarray([[0.1, -3.0, 2.0], [17.0, -0.25, 9.0]], dtype)
+    r = jnp.asarray([[0.2], [0.75]], dtype)
+    a = ScalarRadius(m, r)
+    b = ScalarRadius(-m * 0.5, r * 0.25)
+    rational = np.vectorize(lambda x: F(float(x)), otypes=[object])
+    am, ar, bm, br = (rational(np.asarray(x)) for x in (m, r, b.midpoint, b.radius))
+    for operation, reference in (
+        (ia.add, (am + bm - ar - br, am + bm + ar + br)),
+        (ia.multiply, None),
+    ):
+        result = (jax.jit(operation) if compiled else operation)(a, b)
+        ia.validate(result)
+        assert result.radius.shape == (2, 1)
+        lo = rational(np.asarray(result.midpoint)) - rational(np.asarray(result.radius))
+        hi = rational(np.asarray(result.midpoint)) + rational(np.asarray(result.radius))
+        if reference is None:
+            corners = [(am + sa * ar) * (bm + sb * br) for sa in (-1, 1) for sb in (-1, 1)]
+            reference = (np.minimum.reduce(corners), np.maximum.reduce(corners))
+        assert np.all(lo <= reference[0])
+        assert np.all(hi >= reference[1])
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_scalar_radius_structure_and_scalar_queries(dtype):
+    from jnp_bounds.types import ScalarRadius
+
+    a = ScalarRadius(
+        jnp.arange(24, dtype=dtype).reshape(2, 3, 4),
+        jnp.asarray([[[0.1], [0.2], [0.3]], [[1.0], [2.0], [3.0]]], dtype),
+    )
+    ia.validate(a)
+    assert a.radius.size == 6
+    selected = a[:, :, 0]
+    assert selected.vector_axis is None
+    assert selected.radius.shape == (2, 3)
+    np.testing.assert_array_equal(selected.radius, a.radius[..., 0])
+    result = jax.jit(jax.vmap(lambda x: ia.add(x, 1), in_axes=1, out_axes=1))(a)
+    ia.validate(result)
+    assert result.radius.shape == a.radius.shape
+    scalar_result = jax.jit(ia.multiply)(selected, 2)
+    assert scalar_result.vector_axis is None
+    assert scalar_result.radius.shape == (2, 3)
+    promoted = ia.multiply(
+        ScalarRadius(jnp.asarray(2, dtype), 0.25), jnp.asarray([1, -3, 5], dtype)
+    )
+    assert promoted.radius.shape == (1,)
+    assert promoted.vector_axis == -1
+    dynamic = jax.jit(lambda x, i: x[i])(a, jnp.asarray(1))
+    assert dynamic.radius.shape == (3, 1)
+    assert dynamic.vector_axis == -1
+    summed = jax.jit(lambda x: ia.sum(x, axis=-1))(a)
+    assert summed.vector_axis is None
+    assert summed.radius.shape == (2, 3)
+    np.testing.assert_array_less(np.asarray(a.radius[..., 0]) * 3.9, np.asarray(summed.radius))
+    coefficients = MixedIntervalPolynomial(
+        jnp.empty((0,), dtype), ScalarRadius(jnp.ones((3,), dtype), jnp.ones((1,), dtype))
+    )
+    assert coefficients.interval_coeffs.vector_axis is None
+    assert coefficients.interval_coeffs.radius.shape == (3,)
+    template = ScalarRadius(jnp.asarray(0, dtype), jnp.asarray(0, dtype))
+    scalar_box = ia.from_endpoints(
+        jnp.zeros((3,), dtype), jnp.asarray([1, 2, 4], dtype), like=template
+    )
+    assert scalar_box.vector_axis is None
+    np.testing.assert_array_equal(scalar_box.radius, jnp.asarray([0.5, 1, 2], dtype))
+    reshaped = ia.map_structure(lambda x: jnp.swapaxes(x, 1, 2), a)
+    assert reshaped.vector_axis is None
+    np.testing.assert_array_equal(
+        reshaped.radius, jnp.swapaxes(jnp.broadcast_to(a.radius, a.shape), 1, 2)
+    )
+    joined = ia.concatenate((a, a), axis=-1)
+    assert joined.radius.shape == (2, 3, 1)
+    stacked = ia.stack((a, a), axis=-1)
+    assert stacked.vector_axis == -2
+    assert stacked.radius.shape == (2, 3, 1, 2)
+    square = ScalarRadius(jnp.zeros((2, 3, 3), dtype), jnp.arange(6, dtype=dtype).reshape(2, 3, 1))
+    permuted = ia.map_structure(lambda x: jnp.swapaxes(x, 1, 2), square)
+    assert permuted.vector_axis is None
+    np.testing.assert_array_equal(
+        permuted.radius, jnp.swapaxes(jnp.broadcast_to(square.radius, square.shape), 1, 2)
+    )
+    dot = ia.matrix_multiplication(
+        a, jnp.ones((4,), dtype), dimension_numbers=(((2,), (0,)), ((), ()))
+    )
+    assert dot.vector_axis is None
+    assert dot.radius.shape == (2, 3)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_scalar_radius_endpoint_conversion_and_affine(dtype):
+    from jnp_bounds.types import ScalarRadius
+
+    lo = jnp.asarray([[0.1, -3, 2], [5, -7, 1]], dtype)
+    hi = lo + jnp.asarray([[0.2, 2, 1], [0.5, 0.25, 3]], dtype)
+    a = ia.from_endpoints(lo, hi, like=ScalarRadius)
+    assert a.radius.shape == (2, 1)
+    assert np.all(np.asarray(ia.lower(a)) <= np.asarray(lo))
+    assert np.all(np.asarray(ia.upper(a)) >= np.asarray(hi))
+    weights = jnp.asarray([[1, -2], [-3, 0.25], [2, 5]], dtype)
+    params = {"dimension_numbers": (((1,), (0,)), ((), ())), "precision": jax.lax.Precision.HIGHEST}
+    result = jax.jit(lambda x: ia.matrix_multiplication(x, weights, **params))(a)
+    assert result.radius.shape == (2, 1)
+    expanded = ia.scalar_radius_expand(a)
+    aligned = ia.matrix_multiplication(expanded, weights, **params)
+    np.testing.assert_array_equal(result.midpoint, aligned.midpoint)
+    np.testing.assert_array_equal(result.radius, jnp.max(aligned.radius, axis=-1, keepdims=True))
+    rational = np.vectorize(lambda x: F(float(x)), otypes=[object])
+    m, radius, w = (rational(np.asarray(x)) for x in (a.midpoint, a.radius, weights))
+    expected_lo = m @ w - radius * np.sum(np.abs(w), axis=0)
+    expected_hi = m @ w + radius * np.sum(np.abs(w), axis=0)
+    actual_lo = rational(np.asarray(result.midpoint)) - rational(np.asarray(result.radius))
+    actual_hi = rational(np.asarray(result.midpoint)) + rational(np.asarray(result.radius))
+    assert np.all(actual_lo <= expected_lo)
+    assert np.all(actual_hi >= expected_hi)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_scalar_radius_reductions_empty_and_invalid_storage(dtype):
+    from jnp_bounds.types import ScalarRadius
+
+    midpoint = jnp.asarray([[0.5, -2, 4], [7, 1, -3]], dtype)
+    a = ScalarRadius(midpoint, 0.25)
+    constructed = jax.jit(jax.vmap(lambda m: ScalarRadius(m, 0.25)))(midpoint)
+    ia.validate(constructed)
+    np.testing.assert_array_equal(constructed.radius, a.radius)
+    scalar_radius = jnp.asarray(0.1, jnp.float64)
+    from_array = jax.jit(lambda m, r: ScalarRadius(m, r))(midpoint, scalar_radius)
+    ia.validate(from_array)
+    assert np.all(np.asarray(from_array.radius, np.float64) >= float(scalar_radius))
+    rational = np.vectorize(lambda x: F(float(x)), otypes=[object])
+    lo, hi = rational(np.asarray(a.midpoint)) - F(1, 4), rational(np.asarray(a.midpoint)) + F(1, 4)
+    for operation in (ia.sum, ia.prod):
+        result = jax.jit(lambda x: operation(x, axis=-1))(a)
+        actual_lo = rational(np.asarray(result.midpoint)) - rational(np.asarray(result.radius))
+        actual_hi = rational(np.asarray(result.midpoint)) + rational(np.asarray(result.radius))
+        if operation is ia.sum:
+            expected_lo, expected_hi = np.sum(lo, axis=-1), np.sum(hi, axis=-1)
+        else:
+            corners = [
+                np.prod(
+                    np.stack(
+                        [hi[:, i] if bits & (1 << i) else lo[:, i] for i in range(3)], axis=-1
+                    ),
+                    axis=-1,
+                )
+                for bits in range(8)
+            ]
+            expected_lo, expected_hi = np.minimum.reduce(corners), np.maximum.reduce(corners)
+        assert result.vector_axis is None
+        assert np.all(actual_lo <= expected_lo)
+        assert np.all(actual_hi >= expected_hi)
+    for shape in ((2, 0), (0, 3), (0, 2, 3)):
+        empty = ScalarRadius(jnp.empty(shape, dtype), 0.25)
+        ia.validate(empty)
+        result = jax.jit(ia.add)(empty, empty)
+        ia.validate(result)
+        assert result.radius.shape == (*shape[:-1], 1)
+    with pytest.raises(ValueError, match="radius shape"):
+        ia.validate(ScalarRadius(midpoint, jnp.ones_like(midpoint)))
+    with pytest.raises(ValueError, match="vector_axis"):
+        ia.validate(ScalarRadius(midpoint, jnp.ones((2, 1), dtype), vector_axis=-3))
+    other_dtype = jnp.float64 if dtype == jnp.float32 else jnp.float32
+    with pytest.raises(ValueError, match="dtype"):
+        ia.validate(ScalarRadius(midpoint, jnp.ones((2, 1), other_dtype)))

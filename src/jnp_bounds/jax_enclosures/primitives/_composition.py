@@ -5,7 +5,7 @@ import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.polynomial_layout import quadratic_layout
-from jnp_bounds.types import IntervalRep, MixedIntervalPolynomial
+from jnp_bounds.types import IntervalRep, MixedIntervalPolynomial, ScalarRadius
 
 
 def _point(x, *, like=None):
@@ -56,8 +56,13 @@ def _elemental(c, domain, enclosure, degree=2):
     out = jax.vmap(one, out_axes=1)(
         c.reshape(-1), ia.lower(domain).reshape(-1), ia.upper(domain).reshape(-1)
     )
+    top = ia.map_structure(lambda x: x.reshape(1, *c.shape), out.interval_coeffs)
+    if isinstance(top, ScalarRadius):
+        top = ia.scalar_radius_compact(
+            ia.scalar_radius_expand(top), vector_axis=-1 if c.ndim else None
+        )
     return MixedIntervalPolynomial.create(
         out.real_coeffs.reshape(degree, *c.shape),
-        ia.map_structure(lambda x: x.reshape(1, *c.shape), out.interval_coeffs),
+        top,
         dim=1,
     )

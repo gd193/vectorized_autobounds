@@ -19,6 +19,7 @@ def coefficient_reader(
     interval_representation="endpoints",
     contiguous=False,
     volatile=False,
+    vector_features=1,
 ):
     """read(r, al, au, tid) -> (fixed, top endpoints) in the target layout.
 
@@ -44,6 +45,11 @@ def coefficient_reader(
     if num_intv:
         io = create_mixed_coeff_io(2, num_real, num_intv, dtype, (batch,), **options)
         ra, rb = io.read_intv_l, io.read_intv_u
+        if codec.compact:
+            radius_io = create_real_coeff_io(
+                2, num_intv, dtype, (batch // vector_features,), **options
+            )
+            read_radius, radius_t = radius_io.reader, radius_io.vec_t
     else:
         ra = rb = None
     arr = wp.array2d(dtype=dtype)
@@ -52,7 +58,13 @@ def coefficient_reader(
     def read(r: arr, al: arr, au: arr, tid: wp.int32):
         top = top_t()
         if wp.static(num_intv > 0):
-            top = rb(au, ra(al, top, tid), tid)
+            top = ra(al, top, tid)
+            if wp.static(codec.compact):
+                radii = read_radius(au, radius_t(), tid / wp.int32(wp.static(vector_features)))
+                for k in range(wp.static(count)):
+                    top[2 * k + 1] = radii[k]
+            else:
+                top = rb(au, top, tid)
             if wp.static(converted):
                 for k in range(wp.static(count)):
                     value = unpack(interval(top[2 * k], top[2 * k + 1]))
@@ -82,6 +94,8 @@ def region_reader(
     interval_representation="endpoints",
     contiguous=False,
     volatile=False,
+    radius_dim=None,
+    radius_features=1,
 ):
     """read(zl, zu, tid) -> (lo, hi) endpoint vectors of one query region."""
     codec = interval_codec(interval_representation)
@@ -90,11 +104,32 @@ def region_reader(
     interval = dtype_to_vec2_map[dtype]
     io = create_real_coeff_io(2, dim, dtype, (batch,), contiguous=contiguous, volatile=volatile)
     rz, z_t = io.reader, io.vec_t
+    stored_dim = dim if radius_dim is None else radius_dim
+    if codec.compact:
+        radius_io = create_real_coeff_io(
+            2,
+            stored_dim,
+            dtype,
+            (batch // radius_features,),
+            contiguous=contiguous,
+            volatile=volatile,
+        )
+        read_radius, radius_t = radius_io.reader, radius_io.vec_t
     arr = wp.array2d(dtype=dtype)
 
     @wp.func
     def read(zl: arr, zu: arr, tid: wp.int32):
-        lo, hi = rz(zl, z_t(), tid), rz(zu, z_t(), tid)
+        lo = rz(zl, z_t(), tid)
+        hi = z_t()
+        if wp.static(codec.compact):
+            radius = read_radius(zu, radius_t(), tid / wp.int32(wp.static(radius_features)))
+            for i in range(wp.static(dim)):
+                if wp.static(stored_dim == 1):
+                    hi[i] = radius[0]
+                else:
+                    hi[i] = radius[i]
+        else:
+            hi = rz(zu, z_t(), tid)
         if wp.static(converted):
             for i in range(wp.static(dim)):
                 value = unpack(interval(lo[i], hi[i]))
@@ -129,25 +164,36 @@ def coefficient_writer(
     io = create_mixed_coeff_io(2, num_real, count, dtype, (batch,), contiguous=contiguous)
     wr, wa, wb = io.write_real, io.write_intv_l, io.write_intv_u
     real_t, top_t = io.real_t, io.intv_t
+    radii_t = wp.types.vector(length=count, dtype=dtype)
     arr = wp.array2d(dtype=dtype)
 
     @wp.func
     def write(r: arr, al: arr, au: arr, real: real_t, top: top_t, tid: wp.int32):
         wr(r, real, tid)
+        radii = radii_t()
         if wp.static(converted):
             for k in range(wp.static(count)):
                 value = pack(interval(top[2 * k], top[2 * k + 1]))
                 top[2 * k] = value[0]
                 top[2 * k + 1] = value[1]
+                radii[k] = value[1]
                 if wp.static(prepared_matmul is not None):
                     top[2 * k + 1] = (
                         dtype(wp.static(alpha)) * wp.abs(value[0])
                         + dtype(wp.static(beta)) * value[1]
                     )
         wa(al, top, tid)
-        wb(au, top, tid)
+        if wp.static(not codec.compact):
+            wb(au, top, tid)
+        return radii
 
     return write
+
+
+@cache
+def radius_writer(dtype, count, batch, *, contiguous=False):
+    """Write one compact radius vector after all features have been reduced."""
+    return create_real_coeff_io(2, count, dtype, (batch,), contiguous=contiguous).writer
 
 
 @cache
@@ -166,6 +212,8 @@ def interval_writer(dtype, batch: int, *, interval_representation="endpoints", c
         if wp.static(converted):
             value = pack(value)
         write_one(lower, one_t(value[0]), tid)
-        write_one(upper, one_t(value[1]), tid)
+        if wp.static(not codec.compact):
+            write_one(upper, one_t(value[1]), tid)
+        return one_t(value[1])
 
     return write

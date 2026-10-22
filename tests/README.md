@@ -54,6 +54,28 @@ with rounded endpoint extraction. Algebraic identity checks compare with the
 stored input, not its pre-conversion endpoints. Do not loosen existing accuracy
 checks or hide newly exposed representation failures to make this matrix green.
 
+Compact equal-radius storage is covered by the scalar-radius unit regressions
+and `integration/test_scalar_radius_bounds.py`. Its midpoint feature axis is
+retained while radius storage has length one on that axis. Tests check that
+query and polynomial-coefficient axes remain independent, including ordinary
+outer `vmap` and coefficient-major `batched=True` execution.
+
+The public integration matrix uses signed affine/Softplus layers, dimensions
+2/3 and degrees 1/2, plus supported cubic paths, f32/f64, JIT, and JAX/Warp
+fused/unfused composition. Fixed coefficients are compared with the ordinary
+midpoint/radius representation and native JAX forward/JVP references; sampled
+enclosure checks use the same exact-pass, at-most-4-output-ULP-xfail policy.
+Sample checks decode the stored midpoint plus/minus radius at 100 decimal
+digits, so rounded endpoint extraction cannot hide a storage-level miss.
+The full multilayer matrix compiles both storage types in both batching
+layouts for each case; it is marked `slow` because these independent builds
+exceed the ordinary integration compilation budget. The default selection
+retains the scalar-output grouping, explicit-region and generic-cubic checks.
+
+```bash
+pytest tests/integration/test_scalar_radius_bounds.py --runslow
+```
+
 ## Tier budgets
 
 | tier | budget per file | total wall clock |

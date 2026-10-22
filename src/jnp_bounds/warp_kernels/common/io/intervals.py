@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from functools import cache
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.types import Interval, MidpointRadius
+from jnp_bounds.types import Interval, MidpointRadius, ScalarRadius
 
 from ..interval_arithmetic import midpoint_radius_functions
 
@@ -17,6 +17,7 @@ class IntervalCodec:
     rebuild: Callable
     requires_conversion: bool = False
     prepared_matmul: bool = False
+    compact: bool = False
 
     device_functions: Callable = midpoint_radius_functions
 
@@ -29,6 +30,13 @@ MIDPOINT_RADIUS_CODEC = IntervalCodec(
     requires_conversion=True,
     prepared_matmul=True,
 )
+SCALAR_RADIUS_CODEC = IntervalCodec(
+    ScalarRadius,
+    lambda value: (value.midpoint, value.radius),
+    ScalarRadius,
+    requires_conversion=True,
+    compact=True,
+)
 
 
 @cache
@@ -37,6 +45,8 @@ def interval_codec(representation):
         representation = Interval
     elif representation == "midpoint_radius":
         representation = MidpointRadius
+    elif representation == "scalar_radius":
+        representation = ScalarRadius
     elif isinstance(representation, str):
         raise ValueError(f"Unknown interval representation {representation!r}")
     backend = ia.get_interval_backend(representation)

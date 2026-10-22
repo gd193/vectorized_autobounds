@@ -23,6 +23,7 @@ _PASS_THRU_PRIMITIVES = frozenset(
     [
         jax.lax.convert_element_type_p,
         jax.lax.reshape_p,
+        jax.lax.slice_p,
         jax.lax.reduce_sum_p,
         jax.lax.reduce_window_sum_p,
         jax.lax.squeeze_p,

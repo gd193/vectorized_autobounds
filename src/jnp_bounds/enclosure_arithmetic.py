@@ -29,6 +29,7 @@ from jnp_bounds.types import (
     IntervalInput,
     IntervalRep,
     MixedIntervalPolynomial,
+    ScalarRadius,
     TaylorEnclosure,
 )
 from jnp_bounds.utils.dim_degree_coefficients import (
@@ -321,6 +322,39 @@ class TaylorEnclosureArithmetic:
         arg_trust_region: IntervalRep | None,
     ) -> TaylorEnclosure:
         """Elemental enclosure over the argument range, then polynomial composition."""
+        if isinstance(arg_enclosure.interval_coeffs, ScalarRadius):
+            # Generic scalar composition maps the feature axis. Its working
+            # radii must be aligned during that map; only the final vector is
+            # reboxed, keeping coefficient and query axes independent.
+            def expanded(value):
+                return (
+                    interval_arithmetic.scalar_radius_expand(value)
+                    if isinstance(value, ScalarRadius)
+                    else value
+                )
+
+            arithmetic = TaylorEnclosureArithmetic(
+                self.max_degree,
+                expanded(self.trust_region),
+                precision_mode=self.precision_mode,
+                policy=self.policy,
+            )
+            result = arithmetic._compose_generic(
+                elemental,
+                MixedIntervalPolynomial(
+                    arg_enclosure.real_coeffs,
+                    expanded(arg_enclosure.interval_coeffs),
+                    basis=arg_enclosure.basis,
+                ),
+                expanded(arg_trust_region),
+            )
+            return MixedIntervalPolynomial(
+                result.real_coeffs,
+                interval_arithmetic.scalar_radius_compact(
+                    result.interval_coeffs, vector_axis=-1 if result.data_shape else None
+                ),
+                basis=result.basis,
+            )
         if arg_trust_region is None:
             # TODO: CPU fusion of this range into Softplus can trigger LLVM
             # onlyFirstLaneUsed compile blowups; static monomials/point products
@@ -439,6 +473,11 @@ def map_over_enclosure(
         if interval_fun is None
         else jax.vmap(interval_fun)(a.interval_coeffs)
     )
+    if isinstance(new_interval_coeffs, ScalarRadius):
+        new_interval_coeffs = interval_arithmetic.scalar_radius_compact(
+            interval_arithmetic.scalar_radius_expand(new_interval_coeffs),
+            vector_axis=-1 if new_interval_coeffs.ndim > 1 else None,
+        )
     return MixedIntervalPolynomial.create(
         real_coeffs=mapped_fun(a.real_coeffs), interval_coeffs=new_interval_coeffs
     )

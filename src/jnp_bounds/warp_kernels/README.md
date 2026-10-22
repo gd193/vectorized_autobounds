@@ -49,8 +49,25 @@ algorithm supports degrees 1/2 in dimensions 1–3 and degree 3 in dimension 1.
 Its explicit `generic` algorithm supports all three degrees in dimensions 1–3.
 Algorithms independently declare degree/dimension/dtype support; scalar support
 alone implies no composition capability. Both launch modes use the same math.
-Storage and compute precision must match. Endpoint and midpoint/radius storage
-are supported through the interval backend registry.
+Storage and compute precision must match. Endpoint, midpoint/radius and
+scalar-radius box storage are supported through the interval backend registry.
+For `ScalarRadius`, midpoint coefficients stay `[C,...,H]`, while radii stay
+`[C,...,1]`: each coefficient and query has its own equal-radius box. Scalar
+outputs use `vector_axis=None` and aligned radius storage. The FFI reads these
+compact buffers directly, with no expanded radius input, output or scratch
+buffer. One Warp thread loops over the final feature vector and reduces the
+output radius in registers before storing it. This trades feature parallelism
+for compact storage and can be slower than independent midpoint/radius storage;
+it does not change the register-local endpoint mathematics. Scalar-radius
+regions also retain compact radii, including a single radius per `[B,D]` query
+box; existing endpoint regions keep their endpoint storage. The standalone
+`build_enclosure_kernel` also accepts
+`interval_representation="scalar_radius", vector_features=H`; launch `N/H`
+threads for `N` centers, with radius inputs and outputs of length `N/H`.
+Unfused composition also compacts the elemental enclosure before the second
+launch; fused composition retains its per-feature intervals in registers until
+the final store. Consequently the unfused result can be wider, beyond the
+rounding difference already present with independent midpoint/radius storage.
 
 Exp, log, tanh, sigmoid, swish, exact GELU and pow support degrees 1–3 with `generic` composition.
 Pow compiles its `exponent` and `native` parameters in; its fixed coefficients

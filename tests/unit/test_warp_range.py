@@ -79,6 +79,64 @@ def test_batched_boxes_match_single_boxes():
             np.testing.assert_array_equal(x[b], y)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_scalar_radius_range_compact_batch_and_vmap(dtype):
+    """Radius reduction preserves separate boxes and query axes."""
+    from jnp_bounds.types import MixedIntervalPolynomial, ScalarRadius
+
+    dim = 2
+    poly = operand(layouts(dim, 2)["top"], dtype, ScalarRadius, 1, shape=(2, 4))
+    lows = jnp.asarray([[LOW, LOW], [-0.125, 0.0]], dtype)
+    highs = jnp.asarray([[HIGH, HIGH], [0.0, 0.125]], dtype)
+    dense = MixedIntervalPolynomial.create(
+        poly.real_coeffs, ia.scalar_radius_expand(poly.interval_coeffs)
+    )
+    result = jax.jit(lambda p: polynomial_range(p, lows, highs, batched=True))(poly)
+    reference = polynomial_range(dense, lows, highs, batched=True)
+    assert result.midpoint.shape == (2, 2, 4)
+    assert result.radius.shape == (2, 2, 1)
+    np.testing.assert_array_equal(result.midpoint, reference.midpoint)
+    np.testing.assert_array_equal(result.radius, jnp.max(reference.radius, axis=-1, keepdims=True))
+    vmapped = jax.jit(jax.vmap(lambda lo, hi: polynomial_range(poly, lo, hi)))(lows, highs)
+    jax.tree.map(np.testing.assert_array_equal, result, vmapped)
+    exponents = dim_degree_to_exponents_cache.static[dim, 2][0]
+    lower, upper = endpoints(result)
+    with mp.workdps(60):
+        for box_index in range(2):
+            for column in range(8):
+                for z in product(
+                    *[(float(l), float(h)) for l, h in zip(lows[box_index], highs[box_index])]
+                ):
+                    lo, hi = exact_range(poly, column, exponents, z)
+                    assert lower.reshape(2, 8)[box_index, column] <= lo
+                    assert upper.reshape(2, 8)[box_index, column] >= hi
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_scalar_radius_ray_roots_read_compact_coefficients(dtype):
+    from jnp_bounds.types import MixedIntervalPolynomial, ScalarRadius
+    from jnp_bounds.warp_kernels.api import ray_envelope_roots
+
+    real = jnp.broadcast_to(jnp.asarray([-1.0, 0.5, 0.25], dtype)[:, None, None], (3, 2, 4))
+    midpoint = jnp.full((3, 2, 4), 0.125, dtype)
+    radius = jnp.asarray([[0.01, 0.02], [0.03, 0.04], [0.02, 0.03]], dtype)[..., None]
+    compact = MixedIntervalPolynomial.create(real, ScalarRadius(midpoint, radius), dim=2)
+    dense = MixedIntervalPolynomial.create(
+        real, ia.scalar_radius_expand(compact.interval_coeffs), dim=2
+    )
+    direction = jnp.asarray([1.0, -0.25], dtype)
+    call = lambda p, d: ray_envelope_roots(
+        p, d, side=1, domain=(0.0, 20.0), lower_open=False, level=0.0
+    )
+    actual, reference = jax.jit(call)(compact, direction), jax.jit(call)(dense, direction)
+    assert np.all(actual.valid[0])
+    jax.tree.map(np.testing.assert_array_equal, actual, reference)
+    directions = jnp.stack((direction, direction * 0.5))
+    mapped = jax.jit(jax.vmap(lambda d: call(compact, d)))(directions)
+    expected = jax.jit(jax.vmap(lambda d: call(dense, d)))(directions)
+    jax.tree.map(np.testing.assert_array_equal, mapped, expected)
+
+
 def test_per_column_boxes_match_single_boxes():
     """A [D, columns] box gives each column its own region."""
     dim, dtype = 2, np.float64

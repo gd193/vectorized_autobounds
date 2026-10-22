@@ -44,6 +44,7 @@ from jnp_bounds.types import (
     IntervalRep,
     MidpointRadius,
     MixedIntervalPolynomial,
+    ScalarRadius,
     TaylorEnclosure,
     jax_NDArray,
 )
@@ -114,7 +115,7 @@ def taylor_bounds(
     composition_algorithm: Literal["softplus_cheap"] | None = None,
     composition_implementation: enclosure_arithmetic.CompositionImplementation | None = None,
     batched: bool = False,
-    interval_representation: Literal["endpoints", "midpoint_radius"] | None = None,
+    interval_representation: Literal["endpoints", "midpoint_radius", "scalar_radius"] | None = None,
     providers: Mapping[str, str] | None = None,
 ) -> Callable[..., TaylorBounds]:
     """Returns version of f that returns a TaylorBounds object.
@@ -169,8 +170,10 @@ def taylor_bounds(
         or ``[B, D]``. The returned bound evaluates one point per query.
         Supported by JAX and optimized Warp Softplus composition.
 
-      interval_representation: Static storage choice, "endpoints" or
-        "midpoint_radius". None preserves an explicit region's representation,
+      interval_representation: Static storage choice, "endpoints",
+        "midpoint_radius", or "scalar_radius". Scalar-radius boxes share one
+        radius across each output vector, retaining independent queries and
+        coefficients. None preserves an explicit region's representation,
         or uses endpoints when constructing a region from its width.
       providers: primitive -> provider id for every primitive in this bound;
         primitives left out use their default provider (``primitives.catalog``).
@@ -190,7 +193,11 @@ def taylor_bounds(
       ``jax.config.update('jax_default_matmul_precision', 'highest')``
       or use ``precision_mode='mixed'`` (storage fp32, compute fp64).
     """
-    representations = {"endpoints": Interval, "midpoint_radius": MidpointRadius}
+    representations = {
+        "endpoints": Interval,
+        "midpoint_radius": MidpointRadius,
+        "scalar_radius": ScalarRadius,
+    }
     if interval_representation is not None and interval_representation not in representations:
         raise ValueError(f"Unknown interval representation {interval_representation!r}")
     interval_type = representations.get(interval_representation)
@@ -624,6 +631,27 @@ def taylor_bounds(
                 )(trust_region, *invar_intermediates)
             else:
                 outvar_intermediates = propagate(trust_region, *invar_intermediates)
+
+            # The graph's output shape identifies feature axes independently
+            # of coefficient/query layout, including scalar-valued batches.
+            # Opaque structural transforms may use aligned working radii;
+            # restore compact storage at each bound-walk boundary.
+            compact_intermediates = []
+            for var, value in zip(eqn.outvars, outvar_intermediates, strict=True):
+                polynomial = value.enclosure
+                if isinstance(polynomial.interval_coeffs, ScalarRadius):
+                    top = interval_arithmetic.scalar_radius_compact(
+                        interval_arithmetic.scalar_radius_expand(polynomial.interval_coeffs),
+                        vector_axis=-1 if var.aval.shape else None,
+                    )
+                    value = IntermediateEnclosure(
+                        MixedIntervalPolynomial(
+                            polynomial.real_coeffs, top, basis=polynomial.basis
+                        ),
+                        value.trust_region,
+                    )
+                compact_intermediates.append(value)
+            outvar_intermediates = tuple(compact_intermediates)
 
             if trace_hook is not None:
                 trace_hook(eqn, invar_intermediates, outvar_intermediates, trust_region)

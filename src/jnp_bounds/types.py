@@ -104,11 +104,10 @@ class IntervalRep(Protocol):
     Native arithmetic and endpoint conversion belong to its registered backend
     in ``interval_arithmetic``. No endpoint storage is required by this contract.
 
-    Every dynamic array leaf has the logical interval shape and dtype, with the
-    same axes (including coefficient/query/output layout ``[C, B, H]``). Metadata
-    belongs in static pytree auxiliary data. Ordinary JAX vmap therefore maps
-    logical axes on every leaf; packed storage axes and custom vmaps are not
-    supported by this contract.
+    Dynamic leaves share the logical dtype. Aligned representations also share
+    the logical shape; compact representations document their storage axes and
+    validate them in their backend. Leading query/coefficient vmaps preserve
+    those axes; mapping a compressed vector axis requires an aligned view.
     """
 
     @property
@@ -247,6 +246,111 @@ class MidpointRadius:
 
 
 @register_pytree_node_class
+class ScalarRadius:
+    """Equal-radius box with one radius per vector, independent of leading axes.
+
+    By default midpoint has shape ``(..., D)`` and radius ``(..., 1)``.
+    ``vector_axis=None`` represents scalar-valued batches without grouping any
+    query/coefficient axis. Otherwise vector_axis is a negative axis index;
+    the corresponding radius dimension is one. Leading-axis vmap works
+    directly. Expand to aligned storage before mapping the vector axis.
+    Constructors accept JAX reconstruction placeholders; use ``ia.validate``
+    to check storage shapes at public boundaries.
+    """
+
+    def __init__(self, midpoint, radius, vector_axis=-1):
+        if hasattr(midpoint, "dtype") and hasattr(midpoint, "shape"):
+            # Python scalars adopt the storage dtype. Array scalar casts use
+            # the interval backend's directed correction when narrowing.
+            radius = (
+                jnp.asarray(radius, dtype=midpoint.dtype)
+                if isinstance(radius, (int, float))
+                else jnp.asarray(radius)
+            )
+            if radius.ndim == 0 and radius.dtype != midpoint.dtype:
+                from jnp_bounds.interval_arithmetic import _scalar_radius_cast
+
+                radius = _scalar_radius_cast(radius, midpoint.dtype)
+            if radius.ndim == 0 and midpoint.ndim:
+                shape = list(midpoint.shape)
+                if vector_axis is not None and -midpoint.ndim <= vector_axis < midpoint.ndim:
+                    shape[vector_axis] = 1
+                radius = jnp.broadcast_to(radius, tuple(shape))
+        self.midpoint, self.radius = midpoint, radius
+        ndim = getattr(midpoint, "ndim", None)
+        if ndim == 0:
+            vector_axis = None
+        elif ndim is not None and vector_axis is not None and -ndim <= vector_axis < ndim:
+            vector_axis = vector_axis % ndim - ndim
+        self.vector_axis = vector_axis
+
+    def tree_flatten(self):
+        return (self.midpoint, self.radius), self.vector_axis
+
+    @classmethod
+    def tree_unflatten(cls, aux_data, children):
+        obj = cls.__new__(cls)
+        obj.midpoint, obj.radius = children
+        obj.vector_axis = aux_data
+        return obj
+
+    @property
+    def shape(self):
+        return self.midpoint.shape
+
+    @property
+    def dtype(self):
+        return self.midpoint.dtype
+
+    @property
+    def ndim(self):
+        return self.midpoint.ndim
+
+    def __getitem__(self, index):
+        from jnp_bounds.interval_arithmetic import scalar_radius_compact
+
+        midpoint = self.midpoint[index]
+        radius = jnp.broadcast_to(self.radius, self.shape)[index]
+        axis = self.vector_axis
+        if axis is not None:
+            # Basic indexing tracks the vector axis exactly. Advanced indexing
+            # keeps aligned radii rather than merging independent batch entries.
+            indices = index if isinstance(index, tuple) else (index,)
+
+            def scalar_index(x):
+                return isinstance(x, int) or (
+                    getattr(x, "ndim", None) == 0 and jnp.issubdtype(x.dtype, jnp.integer)
+                )
+
+            if any(
+                not (x is None or x is Ellipsis or isinstance(x, slice) or scalar_index(x))
+                for x in indices
+            ):
+                axis = None
+            else:
+                consumed = sum(x is not None and x is not Ellipsis for x in indices)
+                expanded = []
+                for x in indices:
+                    if x is Ellipsis:
+                        expanded.extend([slice(None)] * (self.ndim - consumed))
+                    else:
+                        expanded.append(x)
+                if not any(x is Ellipsis for x in indices):
+                    expanded.extend([slice(None)] * (self.ndim - consumed))
+                source, target, selected = 0, 0, None
+                for x in expanded:
+                    if x is None:
+                        target += 1
+                        continue
+                    if source == axis % self.ndim and not scalar_index(x):
+                        selected = target
+                    source += 1
+                    target += not scalar_index(x)
+                axis = None if selected is None else selected - midpoint.ndim
+        return scalar_radius_compact(MidpointRadius(midpoint, radius), vector_axis=axis)
+
+
+@register_pytree_node_class
 class MixedIntervalPolynomial:
     """
     A class representing a polynomial with a mix of fixed and interval coefficients.
@@ -280,6 +384,16 @@ class MixedIntervalPolynomial:
         basis: PolynomialBasis = "monomial",
     ):
         self.real_coeffs = real_coeffs
+        if (
+            isinstance(interval_coeffs, ScalarRadius)
+            and getattr(interval_coeffs.midpoint, "ndim", None) == 1
+            and interval_coeffs.vector_axis is not None
+        ):
+            interval_coeffs = ScalarRadius(
+                interval_coeffs.midpoint,
+                jnp.broadcast_to(interval_coeffs.radius, interval_coeffs.shape),
+                vector_axis=None,
+            )
         self.interval_coeffs = interval_coeffs
         self.basis = basis
 

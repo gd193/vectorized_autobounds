@@ -34,6 +34,7 @@ from jnp_bounds.types import (
     ElementwiseEnclosureGeneratingFunction,
     IntervalRep,
     MixedIntervalPolynomial,
+    ScalarRadius,
 )
 
 
@@ -207,8 +208,12 @@ def compose_softplus(inner, region, *, degree, dim, supplied_range=None, element
             return compose_softplus_cubic(inner, region, elemental_provider, supplied_range)
         case 2, 1, 2, 1:
             elemental_region = softplus_cheap_argument_range(inner, region, supplied_range)
-            outer = jax.vmap(elemental_provider, in_axes=(0, 0, None), out_axes=1)(
-                inner.real_coeffs[0], elemental_region, degree
+            outer = (
+                _elemental(inner.real_coeffs[0], elemental_region, elemental_provider, degree)
+                if isinstance(elemental_region, ScalarRadius)
+                else jax.vmap(elemental_provider, in_axes=(0, 0, None), out_axes=1)(
+                    inner.real_coeffs[0], elemental_region, degree
+                )
             )
             return compose_softplus_cheap(outer, inner, region)
         case 2, dimensions, fixed, top if (

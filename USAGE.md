@@ -34,8 +34,9 @@ sample_values = jax.jit(lambda b, xs: jax.vmap(b, in_axes=1, out_axes=1)(xs))(
 | --- | --- |
 | `bounds.x0` | `[B,D]` |
 | fixed coefficients | `[C_real,B,*output_shape]` |
-| interval storage components | `[C_interval,B,*output_shape]` |
-| evaluated interval components | `[B,*output_shape]` |
+| interval endpoints or midpoints | `[C_interval,B,*output_shape]` |
+| compact radius for vector output `[H]` | `[C_interval,B,1]` |
+| evaluated logical interval shape | `[B,*output_shape]` |
 
 The coefficient counts may differ, but all coefficient arrays use the same axis
 order, including empty blocks. Shared weights have no query axis. Constant-factor
@@ -86,6 +87,26 @@ lo, hi = ia.endpoints(bounds(points))
 (`None`) preserves an explicitly supplied region's representation, or uses
 endpoints when a region is constructed from its width. Both retain [C,B,H].
 Use `ia.convert(interval, RepresentationClass)` for explicit conversion.
+
+`"scalar_radius"` selects `ScalarRadius(midpoint, radius)`: an equal-width
+axis-aligned box with one radius shared across the last feature axis. A midpoint
+of shape `[..., H]` has radius shape `[..., 1]`; a scalar midpoint has a scalar
+radius. Thus coefficient-major storage is `[C,B,H]` for midpoints and `[C,B,1]`
+for radii. Each coefficient and query retains its own radius; radii are never
+shared across those axes. A scalar output retains one radius per query.
+
+```python
+build = ab.taylor_bounds(
+    f, 2, batched=True, interval_representation="scalar_radius",
+    composition_algorithm="softplus_cheap", composition_implementation="warp_fused",
+)
+```
+
+This option works with JAX and both Warp composition modes. Converting a
+nonuniform box takes the maximum component radius within each feature vector,
+so it can widen the box. Affine and nonlinear operations keep this compact
+storage between operations, including Warp launches. Equal-width storage
+reduces radius storage; repeated boxing can widen propagated enclosures.
 
 Midpoint/radius has native addition, multiplication, reductions and
 interval–point matrix multiplication. The affine path uses three optimized
@@ -143,8 +164,8 @@ Warp storage/composition protocols, see
   Adding new activations: extend `intermediate_enclosures._JAXPR_REWRITE_RULES`.
 - **Type seams (extension points).** The bound walk operates on objects
   satisfying two `typing.Protocol` declarations in `jnp_bounds.types`:
-  `IntervalRep` (aligned pytree leaves with shape/dtype metadata; both
-  `Interval` and `MidpointRadius` implement it; endpoints are extracted
+  `IntervalRep` (pytree leaves with logical shape/dtype metadata;
+  `Interval`, `MidpointRadius` and `ScalarRadius` implement it; endpoints are extracted
   through `interval_arithmetic`, not required storage accessors) and `PolynomialEnclosureRep` (`.real_coeffs`,
   `.interval_coeffs`, `.basis`). `MixedIntervalPolynomial.basis` defaults
   to `"monomial"`; the tag is reserved for future Bernstein/Chebyshev

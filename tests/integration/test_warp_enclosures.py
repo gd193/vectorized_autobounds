@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -15,6 +17,62 @@ pytestmark = pytest.mark.warp
 
 # Explicit Warp composition selection for the optimized Softplus kernels.
 SOFTPLUS = {"primitive": "softplus", "algorithm": "softplus_cheap"}
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("fused", [False, True])
+def test_scalar_radius_composition_compact_ffi_and_outer_vmap(dtype, fused):
+    """Coefficient/query groups stay independent across compact FFI launches."""
+    from jnp_bounds import interval_arithmetic as ia
+    from jnp_bounds.types import ScalarRadius
+    from jnp_bounds.warp_kernels.api import compose_enclosure
+
+    queries, features, dim = 2, 32, 2
+    real = jnp.linspace(-0.3, 0.4, 3 * queries * features, dtype=dtype).reshape(
+        3, queries, features
+    )
+    midpoint = real / 8
+    radius = jnp.asarray([0.01, 0.03, 0.02, 0.06, 0.04, 0.09], dtype).reshape(3, queries, 1)
+    poly = MixedIntervalPolynomial.create(real, ScalarRadius(midpoint, radius), dim=dim)
+    region = ScalarRadius(jnp.zeros((queries, dim), dtype), jnp.asarray([[0.3], [0.4]], dtype))
+    call = lambda p, z: compose_enclosure(p, z, fused=fused, batched=True, **SOFTPLUS)
+    result = jax.jit(call)(poly, region)
+    assert result.interval_coeffs.radius.shape == (3, queries, 1)
+    assert result.interval_coeffs.radius.size * features == result.interval_coeffs.midpoint.size
+    # Distinct launches and query values catch both outer FFI and inner query
+    # indexing. No expanded radius buffers cross the FFI boundary.
+    polys = jax.tree.map(lambda x: jnp.stack((x, x * 1.5)), poly)
+    regions = jax.tree.map(lambda x: jnp.stack((x, x * 0.5)), region)
+    mapped = jax.jit(jax.vmap(call))(polys, regions)
+    for i in range(2):
+        expected = jax.jit(call)(
+            jax.tree.map(lambda x: x[i], polys), jax.tree.map(lambda x: x[i], regions)
+        )
+        for actual, wanted in zip(jax.tree.leaves(mapped), jax.tree.leaves(expected), strict=True):
+            np.testing.assert_array_equal(actual[i], wanted)
+    program = jax.make_jaxpr(call)(poly, region).jaxpr
+    calls = [eq for eq in program.eqns if eq.primitive.name == "ffi_call"]
+    assert len(calls) == (1 if fused else 2)
+    # Last coefficient input is the radius, with one column per query.
+    assert all(eq.invars[-1].aval.shape == (3, queries) for eq in calls)
+    assert all(eq.invars[1].aval.shape == (1, queries) for eq in calls)
+    if fused:
+        dense = MixedIntervalPolynomial.create(
+            real, ia.scalar_radius_expand(poly.interval_coeffs), dim=dim
+        )
+        reference = jax.jit(call)(dense, region)
+        np.testing.assert_array_equal(result.real_coeffs, reference.real_coeffs)
+        from tests._helpers import assert_close
+
+        # The feature loop changes CUDA arithmetic scheduling: coefficient
+        # agreement is a numerical comparison, independent of the exact/4-ULP
+        # sampled containment checks in test_scalar_radius_bounds.py.
+        assert_close(result.interval_coeffs.midpoint, reference.interval_coeffs.midpoint, n_ulp=4)
+        assert_close(
+            result.interval_coeffs.radius,
+            jnp.max(reference.interval_coeffs.radius, axis=-1, keepdims=True),
+            n_ulp=4,
+        )
 
 
 @pytest.mark.parametrize(
@@ -281,7 +339,8 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
     reference.__annotations__ = dict.fromkeys(("zl", "zu", "r", "al", "au"), arr)
     options = {"fuse_fp": fuse_fp}
     reference = wp.kernel(enable_backward=False, module="unique", module_options=options)(reference)
-    build = build_kernel.__wrapped__  # fresh kernels; cached ones keep defaults
+    # Fresh kernels keep per-test compiler options isolated from cached ones.
+    build = partial(build_kernel.__wrapped__, **SOFTPLUS)
 
     dt = np.dtype(dtype)
     info = np.finfo(dt)
