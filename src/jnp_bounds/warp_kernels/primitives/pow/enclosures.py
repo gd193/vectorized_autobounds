@@ -226,12 +226,15 @@ def pow_ratio_function(dtype: type, degree: int, *, exponent: float, native: str
 
 
 def _domain_function(dtype: type, domain: str) -> wp.Function:
-    """valid(c, lo, hi): the plan's domain contract, as ``enclosures.valid_region``."""
+    """valid(c, lo, hi): the plan's domain contract on the hull of the region and c,
+    as ``enclosures.valid_region``."""
 
     @wp.func
-    def valid(c: dtype, lo: dtype, hi: dtype) -> bool:
-        if not (wp.isfinite(c) and wp.isfinite(lo) and wp.isfinite(hi)):
+    def valid(c: dtype, region_lo: dtype, region_hi: dtype) -> bool:
+        if not (wp.isfinite(c) and wp.isfinite(region_lo) and wp.isfinite(region_hi)):
             return False
+        lo = wp.min(region_lo, c)
+        hi = wp.max(region_hi, c)
         if wp.static(domain == "all"):
             return True
         if wp.static(domain == "nonnegative_or_nonpositive"):
@@ -262,7 +265,7 @@ def _top_function(dtype: type, plan: source.PowPlan, ratio: wp.Function) -> wp.F
         at_hi = ratio(c, hi)
         is_increasing = wp.static(increasing)
         # x**(p - d - 1) has an odd power on x < 0: the order reverses there.
-        if wp.static(flips_on_negative) and hi <= dtype(0) and lo < dtype(0):
+        if wp.static(flips_on_negative) and wp.max(hi, c) <= dtype(0) and wp.min(lo, c) < dtype(0):
             is_increasing = not is_increasing
         if is_increasing:
             return interval(at_lo[0], at_hi[1])
