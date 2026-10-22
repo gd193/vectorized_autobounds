@@ -242,18 +242,32 @@ def solve_3rd_order_bound(
     K1: jnp.ndarray,
     K2: jnp.ndarray,
     K3: jnp.ndarray,
-    steps: int = 4,
+    steps: int = 6,
+    *,
+    implementation: str = "jax",
 ) -> jnp.ndarray:
     """Approximate nonnegative root of K1*r+K2*r^2+K3*r^3=K0, all K>=0.
 
     Newton starts at an upper bound; final residual scaling makes the returned
     radius feasible in real arithmetic. This is not a rounding-certified bound.
+    The default six steps make exact-arithmetic iteration error smaller than
+    float64 precision; rounding and arithmetic range remain separate limits.
     Return 0 for K0=0, +inf for positive K0 with no nonconstant terms, and NaN
     for invalid coefficients. Iteration count is static and must be nonnegative.
+    Warp keeps the fixed-budget solve in each thread's registers. Subnormal
+    inputs are outside the expected accuracy domain for both implementations.
     """
     if steps < 0:
         raise ValueError("steps must be nonnegative")
     K0, K1, K2, K3 = jnp.broadcast_arrays(K0, K1, K2, K3)
+    if implementation == "warp":
+        from jnp_bounds.warp_kernels.api import solve_3rd_order_bound as warp_bound
+
+        if jnp.result_type(K0, K1, K2, K3) not in (jnp.float32, jnp.float64):
+            raise TypeError("Warp cubic bound solving supports float32 and float64")
+        return warp_bound(K0, K1, K2, K3, steps=steps)
+    if implementation != "jax":
+        raise ValueError(f"Unknown cubic bound implementation {implementation!r}")
     guesses = [
         jnp.where(K1 > 0, _safe_divide(K0, K1), jnp.inf),
         jnp.where(K2 > 0, jnp.sqrt(_safe_divide(K0, K2)), jnp.inf),
@@ -267,7 +281,16 @@ def solve_3rd_order_bound(
         r = jnp.maximum(0, r - _safe_divide(value - K0, derivative))
     value = r * (K1 + r * (K2 + r * K3))
     r = r * jnp.minimum(1, _safe_divide(K0, value))
-    valid = jnp.isfinite(K0 + K1 + K2 + K3) & (K0 >= 0) & (K1 >= 0) & (K2 >= 0) & (K3 >= 0)
+    valid = (
+        jnp.isfinite(K0)
+        & jnp.isfinite(K1)
+        & jnp.isfinite(K2)
+        & jnp.isfinite(K3)
+        & (K0 >= 0)
+        & (K1 >= 0)
+        & (K2 >= 0)
+        & (K3 >= 0)
+    )
     return jnp.where(valid, jnp.where(K0 == 0, 0, jnp.where(active, r, jnp.inf)), jnp.nan)
 
 
@@ -277,26 +300,97 @@ def quadratic_distance_root(
     eigenvalues: jnp.ndarray,
     error_radius: jnp.ndarray,
     *,
-    steps: int = 6,
+    steps: int = 24,
+    implementation: str = "jax",
 ) -> jnp.ndarray:
-    """Approximate radius from the quadratic secular equation in its eigenbasis.
+    """Distance to c + v.x + sum((eigenvalues-error_radius)*x**2) = 0.
 
-    Migrated nominal-quadratic/error-radius solver. Assumes constant>=0 and
-    error_radius>=0. Its fixed Newton budget is not a convergence or rounding
-    certificate; nonfinite output must be handled by the geometry caller.
-    The historical zero-gradient result is +inf.
+    c and error_radius must be finite and nonnegative; invalid inputs return NaN.
+    Gradient and eigenvalues have shape [D, *batch]; scalar inputs broadcast over
+    the batch. Return zero at c=0 and infinity when the quadratic has no zero.
+    Warp supports D=1,2,3 and keeps the solve in one thread's registers.
+    Subnormal values may flush to zero; accuracy is not expected for subnormal inputs.
+
+    Safeguarded Newton stays on mu >= max(0, -min(eigenvalues-error_radius)).
+    At any positive mu on this branch, (c-sum(v**2/(4*(a+mu))))/mu is a lower
+    bound on squared distance in real arithmetic. Maximize this dual quantity,
+    rather than returning the norm of an unconverged stationary point. Handle
+    its singular boundary (the trust-region hard case) separately. The fixed
+    iteration budget and floating arithmetic do not certify rounding or accuracy.
     """
     if steps < 0:
         raise ValueError("steps must be nonnegative")
-    v, lam = projected_gradient, eigenvalues
-    mu = jnp.maximum(-jnp.min(lam) + 1e-6, jnp.linalg.norm(v) / (1e-6 + constant))
+    v, lam = jnp.asarray(projected_gradient), jnp.asarray(eigenvalues)
+    if v.ndim < 1 or lam.ndim < 1 or v.shape[0] != lam.shape[0] or not v.shape[0]:
+        raise ValueError("Gradient and eigenvalues require the same nonempty dimension axis")
+    if v.dtype not in (jnp.float32, jnp.float64) or lam.dtype != v.dtype:
+        raise TypeError("Gradient and eigenvalues must share a float32/float64 dtype")
+    c, error = (jnp.asarray(x, v.dtype) for x in (constant, error_radius))
+    shape = jnp.broadcast_shapes(v.shape[1:], lam.shape[1:], c.shape, error.shape)
+    v, lam = (
+        jnp.broadcast_to(
+            x.reshape((x.shape[0],) + (1,) * (len(shape) + 1 - x.ndim) + x.shape[1:]),
+            (x.shape[0], *shape),
+        )
+        for x in (v, lam)
+    )
+    c, error = (jnp.broadcast_to(x, shape) for x in (c, error))
+    if implementation == "warp":
+        from jnp_bounds.warp_kernels.api import quadratic_distance_root as warp_distance
+
+        return warp_distance(c, v, lam, error, steps=steps)
+    if implementation != "jax":
+        raise ValueError(f"Unknown distance implementation {implementation!r}")
+
+    a = lam - error
+    mu0 = jnp.maximum(0, -jnp.min(a, axis=0))
+    z = a + mu0
+    boundary_x = _safe_divide(v / 2, z)
+    boundary_x = jnp.where(z != 0, boundary_x, 0)
+    boundary_value = c - jnp.sum(((z + mu0) * boundary_x) * boundary_x, axis=0)
+    singular = jnp.any((z == 0) & (v != 0), axis=0)
+    boundary = ~singular & (boundary_value >= 0)
+    boundary_radius = jnp.sqrt(
+        jnp.maximum(0, jnp.sum(boundary_x**2, axis=0) + _safe_divide(boundary_value, mu0))
+    )
+    boundary_radius = jnp.where((mu0 == 0) & (boundary_value > 0), jnp.inf, boundary_radius)
+
+    vscale = jnp.max(jnp.abs(v), axis=0)
+    norm = vscale * jnp.sqrt(jnp.sum(_safe_divide(v, vscale) ** 2, axis=0))
+    # Twice a root of the upper estimate
+    # sum((z+mu0+2*delta)*v**2/(4*(z+delta)**2))
+    # <= ||v||**2/(2*delta) + mu0*||v||**2/(4*delta**2).
+    hi = _safe_divide(norm, c) * (norm / 2 + jnp.hypot(norm / 2, jnp.sqrt(c) * jnp.sqrt(mu0)))
+    lo = jnp.zeros_like(c)
+    delta = hi
+    best = jnp.zeros_like(c)
     for _ in range(steps):
-        denom = lam + mu
-        value = constant - jnp.sum((lam + error_radius + 2 * mu) * v**2 / (4 * denom**2))
-        derivative = jnp.sum((mu + error_radius) * v**2 / (2 * denom**3))
-        mu = mu - value / (derivative + 1e-12)
-    radius = jnp.sqrt(jnp.sum(v**2 / (4 * (lam + mu) ** 2)))
-    return jnp.where(jnp.linalg.norm(v) > 1e-12, radius, jnp.inf)
+        denom = z + delta
+        x = _safe_divide(v / 2, denom)
+        value = c - jnp.sum(((z + mu0 + 2 * delta) * x) * x, axis=0)
+        derivative = jnp.sum(2 * _safe_divide(mu0 + delta, denom) * x * x, axis=0)
+        dual = _safe_divide(c - jnp.sum((v / 2) * x, axis=0), mu0 + delta)
+        best = jnp.maximum(best, dual)
+        lo = jnp.where(value < 0, delta, lo)
+        hi = jnp.where(value < 0, hi, delta)
+        newton = delta - _safe_divide(value, derivative)
+        delta = jnp.where(
+            jnp.isfinite(newton) & (derivative > 0) & (newton > lo) & (newton < hi),
+            newton,
+            lo + (hi - lo) / 2,
+        )
+    x = _safe_divide(v / 2, z + delta)
+    dual = _safe_divide(c - jnp.sum((v / 2) * x, axis=0), mu0 + delta)
+    radius = jnp.sqrt(jnp.maximum(best, dual))
+    radius = jnp.where(boundary, boundary_radius, radius)
+    valid = (
+        jnp.isfinite(c)
+        & (c >= 0)
+        & jnp.isfinite(error)
+        & (error >= 0)
+        & jnp.all(jnp.isfinite(v) & jnp.isfinite(lam) & jnp.isfinite(a), axis=0)
+    )
+    return jnp.where(valid, jnp.where(c == 0, 0, radius), jnp.nan)
 
 
 def ray_envelope_roots(
@@ -309,7 +403,7 @@ def ray_envelope_roots(
     level: jnp.ndarray = 0.0,
     implementation: str = "jax",
 ) -> RootResult:
-    """Envelope roots after z=t*direction; Warp fuses degree 1/2 queries.
+    """Envelope roots after z=t*direction; Warp fuses degree 1/2/3 queries.
 
     The JAX path is the readable reference. Warp uses native directed interval
     arithmetic, so endpoint widths and near-boundary root decisions can differ.

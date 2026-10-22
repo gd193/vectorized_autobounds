@@ -48,6 +48,9 @@
   relevant inputs/degrees/dtypes/backends. Distinguish containment misses,
   approximation error, and enclosure width. ULP counts at different magnitudes
   are not additive; near-zero values can have large ULP counts but small errors.
+- Root kernels may flush subnormal values to zero. Subnormal
+  inputs are outside the expected accuracy domain; do not add slow fallback
+  paths solely to preserve their results.
 - Current containment policy: exact containment passes; misses <=4 output ULPs
   xfail; larger misses fail. Failing tests document numerical limitations and
   are not automatically commit blockers. Never conceal them by loosening

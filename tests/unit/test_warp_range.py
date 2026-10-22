@@ -113,13 +113,21 @@ def test_scalar_radius_range_compact_batch_and_vmap(dtype):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_scalar_radius_ray_roots_read_compact_coefficients(dtype):
-    from jnp_bounds.types import MixedIntervalPolynomial, ScalarRadius
-    from jnp_bounds.warp_kernels.api import ray_envelope_roots
+@pytest.mark.parametrize("degree", [2, 3])
+def test_scalar_radius_ray_roots_read_compact_coefficients(dtype, degree):
+    import warp as wp
 
-    real = jnp.broadcast_to(jnp.asarray([-1.0, 0.5, 0.25], dtype)[:, None, None], (3, 2, 4))
-    midpoint = jnp.full((3, 2, 4), 0.125, dtype)
-    radius = jnp.asarray([[0.01, 0.02], [0.03, 0.04], [0.02, 0.03]], dtype)[..., None]
+    from jnp_bounds.types import MixedIntervalPolynomial, ScalarRadius
+    from jnp_bounds.warp_kernels.api import build_ray_roots_kernel, ray_envelope_roots
+
+    fixed, count = layouts(2, degree)["top"]
+    real = (
+        jnp.zeros((fixed, 2, 4), dtype)
+        .at[:3]
+        .set(jnp.broadcast_to(jnp.asarray([-1.0, 0.5, 0.25], dtype)[:, None, None], (3, 2, 4)))
+    )
+    midpoint = jnp.full((count, 2, 4), 0.125, dtype)
+    radius = (jnp.arange(count * 2, dtype=dtype).reshape(count, 2, 1) + 4) / 256
     compact = MixedIntervalPolynomial.create(real, ScalarRadius(midpoint, radius), dim=2)
     dense = MixedIntervalPolynomial.create(
         real, ia.scalar_radius_expand(compact.interval_coeffs), dim=2
@@ -135,6 +143,45 @@ def test_scalar_radius_ray_roots_read_compact_coefficients(dtype):
     mapped = jax.jit(jax.vmap(lambda d: call(compact, d)))(directions)
     expected = jax.jit(jax.vmap(lambda d: call(dense, d)))(directions)
     jax.tree.map(np.testing.assert_array_equal, mapped, expected)
+    assert compact.interval_coeffs.radius.shape == (count, 2, 1)
+
+    # Raw launches use actual strides for both the full midpoint columns and
+    # compact radius columns; root/status outputs are also strided views.
+    batch, wd = 8, wp.dtype_from_jax(jnp.dtype(dtype))
+
+    def strided(value):
+        return wp.array(np.ascontiguousarray(np.asarray(value).T), dtype=wd).transpose()
+
+    def output(rows, kind=wd):
+        return wp.empty((batch, rows + 1), dtype=kind).transpose()[:rows]
+
+    queries = jnp.asarray([[1] * batch, [0] * batch, [20] * batch, [0] * batch], dtype)
+    inputs = [
+        strided(x)
+        for x in (
+            real.reshape(fixed, batch),
+            midpoint.reshape(count, batch),
+            radius.reshape(count, 2),
+            direction[:, None],
+            queries,
+        )
+    ]
+    roots, status = output(3), output(1, wp.int32)
+    kernel = build_ray_roots_kernel(
+        wd,
+        2,
+        degree,
+        batch,
+        (fixed, count),
+        batch,
+        ScalarRadius,
+        False,
+        vector_features=4,
+        return_jax_ffi_flag=False,
+    )
+    wp.launch(kernel, batch, inputs=inputs, outputs=[roots, status])
+    np.testing.assert_array_equal(roots.numpy(), np.asarray(actual.roots).reshape(3, batch))
+    np.testing.assert_array_equal(status.numpy()[0], np.asarray(actual.status).reshape(batch))
 
 
 def test_per_column_boxes_match_single_boxes():

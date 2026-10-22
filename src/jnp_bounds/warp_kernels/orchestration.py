@@ -606,13 +606,18 @@ def build_ray_roots_kernel(
     direction_features,
     interval_representation,
     lower_open,
+    *,
     vector_features=1,
+    return_jax_ffi_flag=True,
 ):
-    """Load once, restrict and solve in registers, store only root results."""
+    """Load once, restrict and solve in registers, store only root results.
+
+    FFI uses contiguous shared I/O; raw Warp launches also support strided views.
+    """
     from jnp_bounds.polynomial_roots import RootStatus
 
     from .common.io.coefficients import create_real_coeff_io
-    from .common.polynomial_roots import quadratic_root_function, restriction_function
+    from .common.polynomial_roots import real_root_function, restriction_function
 
     fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
     count = dim_degree_to_coeff_len_cache[dim, degree] - fixed
@@ -622,20 +627,22 @@ def build_ray_roots_kernel(
         (fixed, count),
         batch,
         interval_representation=interval_representation,
-        contiguous=True,
+        contiguous=return_jax_ffi_flag,
         vector_features=vector_features,
     )
     direction_columns = shared_columns(batch, "direction_features", direction_features)
     direction_column = shared_column(direction_features)
-    direction_io = create_real_coeff_io(2, dim, dtype, (direction_columns,), contiguous=True)
-    query_io = create_real_coeff_io(2, 4, dtype, (batch,), contiguous=True)
-    root_io = create_real_coeff_io(2, 3, dtype, (batch,), contiguous=True)
-    status_io = create_real_coeff_io(2, 1, wp.int32, (batch,), contiguous=True)
+    direction_io = create_real_coeff_io(
+        2, dim, dtype, (direction_columns,), contiguous=return_jax_ffi_flag
+    )
+    query_io = create_real_coeff_io(2, 4, dtype, (batch,), contiguous=return_jax_ffi_flag)
+    root_io = create_real_coeff_io(2, 3, dtype, (batch,), contiguous=return_jax_ffi_flag)
+    status_io = create_real_coeff_io(2, 1, wp.int32, (batch,), contiguous=return_jax_ffi_flag)
     read_direction, direction_t = direction_io.reader, direction_io.vec_t
     read_query, query_t = query_io.reader, query_io.vec_t
     write_roots, write_status, status_t = root_io.writer, status_io.writer, status_io.vec_t
     restrict = restriction_function(dtype, dim, degree, stored[1] > 0)
-    solve = quadratic_root_function(dtype, lower_open)
+    solve = real_root_function(dtype, degree, lower_open)
     arr = wp.array2d(dtype=dtype)
     invalid_status = int(RootStatus.INVALID_INPUT)
 
@@ -657,14 +664,66 @@ def build_ray_roots_kernel(
         selected = endpoint[0]
         if query[0] == dtype(1):
             selected = endpoint[1]
-        d, e, b = line[0] - query[3], selected, dtype(0)
+        d, e, b, a = line[0] - query[3], selected, dtype(0), dtype(0)
         if wp.static(degree == 2):
             e, b = line[1], selected
-        result, code = solve(d, e, b, query[1], query[2])
+        elif wp.static(degree == 3):
+            e, b, a = line[1], line[2], selected
+        result, code = solve(d, e, b, a, query[1], query[2])
         if not (query[1] >= dtype(0) and (query[0] == dtype(1) or query[0] == dtype(-1))):
             result = root_io.vec_t(dtype(wp.nan))
             code = wp.int32(wp.static(invalid_status))
         write_roots(roots, result, tid)
         write_status(status, status_t(code), tid)
 
-    return allocated_kernel(ray_roots, batch, {"roots": (3, batch), "status": (1, batch)}, True)
+    return allocated_kernel(
+        ray_roots, batch, {"roots": (3, batch), "status": (1, batch)}, return_jax_ffi_flag
+    )
+
+
+@cache
+def build_cubic_bound_kernel(dtype, batch, steps, *, return_jax_ffi_flag=True):
+    """Shared scalar I/O and FFI/raw launch for the register-local cubic bound."""
+    from .common.io.coefficients import create_real_coeff_io
+    from .common.polynomial_roots import cubic_bound_function
+
+    inputs = create_real_coeff_io(2, 4, dtype, (batch,), contiguous=return_jax_ffi_flag)
+    output = create_real_coeff_io(2, 1, dtype, (batch,), contiguous=return_jax_ffi_flag)
+    read, input_t = inputs.reader, inputs.vec_t
+    write, output_t = output.writer, output.vec_t
+    solve = cubic_bound_function(dtype, steps)
+    arr = wp.array2d(dtype=dtype)
+
+    @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
+    def bound(coefficients: arr, radius: arr):
+        tid = wp.tid()
+        k = read(coefficients, input_t(), tid)
+        write(radius, output_t(solve(k[0], k[1], k[2], k[3])), tid)
+
+    return allocated_kernel(bound, batch, {"radius": (1, batch)}, return_jax_ffi_flag)
+
+
+@cache
+def build_quadratic_distance_kernel(dtype, dim, batch, steps, *, return_jax_ffi_flag=True):
+    """Shared vector/scalar I/O and FFI/raw launch for quadratic distance."""
+    from .common.io.coefficients import create_real_coeff_io
+    from .common.polynomial_roots import quadratic_distance_function
+
+    vectors = create_real_coeff_io(2, dim, dtype, (batch,), contiguous=return_jax_ffi_flag)
+    scalars = create_real_coeff_io(2, 2, dtype, (batch,), contiguous=return_jax_ffi_flag)
+    output = create_real_coeff_io(2, 1, dtype, (batch,), contiguous=return_jax_ffi_flag)
+    read_vector, vector_t = vectors.reader, vectors.vec_t
+    read_scalar, scalar_t = scalars.reader, scalars.vec_t
+    write, output_t = output.writer, output.vec_t
+    solve = quadratic_distance_function(dtype, dim, steps)
+    arr = wp.array2d(dtype=dtype)
+
+    @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
+    def distance(gradient: arr, eigenvalues: arr, parameters: arr, radius: arr):
+        tid = wp.tid()
+        v = read_vector(gradient, vector_t(), tid)
+        lam = read_vector(eigenvalues, vector_t(), tid)
+        p = read_scalar(parameters, scalar_t(), tid)
+        write(radius, output_t(solve(p[0], v, lam, p[1])), tid)
+
+    return allocated_kernel(distance, batch, {"radius": (1, batch)}, return_jax_ffi_flag)

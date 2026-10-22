@@ -10,8 +10,11 @@ import warp as wp
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
 from .common.io.intervals import interval_codec
+from .orchestration import build_cubic_bound_kernel as build_cubic_bound_kernel
 from .orchestration import build_enclosure_kernel as build_enclosure_kernel
 from .orchestration import build_kernel as build_kernel
+from .orchestration import build_quadratic_distance_kernel as build_quadratic_distance_kernel
+from .orchestration import build_ray_roots_kernel as build_ray_roots_kernel
 from .orchestration import build_stage_kernel as build_stage_kernel
 from .registry import get_enclosure as get_enclosure
 from .registry import resolve_composition
@@ -434,19 +437,17 @@ def compose_enclosure(
 
 
 def ray_envelope_roots(poly, direction, *, side, domain, lower_open, level):
-    """Fused degree 1/2 ray restriction and roots, with no coefficient intermediates."""
+    """Fused degree 1/2/3 ray restriction and roots, with no coefficient intermediates."""
     from jnp_bounds.polynomial_roots import RootResult
-
-    from .orchestration import build_ray_roots_kernel
 
     direction = jnp.asarray(direction)
     if direction.ndim < 1 or direction.dtype != poly.dtype:
         raise TypeError("Direction must have a dimension axis and match coefficient dtype")
     dim = direction.shape[0]
     degree = _degree(poly, dim)
-    if degree not in (1, 2) or not _readable(poly, dim, degree):
+    if degree not in (1, 2, 3) or not _readable(poly, dim, degree):
         raise NotImplementedError(
-            "Warp ray roots require monomial degree 1/2 with fixed lower coefficients"
+            "Warp ray roots require monomial degree 1/2/3 with fixed lower coefficients"
         )
     shape, batch = poly.data_shape, prod(poly.data_shape)
     features, directions, _ = _region_columns(direction, direction, shape)
@@ -464,8 +465,29 @@ def ray_envelope_roots(poly, direction, *, side, domain, lower_open, level):
         features,
         codec.representation,
         lower_open,
-        _vector_features(poly.interval_coeffs, shape) if codec.compact else 1,
+        vector_features=_vector_features(poly.interval_coeffs, shape) if codec.compact else 1,
     )
     roots, status = kernel(*arrays, directions, queries)
     roots = roots.reshape(3, *shape)
     return RootResult(roots, jnp.isfinite(roots), status.reshape(shape))
+
+
+def solve_3rd_order_bound(k0, k1, k2, k3, *, steps):
+    """Launch the register-local cubic radius solver on broadcast scalar inputs."""
+    shape, batch = k0.shape, prod(k0.shape)
+    coefficients = jnp.stack([k0, k1, k2, k3]).reshape(4, batch)
+    kernel = build_cubic_bound_kernel(wp.dtype_from_jax(coefficients.dtype), batch, steps)
+    (radius,) = kernel(coefficients)
+    return radius.reshape(shape)
+
+
+def quadratic_distance_root(constant, gradient, eigenvalues, error_radius, *, steps):
+    """Launch the register-local quadratic distance solver on prepared [D, *batch] inputs."""
+    dim, shape = gradient.shape[0], constant.shape
+    if dim not in (1, 2, 3):
+        raise NotImplementedError("Warp quadratic distance supports dimensions 1, 2, 3")
+    batch = prod(shape)
+    kernel = build_quadratic_distance_kernel(wp.dtype_from_jax(gradient.dtype), dim, batch, steps)
+    parameters = jnp.stack([constant, error_radius]).reshape(2, batch)
+    (radius,) = kernel(gradient.reshape(dim, batch), eigenvalues.reshape(dim, batch), parameters)
+    return radius.reshape(shape)
