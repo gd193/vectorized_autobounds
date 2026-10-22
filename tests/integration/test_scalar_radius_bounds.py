@@ -60,12 +60,18 @@ def _native_coefficient(forward, exponent, centers):
 
 
 def _observe_stored_box(check, value, truth, *, msg):
-    """Decode stored m±r without rounded endpoint extraction masking misses."""
-    assert isinstance(value, ScalarRadius)
+    """Decode stored m±r or a fixed point without rounded endpoint extraction."""
     with mp.workdps(100):
         exact = np.frompyfunc(lambda x: mp.mpf(float(x)), 1, 1)
-        midpoint = exact(np.asarray(value.midpoint))
-        radius = exact(np.broadcast_to(np.asarray(value.radius), value.midpoint.shape))
+        if isinstance(value, ScalarRadius):
+            midpoint = exact(np.asarray(value.midpoint))
+            radius = exact(np.broadcast_to(np.asarray(value.radius), value.midpoint.shape))
+        else:
+            # Pure affine polynomials with no interval coefficients evaluate
+            # to a fixed array, the other valid IntervalInput result.
+            assert isinstance(value, jax.Array)
+            midpoint = exact(np.asarray(value))
+            radius = np.zeros(midpoint.shape, dtype=object)
         check.observe(midpoint - radius, midpoint + radius, truth, msg=msg)
 
 
