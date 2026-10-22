@@ -177,6 +177,79 @@ SWISH = PrimitiveReference(
 )
 
 
+def _real_power(p, odd_root: bool):
+    """x**p for x > 0; for the odd real cube root also on negative x."""
+    if odd_root:
+        return lambda x: mp.sign(x) * mp.cbrt(abs(x))
+    return lambda x: mp.power(x, p)
+
+
+def _pow_reference(name, exponent, native, native_function):
+    """x**p on x > 0, with Taylor coefficients binom(p, k) c**(p - k).
+
+    The exponent is exact: mpmath reads the stored binary float, except the
+    real cube root, whose function is the exact x**(1/3).
+    """
+    with mp.workdps(400):
+        p = mp.mpf(1) / 3 if native == "cbrt" else mp.mpf(exponent)
+    power = _real_power(p, native == "cbrt")
+    n = int(exponent) if float(exponent).is_integer() and exponent >= 0 else None
+
+    def coefficient(c, k):
+        if n is None:
+            return mp.binomial(p, k) * power(c) / c**k
+        # binom(n, k) = 0 for k > n: those terms vanish even at c = 0.
+        return mp.binomial(n, k) * c ** (n - k) if k <= n else mp.mpf(0)
+
+    def coefficients(c):
+        return tuple(coefficient(c, k) for k in range(4))
+
+    def difference(c, x):
+        if n is not None:  # (x - c) * sum x**(n-1-i) c**i, defined through zero.
+            return (x - c) * sum(x ** (n - 1 - i) * c**i for i in range(n))
+        # x**p - c**p = c**p * expm1(p*log1p((x - c)/c)), exact at every separation.
+        return power(c) * mp.expm1(p * mp.log1p((x - c) / c))
+
+    return PrimitiveReference(
+        name,
+        power,
+        native_function,
+        coefficients,
+        difference,
+        # f^(d+1) = prod (p - j) * x**(p - d - 1) has no zero on x > 0.
+        extrema={1: (), 2: (), 3: ()},
+        primitive="pow",
+        params=(("exponent", exponent), ("native", native)),
+        domain=(0.0, float("inf")),
+        origin=5.0,
+    )
+
+
+def _jax_power(p):
+    # A Python float exponent: the jaxpr literal pow_p binds, as in x**p.
+    return lambda x: x**p
+
+
+SQRT = _pow_reference("sqrt", 0.5, "sqrt", jnp.sqrt)
+RSQRT = _pow_reference("rsqrt", -0.5, "rsqrt", jax.lax.rsqrt)
+CBRT = _pow_reference("cbrt", 1 / 3, "cbrt", jnp.cbrt)
+# Static pow_p exponents, each representable in float32: the sqrt identities
+# under pow's chain, a fractional power, the reciprocal, polynomial integer
+# powers (exact top coefficients from degree 2 and 3) and float32(1/3).
+POWERS = [
+    _pow_reference(name, p, "pow", _jax_power(p))
+    for name, p in [
+        ("pow_half", 0.5),
+        ("pow_5_2", 2.5),
+        ("pow_m1", -1.0),
+        ("pow_m5_2", -2.5),
+        ("pow_2", 2.0),
+        ("pow_3", 3.0),
+        ("pow_third", 0.3333333432674408),
+    ]
+]
+
+
 def gelu(x):
     return x * mp.ncdf(x)
 
@@ -272,7 +345,10 @@ COS = PrimitiveReference(
     hessian_peak=_periodic_peak(mp.mpf(0)),
     increasing=False,
 )
-PRIMITIVES = {p.name: p for p in (SOFTPLUS, TANH, SIGMOID, EXP, SIN, COS, SWISH, LOG, GELU)}
+PRIMITIVES = {
+    p.name: p
+    for p in (SOFTPLUS, TANH, SIGMOID, EXP, SIN, COS, SWISH, LOG, GELU, SQRT, RSQRT, CBRT, *POWERS)
+}
 
 # Periodic turning points kept per region: consecutive ones alternate between
 # maxima and minima of f^(d), so a few at each end already give its range.

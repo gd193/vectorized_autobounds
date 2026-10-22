@@ -57,10 +57,27 @@ swish uses sigmoid remainder ratios and exact GELU uses Gaussian-CDF ratios.
 Log is defined on x > 0: lanes whose center or region lower endpoint is not
 positive return NaN in every coefficient, in JAX and Warp alike.
 
+Pow (degrees 1–3) is one provider with static parameters `exponent` and
+`native` (the bound JAX function: `sqrt`, `rsqrt`, `cbrt` or `pow`, whose
+forward/JVP chain the fixed coefficients follow). `sqrt_p`, `rsqrt_p`, `cbrt_p`
+(the real cube root) and `pow_p` with a static exponent operand bind it; a
+traced exponent raises. Domains: `x > 0` for fractional powers (`sqrt` also
+`a = 0` when `c > 0`), sign-consistent regions for the real cube root and
+integer powers, and every region where `f^(d+1)` keeps one sign (e.g. `x**2`).
+Invalid lanes return NaN top coefficients. `integer_pow_p` stays with
+polynomial arithmetic.
+The `pow` exponent must be finite and exactly representable in the selected
+dtype. The real cube root uses exact rational `1/3` in its remainder formulas;
+`pow(x, 1/3)` uses its stored binary exponent and the positive-domain series.
+General exponents requiring more than 64 binomial terms, or exceeding the
+finite setup range, raise `NotImplementedError` during tracing.
+
 These providers retain numerical limitations in the shared containment tests:
-native GELU tail rounding and cubic log near a zero output. Ratio containment and successful dispatch do not
-certify enclosure containment; the tests keep these failures visible under
-the repository's output-ULP policy.
+native GELU tail rounding, cubic log near a zero output, and cancellation of
+rounded fixed coefficients for polynomial powers with exact top coefficients.
+The latter can produce large misses on wide regions. Ratio containment and
+successful dispatch do not certify enclosure containment; the tests keep these
+failures visible under the repository's output-ULP policy.
 
 The scalar Softplus provider supports degree 0; the public graph API still
 requires a positive degree. Requests for unsupported degrees or dtypes of a migrated

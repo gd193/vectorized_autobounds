@@ -33,6 +33,7 @@ JAX_DEGREES = {
     "swish": (1, 2, 3),
     "log": (1, 2, 3),
     "gelu": (1, 2, 3),
+    **{spec.name: (1, 2, 3) for spec in PRIMITIVES.values() if spec.primitive == "pow"},
 }
 
 
@@ -123,6 +124,61 @@ def test_migrated_activation_rejects_unsupported_degree(primitive, degree):
             "|max_degree=0 not implemented yet",
         ):
             request()
+
+
+def test_pow_bindings_fix_exponent_and_native_chain():
+    """Root primitives and static pow_p exponents bind the pow provider's parameters."""
+    from jnp_bounds.primitives import bindings
+
+    params = lambda p, native: (("exponent", p), ("native", native))
+    assert bindings.ELEMENTWISE[jax.lax.sqrt_p].params == params(0.5, "sqrt")
+    assert bindings.ELEMENTWISE[jax.lax.rsqrt_p].params == params(-0.5, "rsqrt")
+    # The real cube root, not float pow(x, 1/3), which is NaN for x < 0.
+    assert bindings.ELEMENTWISE[jax.lax.cbrt_p].params == params(1 / 3, "cbrt")
+    literal = jnp.asarray(2.5, jnp.float32)
+    assert bindings.pow_binding(literal) == bindings.Binding("pow", params(2.5, "pow"))
+    assert bindings.pow_binding(np.full(3, 0.5)) == bindings.Binding("pow", params(0.5, "pow"))
+    for rejected in (None, np.asarray([0.5, 2.0]), np.asarray(2)):
+        with pytest.raises(NotImplementedError, match="exponent"):
+            bindings.pow_binding(rejected)
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_pow_rejects_traced_exponents(compiled):
+    """Runtime-parameter and input-dependent exponents are rejected; literals and
+    closed-over constants bind."""
+    x0, size = jnp.asarray([2.0]), jnp.asarray(0.5)
+    by_argument = ab.taylor_bounds(lambda y, x: x**y, 2)
+    by_input = ab.taylor_bounds(lambda x: x**x, 2)
+    expected = ab.taylor_bounds(lambda x: x**2.5, 2)(x0, trust_region_size=size)
+    constant = jnp.full(1, 2.5)
+    closed = ab.taylor_bounds(lambda x: x**constant, 2)(x0, trust_region_size=size)
+    jax.tree.map(
+        np.testing.assert_array_equal, closed.polynomial_enclosure, expected.polynomial_enclosure
+    )
+    for request in (
+        lambda: by_argument(jnp.asarray(2.5), x0, trust_region_size=size),
+        lambda: by_input(x0, trust_region_size=size),
+    ):
+        with pytest.raises(NotImplementedError, match="static exponent"):
+            (jax.jit(request) if compiled else request)()
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("degree", [1, 2, 3])
+@pytest.mark.parametrize("native,center", [(jnp.cbrt, -2.25), (lambda x: x**3.0, -2.25)])
+def test_pow_negative_region_contains_native(native, center, degree, dtype):
+    """Odd real roots and integer powers bound negative regions through the public API."""
+    from jnp_bounds import interval_arithmetic as ia
+
+    x0 = jnp.asarray([center], dtype)
+    bound = jax.jit(lambda x: ab.taylor_bounds(native, degree)(x, trust_region_size=dtype(1)))(x0)
+    check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
+    for t in np.linspace(-0.5, 0.5, 11):
+        x = x0 + dtype(t)
+        lo, hi = (np.asarray(v) for v in ia.endpoints(bound(x)))
+        check.observe(lo, hi, np.asarray(jax.jit(native)(x)), msg=f"d={degree} t={t}")
+    check.finish()
 
 
 @pytest.mark.parametrize("primitive", ["log"])

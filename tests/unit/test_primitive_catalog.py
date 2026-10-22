@@ -77,6 +77,60 @@ def test_scalar_resolution_enforces_its_dtype():
         enclosure(center, Interval(center, center))
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("degree", [1, 2, 3])
+def test_pow_plan_distinguishes_real_cube_root_from_rounded_power(dtype, degree):
+    from fractions import Fraction
+
+    from jnp_bounds.primitive_constants import pow as source
+
+    root = source.plan(1 / 3, "cbrt", degree, np.dtype(dtype))
+    power = source.plan(float(dtype(1 / 3)), "pow", degree, np.dtype(dtype))
+    assert root.kind == "cbrt" and root.domain == "sign_consistent"
+    assert root.top == float(source.binomial(Fraction(1, 3), degree))
+    assert power.kind == "general" and power.domain == "positive"
+
+
+@pytest.mark.parametrize(
+    "exponent,native,dtype,error,message",
+    [
+        (True, "pow", np.float32, TypeError, "real number"),
+        (1j, "pow", np.float32, TypeError, "real number"),
+        (np.nan, "pow", np.float32, ValueError, "finite"),
+        (np.inf, "pow", np.float64, ValueError, "finite"),
+        (0.5, "unknown", np.float32, ValueError, "Unknown native"),
+        (0.25, "sqrt", np.float32, ValueError, "computes exponent"),
+        (0.5, "rsqrt", np.float64, ValueError, "computes exponent"),
+        (0.5, "cbrt", np.float64, ValueError, "computes exponent"),
+        (1 / 3, "pow", np.float32, ValueError, "not representable"),
+        (0.5, "pow", np.float16, TypeError, "float32 or float64"),
+        (1e308, "pow", np.float64, NotImplementedError, "setup range"),
+        (-1e308, "pow", np.float64, NotImplementedError, "setup range"),
+        (100.0, "pow", np.float64, NotImplementedError, "series terms"),
+        (1000.0, "pow", np.float32, NotImplementedError, "setup range"),
+        (2000.0, "pow", np.float64, NotImplementedError, "setup range"),
+    ],
+)
+def test_pow_plan_rejects_invalid_or_unsupported_parameters(
+    exponent, native, dtype, error, message
+):
+    from jnp_bounds.primitive_constants import pow as source
+
+    with pytest.raises(error, match=message):
+        source.plan(exponent, native, 2, np.dtype(dtype))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_pow_plan_cache_cannot_turn_boolean_into_integer_exponent(dtype):
+    from jnp_bounds.primitive_constants import pow as source
+
+    # bool compares equal to a float with the same value; cache lookup must
+    # preserve their types so a warmed valid entry cannot bypass validation.
+    source.plan(1.0, "pow", 2, np.dtype(dtype))
+    with pytest.raises(TypeError, match="real number"):
+        source.plan(True, "pow", 2, np.dtype(dtype))
+
+
 def test_jax_only_provider_has_no_warp_route():
     with pytest.raises(NotImplementedError, match="No warp composition for test_scale"):
         TaylorEnclosureArithmetic(

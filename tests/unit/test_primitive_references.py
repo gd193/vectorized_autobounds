@@ -5,6 +5,7 @@ from itertools import pairwise
 import pytest
 from mpmath import mp
 
+from tests._primitive_cases import settings
 from tests._primitive_references import PRIMITIVES, remainder_ratio, turning_points
 
 SPECS = list(PRIMITIVES.values())
@@ -56,3 +57,19 @@ def test_reflection_agrees_with_direct_ratio(spec):
                 a = spec.coefficients(c)
                 direct = (spec.math(x) - sum(a[i] * z**i for i in range(degree))) / z**degree
                 assert mp.almosteq(remainder_ratio(spec, c, x, degree), direct, 1e-40)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [PRIMITIVES[name] for name in settings()["relative_ratio"]["negative"]],
+    ids=lambda s: s.name,
+)
+def test_negative_branch_matches_definitions(spec):
+    """References sampled on x < 0 (real cube root, integer powers) stay real there."""
+    with mp.workdps(50):
+        points = [-p for p in inside(spec, POINTS)]
+        for c in map(mp.mpf, points):
+            for k, value in enumerate(spec.coefficients(c)):
+                assert mp.almosteq(value, mp.diff(spec.math, c, k) / mp.factorial(k), 1e-40)
+            for x in map(mp.mpf, points):
+                assert mp.almosteq(spec.difference(c, x), spec.math(x) - spec.math(c), 1e-40)

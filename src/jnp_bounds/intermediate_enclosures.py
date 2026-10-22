@@ -9,7 +9,7 @@ from jax.core import ShapedArray
 
 from jnp_bounds import enclosure_arithmetic, interval_arithmetic
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.primitives import bindings, dispatch
+from jnp_bounds.primitives import bindings, catalog, dispatch
 from jnp_bounds.types import *
 
 
@@ -163,6 +163,20 @@ def _elementwise_pushforward_fun(arithmetic, binding: bindings.Binding, *, query
     return g
 
 
+def _pow_pushforward_fun(arithmetic, *, query_region=None):
+    """pow_p(base, operand): the pow primitive bound to the operand's static value.
+
+    The bound walk passes exponent, the operand's value when it is a jaxpr literal
+    or closed-over constant, else None (rejected by bindings.pow_binding).
+    """
+
+    def g(base, operand, *, exponent=None, **params):
+        binding = bindings.pow_binding(exponent)
+        return _elementwise_pushforward_fun(arithmetic, binding, query_region=query_region)(base)
+
+    return g
+
+
 def softplus_bias_fusions(jaxpr: jex.core.Jaxpr) -> dict[int, jex.core.JaxprEqn]:
     """Find adjacent, single-use add -> Softplus pairs at trace time."""
     from collections import Counter
@@ -211,7 +225,7 @@ def batched_elementwise_funs(arithmetic, query_region):
     """
     if arithmetic.composition_implementation not in ("warp", "warp_fused"):
         return {}
-    return {
+    rules = {
         graph_primitive: _elementwise_pushforward_fun(
             arithmetic, binding, query_region=query_region
         )
@@ -219,6 +233,10 @@ def batched_elementwise_funs(arithmetic, query_region):
         if dispatch.warp_algorithm(binding.primitive, arithmetic.selection, params=binding.params)
         is not None
     }
+    # pow_p binds its exponent per equation; dispatch raises for an unsupported one.
+    if catalog.select("pow", arithmetic.selection.providers).warp is not None:
+        rules[jax.lax.pow_p] = _pow_pushforward_fun(arithmetic, query_region=query_region)
+    return rules
 
 
 def _pass_thru_pushforward_fun(primitive):
@@ -248,12 +266,6 @@ def pushforward_funs(
     def pushforward_integer_pow(intermediate, y: int, **params):
         return arithmetic.power(intermediate.enclosure, y)
 
-    def pushforward_pow(intermediate_0, intermediate_1, **params):
-        if not intermediate_1.is_constant():
-            raise NotImplementedError()
-        exponent = float(intermediate_1.constant_value())
-        return arithmetic.power(intermediate_0.enclosure, exponent)
-
     def wrap(f):
         def g(*args, **params):
             return f(*[intermediate.enclosure for intermediate in args])
@@ -266,7 +278,7 @@ def pushforward_funs(
         jax.lax.integer_pow_p: pushforward_integer_pow,
         jax.lax.mul_p: wrap(arithmetic.multiply),
         jax.lax.neg_p: wrap(arithmetic.negative),
-        jax.lax.pow_p: pushforward_pow,
+        jax.lax.pow_p: _pow_pushforward_fun(arithmetic),
         jax.lax.sub_p: wrap(arithmetic.subtract),
         # TODO(mstreeter): handle all bilinear primitives in a uniform way.
         jax.lax.dot_general_p: _dot_general_pushforward_fun(arithmetic),

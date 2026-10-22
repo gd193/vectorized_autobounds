@@ -37,6 +37,7 @@ warp_kernels/
     ├── swish/                 # on sigmoid's ratios; generic composition
     ├── log/                   # positive domain; generic composition
     ├── gelu/                  # exact GELU; generic composition
+    ├── pow/                   # static exponent/native parameters; generic composition
     ├── sin/                   # periodic core shared with cos, degree-2 transfer
     └── cos/                   # provider only: cos = sin'
 ```
@@ -51,7 +52,9 @@ alone implies no composition capability. Both launch modes use the same math.
 Storage and compute precision must match. Endpoint and midpoint/radius storage
 are supported through the interval backend registry.
 
-Exp, log, tanh, sigmoid, swish and exact GELU support degrees 1–3 with `generic` composition. Sin and
+Exp, log, tanh, sigmoid, swish, exact GELU and pow support degrees 1–3 with `generic` composition.
+Pow compiles its `exponent` and `native` parameters in; its fixed coefficients
+copy XLA's simplified GPU chain of the bound function (`common/native_jax.py`). Sin and
 cos support degrees 1–2; their `standard` algorithm is the degree-2 quadratic
 transfer (dimensions 1–3) that JAX registers under the same name, and they
 also declare `generic`.

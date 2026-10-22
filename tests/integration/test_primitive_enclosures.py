@@ -374,6 +374,19 @@ def _check_ratios(backend, primitive, degree, dtype, inputs):
 
 @pytest.mark.warp
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_polynomial_ratio_tables_keep_distinct_coefficients(dtype):
+    """Equal-size Horner tables (2,1) and (3,1) must not share generated code."""
+    centers = np.asarray([0.5, 2, -0.5, -2], dtype=dtype)
+    points = np.asarray([0.25, 4, -0.25, -4], dtype=dtype)
+    for primitive, degree, factor in (("pow_2", 1, 1), ("pow_3", 2, 2), ("pow_2", 1, 1)):
+        lower, upper = ratio_bounds("warp", primitive, degree, centers, points)
+        # Dyadic inputs make these polynomial divided differences exact.
+        expected = factor * centers + points
+        assert np.all(lower <= expected) and np.all(expected <= upper)
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_turning_point_tables_keep_distinct_values(dtype):
     """Shared range factories must retain every value in a static turning-point table."""
     import warp as wp
@@ -404,6 +417,85 @@ def test_turning_point_tables_keep_distinct_values(dtype):
     expected = np.asarray([2, 3, 2], dtype=dtype)
     assert np.all(actual >= expected)
     np.testing.assert_allclose(actual, expected, rtol=64 * np.finfo(dtype).eps, atol=0)
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_pow_factory_preserves_dtype_of_static_exponents(dtype):
+    """Distinct f64 powers within one f32 binade retain separate device functions."""
+    import warp as wp
+
+    from jnp_bounds.warp_kernels.primitives.pow.enclosures import (
+        pow_native_coefficients,
+        pow_ratio_function,
+    )
+
+    wd = wp.float32 if dtype == np.float32 else wp.float64
+    p = 2.5
+    q = float(np.nextafter(dtype(p), dtype(np.inf))) if dtype == np.float32 else p + 2**-30
+    first = pow_native_coefficients(wd, p, "pow")
+    second = pow_native_coefficients(wd, q, "pow")
+    ratio_first = pow_ratio_function(wd, 1, exponent=p, native="pow")
+    ratio_second = pow_ratio_function(wd, 1, exponent=q, native="pow")
+    arr = wp.array2d(dtype=wd)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def kernel(output: arr):
+        _, slope_first, _ = first(wd(1))
+        _, slope_second, _ = second(wd(1))
+        value_first, _, _ = first(wd(4))
+        value_second, _, _ = second(wd(4))
+        bound_first = ratio_first(wd(1), wd(1))
+        bound_second = ratio_second(wd(1), wd(1))
+        output[0, 0] = slope_first
+        output[0, 1] = bound_first[0]
+        output[0, 2] = bound_first[1]
+        output[0, 3] = value_first
+        output[1, 0] = slope_second
+        output[1, 1] = bound_second[0]
+        output[1, 2] = bound_second[1]
+        output[1, 3] = value_second
+
+    output = wp.empty((2, 4), dtype=wd, device="cuda:0")
+    wp.launch(kernel, dim=1, outputs=[output], device="cuda:0")
+    actual = output.numpy()
+    expected = np.asarray([p, q], dtype=dtype)
+    # At c=1 both the native JVP and the linear ratio's center limit are p.
+    np.testing.assert_array_equal(actual[:, 0], expected)
+    assert np.all(actual[:, 1] <= expected) and np.all(expected <= actual[:, 2])
+    # A non-unit center also exercises the literal exponent in native pow.
+    native = np.asarray(jax.jit(lambda exponents: jnp.power(dtype(4), exponents))(expected))
+    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+    check.observe(actual[:, 3], actual[:, 3], native, msg="static pow exponent at c=4")
+    check.finish()
+
+
+def _relative_ratio_params():
+    config = settings()["relative_ratio"]
+    return [
+        pytest.param(
+            backend, primitive, dtype, degree, marks=[pytest.mark.warp] if backend == "warp" else []
+        )
+        for primitive, degrees in config["degrees"].items()
+        for backend in config["backends"][primitive]
+        for dtype in config["dtypes"]
+        for degree in degrees
+    ]
+
+
+@pytest.mark.parametrize("backend,primitive,dtype,degree", _relative_ratio_params())
+def test_relative_remainder_ratio(backend, primitive, dtype, degree):
+    """Positive-domain ratio helpers at x = c*(1 + t), and at (-c, -x) where defined."""
+    config = settings()["relative_ratio"]
+    signs = (1, -1) if primitive in config["negative"] else (1,)
+    inputs = np.asarray(
+        [
+            (s * c, s * c * (1 + t))
+            for s, c, t in product(signs, config["centers"], config["offsets"])
+        ],
+        dtype=dtype,
+    )
+    _check_ratios(backend, primitive, degree, dtype, inputs)
 
 
 def _invalid_params():

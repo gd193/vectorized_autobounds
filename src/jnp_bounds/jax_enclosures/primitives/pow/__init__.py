@@ -1,0 +1,21 @@
+"""Static-exponent pow enclosures for JAX: x**p, sqrt, rsqrt and the real cube root."""
+
+from jnp_bounds.jax_enclosures.primitives.pow.enclosures import (
+    degree1,
+    degree2,
+    degree3,
+    pow_cubic_ratio_bounds,
+    pow_linear_ratio_bounds,
+    pow_ratio_bounds,
+)
+from jnp_bounds.jax_enclosures.protocols import JaxEnclosureSpec, JaxImplementation
+
+PARAMS = ("exponent", "native")
+
+IMPLEMENTATION = JaxImplementation(
+    enclosures=(
+        JaxEnclosureSpec(1, degree1, params=PARAMS, ratio=pow_linear_ratio_bounds),
+        JaxEnclosureSpec(2, degree2, params=PARAMS, ratio=pow_ratio_bounds),
+        JaxEnclosureSpec(3, degree3, params=PARAMS, ratio=pow_cubic_ratio_bounds),
+    ),
+)

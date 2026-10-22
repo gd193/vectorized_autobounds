@@ -29,7 +29,11 @@ Dispatch, per elementwise equation:
   algorithm; otherwise `NotImplementedError`. Warp never falls back to JAX.
 
 **Static parameters** (e.g. a pow exponent) are sorted `(name, value)` pairs.
-A graph binding fixes them: `Binding("pow", (("exponent", 0.5),))` for `sqrt_p`.
+A graph binding fixes them: `Binding("pow", (("exponent", 0.5), ("native", "sqrt")))`
+for `sqrt_p`, where `native` names the JAX function whose JVP chain the fixed
+coefficients follow. `pow_p` takes its exponent as an operand:
+`bindings.pow_binding` binds it per equation when the walk finds a literal or
+closed-over constant, and raises for a runtime parameter or traced value.
 They travel through `dispatch.plan` into the selected implementation and are
 part of every selection and cache key. A scalar enclosure spec declares the
 names it requires (`params=("exponent",)`) and is selected only for exactly

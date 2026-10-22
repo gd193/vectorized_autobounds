@@ -339,6 +339,31 @@ def taylor_bounds(
         # path, but their values come from ``bound_fn`` arguments rather than
         # being baked into the trace, so changing them does not retrigger any
         # XLA compile.
+        # pow_p binds its exponent operand only when it is static: a literal or a
+        # closed-over constant, possibly converted or reshaped, never a runtime
+        # parameter or a traced value. Resolved lazily, at trace time.
+        static_consts = dict(zip(jaxpr.constvars, closed_jaxpr.consts, strict=True))
+        producers = {var: eqn for eqn in jaxpr.eqns for var in eqn.outvars}
+
+        def static_value(operand):
+            if isinstance(operand, jex.core.Literal):
+                return operand.val
+            if operand in static_consts:
+                return static_consts[operand]
+            eqn = producers.get(operand)
+            if eqn is None or eqn.primitive not in _STATIC_SHAPE_PRIMITIVES:
+                return None
+            value = static_value(eqn.invars[0])
+            if value is None:
+                return None
+            with jax.ensure_compile_time_eval():
+                return eqn.primitive.bind(value, **eqn.params)
+
+        def rule_params_of(eqn: jex.core.JaxprEqn) -> dict:
+            if eqn.primitive is not jax.lax.pow_p:
+                return eqn.params
+            return dict(eqn.params, exponent=static_value(eqn.invars[1]))
+
         flat_param_leaves, _ = jax.tree_util.tree_flatten(f_param_args)
         n_param_invars = len(jaxpr.invars) - 1
         if n_param_invars != len(flat_param_leaves):
@@ -550,7 +575,7 @@ def taylor_bounds(
                     fun = rules.get(eqn.primitive)
                     if fun is None:
                         raise NotImplementedError(eqn.primitive)
-                    rule_params = eqn.params
+                    rule_params = rule_params_of(eqn)
                     if eqn.primitive == jax.lax.dot_general_p:
                         magnitudes = [
                             var_to_magnitude[var]
@@ -580,7 +605,9 @@ def taylor_bounds(
                 and eqn.primitive in batched_rules
                 and any(not i.is_constant() for i in invar_intermediates)
             ):
-                enclosure = batched_rules[eqn.primitive](*invar_intermediates, **eqn.params)
+                enclosure = batched_rules[eqn.primitive](
+                    *invar_intermediates, **rule_params_of(eqn)
+                )
                 base_arithmetic._validate_taylor_enclosure(enclosure)  # pyright: ignore[reportPrivateUsage]
                 outvar_intermediates = (IntermediateEnclosure(enclosure=enclosure),)
             elif mapped:
@@ -626,6 +653,17 @@ def taylor_bounds(
         return TaylorBounds(x0=x0, polynomial_enclosure=enclosure, batched=batched)
 
     return bound_fun
+
+
+# Unary value-preserving primitives a static pow_p exponent may pass through.
+_STATIC_SHAPE_PRIMITIVES = frozenset(
+    [
+        jax.lax.broadcast_in_dim_p,
+        jax.lax.convert_element_type_p,
+        jax.lax.reshape_p,
+        jax.lax.squeeze_p,
+    ]
+)
 
 
 def _rewrite_jaxpr(jaxpr: jex.core.Jaxpr) -> jex.core.Jaxpr:

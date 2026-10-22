@@ -139,6 +139,7 @@ WARP_COMPOSITIONS = {
     "sin": {"standard": {2: _ALL}, "generic": {1: _ALL, 2: _ALL}},
     "cos": {"standard": {2: _ALL}, "generic": {1: _ALL, 2: _ALL}},
     "swish": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
+    "pow": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
     "log": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
     "gelu": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
 }
