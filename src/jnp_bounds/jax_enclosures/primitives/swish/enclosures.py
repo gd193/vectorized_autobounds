@@ -46,7 +46,6 @@ from jnp_bounds.jax_enclosures.primitives._numerics import (
     _endpoint_or_range,
     _guard,
     _linear_coefficient_bounds,
-    _with_center,
 )
 from jnp_bounds.jax_enclosures.primitives.sigmoid.enclosures import (
     sigmoid_cubic_ratio_bounds,
@@ -118,8 +117,8 @@ def swish_linear_coefficient_bounds(
 ) -> Interval:
     """Hull of R(a), R(b) and R(x0), extended toward P past alpha or Q past -alpha.
 
-    See the module doc and _numerics._secant_extreme. Assumes ordered finite endpoints;
-    see _with_center.
+    See the module doc and _numerics._secant_extreme. Assumes ordered finite
+    endpoints containing x0.
     """
     return _linear_coefficient_bounds(
         _swish_ratio, x0, lower, upper, _SWISH_A, _SWISH_SLOPE_PEAK, _SWISH_SLOPE_TROUGH
@@ -142,9 +141,8 @@ _CUBIC_TURNS = (
 def swish_coefficient_bounds(x0: jax_NDArray, lower: jax_NDArray, upper: jax_NDArray) -> Interval:
     """Theorem 2 about 0 inside [-beta, beta], else Theorem 1 or Corollary 1.
 
-    Assumes ordered finite endpoints; see _with_center.
+    Assumes ordered finite endpoints containing x0.
     """
-    lower, upper = _with_center(x0, lower, upper)
     beta = jnp.full_like(x0, _SWISH_B)
     inner = jnp.nextafter(beta, jnp.full_like(beta, -jnp.inf))
     window = (lower >= -inner) & (upper <= inner)
@@ -163,9 +161,8 @@ def swish_cubic_coefficient_bounds(
 ) -> Interval:
     """Theorem 1 where f''' is monotone, else the range of f'''/6.
 
-    Assumes ordered finite endpoints; see _with_center.
+    Assumes ordered finite endpoints containing x0.
     """
-    lower, upper = _with_center(x0, lower, upper)
     return _endpoint_or_range(_swish_ratio, x0, lower, upper, 3, _CUBIC_TURNS)
 
 

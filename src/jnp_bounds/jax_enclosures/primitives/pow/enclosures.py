@@ -160,13 +160,8 @@ def pow_cubic_ratio_bounds(x0, x, *, exponent, native) -> Interval:
 def valid_region(
     plan: source.PowPlan, center: jax_NDArray, lower: jax_NDArray, upper: jax_NDArray
 ) -> jax_NDArray:
-    """The plan's domain contract, per lane, on the hull of the region and center.
-
-    R(c, x) averages f^(d) over [c, x], so Theorem 1 needs monotonicity there.
-    Composition may pass an argument range that excludes the center.
-    """
+    """The plan's domain contract, per lane; the region contains the center."""
     finite = jnp.isfinite(center) & jnp.isfinite(lower) & jnp.isfinite(upper)
-    lower, upper = jnp.minimum(lower, center), jnp.maximum(upper, center)
     match plan.domain:
         case "all":
             return finite
@@ -190,8 +185,7 @@ def pow_coefficient_bounds(
     increasing = jnp.full(jnp.broadcast_shapes(x0.shape, lower.shape), plan.increasing)
     if plan.negative_increasing is not None and plan.negative_increasing != plan.increasing:
         # x**(p - d - 1) has an odd power on x < 0: the order reverses there.
-        negative = (jnp.maximum(upper, x0) <= 0) & (jnp.minimum(lower, x0) < 0)
-        increasing = jnp.where(negative, not plan.increasing, plan.increasing)
+        increasing = jnp.where((upper <= 0) & (lower < 0), not plan.increasing, plan.increasing)
     low = jnp.where(increasing, at_lower.lower, at_upper.lower)
     high = jnp.where(increasing, at_upper.upper, at_lower.upper)
     valid = valid_region(plan, x0, lower, upper)

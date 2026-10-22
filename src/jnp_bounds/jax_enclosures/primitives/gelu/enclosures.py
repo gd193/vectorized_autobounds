@@ -18,7 +18,6 @@ from jnp_bounds.jax_enclosures.primitives._numerics import (
     _endpoint_or_range,
     _guard,
     _linear_coefficient_bounds,
-    _with_center,
 )
 from jnp_bounds.primitive_constants import gelu as source
 from jnp_bounds.types import ElementwiseTaylorEnclosure, Interval, IntervalRep, jax_NDArray
@@ -191,7 +190,6 @@ _CUBIC_TURNS = (
 
 def gelu_coefficient_bounds(x0: jax_NDArray, lower: jax_NDArray, upper: jax_NDArray) -> Interval:
     """Symmetric rule on [-2, 2]; endpoint/derivative-range rule elsewhere."""
-    lower, upper = _with_center(x0, lower, upper)
     # The window edge 2 is exact in both dtypes, so the closed window is used.
     window = (lower >= -source._GELU_B) & (upper <= source._GELU_B)
     left = _gelu_ratio(x0, lower, 2)
@@ -207,8 +205,7 @@ def gelu_coefficient_bounds(x0: jax_NDArray, lower: jax_NDArray, upper: jax_NDAr
 def gelu_cubic_coefficient_bounds(
     x0: jax_NDArray, lower: jax_NDArray, upper: jax_NDArray
 ) -> Interval:
-    """Endpoint or derivative-range rule on the hull of the region and center."""
-    lower, upper = _with_center(x0, lower, upper)
+    """Endpoint or derivative-range rule; assumes endpoints containing x0."""
     return _endpoint_or_range(_gelu_ratio, x0, lower, upper, 3, _CUBIC_TURNS)
 
 

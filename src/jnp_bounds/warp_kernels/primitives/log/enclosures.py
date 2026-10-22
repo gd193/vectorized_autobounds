@@ -157,7 +157,8 @@ def log_enclosure_function(dtype: type, degree: int) -> wp.Function:
 
     The top coefficient is [ratio(c, hi)[0], ratio(c, lo)[1]] for odd degrees and
     [ratio(c, lo)[0], ratio(c, hi)[1]] for even ones (Theorem 1, Table 1). A
-    region with lo <= 0 or c <= 0 makes c NaN, so every output is NaN.
+    region with lo <= 0 makes c NaN, so every output is NaN; the region
+    contains c.
     """
     ratio = log_ratio_function(dtype, degree)
     coefficients = log_native_coefficients(dtype)
@@ -166,7 +167,7 @@ def log_enclosure_function(dtype: type, degree: int) -> wp.Function:
 
     @wp.func
     def checked(c: dtype, lo: dtype) -> dtype:
-        if lo > dtype(0) and c > dtype(0):
+        if lo > dtype(0):
             return c
         return dtype(wp.nan)
 

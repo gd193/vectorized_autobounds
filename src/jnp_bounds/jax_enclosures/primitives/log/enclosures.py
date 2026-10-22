@@ -146,8 +146,9 @@ _assemble = functools.partial(_scalar.assemble, jnp.log)
 def _enclosure(degree: int, center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
     lower, upper = _validate(center, region)
     # A region meeting x <= 0 has no finite enclosure: a NaN center makes every
-    # native coefficient and both ratio bounds NaN, lane by lane.
-    center = jnp.where((lower > 0) & (center > 0), center, jnp.full_like(center, jnp.nan))
+    # native coefficient and both ratio bounds NaN, lane by lane. The region
+    # contains the center, so lower > 0 also covers it.
+    center = jnp.where(lower > 0, center, jnp.full_like(center, jnp.nan))
     bounds = log_coefficient_bounds(center, lower, upper, degree)
     return _assemble(center, region, degree, bounds.lower, bounds.upper)
 

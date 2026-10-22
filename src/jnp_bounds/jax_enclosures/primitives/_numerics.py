@@ -36,18 +36,6 @@ def _contains(lower: jax_NDArray, upper: jax_NDArray, point: float) -> jax_NDArr
     )
 
 
-def _with_center(
-    x0: jax_NDArray, lower: jax_NDArray, upper: jax_NDArray
-) -> tuple[jax_NDArray, jax_NDArray]:
-    """The region widened to contain x0.
-
-    R(x0, x) averages f^(d) over [x0, x], so the turning-point rules hold on the
-    hull of the region and x0. Composition may pass an argument range that
-    excludes the center; trust regions always contain it, leaving them unchanged.
-    """
-    return jnp.minimum(lower, x0), jnp.maximum(upper, x0)
-
-
 def _endpoint_or_range(
     ratio_bounds: Callable[[jax_NDArray, jax_NDArray, int], Interval],
     x0: jax_NDArray,
@@ -128,7 +116,6 @@ def _linear_coefficient_bounds(
     slope_peak and slope_trough bound f' globally at those turning points;
     _secant_extreme bounds the possible interior secant extrema.
     """
-    lower, upper = _with_center(x0, lower, upper)
     left = ratio_bounds(x0, lower, 1)
     right = ratio_bounds(x0, upper, 1)
     center = ratio_bounds(x0, x0, 1)

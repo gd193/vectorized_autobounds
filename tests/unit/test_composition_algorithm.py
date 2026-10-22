@@ -122,7 +122,7 @@ def test_quadratic_composition_quotient(primitive, dtype, compiled, algorithm, i
         lows, highs, truths = [], [], []
         with mp.workdps(140):
             for direction in directions:
-                # Signed rays only fit the symmetric box; shifted boxes retain
+                # Signed rays only fit the symmetric box; asymmetric boxes retain
                 # the positive ray. All terms (including mixed ones) participate.
                 if np.any(direction < 0) and zl != -zh:
                     continue

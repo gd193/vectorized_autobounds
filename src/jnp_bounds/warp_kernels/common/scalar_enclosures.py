@@ -63,17 +63,6 @@ def turning_points(
     ]
 
 
-def with_center(dtype: type, hull_top: wp.Function) -> wp.Function:
-    """Apply a top-coefficient rule to the region widened to contain its center."""
-    interval = dtype_to_vec2_map[dtype]
-
-    @wp.func
-    def top(c: dtype, lo: dtype, hi: dtype) -> interval:
-        return hull_top(c, wp.min(lo, c), wp.max(hi, c))
-
-    return top
-
-
 @cache
 def slope_extrema_function(
     dtype: type, ratio: wp.Function, point: float, peak_value: float, trough_value: float
@@ -106,7 +95,7 @@ def slope_extrema_function(
         return value - pad
 
     @wp.func
-    def hull_top(c: dtype, lo: dtype, hi: dtype) -> interval:
+    def top(c: dtype, lo: dtype, hi: dtype) -> interval:
         left = ratio(c, lo)
         right = ratio(c, hi)
         middle = ratio(c, c)
@@ -124,7 +113,7 @@ def slope_extrema_function(
                 high = wp.max(high, split(c, dtype(au), lo, dtype(peak), True))
         return interval(wp.max(low, dtype(trough)), wp.min(high, dtype(peak)))
 
-    return with_center(dtype, hull_top)
+    return top
 
 
 @cache
@@ -152,7 +141,7 @@ def turning_point_range_function(
     inner = 0.0 if symmetric_window is None else symmetric_window
 
     @wp.func
-    def hull_top(c: dtype, lo: dtype, hi: dtype) -> interval:
+    def top(c: dtype, lo: dtype, hi: dtype) -> interval:
         left = ratio(c, lo)
         right = ratio(c, hi)
         if wp.static(use_window):  # noqa: SIM102 - static policy, then runtime branch
@@ -180,7 +169,7 @@ def turning_point_range_function(
             return interval(low, high)
         return interval(wp.min(left[0], right[0]), wp.max(left[1], right[1]))
 
-    return with_center(dtype, hull_top)
+    return top
 
 
 def enclosure_from(
