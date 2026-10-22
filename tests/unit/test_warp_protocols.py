@@ -139,6 +139,7 @@ WARP_COMPOSITIONS = {
     "sin": {"standard": {2: _ALL}, "generic": {1: _ALL, 2: _ALL}},
     "cos": {"standard": {2: _ALL}, "generic": {1: _ALL, 2: _ALL}},
     "swish": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
+    "log": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
     "gelu": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
 }
 ALGORITHMS = sorted({a for compositions in WARP_COMPOSITIONS.values() for a in compositions})
@@ -215,6 +216,7 @@ def test_storage_codec_uses_interval_backend(representation):
         ("swish", 3, 3, None, "generic"),
         ("gelu", 1, 2, "softplus_cheap", "generic"),
         ("gelu", 3, 1, None, "generic"),
+        ("log", 3, 3, None, "generic"),
     ],
 )
 def test_warp_algorithm_follows_provider_capabilities(primitive, degree, dim, algorithm, selected):

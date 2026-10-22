@@ -20,6 +20,7 @@ from jnp_bounds.jax_enclosures.primitives import (
     cos,
     exp,
     gelu,
+    log,
     sigmoid,
     sin,
     softplus,
@@ -163,4 +164,5 @@ register(Provider("sigmoid", "sigmoid", sigmoid.IMPLEMENTATION, _warp("sigmoid")
 register(Provider("sin", "sin", sin.IMPLEMENTATION, _warp("sin")), default=True)
 register(Provider("cos", "cos", cos.IMPLEMENTATION, _warp("cos")), default=True)
 register(Provider("swish", "swish", swish.IMPLEMENTATION, _warp("swish")), default=True)
+register(Provider("log", "log", log.IMPLEMENTATION, _warp("log")), default=True)
 register(Provider("gelu", "gelu", gelu.IMPLEMENTATION, _warp("gelu")), default=True)

@@ -219,6 +219,20 @@ GELU = PrimitiveReference(
 )
 
 
+LOG = PrimitiveReference(
+    "log",
+    mp.log,
+    jnp.log,
+    lambda c: (mp.log(c), 1 / c, -1 / (2 * c**2), 1 / (3 * c**3)),
+    # log(x) - log(c) = log1p((x - c)/c), without cancellation for x near c.
+    lambda c, x: mp.log1p((x - c) / c),
+    # f^(d) = (-1)**(d-1)*(d-1)!/x**d is monotone on (0, inf): Theorem 1 everywhere.
+    extrema={1: (), 2: (), 3: ()},
+    domain=(0.0, float("inf")),
+    origin=4.0,
+)
+
+
 def _periodic_peak(base):
     """Extremum p = base + k*pi of f'' nearest the midpoint, if [a, b] lies in [p - pi, p + pi].
 
@@ -258,7 +272,7 @@ COS = PrimitiveReference(
     hessian_peak=_periodic_peak(mp.mpf(0)),
     increasing=False,
 )
-PRIMITIVES = {p.name: p for p in (SOFTPLUS, TANH, SIGMOID, EXP, SIN, COS, SWISH, GELU)}
+PRIMITIVES = {p.name: p for p in (SOFTPLUS, TANH, SIGMOID, EXP, SIN, COS, SWISH, LOG, GELU)}
 
 # Periodic turning points kept per region: consecutive ones alternate between
 # maxima and minima of f^(d), so a few at each end already give its range.

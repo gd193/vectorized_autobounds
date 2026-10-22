@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from jnp_bounds import autobounds as ab
+from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.types import Interval
 from tests._containment import ContainmentCheck
@@ -30,6 +31,7 @@ JAX_DEGREES = {
     "sin": (1, 2),
     "cos": (1, 2),
     "swish": (1, 2, 3),
+    "log": (1, 2, 3),
     "gelu": (1, 2, 3),
 }
 
@@ -121,6 +123,33 @@ def test_migrated_activation_rejects_unsupported_degree(primitive, degree):
             "|max_degree=0 not implemented yet",
         ):
             request()
+
+
+@pytest.mark.parametrize("primitive", ["log"])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("degree", [1, 2, 3])
+def test_public_bounds_are_nan_outside_the_domain(primitive, dtype, degree):
+    """taylor_bounds of f(x) on batched regions: one inside the domain, one
+    touching its boundary and one crossing it. The invalid lanes are NaN in every
+    coefficient and in the evaluated bounds; the valid lane is finite and contains f.
+    """
+    spec = PRIMITIVES[primitive]
+    edge = float(spec.domain[0])
+    centers = jnp.asarray([[edge + 1.0], [edge + 0.5], [edge + 0.25]], dtype)
+    sizes = jnp.asarray([[1.0], [1.0], [1.0]], dtype)
+    build = ab.taylor_bounds(spec.native, degree, batched=True, composition_implementation="jax")
+    bounds = jax.jit(lambda c, r: build(c, trust_region_size=r))(centers, sizes)
+    polynomial = bounds.polynomial_enclosure
+    lo, hi = (np.asarray(x) for x in ia.endpoints(polynomial.interval_coeffs))
+    values = [np.asarray(polynomial.real_coeffs), lo, hi]
+    assert all(np.all(np.isfinite(v[:, 0])) for v in values)
+    assert all(np.all(np.isnan(v[:, 1:])) for v in values)
+    points = centers + jnp.asarray(0.25, dtype)
+    evaluated = jax.jit(lambda b, x: b(x))(bounds, points)
+    out_lo, out_hi = (np.asarray(x) for x in ia.endpoints(evaluated))
+    assert np.all(np.isnan(out_lo[1:])) and np.all(np.isnan(out_hi[1:]))
+    truth = np.asarray(jax.jit(spec.native)(points))
+    assert np.all(out_lo[0] <= truth[0]) and np.all(truth[0] <= out_hi[0])
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])

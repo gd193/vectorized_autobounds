@@ -93,3 +93,26 @@ def test_warp_taylor_bounds_contain_native_and_match_jax(
             msg=f"{primitive} d={degree} {implementation} batched={batched} {dtype} t={t}",
         )
     check.finish()
+
+
+@pytest.mark.parametrize("primitive", ["log"])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
+def test_warp_bounds_are_nan_outside_the_domain(primitive, dtype, implementation):
+    """Batched regions inside, touching and crossing the domain boundary: the
+    invalid lanes are NaN in every coefficient, the valid lane is finite."""
+    spec = PRIMITIVES[primitive]
+    edge = float(spec.domain[0])
+    centers = jnp.asarray([[edge + 1.0], [edge + 0.5], [edge + 0.25]], dtype)
+    sizes = jnp.ones((3, 1), dtype)
+    for degree in _warp_degrees(primitive):
+        build = ab.taylor_bounds(
+            spec.native, degree, batched=True, composition_implementation=implementation
+        )
+        polynomial = jax.jit(lambda c, r, build=build: build(c, trust_region_size=r))(
+            centers, sizes
+        ).polynomial_enclosure
+        lo, hi = (np.asarray(x) for x in ia.endpoints(polynomial.interval_coeffs))
+        values = [np.asarray(polynomial.real_coeffs), lo, hi]
+        assert all(np.all(np.isfinite(v[:, 0])) for v in values), degree
+        assert all(np.all(np.isnan(v[:, 1:])) for v in values), degree

@@ -31,6 +31,7 @@ class Binding:
 _elementwise: dict[jex.core.Primitive, Binding] = {
     jax.lax.cos_p: Binding("cos"),
     jax.lax.exp_p: Binding("exp"),
+    jax.lax.log_p: Binding("log"),
     jax.lax.logistic_p: Binding("sigmoid"),
     jax.lax.sin_p: Binding("sin"),
     jax.lax.tanh_p: Binding("tanh"),

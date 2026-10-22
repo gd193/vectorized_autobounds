@@ -368,6 +368,7 @@ def test_graph_bindings_have_core_primitives():
     expected = {
         jax.lax.cos_p: bindings.Binding("cos"),
         jax.lax.exp_p: bindings.Binding("exp"),
+        jax.lax.log_p: bindings.Binding("log"),
         jax.lax.logistic_p: bindings.Binding("sigmoid"),
         jax.lax.sin_p: bindings.Binding("sin"),
         jax.lax.tanh_p: bindings.Binding("tanh"),
