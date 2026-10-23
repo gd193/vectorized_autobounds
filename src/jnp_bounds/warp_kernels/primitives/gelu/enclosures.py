@@ -6,6 +6,7 @@ budgets (``primitive_constants.gelu``). Real branches replace the JAX selects.
 Tails use XLA's erfc, reproduced by ``native_erfc``, so the error budgets
 measured for jax.lax.erfc apply. Fixed coefficients repeat the native JAX JVP
 chain of 0.5*x*erfc(-x*sqrt(1/2)) as XLA's GPU code generator simplifies it.
+See ``common.primitive`` for ``Real``, ``Interval`` and the bound names.
 """
 
 from functools import cache
@@ -15,13 +16,21 @@ import warp as wp
 
 from jnp_bounds.primitive_constants import gelu as source
 from jnp_bounds.warp_kernels.common.native_jax import native_jax
+from jnp_bounds.warp_kernels.common.primitive import (
+    EPS,
+    GUARD,
+    D,
+    Interval,
+    Real,
+    WarpPrimitive,
+    bound_in_setup,
+)
 from jnp_bounds.warp_kernels.common.scalar_enclosures import (
-    enclosure_from,
     numpy_dtype,
     slope_extrema_function,
     turning_point_range_function,
 )
-from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
+from jnp_bounds.warp_kernels.common.scalar_math import reflect
 
 # XLA's erfc decomposition (ErfcImpl32/ErfcImpl64), read from its optimized GPU
 # HLO: Horner chains as separate products and sums, 1/|y| and 1/y**2 as float32
@@ -159,177 +168,202 @@ def native_erfc(dtype: type) -> wp.Function:
     return erfc64
 
 
-@cache
-def _tail_function(dtype: type) -> wp.Function:
+TERMS = bound_in_setup("TERMS")
+HALF_SQRT = bound_in_setup("HALF_SQRT")
+NATIVE = bound_in_setup("NATIVE")
+TOP = bound_in_setup("TOP")
+erfc = bound_in_setup("erfc")
+native_mul = bound_in_setup("native_mul")
+native_add = bound_in_setup("native_add")
+
+_INV_SQRT_2PI = float(1 / np.sqrt(2 * np.pi))
+
+
+def tail(y: Real):
     """(Phi(-|y|), absolute error bound), as the JAX _tail."""
-    erfc = native_erfc(dtype)
-    mul, _, _, _ = native_jax(dtype)
-    info = np.finfo(numpy_dtype(dtype))
-    eps, guard = float(info.eps), float(8 * info.tiny)
-    half = float(numpy_dtype(dtype).type(np.sqrt(0.5)))
-
-    @wp.func
-    def tail(y: dtype):
-        a = wp.abs(y)
-        q = erfc(mul(a, dtype(half))) / dtype(2)
-        m = wp.min(a, dtype(source._GELU_CLAMP))
-        k = dtype(source._K_GELU_ERFC) + dtype(source._K_GELU_ERFC_ARG) * m * m
-        return q, k * dtype(eps) * q + dtype(guard)
-
-    return tail
+    a = wp.abs(y)
+    q = erfc(native_mul(a, Real(HALF_SQRT))) / Real(2)
+    m = wp.min(a, Real(source._GELU_CLAMP))
+    # Products round separately (no FMA contraction), as when the budget was measured.
+    k = Real(source._K_GELU_ERFC) + native_mul(native_mul(Real(source._K_GELU_ERFC_ARG), m), m)
+    return q, native_mul(native_mul(k, Real(EPS)), q) + Real(GUARD)
 
 
-@cache
-def gelu_ratio_function(dtype: type, degree: int = 2) -> wp.Function:
-    """ratio(c, x) -> vec2: outward bound for the degree-d GELU remainder ratio."""
-    if degree not in (1, 2, 3):
-        raise ValueError("Warp gelu ratios support degrees 1, 2, 3")
-    tail = _tail_function(dtype)
-    info = np.finfo(numpy_dtype(dtype))
-    eps, guard = float(info.eps), float(8 * info.tiny)
-    terms = source._GELU_SERIES_TERMS_F32 if dtype == wp.float32 else source._GELU_SERIES_TERMS_F64
-    inv_sqrt_2pi = float(1 / np.sqrt(2 * np.pi))
-    previous_degree_scale = 1 / max(degree - 1, 1)
-    interval = dtype_to_vec2_map[dtype]
-
-    @wp.func
-    def ratio(x0: dtype, x: dtype) -> interval:
-        flip = x0 > dtype(0)
-        c = x0
-        endpoint = x
-        if flip:
-            c = -x0
-            endpoint = -x
-        t = endpoint - c
-        m = wp.min(-c, dtype(source._GELU_CLAMP))
-        density = wp.exp(-(m * m) / dtype(2)) * dtype(inv_sqrt_2pi)
-        density_error = (dtype(source._K_GELU_DENSITY) + m * m) * dtype(eps) * density + dtype(
-            guard
-        )
-        top = dtype(0)
-        top_error = dtype(0)
-        below = dtype(0)
-        below_error = dtype(0)
-        if wp.abs(t) * wp.max(m, dtype(1)) <= dtype(source._GELU_T_SERIES):
-            # Gaussian-density coefficients b and their magnitude bounds u.
-            # Advance to b_(d-1), then accumulate the degree-d ratio forward.
-            b = dtype(1)
-            b_prev = dtype(0)
-            u = dtype(1)
-            u_prev = dtype(0)
-            for k in range(1, wp.static(degree)):
-                b_next = (m * b - b_prev) * (dtype(1) / dtype(k))
-                u_next = (m * u + u_prev) * (dtype(1) / dtype(k))
-                b_prev = b
-                u_prev = u
-                b = b_next
-                u = u_next
-            series_value = b * dtype(wp.static(1.0 / degree))
-            series_scale = u * dtype(wp.static(1.0 / degree))
-            first_value = b_prev * dtype(wp.static(previous_degree_scale))
-            first_scale = u_prev * dtype(wp.static(previous_degree_scale))
-            power = dtype(1)
-            absolute_power = dtype(1)
-            for k in range(wp.static(degree), wp.static(terms)):
-                b_next = (m * b - b_prev) * (dtype(1) / dtype(k))
-                u_next = (m * u + u_prev) * (dtype(1) / dtype(k))
-                b_prev = b
-                u_prev = u
-                b = b_next
-                u = u_next
-                power = power * t
-                absolute_power = absolute_power * wp.abs(t)
-                series_value = series_value + b * (dtype(1) / dtype(k + 1)) * power
-                series_scale = series_scale + u * (dtype(1) / dtype(k + 1)) * absolute_power
-            series_error_scale = (
-                density_error + dtype(wp.static(source._K_GELU_SERIES * eps)) * density
-            )
-            top = density * series_value
-            top_error = series_error_scale * series_scale
-            if wp.static(degree > 1):
-                below = density * (first_value + t * series_value)
-                below_error = series_error_scale * (first_scale + wp.abs(t) * series_scale)
+def ratio(x0: Real, x: Real) -> Interval:
+    """Outward bound for the degree-D GELU remainder ratio (JAX ``_gelu_ratio``)."""
+    c, endpoint, flip = reflect(x0, x)
+    t = endpoint - c
+    m = wp.min(-c, Real(source._GELU_CLAMP))
+    density = wp.exp(-(m * m) / Real(2)) * Real(_INV_SQRT_2PI)
+    density_error = (Real(source._K_GELU_DENSITY) + m * m) * Real(EPS) * density + Real(
+        wp.static(GUARD)
+    )
+    top = Real(0)
+    top_error = Real(0)
+    below = Real(0)
+    below_error = Real(0)
+    if wp.abs(t) * wp.max(m, Real(1)) <= Real(source._GELU_T_SERIES):
+        # Gaussian-density coefficients b and their magnitude bounds u.
+        # Advance to b_(D-1), then accumulate the degree-D ratio forward.
+        b = Real(1)
+        b_prev = Real(0)
+        u = Real(1)
+        u_prev = Real(0)
+        for k in range(1, wp.static(D)):
+            b_next = (m * b - b_prev) * (Real(1) / Real(k))
+            u_next = (m * u + u_prev) * (Real(1) / Real(k))
+            b_prev = b
+            u_prev = u
+            b = b_next
+            u = u_next
+        series_value = b * Real(wp.static(1.0 / D))
+        series_scale = u * Real(wp.static(1.0 / D))
+        first_value = b_prev * Real(wp.static(1 / max(D - 1, 1)))
+        first_scale = u_prev * Real(wp.static(1 / max(D - 1, 1)))
+        power = Real(1)
+        absolute_power = Real(1)
+        for k in range(wp.static(D), wp.static(TERMS)):
+            b_next = (m * b - b_prev) * (Real(1) / Real(k))
+            u_next = (m * u + u_prev) * (Real(1) / Real(k))
+            b_prev = b
+            u_prev = u
+            b = b_next
+            u = u_next
+            power = power * t
+            absolute_power = absolute_power * wp.abs(t)
+            series_value = series_value + b * (Real(1) / Real(k + 1)) * power
+            series_scale = series_scale + u * (Real(1) / Real(k + 1)) * absolute_power
+        series_error_scale = density_error + Real(wp.static(source._K_GELU_SERIES * EPS)) * density
+        top = density * series_value
+        top_error = series_error_scale * series_scale
+        if wp.static(D > 1):
+            below = density * (first_value + t * series_value)
+            below_error = series_error_scale * (first_scale + wp.abs(t) * series_scale)
+    else:
+        qx, ex = tail(endpoint)
+        qc, ec = tail(c)
+        difference = qx - qc
+        error = ex + ec + Real(EPS) * wp.abs(difference)
+        if endpoint > Real(0):
+            difference = (Real(1) - qx) - qc
+            error = ex + ec + Real(EPS) * (wp.abs(difference) + Real(1))
+        # Separate divisions avoid overflowing t**D.
+        span = wp.abs(t)
+        direct_value = difference / t
+        direct_error = error / span + Real(EPS) * wp.abs(direct_value)
+        # Retain the previous order for R_Phi,D-1 in the GELU identity.
+        previous_value = Real(0)
+        previous_error = Real(0)
+        if wp.static(D >= 2):
+            previous_value = direct_value
+            previous_error = direct_error
+            direct_value = (previous_value - density) / t
+            direct_error = (
+                previous_error + density_error + Real(EPS) * (wp.abs(previous_value) + density)
+            ) / span
+            direct_error = direct_error + Real(EPS) * wp.abs(direct_value)
+        if wp.static(D == 3):
+            correction = c * density / Real(2)
+            correction_error = m * density_error / Real(2) + Real(EPS) * wp.abs(correction)
+            previous_value = direct_value
+            previous_error = direct_error
+            direct_value = (previous_value + correction) / t
+            direct_error = (
+                previous_error
+                + correction_error
+                + Real(EPS) * (wp.abs(previous_value) + wp.abs(correction))
+            ) / span
+            direct_error = direct_error + Real(EPS) * wp.abs(direct_value)
+        top = direct_value
+        top_error = Real(source._K_GELU_DIRECT) * direct_error
+        below = previous_value
+        below_error = Real(source._K_GELU_DIRECT) * previous_error
+    # R_Phi,k(-x0, -x) = (-1)**(k+1)*R_Phi,k(x0, x): even orders change sign.
+    if flip:
+        if wp.static(D % 2 == 0):
+            top = -top
         else:
-            qx, ex = tail(endpoint)
-            qc, ec = tail(c)
-            difference = qx - qc
-            error = ex + ec + dtype(eps) * wp.abs(difference)
-            if endpoint > dtype(0):
-                difference = (dtype(1) - qx) - qc
-                error = ex + ec + dtype(eps) * (wp.abs(difference) + dtype(1))
-            # Separate divisions avoid overflowing t**d.
-            span = wp.abs(t)
-            direct_value = difference / t
-            direct_error = error / span + dtype(eps) * wp.abs(direct_value)
-            # Retain the previous order for R_Phi,d-1 in the GELU identity.
-            previous_value = dtype(0)
-            previous_error = dtype(0)
-            if wp.static(degree >= 2):
-                previous_value = direct_value
-                previous_error = direct_error
-                direct_value = (previous_value - density) / t
-                direct_error = (
-                    previous_error + density_error + dtype(eps) * (wp.abs(previous_value) + density)
-                ) / span
-                direct_error = direct_error + dtype(eps) * wp.abs(direct_value)
-            if wp.static(degree == 3):
-                correction = c * density / dtype(2)
-                correction_error = m * density_error / dtype(2) + dtype(eps) * wp.abs(correction)
-                previous_value = direct_value
-                previous_error = direct_error
-                direct_value = (previous_value + correction) / t
-                direct_error = (
-                    previous_error
-                    + correction_error
-                    + dtype(eps) * (wp.abs(previous_value) + wp.abs(correction))
-                ) / span
-                direct_error = direct_error + dtype(eps) * wp.abs(direct_value)
-            top = direct_value
-            top_error = dtype(source._K_GELU_DIRECT) * direct_error
-            below = previous_value
-            below_error = dtype(source._K_GELU_DIRECT) * previous_error
-        # R_Phi,k(-x0, -x) = (-1)**(k+1)*R_Phi,k(x0, x): even orders change sign.
-        if flip:
-            if wp.static(degree % 2 == 0):
-                top = -top
-            else:
-                below = -below
-        if wp.static(degree == 1):
-            # R_Phi,0 = Phi(x), unreflected, from the tail on x's side.
-            q, error = tail(x)
-            below = q
-            below_error = error
-            if x > dtype(0):
-                below = dtype(1) - q
-                below_error = error + dtype(eps) * below
-        scaled_top = x0 * top
-        value = scaled_top + below
-        pad = (
-            wp.abs(x0) * top_error
-            + below_error
-            + dtype(wp.static(source._K_GELU_COMBINE * eps)) * (wp.abs(scaled_top) + wp.abs(below))
-            + dtype(guard)
-        )
-        return interval(value - pad, value + pad)
-
-    return ratio
+            below = -below
+    if wp.static(D == 1):
+        # R_Phi,0 = Phi(x), unreflected, from the tail on x's side.
+        q, error = tail(x)
+        below = q
+        below_error = error
+        if x > Real(0):
+            below = Real(1) - q
+            below_error = error + Real(EPS) * below
+    scaled_top = x0 * top
+    value = scaled_top + below
+    pad = (
+        wp.abs(x0) * top_error
+        + below_error
+        + Real(wp.static(source._K_GELU_COMBINE * EPS)) * (wp.abs(scaled_top) + wp.abs(below))
+        + Real(GUARD)
+    )
+    return Interval(value - pad, value + pad)
 
 
-@cache
-def gelu_coefficient_function(dtype: type, degree: int) -> wp.Function:
-    """top(c, lower, upper) -> vec2: the JAX gelu*_coefficient_bounds rule."""
-    ratio = gelu_ratio_function(dtype, degree)
+def native(c: Real):
+    """(p0, p1, p2) = native JAX exact gelu, its JVP and half its second JVP at c.
+
+    jax.nn.gelu(approximate=False) is h*erfc(y) with h = 0.5*c, y = -c*s and
+    s = sqrt(1/2) rounded; erfc's JVP is -2/sqrt(pi)*exp(-y**2). XLA folds the
+    constant chain: with e = exp(-y*y), p1 = 0.5*erfc + h*(e*k1) and
+    2*p2 = g + (g + h*((-(-c*k3))*e*k1)) with g = e*k2, where k1 = 2*s/sqrt(pi),
+    k2 = s*k1 and k3 = -2*s*s, each rounded as the optimized HLO prints them.
+    NATIVE holds (s, k1, k2, k3).
+    """
+    s, k1, k2, k3 = (
+        Real(wp.static(NATIVE[0])),
+        Real(wp.static(NATIVE[1])),
+        Real(wp.static(NATIVE[2])),
+        Real(wp.static(NATIVE[3])),
+    )
+    n = -c
+    y = native_mul(n, s)
+    h = native_mul(c, Real(0.5))
+    value = erfc(y)
+    e = wp.exp(-native_mul(y, y))
+    p1 = native_add(native_mul(value, Real(0.5)), native_mul(h, native_mul(e, k1)))
+    g = native_mul(e, k2)
+    inner = native_mul(h, native_mul(native_mul(-native_mul(n, k3), e), k1))
+    return native_mul(h, value), p1, native_mul(native_add(g, native_add(g, inner)), Real(0.5))
+
+
+def top(c: Real, lo: Real, hi: Real) -> Interval:
+    """The JAX gelu*_coefficient_bounds rule for degree D (TOP, built in rules).
+
+    D = 1: secant hull with slope extrema at +/-sqrt(2) (split rule).
+    D = 2: Theorem 2 on the closed window [-2, 2], else endpoints/Corollary 1.
+    D = 3: endpoints/Corollary 1 over the turning points of f'''.
+    """
+    return TOP(c, lo, hi)
+
+
+def setup(dtype, degree):
+    native_mul, native_add, _, _ = native_jax(dtype)
+    single = dtype == wp.float32
+    return {
+        "TERMS": source._GELU_SERIES_TERMS_F32 if single else source._GELU_SERIES_TERMS_F64,
+        "HALF_SQRT": float(numpy_dtype(dtype).type(np.sqrt(0.5))),
+        "NATIVE": (0.707106769, 0.797884583, 0.398942292, -0.99999994)
+        if single
+        else (0.70710678118654757, 0.79788456080286541, 0.3989422804014327, -1.0000000000000002),
+        "erfc": native_erfc(dtype),
+        "native_mul": native_mul,
+        "native_add": native_add,
+    }
+
+
+def rules(dtype, degree, functions):
+    ratio = functions["ratio"]
     if degree == 1:
-        return slope_extrema_function(
-            dtype,
-            ratio,
-            source._GELU_A,
-            source._GELU_SLOPE_PEAK,
-            source._GELU_SLOPE_TROUGH,
+        rule = slope_extrema_function(
+            dtype, ratio, source._GELU_A, source._GELU_SLOPE_PEAK, source._GELU_SLOPE_TROUGH
         )
-    if degree == 2:
+    elif degree == 2:
         # The window edge 2 is exact in both dtypes, so the closed window is used.
-        return turning_point_range_function(
+        rule = turning_point_range_function(
             dtype,
             ratio,
             (
@@ -339,59 +373,27 @@ def gelu_coefficient_function(dtype: type, degree: int) -> wp.Function:
             ),
             symmetric_window=source._GELU_B,
         )
-    if degree != 3:
-        raise ValueError("Warp gelu enclosures support degrees 1, 2, 3")
-    return turning_point_range_function(
-        dtype,
-        ratio,
-        (
-            (-source._GELU_C2, -source._GELU_CUBIC_C2),
-            (-source._GELU_C1, source._GELU_CUBIC_C1),
-            (source._GELU_C1, -source._GELU_CUBIC_C1),
-            (source._GELU_C2, source._GELU_CUBIC_C2),
-        ),
-    )
-
-
-@cache
-def gelu_native_coefficients(dtype: type) -> wp.Function:
-    """(p0, p1, p2) = native JAX exact gelu, its JVP and half its second JVP at c.
-
-    jax.nn.gelu(approximate=False) is h*erfc(y) with h = 0.5*c, y = -c*s and
-    s = sqrt(1/2) rounded; erfc's JVP is -2/sqrt(pi)*exp(-y**2). XLA folds the
-    constant chain: with e = exp(-y*y), p1 = 0.5*erfc + h*(e*k1) and
-    2*p2 = g + (g + h*((-(-c*k3))*e*k1)) with g = e*k2, where k1 = 2*s/sqrt(pi),
-    k2 = s*k1 and k3 = -2*s*s, each rounded as the optimized HLO prints them.
-    """
-    mul, add, _, _ = native_jax(dtype)
-    erfc = native_erfc(dtype)
-    if dtype == wp.float32:
-        s, k1, k2, k3 = 0.707106769, 0.797884583, 0.398942292, -0.99999994
     else:
-        s, k1, k2, k3 = (
-            0.70710678118654757,
-            0.79788456080286541,
-            0.3989422804014327,
-            -1.0000000000000002,
+        rule = turning_point_range_function(
+            dtype,
+            ratio,
+            (
+                (-source._GELU_C2, -source._GELU_CUBIC_C2),
+                (-source._GELU_C1, source._GELU_CUBIC_C1),
+                (source._GELU_C1, -source._GELU_CUBIC_C1),
+                (source._GELU_C2, source._GELU_CUBIC_C2),
+            ),
         )
-
-    @wp.func
-    def coefficients(c: dtype):
-        n = -c
-        y = mul(n, dtype(s))
-        h = mul(c, dtype(0.5))
-        value = erfc(y)
-        e = wp.exp(-mul(y, y))
-        p1 = add(mul(value, dtype(0.5)), mul(h, mul(e, dtype(k1))))
-        g = mul(e, dtype(k2))
-        inner = mul(h, mul(mul(-mul(n, dtype(k3)), e), dtype(k1)))
-        return mul(h, value), p1, mul(add(g, add(g, inner)), dtype(0.5))
-
-    return coefficients
+    return {"TOP": rule}
 
 
-@cache
-def gelu_enclosure_function(dtype: type, degree: int) -> wp.Function:
-    """enclose(c, lo, hi) -> degree struct from ``get_enclosure_types(dtype)``."""
-    top = gelu_coefficient_function(dtype, degree)
-    return enclosure_from(dtype, degree, gelu_native_coefficients(dtype), top)
+GELU = WarpPrimitive(
+    "gelu",
+    (1, 2, 3),
+    ratio=ratio,
+    native=native,
+    top=top,
+    helpers=(tail,),
+    setup=setup,
+    rules=rules,
+)

@@ -11,264 +11,237 @@ algebraic simplification (``common.native_jax``):
 * cbrt: f1 = (1/(u*u))*fl(1/3), (u, f1, (f1*((1/(u*(u*u)))*-2))*fl(fl(1/3)/2));
 * pow: (P(c, p), P(c, p1)*p, P(c, p2)*fl(p*p1)/2) with p1 = fl(p - 1), p2 = fl(p1 - 1)
   and P(x, e) = 1, x, x*x, x*(x*x) or 1/x for e = 0, 1, 2, 3, -1, else pow(x, e).
+
+Each (exponent, native) pair is its own specialization: the plan's formula
+class (KIND), domain rule and tables are compile-time names. See
+``common.primitive`` for ``Real``, ``Interval`` and the bound names.
 """
 
-from functools import cache
-
-import numpy as np
 import warp as wp
 
 from jnp_bounds.primitive_constants import pow as source
 from jnp_bounds.warp_kernels.common.native_jax import native_jax, native_roots
-from jnp_bounds.warp_kernels.common.scalar_enclosures import (
-    enclosure_from,
-    numpy_dtype,
+from jnp_bounds.warp_kernels.common.primitive import (
+    EPS,
+    GUARD,
+    D,
+    Interval,
+    Real,
+    WarpPrimitive,
+    bound_in_setup,
 )
+from jnp_bounds.warp_kernels.common.scalar_enclosures import numpy_dtype
+from jnp_bounds.warp_kernels.common.scalar_math import endpoint_rule, horner_function
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
-from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
+
+KIND = bound_in_setup("KIND")  # constant, polynomial, general, sqrt, rsqrt, cbrt, reciprocal
+NATIVE = bound_in_setup("NATIVE")  # the bound JAX primitive: sqrt, rsqrt, cbrt or pow
+DOMAIN = bound_in_setup("DOMAIN")  # see primitive_constants.pow.PowPlan.domain
+PLAN = bound_in_setup("PLAN")  # primitive_constants.pow.PowPlan
+INCREASING = bound_in_setup("INCREASING")  # f^(D) increasing for x > 0
+FLIPS = bound_in_setup("FLIPS")  # the endpoint order reverses on x < 0
+LOWER_WEIGHTS = bound_in_setup("LOWER_WEIGHTS")  # (2 + 2D + i)*|binom(p, i)|, i < D
+THIRD = bound_in_setup("THIRD")  # fl(1/3) and fl(fl(1/3)/2) for cbrt
+POWER_SCALES = bound_in_setup("POWER_SCALES")  # fl(p) and fl(p*fl(p - 1))/2 for pow
+binomial_series = bound_in_setup("binomial_series")  # B_{p,D}(t) near the center
+binomial_weights = bound_in_setup("binomial_weights")  # its rounding weights in |t|
+expm1 = bound_in_setup("expm1")
+native_sqrt = bound_in_setup("native_sqrt")
+native_rsqrt = bound_in_setup("native_rsqrt")
+native_cbrt = bound_in_setup("native_cbrt")
+native_pow = bound_in_setup("native_pow")
+native_power0 = bound_in_setup("native_power0")  # P(x, p)
+native_power1 = bound_in_setup("native_power1")  # P(x, p - 1)
+native_power2 = bound_in_setup("native_power2")  # P(x, p - 2)
+native_mul = bound_in_setup("native_mul")
+native_add = bound_in_setup("native_add")
+native_div = bound_in_setup("native_div")
 
 
-def _plan(dtype: type, degree: int, exponent: float, native: str) -> source.PowPlan:
-    return source.plan(exponent, native, degree, numpy_dtype(dtype))
-
-
-@cache
-def _padded_function(dtype: type) -> wp.Function:
+def padded(value: Real, pad: Real) -> Interval:
     """[value - pad, value + pad], or [-inf, inf] where either is not finite."""
-    interval = dtype_to_vec2_map[dtype]
-
-    @wp.func
-    def padded(value: dtype, pad: dtype) -> interval:
-        if wp.isfinite(value) and wp.isfinite(pad):
-            return interval(value - pad, value + pad)
-        return interval(dtype(-wp.inf), dtype(wp.inf))
-
-    return padded
+    if wp.isfinite(value) and wp.isfinite(pad):
+        return Interval(value - pad, value + pad)
+    return Interval(Real(-wp.inf), Real(wp.inf))
 
 
-def _root_ratio(dtype: type, plan: source.PowPlan) -> wp.Function:
-    """Cancellation-free quotients, as ``enclosures._root_ratio``."""
-    sqrt, _, cbrt, _ = native_roots(dtype)
-    padded = _padded_function(dtype)
-    interval = dtype_to_vec2_map[dtype]
-    info = np.finfo(numpy_dtype(dtype))
-    k, tiny = float(source._K_ROOT * info.eps), float(8 * info.tiny)
-    kind, d = plan.kind, plan.degree
-
-    if kind == "reciprocal":
-
-        @wp.func
-        def quotient(c: dtype, x: dtype) -> dtype:
-            b = dtype(1) / c
-            a = dtype(1) / x
-            if wp.static(d == 1):
-                return -a * b
-            if wp.static(d == 2):
-                return b * b * a
-            return -(b * b) * b * a
-
-    elif kind == "cbrt":
-
-        @wp.func
-        def quotient(c: dtype, x: dtype) -> dtype:
-            u = cbrt(x)
-            v = cbrt(c)
-            r = dtype(1) / (u * (u + v) + v * v)
-            b = dtype(1) / v
-            if wp.static(d == 1):
-                return r
-            if wp.static(d == 2):
-                return -((u + dtype(2) * v) * r) * (r * b * b) / dtype(3)
-            numerator = ((u + dtype(3) * v) * u + dtype(6) * (v * v)) * u + dtype(5) * (v * v) * v
-            return (numerator * r) * (r * b) * (r * b) * (b * b * b) / dtype(9)
-
-    elif kind == "sqrt":
-
-        @wp.func
-        def quotient(c: dtype, x: dtype) -> dtype:
-            u = sqrt(x)
-            v = sqrt(c)
-            r = dtype(1) / (u + v)
-            b = dtype(1) / v
-            if wp.static(d == 1):
-                return r
-            if wp.static(d == 2):
-                return -(r * (r * b)) / dtype(2)
-            return ((u + dtype(3) * v) * r) * (r * b) * (r * b) * b / dtype(8)
-
+def root_quotient(c: Real, x: Real) -> Real:
+    """Cancellation-free quotients for 1/x, the real cube root, sqrt and rsqrt."""
+    if wp.static(KIND == "reciprocal"):
+        b = Real(1) / c
+        a = Real(1) / x
+        if wp.static(D == 1):
+            return -a * b
+        if wp.static(D == 2):
+            return b * b * a
+        return -(b * b) * b * a
+    elif wp.static(KIND == "cbrt"):
+        u = native_cbrt(x)
+        v = native_cbrt(c)
+        r = Real(1) / (u * (u + v) + v * v)
+        b = Real(1) / v
+        if wp.static(D == 1):
+            return r
+        if wp.static(D == 2):
+            return -((u + Real(2) * v) * r) * (r * b * b) / Real(3)
+        numerator = ((u + Real(3) * v) * u + Real(6) * (v * v)) * u + Real(5) * (v * v) * v
+        return (numerator * r) * (r * b) * (r * b) * (b * b * b) / Real(9)
+    elif wp.static(KIND == "sqrt"):
+        u = native_sqrt(x)
+        v = native_sqrt(c)
+        r = Real(1) / (u + v)
+        b = Real(1) / v
+        if wp.static(D == 1):
+            return r
+        if wp.static(D == 2):
+            return -(r * (r * b)) / Real(2)
+        return ((u + Real(3) * v) * r) * (r * b) * (r * b) * b / Real(8)
     else:  # rsqrt
-
-        @wp.func
-        def quotient(c: dtype, x: dtype) -> dtype:
-            u = sqrt(x)
-            v = sqrt(c)
-            r = dtype(1) / (u + v)
-            b = dtype(1) / v
-            g = (dtype(1) / u * b) * r
-            if wp.static(d == 1):
-                return -g
-            if wp.static(d == 2):
-                return ((u + dtype(2) * v) * r) * g * (b * b) / dtype(2)
-            numerator = (dtype(3) * u + dtype(9) * v) * u + dtype(8) * (v * v)
-            return -(numerator * r * r) * g * ((b * b) * (b * b)) / dtype(8)
-
-    @wp.func
-    def ratio(c: dtype, x: dtype) -> interval:
-        value = quotient(c, x)
-        return padded(value, dtype(wp.static(k)) * wp.abs(value) + dtype(wp.static(tiny)))
-
-    return ratio
+        u = native_sqrt(x)
+        v = native_sqrt(c)
+        r = Real(1) / (u + v)
+        b = Real(1) / v
+        g = (Real(1) / u * b) * r
+        if wp.static(D == 1):
+            return -g
+        if wp.static(D == 2):
+            return ((u + Real(2) * v) * r) * g * (b * b) / Real(2)
+        numerator = (Real(3) * u + Real(9) * v) * u + Real(8) * (v * v)
+        return -(numerator * r * r) * g * ((b * b) * (b * b)) / Real(8)
 
 
-def _polynomial_ratio(dtype: type, plan: source.PowPlan) -> wp.Function:
-    """sum_j binom(n, d + j) c**(n-d-j) z**j, as ``enclosures._polynomial_ratio``."""
-    padded = _padded_function(dtype)
-    interval = dtype_to_vec2_map[dtype]
-    info = np.finfo(numpy_dtype(dtype))
-    count = len(plan.series)
-    # Include the whole table in Warp's declaration-time function identity.
-    # A Python tuple indexed by the unrolled loop is only resolved later;
-    # tables with the same length/last entry could otherwise share a function.
-    series = wp.types.vector(length=count, dtype=dtype)(*plan.series)
-    k, tiny = float(source._K_SERIES * count * info.eps), float(8 * info.tiny)
-
-    @wp.func
-    def ratio(c: dtype, x: dtype) -> interval:
-        z = x - c
-        center_power = dtype(1)
-        value = dtype(wp.static(series[-1]))
-        scale = wp.abs(value)
-        for i in range(wp.static(count - 1)):
-            center_power = center_power * c
-            coefficient = dtype(wp.static(series[count - 2 - i])) * center_power
-            value = value * z + coefficient
-            scale = scale * wp.abs(z) + wp.abs(coefficient)
-        return padded(value, dtype(wp.static(k)) * scale + dtype(wp.static(tiny)))
-
-    return ratio
+def polynomial_ratio(c: Real, x: Real) -> Interval:
+    """sum_j binom(n, D + j) c**(n-D-j) z**j for an integer n > D, in z = x - c."""
+    z = x - c
+    center_power = Real(1)
+    value = Real(wp.static(PLAN.series[-1]))
+    scale = wp.abs(value)
+    for i in range(wp.static(len(PLAN.series) - 1)):
+        center_power = center_power * c
+        coefficient = Real(wp.static(PLAN.series[len(PLAN.series) - 2 - i])) * center_power
+        value = value * z + coefficient
+        scale = scale * wp.abs(z) + wp.abs(coefficient)
+    # Each term carries at most len(series) roundings: c**k, Horner steps and z.
+    pad = Real(wp.static(source._K_SERIES * len(PLAN.series) * EPS)) * scale
+    return padded(value, pad + Real(wp.static(GUARD)))
 
 
-def _general_ratio(dtype: type, plan: source.PowPlan) -> wp.Function:
-    """Series near the center, expm1(p*log(x/c)) away, as ``enclosures._general_ratio``."""
-    _, expm1 = transcendentals(dtype)
-    _, _, _, power = native_roots(dtype)
-    padded = _padded_function(dtype)
-    interval = dtype_to_vec2_map[dtype]
-    info = np.finfo(numpy_dtype(dtype))
-    eps, tiny = float(info.eps), float(8 * info.tiny)
-    p, d = plan.exponent, plan.degree
-    series, weights, lower = plan.series, plan.weights, plan.lower
-    count = len(series)
-    # Away from the center, (1 + 2d + i)*|binom(p, i)| weights the term t**i.
-    lower_weights = [(2 + 2 * d + i) * abs(coefficient) for i, coefficient in enumerate(lower)]
-
-    @wp.func
-    def ratio(c: dtype, x: dtype) -> interval:
-        t = (x - c) / c
-        factor = dtype(0)
-        pad = dtype(0)
-        if wp.abs(t) <= dtype(wp.static(plan.t_series)):
-            abs_t = wp.abs(t)
-            factor = dtype(wp.static(series[-1]))
-            weight = dtype(wp.static(weights[-1]))
-            for i in range(wp.static(count - 1)):
-                factor = factor * t + dtype(wp.static(series[count - 2 - i]))
-                weight = weight * abs_t + dtype(wp.static(weights[count - 2 - i]))
-            pad = dtype(wp.static(source._K_SERIES * eps)) * weight + dtype(wp.static(plan.tail))
-        else:
-            log_ratio = wp.log(x / c)
-            expm1_value = expm1(dtype(wp.static(p)) * log_ratio)
-            factor = expm1_value
-            magnitude = dtype(wp.static(1 + 2 * d)) * wp.abs(expm1_value)
-            term = dtype(1)
-            for i in range(wp.static(d - 1)):
-                term = term * t
-                factor = factor - dtype(wp.static(lower[i])) * term
-                magnitude = magnitude + dtype(wp.static(lower_weights[i])) * wp.abs(term)
-            magnitude = magnitude + (expm1_value + dtype(1)) * dtype(wp.static(abs(p))) * (
-                dtype(1) + dtype(2) * wp.abs(log_ratio)
-            )
-            pad = dtype(wp.static(source._K_AWAY * eps)) * magnitude
-            for _ in range(wp.static(d)):
-                factor = factor / t
-                pad = pad / wp.abs(t)
-        scale = power(c, dtype(wp.static(p - d)))
-        value = scale * factor
-        pad = (
-            wp.abs(scale) * pad
-            + dtype(wp.static(source._K_SCALE * eps)) * wp.abs(value)
-            + dtype(wp.static(tiny))
+def general_ratio(c: Real, x: Real) -> Interval:
+    """Binomial series near the center, expm1(p*log(x/c)) away from it."""
+    t = (x - c) / c
+    factor = Real(0)
+    pad = Real(0)
+    if wp.abs(t) <= Real(wp.static(PLAN.t_series)):
+        factor = binomial_series(t)
+        weight = binomial_weights(wp.abs(t))
+        pad = Real(wp.static(source._K_SERIES * EPS)) * weight + Real(wp.static(PLAN.tail))
+    else:
+        log_ratio = wp.log(x / c)
+        expm1_value = expm1(Real(wp.static(PLAN.exponent)) * log_ratio)
+        factor = expm1_value
+        magnitude = Real(wp.static(1 + 2 * D)) * wp.abs(expm1_value)
+        term = Real(1)
+        for i in range(wp.static(D - 1)):
+            term = term * t
+            factor = factor - Real(wp.static(PLAN.lower[i])) * term
+            magnitude = magnitude + Real(wp.static(LOWER_WEIGHTS[i])) * wp.abs(term)
+        magnitude = magnitude + (expm1_value + Real(1)) * Real(wp.static(abs(PLAN.exponent))) * (
+            Real(1) + Real(2) * wp.abs(log_ratio)
         )
+        pad = Real(wp.static(source._K_AWAY * EPS)) * magnitude
+        for _ in range(wp.static(D)):
+            factor = factor / t
+            pad = pad / wp.abs(t)
+    scale = native_pow(c, Real(wp.static(PLAN.exponent - D)))
+    value = scale * factor
+    pad = (
+        wp.abs(scale) * pad
+        + Real(wp.static(source._K_SCALE * EPS)) * wp.abs(value)
+        + Real(wp.static(GUARD))
+    )
+    return padded(value, pad)
+
+
+def ratio(c: Real, x: Real) -> Interval:
+    """Outward bound for the degree-D remainder ratio, [-inf, inf] where not finite."""
+    if wp.static(KIND == "constant"):
+        return Interval(Real(wp.static(PLAN.top)), Real(wp.static(PLAN.top)))
+    elif wp.static(KIND == "polynomial"):
+        return polynomial_ratio(c, x)
+    elif wp.static(KIND == "general"):
+        return general_ratio(c, x)
+    else:
+        value = root_quotient(c, x)
+        pad = Real(wp.static(source._K_ROOT * EPS)) * wp.abs(value) + Real(wp.static(GUARD))
         return padded(value, pad)
 
-    return ratio
+
+def valid(c: Real, lo: Real, hi: Real) -> bool:
+    """The plan's domain contract; the region contains c."""
+    if not (wp.isfinite(c) and wp.isfinite(lo) and wp.isfinite(hi)):
+        return False
+    if wp.static(DOMAIN == "all"):
+        return True
+    if wp.static(DOMAIN == "nonnegative_or_nonpositive"):
+        return lo >= Real(0) or hi <= Real(0)
+    if wp.static(DOMAIN == "sign_consistent"):
+        return lo > Real(0) or hi < Real(0)
+    if wp.static(DOMAIN == "sqrt"):
+        return lo >= Real(0) and c > Real(0)
+    return lo > Real(0)
 
 
-@cache
-def pow_ratio_function(dtype: type, degree: int, *, exponent: float, native: str) -> wp.Function:
-    """ratio(c, x) -> vec2: outward bound for the degree-d remainder ratio, [-inf, inf]
-    where it is not finite. Same classes, constants and padding as the JAX helper."""
-    plan = _plan(dtype, degree, exponent, native)
-    interval = dtype_to_vec2_map[dtype]
-    if plan.kind == "constant":
-        top = plan.top
-
-        @wp.func
-        def ratio(c: dtype, x: dtype) -> interval:
-            return interval(dtype(wp.static(top)), dtype(wp.static(top)))
-
-        return ratio
-    if plan.kind == "polynomial":
-        return _polynomial_ratio(dtype, plan)
-    if plan.kind == "general":
-        return _general_ratio(dtype, plan)
-    return _root_ratio(dtype, plan)
+def top(c: Real, lo: Real, hi: Real) -> Interval:
+    """Theorem 1 endpoints in the order of f^(D+1)'s sign; NaN for invalid lanes."""
+    if not valid(c, lo, hi):
+        return Interval(Real(wp.nan), Real(wp.nan))
+    at_lo = ratio(c, lo)
+    at_hi = ratio(c, hi)
+    is_increasing = wp.static(INCREASING)
+    # x**(p - D - 1) has an odd power on x < 0: the order reverses there.
+    if wp.static(FLIPS) and hi <= Real(0) and lo < Real(0):
+        is_increasing = not is_increasing
+    return endpoint_rule(at_lo, at_hi, is_increasing)
 
 
-def _domain_function(dtype: type, domain: str) -> wp.Function:
-    """valid(c, lo, hi): the plan's domain contract, as ``enclosures.valid_region``."""
-
-    @wp.func
-    def valid(c: dtype, lo: dtype, hi: dtype) -> bool:
-        if not (wp.isfinite(c) and wp.isfinite(lo) and wp.isfinite(hi)):
-            return False
-        if wp.static(domain == "all"):
-            return True
-        if wp.static(domain == "nonnegative_or_nonpositive"):
-            return lo >= dtype(0) or hi <= dtype(0)
-        if wp.static(domain == "sign_consistent"):
-            return lo > dtype(0) or hi < dtype(0)
-        if wp.static(domain == "sqrt"):
-            return lo >= dtype(0) and c > dtype(0)
-        return lo > dtype(0)
-
-    return valid
-
-
-def _top_function(dtype: type, plan: source.PowPlan, ratio: wp.Function) -> wp.Function:
-    """Theorem 1 endpoints in the order of f^(d+1)'s sign; NaN for invalid lanes."""
-    valid = _domain_function(dtype, plan.domain)
-    interval = dtype_to_vec2_map[dtype]
-    increasing = plan.increasing
-    flips_on_negative = (
-        plan.negative_increasing is not None and plan.negative_increasing != increasing
-    )
-
-    @wp.func
-    def top(c: dtype, lo: dtype, hi: dtype) -> interval:
-        if not valid(c, lo, hi):
-            return interval(dtype(wp.nan), dtype(wp.nan))
-        at_lo = ratio(c, lo)
-        at_hi = ratio(c, hi)
-        is_increasing = wp.static(increasing)
-        # x**(p - d - 1) has an odd power on x < 0: the order reverses there.
-        if wp.static(flips_on_negative) and hi <= dtype(0) and lo < dtype(0):
-            is_increasing = not is_increasing
-        if is_increasing:
-            return interval(at_lo[0], at_hi[1])
-        return interval(at_hi[0], at_lo[1])
-
-    return top
+def native(c: Real):
+    """(p0, p1, p2): native JAX f, its JVP and half its second JVP (module docstring)."""
+    if wp.static(NATIVE == "sqrt"):
+        s = native_sqrt(c)
+        half = Real(0.5)
+        p2 = native_mul(
+            native_mul(
+                native_mul(-native_div(half, s), half), native_div(Real(1), native_mul(s, s))
+            ),
+            half,
+        )
+        return s, native_mul(half, native_rsqrt(c)), p2
+    elif wp.static(NATIVE == "rsqrt"):
+        r = native_rsqrt(c)
+        q = native_mul(native_div(r, c), Real(-0.5))
+        p2 = native_mul(
+            native_add(
+                native_div(q, c),
+                native_mul(native_mul(r, Real(-1)), native_div(Real(1), native_mul(c, c))),
+            ),
+            Real(-0.25),
+        )
+        return r, q, p2
+    elif wp.static(NATIVE == "cbrt"):
+        u = native_cbrt(c)
+        uu = native_mul(u, u)
+        p1 = native_mul(native_div(Real(1), uu), Real(wp.static(THIRD[0])))
+        p2 = native_mul(
+            native_mul(p1, native_mul(native_div(Real(1), native_mul(u, uu)), Real(-2))),
+            Real(wp.static(THIRD[1])),
+        )
+        return u, p1, p2
+    else:
+        return (
+            native_power0(c),
+            native_mul(native_power1(c), Real(wp.static(POWER_SCALES[0]))),
+            native_mul(native_power2(c), Real(wp.static(POWER_SCALES[1]))),
+        )
 
 
 def _native_power(dtype: type, e: float) -> wp.Function:
@@ -293,70 +266,52 @@ def _native_power(dtype: type, e: float) -> wp.Function:
     return native_power
 
 
-@cache
-def pow_native_coefficients(dtype: type, exponent: float, native: str) -> wp.Function:
-    """(p0, p1, p2): native JAX f, its JVP and half its second JVP at c (module docstring)."""
-    mul, add, div, _ = native_jax(dtype)
-    sqrt, rsqrt, cbrt, _ = native_roots(dtype)
+def setup(dtype, degree, *, exponent, native):
+    plan = source.plan(exponent, native, degree, numpy_dtype(dtype))
     numpy = numpy_dtype(dtype).type
-
-    if native == "sqrt":
-
-        @wp.func
-        def coefficients(c: dtype):
-            s = sqrt(c)
-            half = dtype(0.5)
-            p2 = mul(mul(mul(-div(half, s), half), div(dtype(1), mul(s, s))), half)
-            return s, mul(half, rsqrt(c)), p2
-
-    elif native == "rsqrt":
-
-        @wp.func
-        def coefficients(c: dtype):
-            r = rsqrt(c)
-            q = mul(div(r, c), dtype(-0.5))
-            p2 = mul(add(div(q, c), mul(mul(r, dtype(-1)), div(dtype(1), mul(c, c)))), dtype(-0.25))
-            return r, q, p2
-
-    elif native == "cbrt":
-        third = float(numpy(1 / 3))
-        sixth = float(numpy(third) * numpy(0.5))
-
-        @wp.func
-        def coefficients(c: dtype):
-            u = cbrt(c)
-            uu = mul(u, u)
-            p1 = mul(div(dtype(1), uu), dtype(wp.static(third)))
-            p2 = mul(mul(p1, mul(div(dtype(1), mul(u, uu)), dtype(-2))), dtype(wp.static(sixth)))
-            return u, p1, p2
-
-    else:
-        p = numpy(exponent)
-        p1 = p - numpy(1)
-        p2 = p1 - numpy(1)
-        k1, k2 = float(p), float((p * p1) * numpy(0.5))
-        power0 = _native_power(dtype, float(p))
-        power1 = _native_power(dtype, float(p1))
-        power2 = _native_power(dtype, float(p2))
-
-        @wp.func
-        def coefficients(c: dtype):
-            return (
-                power0(c),
-                mul(power1(c), dtype(wp.static(k1))),
-                mul(power2(c), dtype(wp.static(k2))),
-            )
-
-    return coefficients
+    native_mul, native_add, native_div, _ = native_jax(dtype)
+    native_sqrt, native_rsqrt, native_cbrt, native_pow = native_roots(dtype)
+    third = float(numpy(1 / 3))
+    p = numpy(plan.exponent)
+    p1 = p - numpy(1)
+    p2 = p1 - numpy(1)
+    return {
+        "KIND": plan.kind,
+        "NATIVE": plan.native,
+        "DOMAIN": plan.domain,
+        "PLAN": plan,
+        "INCREASING": plan.increasing,
+        "FLIPS": plan.negative_increasing is not None
+        and plan.negative_increasing != plan.increasing,
+        "LOWER_WEIGHTS": tuple(
+            (2 + 2 * degree + i) * abs(coefficient) for i, coefficient in enumerate(plan.lower)
+        ),
+        "THIRD": (third, float(numpy(third) * numpy(0.5))),
+        "POWER_SCALES": (float(p), float((p * p1) * numpy(0.5))),
+        # General powers only; other classes have no series (a constant stand-in).
+        "binomial_series": horner_function(dtype, plan.series or (0.0,)),
+        "binomial_weights": horner_function(dtype, plan.weights or (0.0,)),
+        "expm1": transcendentals(dtype)[1],
+        "native_sqrt": native_sqrt,
+        "native_rsqrt": native_rsqrt,
+        "native_cbrt": native_cbrt,
+        "native_pow": native_pow,
+        "native_power0": _native_power(dtype, float(p)),
+        "native_power1": _native_power(dtype, float(p1)),
+        "native_power2": _native_power(dtype, float(p2)),
+        "native_mul": native_mul,
+        "native_add": native_add,
+        "native_div": native_div,
+    }
 
 
-@cache
-def pow_enclosure_function(
-    dtype: type, degree: int, *, exponent: float, native: str
-) -> wp.Function:
-    """enclose(c, lo, hi) -> degree struct from ``get_enclosure_types(dtype)``."""
-    plan = _plan(dtype, degree, exponent, native)
-    ratio = pow_ratio_function(dtype, degree, exponent=exponent, native=native)
-    top = _top_function(dtype, plan, ratio)
-    coefficients = pow_native_coefficients(dtype, plan.exponent, plan.native)
-    return enclosure_from(dtype, degree, coefficients, top)
+POW = WarpPrimitive(
+    "pow",
+    (1, 2, 3),
+    ratio=ratio,
+    native=native,
+    top=top,
+    helpers=(padded, root_quotient, polynomial_ratio, general_ratio, valid),
+    params=("exponent", "native"),
+    setup=setup,
+)

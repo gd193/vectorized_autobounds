@@ -425,18 +425,15 @@ def test_pow_factory_preserves_dtype_of_static_exponents(dtype):
     """Distinct f64 powers within one f32 binade retain separate device functions."""
     import warp as wp
 
-    from jnp_bounds.warp_kernels.primitives.pow.enclosures import (
-        pow_native_coefficients,
-        pow_ratio_function,
-    )
+    from jnp_bounds.warp_kernels.primitives.pow.enclosures import POW
 
     wd = wp.float32 if dtype == np.float32 else wp.float64
     p = 2.5
     q = float(np.nextafter(dtype(p), dtype(np.inf))) if dtype == np.float32 else p + 2**-30
-    first = pow_native_coefficients(wd, p, "pow")
-    second = pow_native_coefficients(wd, q, "pow")
-    ratio_first = pow_ratio_function(wd, 1, exponent=p, native="pow")
-    ratio_second = pow_ratio_function(wd, 1, exponent=q, native="pow")
+    first = POW.functions(wd, 1, exponent=p, native="pow")["native"]
+    second = POW.functions(wd, 1, exponent=q, native="pow")["native"]
+    ratio_first = POW.ratio(wd, 1, exponent=p, native="pow")
+    ratio_second = POW.ratio(wd, 1, exponent=q, native="pow")
     arr = wp.array2d(dtype=wd)
 
     @wp.kernel(enable_backward=False, module="unique")

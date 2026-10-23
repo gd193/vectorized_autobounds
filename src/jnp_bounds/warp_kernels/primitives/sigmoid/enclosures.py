@@ -3,67 +3,63 @@
 sigmoid(x) = (1 + tanh(x/2))/2 gives R_sigmoid(x0, x) = R_tanh(x0/2, x/2) /
 2**(d+1); see ``jax_enclosures.primitives.sigmoid.enclosures``. Fixed coefficients repeat
 native JAX: s = 1/(1 + exp(-c)), s*(1 - s), and the product rule.
+See ``common.primitive`` for ``Real``, ``Interval`` and the bound names.
 """
 
-from functools import cache
-
-import numpy as np
 import warp as wp
 
 from jnp_bounds.warp_kernels.common.native_jax import native_jax
-from jnp_bounds.warp_kernels.common.scalar_enclosures import enclosure_from, numpy_dtype
-from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
-from jnp_bounds.warp_kernels.primitives.tanh.enclosures import (
-    tanh_coefficient_function,
-    tanh_ratio_function,
+from jnp_bounds.warp_kernels.common.primitive import (
+    TINY,
+    D,
+    Interval,
+    Real,
+    WarpPrimitive,
+    bound_in_setup,
+    lower,
+    upper,
 )
+from jnp_bounds.warp_kernels.primitives.tanh.enclosures import TANH
+
+tanh_ratio = bound_in_setup("tanh_ratio")
+tanh_top = bound_in_setup("tanh_top")
+native_mul = bound_in_setup("native_mul")
+native_add = bound_in_setup("native_add")
+native_div = bound_in_setup("native_div")
 
 
-def _scaled(dtype: type, degree: int, tanh_function: wp.Function, arity: int) -> wp.Function:
-    tiny = float(np.finfo(numpy_dtype(dtype)).tiny)
-    factor = float(2 ** (degree + 1))
-    interval = dtype_to_vec2_map[dtype]
-
-    if arity == 2:
-
-        @wp.func
-        def scaled(c: dtype, x: dtype) -> interval:
-            r = tanh_function(c / dtype(2), x / dtype(2))
-            return interval(r[0] / dtype(factor) - dtype(tiny), r[1] / dtype(factor) + dtype(tiny))
-
-    else:
-
-        @wp.func
-        def scaled(c: dtype, lo: dtype, hi: dtype) -> interval:
-            r = tanh_function(c / dtype(2), lo / dtype(2), hi / dtype(2))
-            return interval(r[0] / dtype(factor) - dtype(tiny), r[1] / dtype(factor) + dtype(tiny))
-
-    return scaled
+def ratio(c: Real, x: Real) -> Interval:
+    """R_tanh at halved arguments, scaled by 2**-(D+1) and widened by TINY."""
+    r = tanh_ratio(c / Real(2), x / Real(2))
+    factor = Real(wp.static(float(2 ** (D + 1))))
+    return Interval(lower(r) / factor - Real(TINY), upper(r) / factor + Real(TINY))
 
 
-@cache
-def sigmoid_ratio_function(dtype: type, degree: int = 2) -> wp.Function:
-    """ratio(c, x) -> vec2: outward bound for the degree-d sigmoid remainder ratio."""
-    return _scaled(dtype, degree, tanh_ratio_function(dtype, degree), 2)
+def top(c: Real, lo: Real, hi: Real) -> Interval:
+    """The tanh top-coefficient rule at halved arguments, scaled as ratio."""
+    r = tanh_top(c / Real(2), lo / Real(2), hi / Real(2))
+    factor = Real(wp.static(float(2 ** (D + 1))))
+    return Interval(lower(r) / factor - Real(TINY), upper(r) / factor + Real(TINY))
 
 
-@cache
-def sigmoid_native_coefficients(dtype: type) -> wp.Function:
+def native(c: Real):
     """(p0, p1, p2) = native JAX sigmoid, its JVP and half its second JVP at c."""
-    mul, add, div, _ = native_jax(dtype)
-
-    @wp.func
-    def coefficients(c: dtype):
-        s = div(dtype(1), dtype(1) + wp.exp(-c))
-        q = dtype(1) - s
-        p1 = mul(s, q)
-        return s, p1, mul(add(mul(p1, q), mul(s, -p1)), dtype(0.5))
-
-    return coefficients
+    s = native_div(Real(1), native_add(Real(1), wp.exp(-c)))
+    q = Real(1) - s
+    p1 = native_mul(s, q)
+    return s, p1, native_mul(native_add(native_mul(p1, q), native_mul(s, -p1)), Real(0.5))
 
 
-@cache
-def sigmoid_enclosure_function(dtype: type, degree: int) -> wp.Function:
-    """enclose(c, lo, hi) -> degree struct from ``get_enclosure_types(dtype)``."""
-    top = _scaled(dtype, degree, tanh_coefficient_function(dtype, degree), 3)
-    return enclosure_from(dtype, degree, sigmoid_native_coefficients(dtype), top)
+def setup(dtype, degree):
+    native_mul, native_add, native_div, _ = native_jax(dtype)
+    tanh = TANH.functions(dtype, degree)
+    return {
+        "tanh_ratio": tanh["ratio"],
+        "tanh_top": tanh["top"],
+        "native_mul": native_mul,
+        "native_add": native_add,
+        "native_div": native_div,
+    }
+
+
+SIGMOID = WarpPrimitive("sigmoid", (1, 2, 3), ratio=ratio, native=native, top=top, setup=setup)

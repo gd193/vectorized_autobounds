@@ -1,0 +1,64 @@
+"""Small device functions shared by the scalar primitive enclosures.
+
+Each is the exact expression the primitives wrote inline, so using it changes
+no rounding: Warp inlines device functions and the arithmetic is unchanged.
+"""
+
+from functools import cache
+from typing import Any
+
+import warp as wp
+
+
+def horner_function(dtype: type, table) -> wp.Function:
+    """p(t) = sum_j table[j]*t**j by Horner's rule, coefficients rounded to dtype.
+
+    The table is a Warp vector constant, so its values are part of the
+    function's declaration-time identity: distinct tables never share code.
+    """
+    return _horner_function(dtype, tuple(float(value) for value in table))
+
+
+@cache
+def _horner_function(dtype: type, table: tuple[float, ...]) -> wp.Function:
+    n = len(table)
+    coefficients = wp.types.vector(length=n, dtype=dtype)(*table)
+
+    @wp.func
+    def horner(t: dtype) -> dtype:
+        value = dtype(wp.static(coefficients[n - 1]))
+        for i in range(wp.static(n - 1)):
+            value = value * t + dtype(wp.static(coefficients[n - 2 - i]))
+        return value
+
+    return horner
+
+
+@wp.func
+def reflect(x0: Any, x: Any):
+    """(c, endpoint, flip): the pair reflected to c <= 0 for odd-symmetric primitives."""
+    flip = x0 > type(x0)(0)
+    c = x0
+    endpoint = x
+    if flip:
+        c = -x0
+        endpoint = -x
+    return c, endpoint, flip
+
+
+@wp.func
+def logistic_tail(x: Any):
+    """(sigma(-|x|), exp(-|x|)), from the tail so neither side cancels."""
+    e = wp.exp(-wp.abs(x))
+    return e / (type(x)(1) + e), e
+
+
+@wp.func
+def endpoint_rule(at_lo: Any, at_hi: Any, increasing: bool):
+    """Theorem 1: the ratio is monotone in x, so its hull comes from the endpoints.
+
+    at_lo, at_hi bound R(c, lo) and R(c, hi); ``increasing`` is f^(D)'s direction.
+    """
+    if increasing:
+        return wp.vector(at_lo[0], at_hi[1])
+    return wp.vector(at_hi[0], at_lo[1])

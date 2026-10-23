@@ -1,23 +1,10 @@
 """Exact-GELU Warp implementation: scalar enclosures with common generic composition."""
 
-from .enclosures import gelu_enclosure_function, gelu_ratio_function
+from .enclosures import GELU
 
 __all__ = ["implementation"]
 
 
 def implementation():
     """Describe this primitive without importing launch orchestration."""
-    from ...common.composition import generic_composition_algorithm
-    from ...protocols import WarpEnclosureSpec, WarpImplementation
-
-    return WarpImplementation(
-        enclosures=tuple(
-            WarpEnclosureSpec(
-                degree,
-                lambda dtype, degree=degree: gelu_enclosure_function(dtype, degree),
-                ratio=lambda dtype, degree=degree: gelu_ratio_function(dtype, degree),
-            )
-            for degree in (1, 2, 3)
-        ),
-        compositions=(generic_composition_algorithm(),),
-    )
+    return GELU.implementation()
