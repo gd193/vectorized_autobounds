@@ -2849,7 +2849,13 @@ def test_scalar_radius_endpoint_conversion_and_affine(dtype):
     expanded = ia.scalar_radius_expand(a)
     aligned = ia.matrix_multiplication(expanded, weights, **params)
     np.testing.assert_array_equal(result.midpoint, aligned.midpoint)
-    np.testing.assert_array_equal(result.radius, jnp.max(aligned.radius, axis=-1, keepdims=True))
+    # The compact contraction skips the radius GEMM: exact in the radius term,
+    # it bounds only the eps-sized midpoint rounding term by max abs(midpoint).
+    np.testing.assert_allclose(
+        result.radius,
+        jnp.max(aligned.radius, axis=-1, keepdims=True),
+        rtol=32 * float(jnp.finfo(dtype).eps),
+    )
     rational = np.vectorize(lambda x: F(float(x)), otypes=[object])
     m, radius, w = (rational(np.asarray(x)) for x in (a.midpoint, a.radius, weights))
     expected_lo = m @ w - radius * np.sum(np.abs(w), axis=0)

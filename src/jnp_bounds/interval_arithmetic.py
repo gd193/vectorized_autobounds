@@ -1427,6 +1427,45 @@ def _scalar_native(operation, *args, **kwargs):
     return scalar_radius_compact(result, vector_axis=_scalar_axis(args, result.shape))
 
 
+def _scalar_radius_matmul_factors(n: int, dtype: Any) -> tuple[float, float]:
+    """midpoint_radius_matmul_factors with one more rounding: the final product."""
+    u = Fraction(float(np.finfo(dtype).eps)) / 2
+    if n < 0 or 2 * n * u >= 1:
+        raise ValueError("Contraction length outside the rounding-error bound")
+    g, h = n * u / (1 - n * u), 1 - u
+    return (
+        float(_upper_scalar(g / ((1 - g) * h**3), dtype)),
+        float(_upper_scalar(1 / ((1 - g) * h**3), dtype)),
+    )
+
+
+def _scalar_radius_contraction(a: ScalarRadius, b, point_abs, params) -> ScalarRadius:
+    """Contract a's compact vector axis with point b, without a radius GEMM.
+
+    prepared_matmul needs rho_j >= (g*abs(M) + R) @ abs(W) per output j. R is
+    one value r along the contracted vector, so after compaction over j
+
+        max_j ((g*abs(M) + R) @ abs(W))_j <= (g*max abs(M) + r) * c,
+        c = max_j sum_i abs(W_ij),
+
+    exact in the r term; only the rounding term uses max abs(M). With
+    Q = fl(alpha*max abs(M) + beta*r) >= h**2*(...), C = fl(c) >= (1-g)*c
+    (nonnegative sums) and fl(Q*C) >= h*Q*C, the factors
+    alpha >= g/((1-g)*h**3) and beta >= 1/((1-g)*h**3) cover it. Same
+    full-precision RN, finite, no-underflow assumptions as prepared_matmul.
+    """
+    (contract_a, contract_b), _ = params["dimension_numbers"]
+    axis = contract_a[0]
+    alpha, beta = _scalar_radius_matmul_factors(a.shape[axis], a.dtype)
+    midpoint = jax.lax.dot_general(a.midpoint, b, **params)
+    magnitude = jnp.max(jnp.abs(a.midpoint), axis=axis, keepdims=True)
+    q = jnp.squeeze(alpha * magnitude + beta * a.radius, axis)
+    column = jnp.max(jnp.sum(_point_magnitude(b, point_abs), axis=contract_b))
+    radius = (q * column).reshape(q.shape + (1,) * (midpoint.ndim - q.ndim))
+    # dot_general puts b's free axes last; the vector regroups along the last one.
+    return ScalarRadius(midpoint, jnp.broadcast_to(radius, (*midpoint.shape[:-1], 1)), -1)
+
+
 class _ScalarRadiusBackend:
     """Native midpoint/radius arithmetic followed by vector-local compression.
 
@@ -1510,6 +1549,16 @@ class _ScalarRadiusBackend:
 
     @staticmethod
     def matrix_multiplication(a, b, *, point_abs=None, **params):
+        (contract_a, _), batches = params["dimension_numbers"]
+        if (
+            isinstance(a, ScalarRadius)
+            and not isinstance(b, ScalarRadius)
+            and a.vector_axis is not None
+            and contract_a == (a.vector_axis % a.ndim,)
+            and batches == ((), ())
+            and b.ndim > len(params["dimension_numbers"][0][1])
+        ):
+            return _scalar_radius_contraction(a, b, point_abs, params)
         expanded_a = scalar_radius_expand(a) if isinstance(a, ScalarRadius) else a
         expanded_b = scalar_radius_expand(b) if isinstance(b, ScalarRadius) else b
         result = _midrad_matmul(expanded_a, expanded_b, point_abs=point_abs, **params)
