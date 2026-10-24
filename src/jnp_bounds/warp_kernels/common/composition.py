@@ -19,7 +19,7 @@ from ..protocols import (
 )
 from .degree_reduction import monomial_function, polynomial_range_function, reduction_layout
 from .interval_arithmetic import corrected_interval_arithmetic
-from .types import dtype_to_vec2_map, enclosure_coefficient_functions, get_enclosure_types
+from .types import dtype_to_vec2_map, enclosure_type
 
 
 @cache
@@ -161,8 +161,7 @@ def generic_composition_functions(dtype: type, dim: int, degree: int, enclose: w
     top = wp.types.vector(length=2 * count, dtype=dtype)
     region = wp.types.vector(length=dim, dtype=dtype)
     interval = dtype_to_vec2_map[dtype]
-    outer_type = get_enclosure_types(dtype)[degree - 1]
-    to_coefficients = enclosure_coefficient_functions(dtype, degree)[0]
+    outer_type = enclosure_type(dtype, degree)
     range_function = polynomial_range_function(dtype, dim, degree)
     product = reduced_product_function(dtype, dim, degree) if degree > 1 else None
     add, _, _, mul, _, _, _, _ = corrected_interval_arithmetic(dtype)
@@ -183,7 +182,7 @@ def generic_composition_functions(dtype: type, dim: int, degree: int, enclose: w
 
     @wp.func(module="unique")
     def compose(r: real, a: top, lo: region, hi: region, outer: outer_type, ctx: Context):
-        outer_r, outer_a = to_coefficients(outer)
+        outer_r, outer_a = outer.fixed, outer.top
         delta = r
         delta[0] = dtype(0)
         power_r, power_a = delta, a

@@ -10,7 +10,7 @@ from jnp_bounds.warp_kernels.common.interval_arithmetic import (
 )
 from jnp_bounds.warp_kernels.common.types import (
     dtype_to_vec2_map,
-    get_enclosure_types,
+    enclosure_type,
 )
 from jnp_bounds.warp_kernels.primitives.softplus import softplus_functions
 
@@ -37,7 +37,7 @@ def softplus_quadratic_composition_functions(
     real_t = wp.types.vector(length=dim + 1, dtype=dtype)
     top_t = wp.types.vector(length=2 * n, dtype=dtype)
     region_t = wp.types.vector(length=dim, dtype=dtype)
-    _, outer_t, _ = get_enclosure_types(dtype)
+    outer_t = enclosure_type(dtype, 2)
 
     @wp.struct
     class Context:
@@ -75,10 +75,10 @@ def softplus_quadratic_composition_functions(
     @wp.func
     def compose(r: real_t, a: top_t, lo: region_t, hi: region_t, outer: outer_t, ctx: Context):
         result = real_t()
-        result[0] = outer.p0
+        result[0] = outer.fixed[0]
         for i in range(wp.static(dim)):
-            result[i + 1] = outer.p1 * r[i + 1]
-        p = interval(wp.max(dtype(0), outer.p2_l), wp.min(dtype(0.125), outer.p2_u))
+            result[i + 1] = outer.fixed[1] * r[i + 1]
+        p = interval(wp.max(dtype(0), outer.top[0]), wp.min(dtype(0.125), outer.top[1]))
         top = top_t()
         # NaN reaches these sums before any min/max could drop it.
         probe = ctx.probe
@@ -87,8 +87,8 @@ def softplus_quadratic_composition_functions(
             z = interval(lo[0], hi[0])
             left = square(add(interval(g, g), point(z, a[0])))
             right = square(add(interval(g, g), point(z, a[1])))
-            lower = add(points(outer.p1, a[0]), points(p[0], left[0]))
-            upper = add(points(outer.p1, a[1]), points(p[1], right[1]))
+            lower = add(points(outer.fixed[1], a[0]), points(p[0], left[0]))
+            upper = add(points(outer.fixed[1], a[1]), points(p[1], right[1]))
             cap = add(
                 point(points(p[1], g), g), interval(wp.max(a[1], dtype(0)), wp.max(a[1], dtype(0)))
             )
@@ -122,7 +122,7 @@ def softplus_quadratic_composition_functions(
                 if wp.static(i != j):
                     curve = point(curve, dtype(2))
                 value = add(curve, nonneg_mul(d, ai))
-                base = point_nonneg(ai, outer.p1)  # p1 = exp(...) >= 0
+                base = point_nonneg(ai, outer.fixed[1])  # p1 = exp(...) >= 0
                 probe += value[0] + value[1] + base[0] + base[1]
                 candidate = interval(wp.min(base[0], value[0]), wp.max(base[1], value[1]))
                 if wp.static(i == j):

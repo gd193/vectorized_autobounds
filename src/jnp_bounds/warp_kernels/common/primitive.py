@@ -39,8 +39,12 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from jnp_bounds.warp_kernels.common.scalar_enclosures import enclosure_from, numpy_dtype
-from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, get_enclosure_types
+from jnp_bounds.warp_kernels.common.scalar_enclosures import (
+    enclosure_from,
+    fixed_coefficients_function,
+    numpy_dtype,
+)
+from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, enclosure_type
 
 
 class _Placeholder:
@@ -208,7 +212,7 @@ class WarpPrimitive:
         return self.functions(dtype, degree, **params)[self._functions[0].__name__]
 
     def enclosure(self, dtype: type, degree: int, **params) -> wp.Function:
-        """enclose(c, lo, hi) -> degree struct from ``get_enclosure_types(dtype)``."""
+        """enclose(c, lo, hi) -> ``enclosure_type(dtype, degree)``."""
         key = self._key(dtype, degree, params)
         if key not in self._enclosures:
             functions = self.functions(dtype, degree, **params)
@@ -244,25 +248,19 @@ class WarpPrimitive:
 
 
 def _enclosure_passing_native(dtype: type, degree: int, native: wp.Function, top: wp.Function):
-    enclosure = get_enclosure_types(dtype)[degree - 1]
+    enclosure = enclosure_type(dtype, degree)
+    fixed_from = fixed_coefficients_function(dtype, degree)
 
     @wp.func
     def enclose(c: dtype, lo: dtype, hi: dtype) -> enclosure:
         p0, p1, p2 = native(c)
-        r = top(c, lo, hi, p0, p1, p2)
-        # An explicit else: code after a static return is still compiled.
-        if wp.static(degree == 1):
-            return enclosure(p0, r[0], r[1])
-        elif wp.static(degree == 2):
-            return enclosure(p0, p1, r[0], r[1])
-        else:
-            return enclosure(p0, p1, p2, r[0], r[1])
+        return enclosure(fixed_from(p0, p1, p2), top(c, lo, hi, p0, p1, p2))
 
     return enclose
 
 
 def _with_domain(dtype: type, degree: int, domain: wp.Function, enclose: wp.Function):
-    enclosure = get_enclosure_types(dtype)[degree - 1]
+    enclosure = enclosure_type(dtype, degree)
 
     @wp.func
     def checked(c: dtype, lo: dtype, hi: dtype) -> enclosure:

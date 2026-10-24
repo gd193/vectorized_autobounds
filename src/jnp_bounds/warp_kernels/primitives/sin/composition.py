@@ -13,7 +13,7 @@ import warp as wp
 
 from jnp_bounds.polynomial_layout import quadratic_layout
 from jnp_bounds.warp_kernels.common.interval_arithmetic import corrected_interval_arithmetic
-from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, get_enclosure_types
+from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, enclosure_type
 from jnp_bounds.warp_kernels.protocols import (
     CompositionAlgorithm,
     CompositionCapability,
@@ -38,7 +38,7 @@ def transfer_functions(order: int, dtype: type, dim: int, degree: int, enclose: 
     real_t = wp.types.vector(length=dim + 1, dtype=dtype)
     top_t = wp.types.vector(length=2 * n, dtype=dtype)
     region_t = wp.types.vector(length=dim, dtype=dtype)
-    outer_t = get_enclosure_types(dtype)[1]
+    outer_t = enclosure_type(dtype, 2)
 
     @wp.struct
     class Context:
@@ -71,10 +71,10 @@ def transfer_functions(order: int, dtype: type, dim: int, degree: int, enclose: 
     @wp.func(module="unique")
     def compose(r: real_t, a: top_t, lo: region_t, hi: region_t, outer: outer_t, ctx: Context):
         result = real_t()
-        result[0] = outer.p0
+        result[0] = outer.fixed[0]
         for i in range(wp.static(dim)):
-            result[i + 1] = outer.p1 * r[i + 1]
-        q = interval(outer.p2_l, outer.p2_u)
+            result[i + 1] = outer.fixed[1] * r[i + 1]
+        q = outer.top
         span_lo = wp.min(ctx.linear[0], ctx.full[0])
         span_hi = wp.max(ctx.linear[1], ctx.full[1])
         d = slope_range(

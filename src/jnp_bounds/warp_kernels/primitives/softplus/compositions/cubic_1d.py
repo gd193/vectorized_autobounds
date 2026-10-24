@@ -10,7 +10,7 @@ from jnp_bounds.warp_kernels.common.interval_arithmetic import (
 )
 from jnp_bounds.warp_kernels.common.types import (
     dtype_to_vec2_map,
-    get_enclosure_types,
+    enclosure_type,
 )
 from jnp_bounds.warp_kernels.primitives.softplus import softplus_functions
 
@@ -26,7 +26,7 @@ def softplus_cubic_composition_functions(dtype: type, dim: int, unchecked: bool 
     add, _, point, mul, square, _, _, _ = corrected_interval_arithmetic(dtype)
     (cube,) = interval_power_functions(dtype)
     enclose, _ = softplus_functions(dtype, 3)
-    outer_t = get_enclosure_types(dtype)[2]
+    outer_t = enclosure_type(dtype, 3)
     real_t = wp.types.vector(length=3, dtype=dtype)
     top_t = wp.types.vector(length=2, dtype=dtype)
     region_t = wp.types.vector(length=1, dtype=dtype)
@@ -52,12 +52,12 @@ def softplus_cubic_composition_functions(dtype: type, dim: int, unchecked: bool 
         v = add(interval(r[1], r[1]), mul(z, w))
         cross = add(point(w, dtype(2) * r[1]), mul(z, square(w)))
         value = add(
-            add(point(aa, outer.p1), point(cross, outer.p2)),
-            mul(interval(outer.p3_l, outer.p3_u), cube(v)),
+            add(point(aa, outer.fixed[1]), point(cross, outer.fixed[2])),
+            mul(outer.top, cube(v)),
         )
-        result[0] = outer.p0
-        result[1] = outer.p1 * r[1]
-        result[2] = outer.p1 * r[2] + outer.p2 * r[1] * r[1]
+        result[0] = outer.fixed[0]
+        result[1] = outer.fixed[1] * r[1]
+        result[2] = outer.fixed[1] * r[2] + outer.fixed[2] * r[1] * r[1]
         top[0] = value[0]
         top[1] = value[1]
         return result, top, ctx.probe

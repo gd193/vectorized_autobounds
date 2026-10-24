@@ -24,7 +24,7 @@ from jnp_bounds.warp_kernels import (
     degree_reduction_function,
     generic_composition_algorithm,
 )
-from jnp_bounds.warp_kernels.common.types import get_enclosure_types
+from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, enclosure_type
 from tests._containment import ContainmentCheck
 from tests._primitive_references import PRIMITIVES, turning_points
 
@@ -34,22 +34,26 @@ jax.config.update("jax_enable_x64", True)
 
 @cache
 def polynomial_factory(dtype, degree):
-    outer_type = get_enclosure_types(dtype)[degree - 1]
+    outer_type = enclosure_type(dtype, degree)
+    fixed = wp.types.vector(length=degree, dtype=dtype)
+    interval = dtype_to_vec2_map[dtype]
     if degree == 1:
 
         @wp.func
         def enclose(c: dtype, lo: dtype, hi: dtype) -> outer_type:
-            return outer_type(c, dtype(1), dtype(1))
+            return outer_type(fixed(c), interval(dtype(1), dtype(1)))
     elif degree == 2:
 
         @wp.func
         def enclose(c: dtype, lo: dtype, hi: dtype) -> outer_type:
-            return outer_type(c * c, dtype(2) * c, dtype(1), dtype(1))
+            return outer_type(fixed(c * c, dtype(2) * c), interval(dtype(1), dtype(1)))
     else:
 
         @wp.func
         def enclose(c: dtype, lo: dtype, hi: dtype) -> outer_type:
-            return outer_type(c * c * c, dtype(3) * c * c, dtype(3) * c, dtype(1), dtype(1))
+            return outer_type(
+                fixed(c * c * c, dtype(3) * c * c, dtype(3) * c), interval(dtype(1), dtype(1))
+            )
 
     return enclose
 

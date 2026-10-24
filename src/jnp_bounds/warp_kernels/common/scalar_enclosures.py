@@ -10,7 +10,7 @@ from functools import cache
 import numpy as np
 import warp as wp
 
-from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, get_enclosure_types
+from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, enclosure_type
 
 
 def numpy_dtype(dtype: type) -> np.dtype:
@@ -175,30 +175,31 @@ def turning_point_range_function(
 def enclosure_from(
     dtype: type, degree: int, coefficients: wp.Function, top: wp.Function
 ) -> wp.Function:
-    """Assemble native fixed coefficients and a top interval into a degree struct."""
-    enclosure = get_enclosure_types(dtype)[degree - 1]
-    if degree == 1:
+    """Assemble native fixed coefficients and a top interval into an enclosure value."""
+    enclosure = enclosure_type(dtype, degree)
+    fixed_from = fixed_coefficients_function(dtype, degree)
 
-        @wp.func
-        def enclose(c: dtype, lo: dtype, hi: dtype) -> enclosure:
-            p0, _, _ = coefficients(c)
-            r = top(c, lo, hi)
-            return enclosure(p0, r[0], r[1])
-
-    elif degree == 2:
-
-        @wp.func
-        def enclose(c: dtype, lo: dtype, hi: dtype) -> enclosure:
-            p0, p1, _ = coefficients(c)
-            r = top(c, lo, hi)
-            return enclosure(p0, p1, r[0], r[1])
-
-    else:
-
-        @wp.func
-        def enclose(c: dtype, lo: dtype, hi: dtype) -> enclosure:
-            p0, p1, p2 = coefficients(c)
-            r = top(c, lo, hi)
-            return enclosure(p0, p1, p2, r[0], r[1])
+    @wp.func
+    def enclose(c: dtype, lo: dtype, hi: dtype) -> enclosure:
+        p0, p1, p2 = coefficients(c)
+        return enclosure(fixed_from(p0, p1, p2), top(c, lo, hi))
 
     return enclose
+
+
+@cache
+def fixed_coefficients_function(dtype: type, degree: int) -> wp.Function:
+    """(p0, p1, p2) -> the first ``degree`` of them as the enclosure's fixed vector."""
+    fixed_t = wp.types.vector(length=degree, dtype=dtype)
+
+    @wp.func
+    def fixed_from(p0: dtype, p1: dtype, p2: dtype) -> fixed_t:
+        # An explicit else: code after a static return is still compiled.
+        if wp.static(degree == 1):
+            return fixed_t(p0)
+        elif wp.static(degree == 2):
+            return fixed_t(p0, p1)
+        else:
+            return fixed_t(p0, p1, p2)
+
+    return fixed_from

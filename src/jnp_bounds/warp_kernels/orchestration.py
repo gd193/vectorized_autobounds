@@ -17,8 +17,7 @@ from jnp_bounds.warp_kernels.common.io.enclosures import (
 )
 from jnp_bounds.warp_kernels.common.types import (
     dtype_to_vec2_map,
-    enclosure_coefficient_functions,
-    get_enclosure_types,
+    enclosure_type,
 )
 
 from .common.io.intervals import interval_codec
@@ -176,8 +175,7 @@ def build_kernel(
 
     arr = wp.array2d(dtype=dtype)
     bias_arr = wp.array(dtype=dtype)
-    outer_t = get_enclosure_types(dtype)[degree - 1]
-    to_coefficients, from_coefficients = enclosure_coefficient_functions(dtype, degree)
+    outer_t = enclosure_type(dtype, degree)
 
     def loader(**access):
         read_coefficients = coefficient_reader(
@@ -242,7 +240,7 @@ def build_kernel(
 
     @wp.func
     def outer_vectors(outer: outer_t):
-        real, bounds = to_coefficients(outer)
+        real, bounds = outer.fixed, outer.top
         top = oa_t()
         top[0] = bounds[0]
         top[1] = bounds[1]
@@ -251,7 +249,7 @@ def build_kernel(
     @wp.func
     def outer_struct(real: or_t, top: oa_t) -> outer_t:
         bounds = interval(top[0], top[1])
-        return from_coefficients(real, bounds)
+        return outer_t(real, bounds)
 
     if mode == "enclose":
 
@@ -554,7 +552,6 @@ def build_enclosure_kernel(
         raise ValueError("vector_features must be positive")
     pack, unpack = codec.device_functions(dtype)
     interval = dtype_to_vec2_map[dtype]
-    to_coefficients, _ = enclosure_coefficient_functions(dtype, degree)
     arr = wp.array(dtype=dtype)
     matrix = wp.array2d(dtype=dtype)
 
@@ -577,11 +574,14 @@ def build_enclosure_kernel(
             bounds = interval(lower[tid], upper[radius_column])
             if wp.static(codec.requires_conversion):
                 bounds = unpack(bounds)
-            fixed, top = to_coefficients(enclose(center[tid], bounds[0], bounds[1]))
+            outer = enclose(center[tid], bounds[0], bounds[1])
+            # Struct fields are references; take top by value, since it is rebound
+            # below and each feature of the loop binds a new enclosure.
+            top = interval(outer.top[0], outer.top[1])
             if wp.static(codec.requires_conversion):
                 top = pack(top)
             for i in range(wp.static(degree)):
-                real[i, tid] = fixed[i]
+                real[i, tid] = outer.fixed[i]
             top_lower[0, tid] = top[0]
             if wp.static(codec.compact):
                 if wp.isnan(radius) or wp.isnan(top[1]):

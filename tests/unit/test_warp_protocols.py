@@ -26,7 +26,7 @@ from jnp_bounds.warp_kernels import (
     get_enclosure,
 )
 from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
-from jnp_bounds.warp_kernels.common.types import get_enclosure_types
+from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, enclosure_type
 from tests._primitive_references import PRIMITIVES
 
 pytestmark = pytest.mark.warp
@@ -35,11 +35,12 @@ jax.config.update("jax_enable_x64", True)
 
 @cache
 def identity_factory(dtype):
-    enclosure = get_enclosure_types(dtype)[0]
+    enclosure = enclosure_type(dtype, 1)
+    fixed, interval = wp.types.vector(length=1, dtype=dtype), dtype_to_vec2_map[dtype]
 
     @wp.func
     def enclose(center: dtype, lower: dtype, upper: dtype) -> enclosure:
-        return enclosure(center, dtype(1), dtype(1))
+        return enclosure(fixed(center), interval(dtype(1), dtype(1)))
 
     return enclose
 
@@ -76,12 +77,13 @@ def test_registered_identity_kernel(dtype):
 @cache
 def scaled_factory(dtype, scale):
     """f(x) = scale*x, with scale a compile-time static parameter."""
-    enclosure = get_enclosure_types(dtype)[0]
+    enclosure = enclosure_type(dtype, 1)
+    fixed, interval = wp.types.vector(length=1, dtype=dtype), dtype_to_vec2_map[dtype]
 
     @wp.func
     def enclose(center: dtype, lower: dtype, upper: dtype) -> enclosure:
         s = dtype(wp.static(scale))
-        return enclosure(s * center, s, s)
+        return enclosure(fixed(s * center), interval(s, s))
 
     return enclose
 
@@ -414,9 +416,7 @@ def composition_only_retry_factory(dtype, dim, degree, enclose):
     assert dim == degree == 1
     real = wp.types.vector(length=1, dtype=dtype)
     top = wp.types.vector(length=2, dtype=dtype)
-    outer_type = get_enclosure_types(dtype)[0]
-    from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
-
+    outer_type = enclosure_type(dtype, 1)
     interval = dtype_to_vec2_map[dtype]
 
     @wp.struct
