@@ -1063,6 +1063,17 @@ def _upper_scalar(value: Fraction, dtype: Any) -> np.floating[Any]:
     return rounded
 
 
+@functools.cache
+def rational_constant_bounds(numerator: int, denominator: int, dtype: Any) -> tuple[float, float]:
+    """Setup-only adjacent floating bounds on an exact rational constant.
+
+    Return host scalars so a cached result never captures JAX tracers. Callers
+    use interval multiplication to account for the subsequent rounded scaling.
+    """
+    value = Fraction(numerator, denominator)
+    return float(-_upper_scalar(-value, dtype)), float(_upper_scalar(value, dtype))
+
+
 def _upper_constant(value: Fraction, dtype) -> jax_NDArray:
     return jnp.asarray(_upper_scalar(value, dtype))
 

@@ -16,5 +16,11 @@ def cos_ratio_bounds(x0: jax_NDArray, x: jax_NDArray) -> Interval:
     return _ratio_bounds(1, x0, x, 2)
 
 
+def cos_cubic_ratio_bounds(x0: jax_NDArray, x: jax_NDArray) -> Interval:
+    """Return an outward bound for the degree-3 cos remainder ratio."""
+    return _ratio_bounds(1, x0, x, 3)
+
+
 degree1 = functools.partial(_enclosure, 1, "cos", 1)
 degree2 = functools.partial(_enclosure, 1, "cos", 2)
+degree3 = functools.partial(_enclosure, 1, "cos", 3)

@@ -13,7 +13,9 @@ from functools import cache, partial
 import numpy as np
 import warp as wp
 
+from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.primitive_constants import sincos as source
+from jnp_bounds.warp_kernels.common.interval_arithmetic import corrected_interval_arithmetic
 from jnp_bounds.warp_kernels.common.primitive import (
     EPS,
     GUARD,
@@ -31,6 +33,7 @@ from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
 
 cos_series = bound_in_setup("cos_series")  # (cos(t) - 1)/t**2 in u = t**2
 sin_series = bound_in_setup("sin_series")  # (sin(t) - t)/t**3 in u = t**2
+quartic_series = bound_in_setup("quartic_series")  # (cos(t) - 1 + t**2/2)/t**4
 f = bound_in_setup("f")  # sin^(ORDER)(x) from native sin(x), cos(x)
 df = bound_in_setup("df")  # sin^(ORDER+1)
 g = bound_in_setup("g")  # sin^(ORDER+2)
@@ -90,6 +93,8 @@ def derivative_range_function(dtype: type, order: int, degree: int) -> wp.Functi
     trough = math.remainder(peak + math.pi, 2 * math.pi)
     scale = 1 / math.factorial(degree)
     interval = dtype_to_vec2_map[dtype]
+    scale_lo, scale_hi = ia.rational_constant_bounds(1, math.factorial(degree), numpy_dtype(dtype))
+    interval_mul = corrected_interval_arithmetic(dtype)[3]
 
     @wp.func
     def attained(angle: dtype, start: dtype, reach: dtype) -> bool:
@@ -115,6 +120,9 @@ def derivative_range_function(dtype: type, order: int, degree: int) -> wp.Functi
             upper = dtype(1)
         if attained(dtype(wp.static(trough)), start, reach):
             lower = dtype(-1)
+        if wp.static(degree == 3):
+            factor = interval(dtype(wp.static(scale_lo)), dtype(wp.static(scale_hi)))
+            return interval_mul(interval(lower, upper), factor)
         return interval(lower * dtype(wp.static(scale)), upper * dtype(wp.static(scale)))
 
     return derivative_range
@@ -123,13 +131,17 @@ def derivative_range_function(dtype: type, order: int, degree: int) -> wp.Functi
 def series(s: Real, k: Real, t: Real):
     """Ratio and term scale of s*cos(t) + k*sin(t) from the series near t = 0."""
     u = t * t
-    c = cos_series(u)
-    sr = sin_series(u)
-    sr = t * sr
-    if wp.static(D == 1):
-        h = Real(1) + t * sr
-        return s * (t * c) + k * h, wp.abs(s * t * c) + wp.abs(k * h)
-    return s * c + k * sr, wp.abs(s * c) + wp.abs(k * sr)
+    if wp.static(D == 3):
+        a = s * t * quartic_series(u)
+        b = k * sin_series(u)
+        return a + b, wp.abs(a) + wp.abs(b)
+    else:
+        c = cos_series(u)
+        sr = t * sin_series(u)
+        if wp.static(D == 1):
+            h = Real(1) + t * sr
+            return s * (t * c) + k * h, wp.abs(s * t * c) + wp.abs(k * h)
+        return s * c + k * sr, wp.abs(s * c) + wp.abs(k * sr)
 
 
 def endpoint(s: Real, k: Real, t: Real, fx: Real):
@@ -138,9 +150,12 @@ def endpoint(s: Real, k: Real, t: Real, fx: Real):
         return series(s, k, t)
     value = (fx - s) / t
     scale = (wp.abs(fx) + wp.abs(s)) / wp.abs(t)
-    if wp.static(D == 2):
+    if wp.static(D >= 2):
         value = (value - k) / t
         scale = (scale + wp.abs(k)) / wp.abs(t)
+    if wp.static(D == 3):
+        value = (value + s / Real(2)) / t
+        scale = (scale + wp.abs(s) / Real(2)) / wp.abs(t)
     return value, scale
 
 
@@ -154,12 +169,19 @@ def offset(s: Real, k: Real, t: Real):
     if wp.static(D == 1):
         return s * (t * c) + k * sinc, wp.abs(s * t * c) + wp.abs(k * sinc)
     sr = (sinc - Real(1)) / t
+    if wp.static(D == 3):
+        value = (s * c + k * sr + s / Real(2)) / t
+        scale = (wp.abs(s * c) + wp.abs(k * sr) + wp.abs(s) / Real(2)) / wp.abs(t)
+        return value, scale
     return s * c + k * sr, wp.abs(s * c) + wp.abs(k * sr)
 
 
 def padded(value: Real, scale: Real) -> Interval:
     # The absolute guard is the smallest NORMAL value: arithmetic may flush.
-    pad = Real(wp.static(source._K_SINCOS * EPS)) * scale + Real(wp.static(GUARD))
+    if wp.static(D == 3):
+        pad = Real(wp.static(source._K_CUBIC * EPS)) * scale + Real(wp.static(GUARD))
+    else:
+        pad = Real(wp.static(source._K_SINCOS * EPS)) * scale + Real(wp.static(GUARD))
     return Interval(value - pad, value + pad)
 
 
@@ -182,9 +204,8 @@ def top(c: Real, lo: Real, hi: Real, s: Real, k: Real, unused: Real) -> Interval
     a, b = padded(va, ka), padded(vb, kb)
     bounds = Interval(wp.min(lower(a), lower(b)), wp.max(upper(a), upper(b)))
     sharp = False
-    if wp.static(D == 1):
-        # Signs of f'' = -f at stored endpoints are exact; with b - a < pi
-        # equal signs exclude a zero inside.
+    if wp.static(D == 1 or D == 3):
+        # f'' = -f and f'''' = f: equal signs over width < pi exclude a zero.
         ga, gb = g(sa, ca), g(sb, cb)
         same = (ga >= Real(0) and gb >= Real(0)) or (ga <= Real(0) and gb <= Real(0))
         sharp = hi - lo < Real(wp.static(source._PI_LOWER)) and same
@@ -205,19 +226,24 @@ def top(c: Real, lo: Real, hi: Real, s: Real, k: Real, unused: Real) -> Interval
 
 
 def native(c: Real):
-    """f(c) and f'(c) from native sin(c), cos(c), as JAX's JVP chain."""
+    """Native f(c), f'(c), and (for cubic enclosures) f''(c)/2."""
     s0, c0 = wp.sin(c), wp.cos(c)
-    return f(s0, c0), df(s0, c0), Real(0)
+    s = f(s0, c0)
+    if wp.static(D == 3):
+        return s, df(s0, c0), -s / Real(2)
+    else:
+        return s, df(s0, c0), Real(0)
 
 
 def setup(dtype, degree, *, order):
-    c_table, s_table = source._series(numpy_dtype(dtype))
+    c_table, s_table, u_table = source._series(numpy_dtype(dtype))
     return {
         "cos_series": horner_function(dtype, c_table),
         "sin_series": horner_function(dtype, s_table),
+        "quartic_series": horner_function(dtype, u_table),
         "f": derivative_function(dtype, order),
         "df": derivative_function(dtype, order + 1),
-        "g": derivative_function(dtype, order + 2),
+        "g": derivative_function(dtype, order + degree + 1),
         "fallback": derivative_range_function(dtype, order, degree),
     }
 
@@ -225,7 +251,7 @@ def setup(dtype, degree, *, order):
 def _sincos(name: str, order: int) -> WarpPrimitive:
     return WarpPrimitive(
         name,
-        (1, 2),
+        (1, 2, 3),
         ratio=ratio,
         native=native,
         top=top,

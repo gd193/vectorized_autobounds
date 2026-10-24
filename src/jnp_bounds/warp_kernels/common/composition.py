@@ -4,10 +4,8 @@ from functools import cache
 
 import warp as wp
 
-from jnp_bounds.utils.dim_degree_coefficients import (
-    dim_degree_to_coeff_len_cache,
-    dim_degree_to_exponents_cache,
-)
+from jnp_bounds.utils.bilinear import bilinear_exponents_cache
+from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
 from ..protocols import (
     NATIVE_DTYPES,
@@ -31,20 +29,20 @@ def reduced_product_function(dtype: type, dim: int, degree: int):
     the common factoring rule. Scalar accumulators avoid materializing the full
     degree-2d coefficient vector; box factors are shared across monomials.
     """
-    exponents = tuple(tuple(e) for e in dim_degree_to_exponents_cache.static[dim, degree][0])
-    doubled = tuple(tuple(e) for e in dim_degree_to_exponents_cache.static[dim, 2 * degree][0])
-    lookup = {e: i for i, e in enumerate(doubled)}
+    _, doubled, inverse = bilinear_exponents_cache.static[dim, degree, degree]
     reduction = {
         source: (target, residual)
         for target, source, residual in reduction_layout(dim, 2 * degree, degree)
     }
     fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
-    count = len(exponents) - fixed
+    size = dim_degree_to_coeff_len_cache[(dim, degree)]
+    count = size - fixed
     # TODO: Specialize product plans for known zero coefficients in powers of P-P(0).
     pairs = [[] for _ in doubled]
-    for i, left in enumerate(exponents):
-        for j, right in enumerate(exponents):
-            pairs[lookup[tuple(a + b for a, b in zip(left, right, strict=True))]].append((i, j))
+    # Cache rows are right-major; keep the existing left-major summation order.
+    for i in range(size):
+        for j in range(size):
+            pairs[inverse[j * size + i]].append((i, j))
     groups = [[] for _ in range(count)]
     residuals = tuple(dict.fromkeys(residual for _, residual in reduction.values()))
     factor_lookup = {exponent: i for i, exponent in enumerate(residuals)}

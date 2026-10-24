@@ -189,12 +189,12 @@ midpoints = [-50.0, 50.0]
 widths = [100.0]
 center_fractions = [0.0, 1.0]
 
-# Sin and cos support degrees 1-2; degree 3 needs its own transfer derivation.
+# Sin/cos degrees 1-3; cubic composition uses the generic polynomial path.
 [[scalar]]
 name = "sin"
 primitive = "sin"
 dtypes = ["float32", "float64"]
-degrees = [1, 2]
+degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [-3.0, -1.0, 0.0, 0.37, 1.0, 3.0]
 widths = [0.0, 0.01, 1.0]
@@ -204,7 +204,7 @@ center_fractions = [0.5]
 name = "sin_wide"
 primitive = "sin"
 dtypes = ["float32", "float64"]
-degrees = [1, 2]
+degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 # Inside and outside the Theorem 2 window of half-width pi, and many periods.
 midpoints = [0.0, 1.0, 3.0]
@@ -215,9 +215,10 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 name = "sin_quadrants"
 primitive = "sin"
 dtypes = ["float32", "float64"]
-degrees = [1, 2]
+degrees = [1, 2, 3]
 backends = ["jax_jit", "warp"]
 # Stored neighbors of pi/2, pi, 3*pi/2 and 2*pi: turning points of f' and f''.
+# Degree-3 float32 fixed-coefficient cancellation near zeros can miss native values.
 midpoints = [1.5707963267948966, 3.141592653589793, 4.71238898038469, 6.283185307179586]
 widths = [0.02, 0.5]
 center_fractions = [0.0, 0.25, 0.5, 0.75, 1.0]
@@ -226,7 +227,7 @@ center_fractions = [0.0, 0.25, 0.5, 0.75, 1.0]
 name = "sin_large"
 primitive = "sin"
 dtypes = ["float32", "float64"]
-degrees = [1, 2]
+degrees = [1, 2, 3]
 backends = ["jax_jit", "warp"]
 # Translated through many periods; the reference uses the stored inputs.
 # Known failure (kept deliberately): float32 degree 2, m=1e5 w=0.1 c=0 misses
@@ -242,7 +243,7 @@ center_fractions = [0.0, 0.5, 1.0]
 name = "cos"
 primitive = "cos"
 dtypes = ["float32", "float64"]
-degrees = [1, 2]
+degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [-3.0, -1.0, 0.0, 0.37, 1.0, 3.0]
 widths = [0.0, 0.01, 1.0]
@@ -252,7 +253,7 @@ center_fractions = [0.5]
 name = "cos_wide"
 primitive = "cos"
 dtypes = ["float32", "float64"]
-degrees = [1, 2]
+degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 # Inside and outside the Theorem 2 window of half-width pi, and many periods.
 midpoints = [0.0, 1.0, 3.0]
@@ -263,9 +264,10 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 name = "cos_quadrants"
 primitive = "cos"
 dtypes = ["float32", "float64"]
-degrees = [1, 2]
+degrees = [1, 2, 3]
 backends = ["jax_jit", "warp"]
 # Stored neighbors of pi/2, pi, 3*pi/2 and 2*pi: turning points of f' and f''.
+# Degree-3 float32 has the same near-zero cancellation as sin_quadrants.
 midpoints = [1.5707963267948966, 3.141592653589793, 4.71238898038469, 6.283185307179586]
 widths = [0.02, 0.5]
 center_fractions = [0.0, 0.25, 0.5, 0.75, 1.0]
@@ -274,7 +276,7 @@ center_fractions = [0.0, 0.25, 0.5, 0.75, 1.0]
 name = "cos_large"
 primitive = "cos"
 dtypes = ["float32", "float64"]
-degrees = [1, 2]
+degrees = [1, 2, 3]
 backends = ["jax_jit", "warp"]
 # Translated through many periods; the reference uses the stored inputs.
 midpoints = [-12345.6, 1000.0, 100000.0]
@@ -758,13 +760,13 @@ boxes = [[-1.0, 1.0], [-0.02, 0.5], [0.0, 0.0]]
 samples = 25
 
 # Direct ratio-helper checks; offsets reach far below eps**(1/3) to expose
-# cancellation, and +/-0.4999999, +/-0.5000001 straddle the tanh series switch.
+# cancellation; neighbors of +/-0.5 and +/-1 straddle the tanh and sin/cos switches.
 [ratio]
 backends = { softplus = ["jax", "warp"], tanh = ["jax", "warp"], sigmoid = ["jax", "warp"], exp = ["jax", "warp"], sin = ["jax", "warp"], cos = ["jax", "warp"], swish = ["jax", "warp"], log = ["jax", "warp"], gelu = ["jax", "warp"] }
 dtypes = ["float32", "float64"]
-degrees = { softplus = [1, 2, 3], tanh = [1, 2, 3], sigmoid = [1, 2, 3], exp = [1, 2, 3], sin = [1, 2], cos = [1, 2], swish = [1, 2, 3], log = [1, 2, 3], gelu = [1, 2, 3] }
+degrees = { softplus = [1, 2, 3], tanh = [1, 2, 3], sigmoid = [1, 2, 3], exp = [1, 2, 3], sin = [1, 2, 3], cos = [1, 2, 3], swish = [1, 2, 3], log = [1, 2, 3], gelu = [1, 2, 3] }
 centers = [-1e30, -1000.0, -100.0, -40.0, -2.0, -1.3169578969248167, -0.6584789484624084, 0.0, 0.6584789484624084, 1.3169578969248167, 2.0, 40.0, 100.0, 1000.0, 1e30]
-offsets = [-1000.0, -10.0, -2.0, -0.5000001, -0.5, -0.4999999, -0.1, -0.000001, -0.000000000001, 0.0, 0.000000000001, 0.000001, 0.1, 0.4999999, 0.5, 0.5000001, 2.0, 10.0, 1000.0]
+offsets = [-1000.0, -10.0, -2.0, -1.0000001, -1.0, -0.9999999, -0.5000001, -0.5, -0.4999999, -0.1, -0.000001, -0.000000000001, 0.0, 0.000000000001, 0.000001, 0.1, 0.4999999, 0.5, 0.5000001, 0.9999999, 1.0, 1.0000001, 2.0, 10.0, 1000.0]
 
 # Ratio helpers of positive-domain primitives: x = c*(1 + t) for the listed
 # relative offsets t, also at -c and -x for the negative-domain references.
@@ -795,6 +797,6 @@ pairs = [[1e-40, 1e38], [1e-310, 1e308]]
 # reference interval's own contribution there. Relative padding is invisible by
 # the first test on narrow regions and by the second on wide ones.
 [sharpness]
-degrees = { softplus = [1, 2, 3], tanh = [1, 2, 3], sigmoid = [1, 2, 3], exp = [1, 2, 3], sin = [1, 2], cos = [1, 2], swish = [1, 2, 3], sqrt = [1, 2, 3], rsqrt = [1, 2, 3], cbrt = [1, 2, 3], pow_half = [1, 2, 3], pow_5_2 = [1, 2, 3], pow_m1 = [1, 2, 3], pow_m5_2 = [1, 2, 3], pow_2 = [1, 2, 3], pow_3 = [1, 2, 3], pow_third = [1, 2, 3], log = [1, 2, 3], gelu = [1, 2, 3] }
+degrees = { softplus = [1, 2, 3], tanh = [1, 2, 3], sigmoid = [1, 2, 3], exp = [1, 2, 3], sin = [1, 2, 3], cos = [1, 2, 3], swish = [1, 2, 3], sqrt = [1, 2, 3], rsqrt = [1, 2, 3], cbrt = [1, 2, 3], pow_half = [1, 2, 3], pow_5_2 = [1, 2, 3], pow_m1 = [1, 2, 3], pow_m5_2 = [1, 2, 3], pow_2 = [1, 2, 3], pow_3 = [1, 2, 3], pow_third = [1, 2, 3], log = [1, 2, 3], gelu = [1, 2, 3] }
 output_ulps = 4
 width_fraction = 0.001

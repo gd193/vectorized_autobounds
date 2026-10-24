@@ -1,9 +1,9 @@
 # Sine and cosine: scalar enclosures and composition
 
-Status: implementation plan, 2026-10-18. Start with degrees 1–2, JAX then
-Warp, float32/float64, and both interval representations. Leave subnormal
-work separate. Keep fixed coefficients below the requested degree; only the
-top degree has interval coefficients. This plan changes no kernels or tests.
+Status: degrees 1–3 are implemented in JAX and Warp, float32/float64.
+Degrees 1 and 3 use generic composition; degree 2 retains its quadratic
+transfer. Coefficients below the requested degree stay fixed; only the top
+degree has interval coefficients. Subnormal work remains separate.
 
 ## 1. Decide which growth we are removing
 

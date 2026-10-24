@@ -2493,11 +2493,8 @@ def test_static_integer_power_derivative(dtype, exponent, representation):
 
 
 @pytest.mark.warp
-@pytest.mark.parametrize(
-    "dtype,predicate_products",
-    [(jnp.float32, False), (jnp.float64, False), (jnp.float32, True)],
-)
-def test_warp_corrected_endpoints_exact_reference(dtype, predicate_products):
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_warp_corrected_endpoints_exact_reference(dtype):
     """Stored-input arithmetic, including cancellation and overflow endpoints."""
     import warp as wp
 
@@ -2506,7 +2503,7 @@ def test_warp_corrected_endpoints_exact_reference(dtype, predicate_products):
     wd = wp.float32 if dtype == jnp.float32 else wp.float64
     vec = wp.vec2f if dtype == jnp.float32 else wp.vec2d
     add, points, point, mul, square, mul_nonneg, nonneg_mul, point_nonneg = (
-        corrected_interval_arithmetic(wd, predicate_products=predicate_products)
+        corrected_interval_arithmetic(wd)
     )
     arr = wp.array(dtype=wd)
     out_arr = wp.array2d(dtype=wd)

@@ -17,16 +17,17 @@ _TERMS = {np.dtype("float32"): 7, np.dtype("float64"): 11}
 
 
 @cache
-def _series(dtype: np.dtype) -> tuple[tuple[float, ...], tuple[float, ...]]:
-    """Tables in u = t**2 for C = (cos t - 1)/t**2 and S/t = (sin t - t)/t**3.
+def _series(dtype: np.dtype) -> tuple[tuple[float, ...], ...]:
+    """Tables in u = t**2 for C, V = S/t, and U = (cos t - 1 + t**2/2)/t**4.
 
     C = sum_j (-1)**(j+1) u**j/(2j+2)!,  S/t = sum_j (-1)**(j+1) u**j/(2j+3)!,
-    from exact rationals rounded once to binary64.
+    U = sum_j (-1)**j u**j/(2j+4)!, from exact rationals rounded once.
     """
     terms = range(_TERMS[np.dtype(dtype)])
     c = tuple(float(Fraction((-1) ** (j + 1), factorial(2 * j + 2))) for j in terms)
     s = tuple(float(Fraction((-1) ** (j + 1), factorial(2 * j + 3))) for j in terms)
-    return c, s
+    u = tuple(float(Fraction((-1) ** j, factorial(2 * j + 4))) for j in terms)
+    return c, s, u
 
 
 # --- Padding -------------------------------------------------------------------
@@ -39,6 +40,12 @@ def _series(dtype: np.dtype) -> tuple[tuple[float, ...], tuple[float, ...]]:
 # |t| <= 1e4) against mpmath measured worst errors of 2.1 in this unit.
 # Sampled evidence, not a rounding proof; keep regression coverage.
 _K_SINCOS = 4
+
+# Cubic endpoint ratios add one subtraction and division to the quadratic
+# recurrence (six rounded elementary operations in total). Reserve two more
+# eps of the propagated term scale; native trig and series errors are checked
+# independently by the shared ratio profiles. This is not a rounding proof.
+_K_CUBIC = 6
 
 # Widening, in ulps of the value, of native sin/cos used directly as f^(d) bounds.
 _K_RANGE = 1.5

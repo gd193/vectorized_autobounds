@@ -137,9 +137,9 @@ WARP_COMPOSITIONS = {
     "exp": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
     "tanh": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
     "sigmoid": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
-    # Scalar degrees 1-2; "standard" is the quadratic transfer.
-    "sin": {"standard": {2: _ALL}, "generic": {1: _ALL, 2: _ALL}},
-    "cos": {"standard": {2: _ALL}, "generic": {1: _ALL, 2: _ALL}},
+    # Scalar degrees 1-3; "standard" remains the quadratic transfer.
+    "sin": {"standard": {2: _ALL}, "generic": {1: _ALL, 2: _ALL, 3: _ALL}},
+    "cos": {"standard": {2: _ALL}, "generic": {1: _ALL, 2: _ALL, 3: _ALL}},
     "swish": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
     "pow": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
     "log": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
@@ -214,7 +214,8 @@ def test_storage_codec_uses_interval_backend(representation):
         ("sin", 2, 3, None, "standard"),
         ("cos", 1, 2, None, "generic"),
         ("cos", 2, 1, "softplus_cheap", "generic"),
-        ("sin", 3, 1, None, None),
+        ("sin", 3, 1, None, "generic"),
+        ("cos", 3, 3, "softplus_cheap", "generic"),
         ("swish", 2, 1, "softplus_cheap", "generic"),
         ("swish", 3, 3, None, "generic"),
         ("gelu", 1, 2, "softplus_cheap", "generic"),
@@ -236,12 +237,12 @@ def test_warp_algorithm_follows_provider_capabilities(primitive, degree, dim, al
 @pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
 def test_unsupported_warp_composition_raises(implementation):
     arithmetic = TaylorEnclosureArithmetic(
-        3, Interval(-jnp.ones(1), jnp.ones(1)), composition_implementation=implementation
+        4, Interval(-jnp.ones(1), jnp.ones(1)), composition_implementation=implementation
     )
     inner = MixedIntervalPolynomial.create(
         jnp.ones((2, 1)), Interval(jnp.zeros((1, 1)), jnp.zeros((1, 1))), dim=1
     )
-    with pytest.raises(NotImplementedError, match=rf"No {implementation} composition.*degree 3"):
+    with pytest.raises(NotImplementedError, match=rf"No {implementation} composition.*degree 4"):
         arithmetic.get_elementwise_fun("sin")(inner)
 
 

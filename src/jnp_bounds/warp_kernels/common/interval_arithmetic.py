@@ -6,8 +6,8 @@ from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
 
 
 @cache
-def corrected_interval_arithmetic(dtype, *, predicate_products=False, unchecked=False):
-    """Quadratic-path endpoint operations; no final-enclosure padding.
+def corrected_interval_arithmetic(dtype, *, unchecked=False):
+    """Directed endpoint operations; no final-enclosure padding.
 
     CUDA uses hardware round-down/up add and multiply (default non-fast-math
     compilation). This avoids residual/nextafter emulation and can be narrower
@@ -16,10 +16,11 @@ def corrected_interval_arithmetic(dtype, *, predicate_products=False, unchecked=
     Transcendental/derivative underflow errors remain separate limitations.
     See CUDA Programming Guide, Floating-Point Computation, intrinsic functions.
 
-    Products first use raw directed multiplies. These differ from mul_endpoint
-    only by producing NaN (a NaN operand or 0*inf); any NaN defers to the
-    checked operation. This contract concerns interval operations, not the
-    surrounding ordinary arithmetic, whose FMA contraction may vary by kernel.
+    Checked products use directed multiplies with a predicated 0*inf repair.
+    Keeping that repair inside each endpoint avoids expanding a raw operation
+    plus its checked retry at every term of an unrolled polynomial product.
+    This contract concerns interval operations, not the surrounding ordinary
+    arithmetic, whose FMA contraction may vary by kernel.
     Returns (add, points, point, mul, square, mul_nonneg, nonneg_mul,
     point_nonneg); the *nonneg operations require the named operand >= 0.
 
@@ -32,13 +33,10 @@ def corrected_interval_arithmetic(dtype, *, predicate_products=False, unchecked=
         raise ValueError("Corrected interval arithmetic requires float32/float64")
     ctype, suffix = ("float", "f") if dtype == wp.float32 else ("double", "")
     prefix = "__f" if dtype == wp.float32 else "__d"
-    # The f32/3D Softplus specialization opts into boolean predicates to avoid
-    # short-circuit control flow. Other kernels retain their generated code.
-    zero_inf = (
-        "(((a == 0) & isinf(b)) | ((b == 0) & isinf(a)))"
-        if predicate_products and dtype == wp.float32
-        else "((a == 0 || b == 0) && (isinf(a) || isinf(b)) && !isnan(a) && !isnan(b))"
-    )
+    # These two cases exclude NaNs without separate isnan tests. Bitwise bool
+    # operations avoid short-circuit branches; fabs also avoids libdevice's
+    # expanded double-precision isinf classification.
+    zero_inf = "(((a == 0) & (fabs(b) == INFINITY)) | ((b == 0) & (fabs(a) == INFINITY)))"
     interval = dtype_to_vec2_map[dtype]
 
     @wp.func_native(
@@ -150,12 +148,11 @@ def corrected_interval_arithmetic(dtype, *, predicate_products=False, unchecked=
 
     @wp.func
     def point(a: interval, b: dtype) -> interval:
-        # Both endpoints enter the products, so a NaN endpoint is also caught.
+        if wp.static(not unchecked):
+            return point_checked(a, b)
+        # The unchecked caller detects NaNs and retries the whole stage.
         lo = mul_raw(wp.where(b >= dtype(0), a[0], a[1]), b, False)
         hi = mul_raw(wp.where(b >= dtype(0), a[1], a[0]), b, True)
-        if wp.static(not unchecked):  # noqa: SIM102 (compile-time pruning)
-            if wp.isnan(lo) or wp.isnan(hi):
-                return point_checked(a, b)
         return interval(lo, hi)
 
     product_min = min_nan if unchecked else wp.min

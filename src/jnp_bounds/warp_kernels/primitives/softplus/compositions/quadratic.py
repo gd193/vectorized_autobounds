@@ -26,9 +26,7 @@ def softplus_quadratic_composition_functions(
         return softplus_quadratic_composition_functions(dtype, dim, False)
     enclose, secant = softplus_functions(dtype)
     add, points, point, mul, square, mul_nonneg, nonneg_mul, point_nonneg = (
-        corrected_interval_arithmetic(
-            dtype, predicate_products=dim == 3 and dtype == wp.float32, unchecked=unchecked
-        )
+        corrected_interval_arithmetic(dtype, unchecked=unchecked)
     )
     interval = dtype_to_vec2_map[dtype]
     axes, pairs = quadratic_layout(dim)

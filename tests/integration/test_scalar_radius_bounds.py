@@ -190,10 +190,11 @@ def test_scalar_radius_scalar_outputs_keep_query_radii(implementation, output):
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_scalar_radius_multidimensional_cubic_generic(dtype):
+@pytest.mark.parametrize("activation", [jax.nn.softplus, jnp.sin, jnp.cos])
+def test_scalar_radius_multidimensional_cubic_generic(dtype, activation):
     """The generic cubic adapter retains compact storage and fixed JVPs."""
     weight = jnp.asarray([[0.5, -0.25], [-0.5, 0.75]], dtype)
-    forward = lambda x: jax.nn.softplus(x @ weight)
+    forward = lambda x: activation(x @ weight)
     centers = jnp.asarray([[0.25, -0.5], [-0.25, 0.5]], dtype)
     widths = jnp.asarray([[0.5], [1.0]], dtype)
     bound = _build(forward, 3, "jax", True, "scalar_radius", centers, widths)

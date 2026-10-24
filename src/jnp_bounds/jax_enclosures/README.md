@@ -48,7 +48,7 @@ load Warp.
 
 Public scalar dispatch and graph bindings use registered providers for Softplus
 (degrees 0–3), exp, log, sigmoid, tanh, swish and exact GELU (degrees 1–3), and
-sin and cos (degrees 1–2), in float32 and float64. Native exp, log, logistic,
+sin and cos (degrees 1–3), in float32 and float64. Native exp, log, logistic,
 tanh, sin and cos graph primitives and the `jax.nn.sigmoid`, `jax.nn.softplus`,
 `jax.nn.silu` (= `jax.nn.swish`) and exact `jax.nn.gelu(..., approximate=False)`
 wrappers use these bindings. The default approximate GELU composes from its

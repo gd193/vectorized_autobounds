@@ -90,7 +90,9 @@ def _warp_layouts(dim: int, degree: int) -> frozenset[tuple[int, int]]:
     """(fixed, interval) coefficient counts the Warp composition loaders accept."""
     fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
     top = dim_degree_to_coeff_len_cache[(dim, degree)] - fixed
-    return frozenset(((fixed, top), (fixed, 0), (dim + 1, 0)))
+    # compose_enclosure moves fixed top-degree terms into point intervals
+    # before launch, just as it pads lower-degree fixed polynomials.
+    return frozenset(((fixed, top), (fixed, 0), (fixed + top, 0), (dim + 1, 0)))
 
 
 def plan(

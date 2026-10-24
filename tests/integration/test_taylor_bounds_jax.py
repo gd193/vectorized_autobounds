@@ -28,8 +28,8 @@ JAX_DEGREES = {
     "exp": (1, 2, 3),
     "tanh": (1, 2, 3),
     "sigmoid": (1, 2, 3),
-    "sin": (1, 2),
-    "cos": (1, 2),
+    "sin": (1, 2, 3),
+    "cos": (1, 2, 3),
     "swish": (1, 2, 3),
     "log": (1, 2, 3),
     "gelu": (1, 2, 3),
@@ -372,7 +372,7 @@ def test_public_softplus_chain_evaluation(
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-@pytest.mark.parametrize("degree", [1, 2])
+@pytest.mark.parametrize("degree", [1, 2, pytest.param(3, marks=pytest.mark.slow)])
 @pytest.mark.parametrize("dim", [1, 2, 3])
 @pytest.mark.parametrize(
     "implementation",
@@ -384,8 +384,8 @@ def test_public_softplus_chain_evaluation(
 )
 def test_public_sin_affine_cos_contains_native(dtype, degree, dim, implementation):
     """cos(sin(x @ W1 + b1) @ W2 + b2) through the default path: the sin/cos
-    transfer at degree 2. Signed weights mix coordinates, so cross terms and
-    sign changes enter both compositions; radii span many periods.
+    quadratic/generic transfer. Signed weights mix coordinates, so cross terms
+    and sign changes enter both compositions; radii span many periods.
 
     Reference: exact arithmetic on the stored weights and points (mpmath), not
     native forward evaluation. Native rounding of intermediates such as

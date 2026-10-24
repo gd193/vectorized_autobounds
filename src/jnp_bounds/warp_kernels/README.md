@@ -73,9 +73,9 @@ rounding difference already present with independent midpoint/radius storage.
 Exp, log, tanh, sigmoid, swish, exact GELU and pow support degrees 1–3 with `generic` composition.
 Pow compiles its `exponent` and `native` parameters in; its fixed coefficients
 copy XLA's simplified GPU chain of the bound function (`common/native_jax.py`). Sin and
-cos support degrees 1–2; their `standard` algorithm is the degree-2 quadratic
+cos support degrees 1–3; their `standard` algorithm is the degree-2 quadratic
 transfer (dimensions 1–3) that JAX registers under the same name, and they
-also declare `generic`.
+also declare `generic`, used by default at degrees 1 and 3.
 
 `compose_enclosure(..., primitive=..., algorithm=..., fused=...)` selects an
 algorithm directly. Bound propagation (`composition_implementation="warp"` or
