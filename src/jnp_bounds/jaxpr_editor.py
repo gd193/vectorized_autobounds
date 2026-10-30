@@ -1,316 +1,165 @@
-# Copyright 2023 The autobound Authors.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+"""Exact Jaxpr matching without reconstructing equations or dropping metadata."""
 
-"""Library for editing JAX expressions (Jaxprs)."""
+from collections.abc import Mapping
+from typing import Any
 
-import itertools
-import types
-from typing import Any, Union
-
+import jax
+import jax.extend as jex
 import numpy as np
 
 from jnp_bounds.utils import graph_editor
-import jax
-import jax.extend as jex
 
 
-def replace(pattern: jex.core.Jaxpr,
-            replacement: jex.core.Jaxpr,
-            subject: jex.core.Jaxpr) -> jex.core.Jaxpr:
-  """Replace occurrences of a pattern Jaxpr within a subject Jaxpr.
+def _match_avals(a0, a1, ignore_shape=False):
+    return (
+        type(a0) is type(a1)
+        and a0.dtype == a1.dtype
+        and a0.weak_type == a1.weak_type
+        and (ignore_shape or a0.shape == a1.shape)
+    )
 
-  This method return a `Jaxpr` that is an edited version of `subject`
-  in which occurrences of `pattern` have been replaced by `replacement`.
-  Occurences of `pattern` must be contiguous sequences of equations in
-  `subject`.
 
-  Example usage:
+def _equiv(v0: Any, v1: Any, *, ignore_shape=False) -> bool:
+    if isinstance(v0, jax.core.Tracer) or isinstance(v1, jax.core.Tracer):
+        return False
+    if isinstance(v0, jex.core.ClosedJaxpr):
+        return (
+            isinstance(v1, jex.core.ClosedJaxpr)
+            and len(v0.consts) == len(v1.consts)
+            and all(_equiv(a, b) for a, b in zip(v0.consts, v1.consts, strict=True))
+            and _same_jaxpr_up_to_variable_renaming(v0.jaxpr, v1.jaxpr, ignore_shape)
+        )
+    if isinstance(v0, jex.core.Jaxpr):
+        return isinstance(v1, jex.core.Jaxpr) and _same_jaxpr_up_to_variable_renaming(
+            v0, v1, ignore_shape
+        )
+    if isinstance(v0, Mapping):
+        return isinstance(v1, Mapping) and _jaxpr_eqn_params_equiv(
+            v0, v1, ignore_shape=ignore_shape
+        )
+    if isinstance(v0, (tuple, list)):
+        return (
+            type(v0) is type(v1)
+            and len(v0) == len(v1)
+            and all(_equiv(a, b, ignore_shape=ignore_shape) for a, b in zip(v0, v1, strict=True))
+        )
+    if v0 is v1:
+        return True
+    if callable(v0) or callable(v1):
+        # Unknown derivative thunks and Python functions have no structural contract.
+        return False
+    if (
+        hasattr(v0, "dtype")
+        or hasattr(v1, "dtype")
+        or isinstance(v0, (float, complex))
+        or isinstance(v1, (float, complex))
+    ):
+        try:
+            a, b = np.asarray(v0), np.asarray(v1)
+            return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
+        except (TypeError, ValueError):
+            return False
+    try:
+        return type(v0) is type(v1) and bool(v0 == v1)
+    except (TypeError, ValueError):
+        return False
 
-  ```python
-  pattern_fun = jnp.exp
-  replacement_fun = jnp.log
-  subject_fun = lambda x: 2*jnp.exp(x+1)
-  to_jaxpr = lambda f: jax.make_jaxpr(f)(0.).jaxpr
 
-  replace(
-      to_jaxpr(pattern_fun),
-      to_jaxpr(replacement_fun),
-      to_jaxpr(subject_fun),
-  )  # returns Jaxpr for 2*jnp.log(x+1).
-  ```
-
-  Args:
-    pattern: a `Jaxpr`
-    replacement: a `Jaxpr`
-    subject: a `Jaxpr`
-
-  Returns:
-    a `Jaxpr` in which occurrences of `pattern` have been replaced by
-    `replacement`.
-  """
-  if len(pattern.invars) != len(replacement.invars):
-    raise ValueError()
-  if len(pattern.outvars) != len(replacement.outvars):
-    raise ValueError()
-  if pattern.constvars or replacement.constvars:
-    raise NotImplementedError()
-  pattern_graph = _jaxpr_to_graph(pattern)
-  replacement_graph = _jaxpr_to_graph(replacement)
-  # In the replacement graph, replace inputs/outputs with those in the pattern
-  # graph.
-  intermediate_variable_map = {}
-  for u, v in itertools.chain(
-      zip(replacement_graph.inputs, pattern_graph.inputs),
-      zip(replacement_graph.outputs, pattern_graph.outputs),
-  ):
-    intermediate_variable_map[u] = v
-  replacement_operations = [
-      e.subs(intermediate_variable_map) for e in replacement_graph.operations
-  ]
-  hypergraph = graph_editor.replace(
-      pattern_graph.operations,
-      replacement_operations,
-      _jaxpr_to_graph(subject),
-      _can_bind,
-  )
-  return _graph_to_jaxpr(hypergraph)
+def _jaxpr_eqn_params_equiv(p0, p1, *, ignore_shape=False) -> bool:
+    # Call display names are diagnostic; body and execution/derivative metadata
+    # still compare exactly. A function name alone never establishes a match.
+    keys0, keys1 = set(p0) - {"name"}, set(p1) - {"name"}
+    return keys0 == keys1 and all(_equiv(p0[k], p1[k], ignore_shape=ignore_shape) for k in keys0)
 
 
 class _EqnData:
+    __hash__ = None
 
-  def __init__(self, primitive, params):
-    self.primitive = primitive
-    self.params = params
+    def __init__(self, eqn):
+        self.eqn = eqn
 
-  def __eq__(self, other):
-    return (isinstance(other, _EqnData) and
-            self.primitive == other.primitive and
-            _jaxpr_eqn_params_equiv(self.params, other.params))
-
-  def __hash__(self):
-    return hash(self.primitive)
-
-
-# An intermediate variable is a tuple that either represents a jex.core.Var or
-# a jex.core.Literal.
-_IntermediateVariable = Union[
-    # If the first element of the tuple is True, then the tuple represents
-    # a jex.core.Var, and is of the form (True, count, suffix, aval).
-    tuple[bool, int, str, jax.core.AbstractValue],
-    # If the first element of the tuple is False, then the tuple represents
-    # a jex.core.Literal, and is of the form (False, val, aval).
-    tuple[bool, Any, jax.core.AbstractValue]
-]
+    def __eq__(self, other):
+        return (
+            isinstance(other, _EqnData)
+            and self.eqn.primitive is other.eqn.primitive
+            and self.eqn.effects == other.eqn.effects
+            and _jaxpr_eqn_params_equiv(self.eqn.params, other.eqn.params)
+        )
 
 
-_var_id_counter = itertools.count()
+def match_equations(pattern, subject):
+    """Return an injective Var mapping for an exact contiguous equation match."""
+
+    def atom_key(atom):
+        if isinstance(atom, jex.core.Literal):
+            value = np.asarray(atom.val)
+            return (True, value.dtype.str, value.shape, value.tobytes(), atom.aval.weak_type)
+        return (False, id(atom))
+
+    atoms = {}
+
+    def operation(eqn):
+        for atom in (*eqn.invars, *eqn.outvars):
+            atoms[atom_key(atom)] = atom
+        return graph_editor.Operation(
+            _EqnData(eqn), tuple(map(atom_key, eqn.invars)), tuple(map(atom_key, eqn.outvars))
+        )
+
+    p, s = tuple(map(operation, pattern)), tuple(map(operation, subject))
+
+    def can_bind(u, v):
+        a, b = atoms[u], atoms[v]
+        if not _match_avals(a.aval, b.aval):
+            return False
+        if isinstance(a, jex.core.Literal):
+            return isinstance(b, jex.core.Literal) and _equiv(a.val, b.val)
+        return type(a) is type(b)
+
+    mapping = graph_editor.match(p, s, can_bind)
+    if mapping is None:
+        return None
+    return {atoms[u]: atoms[v] for u, v in mapping.items() if not u[0]}
 
 
-class _ArrayLiteral:
-  """An unhashable literal value (a numpy or typed array, e.g. the sqrt(1/2)
-  constant in jax.nn.gelu), hashed and compared by dtype, shape and bytes.
-
-  Matching keys pattern vertices in a dict, so every literal must be hashable.
-  """
-
-  def __init__(self, val):
-    self.val = val
-    array = np.asarray(val)
-    self._key = (array.dtype.str, array.shape, array.tobytes())
-
-  def __eq__(self, other):
-    return isinstance(other, _ArrayLiteral) and self._key == other._key
-
-  def __hash__(self):
-    return hash(self._key)
-
-
-def _hashable_literal(val):
-  try:
-    hash(val)
-  except TypeError:
-    return _ArrayLiteral(val)
-  return val
-
-
-def _jaxpr_to_graph(jaxpr: jex.core.Jaxpr) -> graph_editor.ComputationGraph:
-  """Returns a ComputationGraph that represents a Jaxpr.
-
-  Args:
-    jaxpr: a `Jaxpr`
-
-  Returns:
-    a ComputationGraph that represents `jaxpr`.
-  """
-  var_to_id: dict[int, int] = {}
-
-  def get_intermediate_variable(
-      var_or_literal: Union[jex.core.Var, jex.core.Literal]
-  ) -> _IntermediateVariable:
-    if isinstance(var_or_literal, jex.core.Var):
-      var = var_or_literal
-      key = id(var)
-      if key not in var_to_id:
-        var_to_id[key] = next(_var_id_counter)
-      return (True, var_to_id[key], var.aval)
-    elif isinstance(var_or_literal, jex.core.Literal):
-      literal = var_or_literal
-      return (False, _hashable_literal(literal.val), literal.aval)
-    else:
-      raise NotImplementedError()
-
-  operations = []
-  for eqn in jaxpr.eqns:
-    data = _EqnData(eqn.primitive, eqn.params)
-    edge = graph_editor.Operation(
-        data,
-        [get_intermediate_variable(v) for v in eqn.invars],
-        [get_intermediate_variable(v) for v in eqn.outvars]
-    )
-    operations.append(edge)
-
-  data = [get_intermediate_variable(v) for v in jaxpr.constvars]
-  return graph_editor.ComputationGraph(
-      [get_intermediate_variable(v) for v in jaxpr.invars],
-      [get_intermediate_variable(v) for v in jaxpr.outvars],
-      operations,
-      data=data
-  )
-
-
-def _graph_to_jaxpr(h: graph_editor.ComputationGraph) -> jex.core.Jaxpr:
-  """Returns the Jaxpr represented by a ComputationGraph."""
-  count_to_var = {}
-
-  def vertex_to_var_or_literal(vertex):
-    assert isinstance(vertex, tuple)
-    if vertex[0]:
-      _, count, aval = vertex
-      if count not in count_to_var:
-        count_to_var[count] = jex.core.Var(aval=aval)
-      return count_to_var[count]
-    else:
-      _, val, aval = vertex
-      if isinstance(val, _ArrayLiteral):
-        val = val.val
-      return jex.core.Literal(val, aval)
-
-  eqns = []
-  for edge in h.operations:
-    eqn = jex.core.new_jaxpr_eqn(
-        invars=[vertex_to_var_or_literal(u) for u in edge.inputs],
-        outvars=[vertex_to_var_or_literal(v) for v in edge.outputs],
-        primitive=edge.data.primitive,
-        params=edge.data.params,
-        effects=set()
-    )
-    eqns.append(eqn)
-
-  invars = [vertex_to_var_or_literal(v) for v in h.inputs]
-  outvars = [vertex_to_var_or_literal(v) for v in h.outputs]
-  constvars = [vertex_to_var_or_literal(v) for v in h.data]
-  return jex.core.Jaxpr(constvars, invars, outvars, eqns)
-
-
-def _can_bind(u, v):
-  if u[0]:
-    return v[0]
-  else:
-    return (not v[0]) and (u[1] == v[1])
-
-
-# Set of Jaxpr equation params we ignore for matching purposes.
-_JAXPR_EQN_PARAMS_TO_IGNORE = frozenset(['weak_type', 'jvp_jaxpr_fun'])
-
-def _jaxpr_eqn_params_equiv(p0, p1) -> bool:
-  """Returns whether two Jaxpr equation params dicts are equivalent."""
-  if set(p0.keys()) != set(p1.keys()):
-    return False
-  for k0, v0 in p0.items():
-    if k0 in _JAXPR_EQN_PARAMS_TO_IGNORE:
-      continue
-    v1 = p1[k0]
-    if isinstance(v0, jex.core.ClosedJaxpr):
-      # TODO(mstreeter): this could incorrectly return True if v0.consts and
-      # v1.consts are different.
-      if not _same_jaxpr_up_to_variable_renaming(v0.jaxpr, v1.jaxpr,
-                                                 ignore_shape=True):
+def _same_jaxpr_up_to_variable_renaming(j0, j1, ignore_shape=False) -> bool:
+    if (
+        j0.effects != j1.effects
+        or len(j0.eqns) != len(j1.eqns)
+        or len(j0.constvars) != len(j1.constvars)
+        or len(j0.invars) != len(j1.invars)
+        or len(j0.outvars) != len(j1.outvars)
+    ):
         return False
-    elif isinstance(v0, jex.core.Jaxpr):
-      if not _same_jaxpr_up_to_variable_renaming(v0, v1, ignore_shape=True):
-        return False
-    elif isinstance(v0, types.FunctionType):
-      if not isinstance(v1, types.FunctionType):
-        return False
-    elif isinstance(v0, jax._src.linear_util.WrappedFun): ##EV: wrapped fns are compiled for specific sizes
-      if not isinstance(v1, jax._src.linear_util.WrappedFun):
-        return False
-    elif v0 != v1:
-      return False
-  return True
+    mapping, reverse = {}, {}
 
+    def check(a, b):
+        if not _match_avals(a.aval, b.aval, ignore_shape):
+            return False
+        if isinstance(a, jex.core.Literal):
+            return isinstance(b, jex.core.Literal) and _equiv(a.val, b.val)
+        if type(a) is not type(b):
+            return False
+        if a in mapping:
+            return mapping[a] == b
+        if b in reverse:
+            return False
+        mapping[a], reverse[b] = b, a
+        return True
 
-def _match_avals(a0, a1, ignore_shape):
-  return a0.dtype == a1.dtype and (ignore_shape or (a0.shape == a1.shape))
-
-
-def _same_jaxpr_up_to_variable_renaming(j0: jex.core.Jaxpr,
-                                        j1: jex.core.Jaxpr,
-                                        ignore_shape: bool = False) -> bool:
-  """Return whether to Jaxprs are identical up to variable renaming."""
-  var_map = {}
-  def check(v0, v1):
-    if isinstance(v0, jex.core.Literal):
-      return (isinstance(v1, jex.core.Literal) and v0.val == v1.val and
-              v0.aval == v1.aval)
-    elif isinstance(v0, jex.core.Var):
-      if v0 not in var_map:
-        if _match_avals(v0.aval, v1.aval, ignore_shape):
-          var_map[v0] = v1
-          return True
-        else:
-          return False
-      else:
-        return var_map[v0] == v1
-    else:
-      raise NotImplementedError(v0)
-
-  if (len(j0.constvars) != len(j1.constvars) or
-      len(j0.invars) != len(j1.invars) or
-      len(j0.outvars) != len(j1.outvars) or
-      len(j0.eqns) != len(j1.eqns)):
-    return False
-
-  for v0, v1 in itertools.chain(zip(j0.invars, j1.invars),
-                                zip(j0.constvars, j1.constvars),
-                                zip(j0.outvars, j1.outvars)):
-    if not check(v0, v1):
-      return False
-
-  for eq0, eq1 in zip(j0.eqns, j1.eqns):
-    if eq0.primitive != eq1.primitive:
-      return False
-    if not _jaxpr_eqn_params_equiv(eq0.params, eq1.params):
-      return False
-    if (len(eq0.invars) != len(eq1.invars) or
-        len(eq0.outvars) != len(eq1.outvars)):
-      return False
-    for v0, v1 in zip(eq0.invars, eq1.invars):
-      if not check(v0, v1):
-        return False
-    for v0, v1 in zip(eq0.outvars, eq1.outvars):
-      if not check(v0, v1):
-        return False
-
-  return True
+    for aa, bb in ((j0.constvars, j1.constvars), (j0.invars, j1.invars)):
+        if not all(check(a, b) for a, b in zip(aa, bb, strict=True)):
+            return False
+    for e0, e1 in zip(j0.eqns, j1.eqns, strict=True):
+        if (
+            e0.primitive is not e1.primitive
+            or e0.effects != e1.effects
+            or not _jaxpr_eqn_params_equiv(e0.params, e1.params, ignore_shape=ignore_shape)
+            or len(e0.invars) != len(e1.invars)
+            or len(e0.outvars) != len(e1.outvars)
+            or not all(
+                check(a, b)
+                for a, b in zip((*e0.invars, *e0.outvars), (*e1.invars, *e1.outvars), strict=True)
+            )
+        ):
+            return False
+    return all(check(a, b) for a, b in zip(j0.outvars, j1.outvars, strict=True))

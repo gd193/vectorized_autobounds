@@ -144,6 +144,35 @@ def test_batched_bounds_returns_and_static_pytree(dtype: Any, case: str) -> None
             np.testing.assert_array_equal(result, expected)
 
 
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("case", ["constant_call", "tree", "defaults"])
+def test_public_call_structure(batched, case):
+    """Nested calls preserve point inputs, output trees, and callable defaults."""
+    x = jnp.asarray([[0.25, -0.5], [1.0, 0.5]], jnp.float32)
+    x = x if batched else x[0]
+    p = jnp.asarray([0.5, 0.25], x.dtype)
+
+    def forward(p, x):
+        value = x + jax.jit(lambda v: 2 * v)(p)
+        return {"value": value, "shared": (p,)} if case == "tree" else value
+
+    def defaults(x, scale=2):
+        return scale * x
+
+    function = defaults if case == "defaults" else jax.jit(forward)
+    args = (x,) if case == "defaults" else (p, x)
+    build = taylor_bounds(function, 2, batched=batched)
+    for run in (build, jax.jit(build)):
+        bounds = run(*args, trust_region_size=jnp.float32(0.125))
+        got = jax.tree.map(lambda b: b(x), bounds, is_leaf=lambda b: isinstance(b, TaylorBounds))
+        reference = (
+            jax.vmap(function, in_axes=(None,) * (len(args) - 1) + (0,)) if batched else function
+        )
+        expected = reference(*args)
+        assert jax.tree.structure(got) == jax.tree.structure(expected)
+        jax.tree.map(np.testing.assert_array_equal, got, expected)
+
+
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("region_kind", ["scalar_width", "query_width", "full_width", "region"])
 def test_batched_bounds_regions_match_single_queries(dtype: Any, region_kind: str) -> None:
@@ -339,7 +368,8 @@ def test_pow_kth_deriv_sign_rejects_invalid_domains(
 @pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("right", [False, True])
-def test_prepared_parameters(representation, batched, right):
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_prepared_parameters(representation, batched, right, wrapped):
     """Reusable parameter snapshots preserve coefficients and outer vmap."""
     from jnp_bounds.autobounds import prepare_parameters
 
@@ -355,7 +385,12 @@ def test_prepared_parameters(representation, batched, right):
         z = x * x
         return (z @ p["weight"] if right else p["weight"] @ z) + p["bias"]
 
-    bound = taylor_bounds(network, 2, batched=batched, interval_representation=representation)
+    bound = taylor_bounds(
+        jax.jit(network) if wrapped else network,
+        2,
+        batched=batched,
+        interval_representation=representation,
+    )
     compiled = jax.jit(bound)
     for scale in (1.0, -2.0):
         current = jax.tree.map(lambda v: v * scale, params)

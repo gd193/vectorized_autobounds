@@ -51,15 +51,16 @@ def test_registered_degrees(primitive):
 )
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
 def test_registered_activation_dispatch(
-    primitive, degree, dtype, compiled, representation, monkeypatch
+    primitive, degree, dtype, compiled, wrapped, representation, monkeypatch
 ):
     """Scalar dispatch and eager/JIT bounds all reach the catalog provider."""
     from jnp_bounds import interval_arithmetic as ia
     from jnp_bounds.primitives import catalog
 
     spec = PRIMITIVES[primitive]
-    native = spec.native
+    native = jax.jit(spec.native) if wrapped else spec.native
     center = jnp.asarray([0.25 + spec.origin], dtype)
     region = ia.from_endpoints(center - 0.5, center + 0.5, like=representation)
     provider = catalog.get(spec.primitive)
@@ -131,10 +132,11 @@ def test_pow_bindings_fix_exponent_and_native_chain():
     from jnp_bounds.primitives import bindings
 
     params = lambda p, native: (("exponent", p), ("native", native))
-    assert bindings.ELEMENTWISE[jax.lax.sqrt_p].params == params(0.5, "sqrt")
-    assert bindings.ELEMENTWISE[jax.lax.rsqrt_p].params == params(-0.5, "rsqrt")
+    registered = bindings.snapshot().primitives
+    assert registered[jax.lax.sqrt_p].params == params(0.5, "sqrt")
+    assert registered[jax.lax.rsqrt_p].params == params(-0.5, "rsqrt")
     # The real cube root, not float pow(x, 1/3), which is NaN for x < 0.
-    assert bindings.ELEMENTWISE[jax.lax.cbrt_p].params == params(1 / 3, "cbrt")
+    assert registered[jax.lax.cbrt_p].params == params(1 / 3, "cbrt")
     literal = jnp.asarray(2.5, jnp.float32)
     assert bindings.pow_binding(literal) == bindings.Binding("pow", params(2.5, "pow"))
     assert bindings.pow_binding(np.full(3, 0.5)) == bindings.Binding("pow", params(0.5, "pow"))
@@ -246,14 +248,16 @@ def test_batched_affine_coefficients_use_native_jvp_layout(dtype, lifted):
     np.testing.assert_array_equal(coeffs[:, 1], tangent)
 
 
-def test_fp64_softplus_nested_jit_is_handled_by_public_bound_api() -> None:
-    """The registered fp64 rewrite must eliminate softplus's jit wrapper."""
+@pytest.mark.parametrize("native", [jnp.sin, jnp.cos, jax.nn.softplus, jax.nn.gelu])
+@pytest.mark.parametrize("wrapper", [jax.jit, jax.checkpoint, lambda f: jax.jit(jax.jit(f))])
+def test_fp64_nested_calls_are_handled_by_public_bound_api(native, wrapper) -> None:
+    """Call boundaries preserve the registered primitive or composition route."""
     x0 = jnp.asarray([0.2], dtype=jnp.float64)
-    bound_fn = ab.taylor_bounds(jax.nn.softplus, 2, composition_implementation="jax")
+    bound_fn = ab.taylor_bounds(wrapper(native), 2, composition_implementation="jax")
     bounds = bound_fn(x0, trust_region_size=jnp.asarray(0.06, dtype=jnp.float64))
     evaluated = ipoly.eval(bounds.polynomial_enclosure, jnp.asarray([0.01], dtype=jnp.float64))
     assert isinstance(evaluated, Interval)
-    truth = jax.nn.softplus(x0 + 0.01)
+    truth = native(x0 + 0.01)
     assert np.all(np.asarray(evaluated.lower) <= np.asarray(truth))
     assert np.all(np.asarray(truth) <= np.asarray(evaluated.upper))
 

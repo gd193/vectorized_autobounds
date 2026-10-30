@@ -1,188 +1,292 @@
-"""Black-box behavior tests for JAXPR replacement."""
-
-from __future__ import annotations
-
-from collections.abc import Callable
-from typing import Any
+"""Graph planning preserves native semantics and rejects unsafe recognition."""
 
 import jax
 import jax.extend as jex
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax import core as jax_core
 
-from jnp_bounds import jaxpr_editor
+from jnp_bounds import jaxpr_editor, tracing
+from jnp_bounds.primitives import bindings
 
-X = jnp.asarray(0.7, dtype=jnp.float32)
-Y = jnp.asarray(2.0, dtype=jnp.float32)
-
-
-def jaxpr_of(fn: Callable[..., Any], *args: Any) -> jex.core.Jaxpr:
-    return jax.make_jaxpr(fn)(*args).jaxpr
+X = jax.ShapeDtypeStruct((2,), jnp.float32)
 
 
-def eval_scalar_jaxpr(jaxpr: jex.core.Jaxpr, *args: Any) -> Any:
-    (out,) = jax_core.eval_jaxpr(jaxpr, (), *args)
-    return out
+def capture(function, *args):
+    return jax.make_jaxpr(function)(*(args or (X,)))
 
 
-def neg_neg(x: Any) -> Any:
-    return jnp.negative(jnp.negative(x))
+def test_closed_matching_compares_captured_constants_and_dtype():
+    def closed(values):
+        weights = jnp.asarray(values, dtype=jnp.float32)
+        return capture(jax.jit(lambda x: x + weights))
+
+    a, b = closed([1, 2]), closed([2, 3])
+    assert not jaxpr_editor._jaxpr_eqn_params_equiv(a.jaxpr.eqns[0].params, b.jaxpr.eqns[0].params)
+    assert jaxpr_editor._equiv(a, closed([1, 2]))
+    assert not jaxpr_editor._equiv(np.array([1], np.float32), np.array([1], np.int32))
 
 
-def add_literal(x: Any) -> Any:
-    return x + 1.0
-
-
-def primitive_names(jaxpr: jex.core.Jaxpr) -> list[str]:
-    return [eqn.primitive.name for eqn in jaxpr.eqns]
-
-
-def test_replace_single_primitive_changes_behavior() -> None:
-    pattern = jaxpr_of(lambda x: jnp.sin(x), X)
-    replacement = jaxpr_of(lambda x: jnp.cos(x), X)
-    subject = jaxpr_of(lambda x: 2.0 * jnp.sin(x), X)
-
-    rewritten = jaxpr_editor.replace(pattern, replacement, subject)
-    actual = eval_scalar_jaxpr(rewritten, X)
-
-    np.testing.assert_allclose(actual, 2.0 * jnp.cos(X), rtol=1e-6, atol=1e-6)
-    assert primitive_names(rewritten).count("cos") == 1
-    assert "sin" not in primitive_names(rewritten)
-
-
-def test_replace_binary_primitive_preserves_input_boundary() -> None:
-    pattern = jaxpr_of(lambda x, y: x + y, X, Y)
-    replacement = jaxpr_of(lambda x, y: x * y, X, Y)
-    subject = jaxpr_of(lambda a, b: (a + b) - 1.0, X, Y)
-
-    rewritten = jaxpr_editor.replace(pattern, replacement, subject)
-    actual = eval_scalar_jaxpr(rewritten, X, Y)
-
-    np.testing.assert_allclose(actual, (X * Y) - 1.0, rtol=1e-6, atol=1e-6)
-
-
-def test_replace_multi_op_pattern_when_contiguous() -> None:
-    pattern = jaxpr_of(lambda x: jnp.exp(jnp.log(x)), X)
-    # Avoid identity replacement: current replacement remapping does not create
-    # alias equations for pattern input -> pattern output rewrites.
-    replacement = jaxpr_of(neg_neg, X)
-    subject = jaxpr_of(lambda x: 3.0 * jnp.exp(jnp.log(x)), X)
-
-    rewritten = jaxpr_editor.replace(pattern, replacement, subject)
-    actual = eval_scalar_jaxpr(rewritten, X)
-
-    np.testing.assert_allclose(actual, 3.0 * X, rtol=1e-6, atol=1e-6)
-    names = primitive_names(rewritten)
-    assert "log" not in names
-    assert "exp" not in names
-
-
-def test_replace_does_not_match_interrupted_noncontiguous_ops() -> None:
-    pattern = jaxpr_of(lambda x: jnp.exp(jnp.log(x)), X)
-    replacement = jaxpr_of(neg_neg, X)
-    subject = jaxpr_of(lambda x: jnp.exp(jnp.log(x) + 1.0), X)
-
-    rewritten = jaxpr_editor.replace(pattern, replacement, subject)
-
-    np.testing.assert_allclose(
-        eval_scalar_jaxpr(rewritten, X),
-        jnp.exp(jnp.log(X) + 1.0),
-        rtol=1e-6,
-        atol=1e-6,
+def test_matching_requires_function_identity_and_weak_types():
+    assert not jaxpr_editor._jaxpr_eqn_params_equiv({"fun": lambda x: x}, {"fun": lambda x: x})
+    assert not jaxpr_editor._match_avals(
+        jax.core.ShapedArray((), jnp.float32, weak_type=True),
+        jax.core.ShapedArray((), jnp.float32, weak_type=False),
     )
-    assert primitive_names(rewritten) == primitive_names(subject)
 
 
-def test_replace_matches_array_literal_patterns() -> None:
-    """Typed-array literals (e.g. jax.nn.gelu's sqrt(1/2)) are hashable and matchable."""
-    pattern = jaxpr_of(add_literal, X)
-    replacement = jaxpr_of(neg_neg, X)
+@pytest.mark.parametrize(
+    "function,primitive",
+    [
+        (jax.nn.softplus, "softplus"),
+        (jax.nn.silu, "swish"),
+        (jax.nn.sigmoid, "sigmoid"),
+        (bindings.gelu, "gelu"),
+    ],
+)
+def test_composite_plan_retains_original_equations(function, primitive):
+    closed = capture(function)
+    graph = tracing.plan(closed, bindings.snapshot())
+    assert graph.closed is closed
+    assert len(graph.operations) == 1
+    op = graph.operations[0]
+    assert op.binding == bindings.Binding(primitive)
+    assert all(a is b for a, b in zip(op.eqns, closed.jaxpr.eqns))
+    assert op.invars == tuple(closed.jaxpr.invars)
+    x = jnp.asarray([-0.4, 0.7], dtype=jnp.float32)
+    (actual,) = tracing.eval_operation(op, (x,))
+    np.testing.assert_array_equal(actual, function(x))
 
-    rewritten = jaxpr_editor.replace(pattern, replacement, jaxpr_of(add_literal, X))
-    assert primitive_names(rewritten) == ["neg", "neg"]
-    other = jaxpr_of(lambda x: x + 2.0, X)
-    assert primitive_names(jaxpr_editor.replace(pattern, replacement, other)) == ["add"]
+
+@pytest.mark.parametrize("wrapper", [jax.jit, jax.checkpoint])
+def test_nested_pure_calls_retain_captured_constants_and_paths(wrapper):
+    weights = jnp.asarray([1.0, 2.0], dtype=jnp.float32)
+    closed = capture(wrapper(lambda x: jnp.sin(x + weights)))
+    graph = tracing.plan(closed, bindings.snapshot(), path=("root",))
+    body = graph.operations[0].body
+    assert body is not None
+    assert body.path[0] == "root"
+    assert len(body.path) == 2
+    assert body.operations[-1].binding == bindings.Binding("sin")
+    # jit owns closed constants; remat lifts them into explicit operands.
+    if wrapper is jax.jit:
+        assert len(body.closed.consts) == 1
+        np.testing.assert_array_equal(body.closed.consts[0], weights)
+    else:
+        assert len(graph.operations[0].invars) == 2
 
 
-def test_replace_replacement_with_internal_intermediate_uses_fresh_variables() -> None:
-    pattern = jaxpr_of(lambda x: x * x, X)
-    replacement = jaxpr_of(lambda x: jnp.sin(x) * jnp.sin(x), X)
-    subject = jaxpr_of(lambda x: 5.0 + (x * x), X)
+def test_outer_jit_composite_recognition_recurses_without_unwrapping_arbitrary_calls():
+    graph = tracing.plan(capture(jax.jit(jax.jit(jax.nn.softplus))), bindings.snapshot())
+    while graph.operations[0].body is not None:
+        graph = graph.operations[0].body
+    assert graph.operations[0].binding == bindings.Binding("softplus")
 
-    rewritten = jaxpr_editor.replace(pattern, replacement, subject)
-    actual = eval_scalar_jaxpr(rewritten, X)
 
-    np.testing.assert_allclose(
-        actual,
-        5.0 + jnp.sin(X) * jnp.sin(X),
-        rtol=1e-6,
-        atol=1e-6,
+def test_exact_gelu_span_declines_escaping_intermediate():
+    closed = capture(bindings.gelu)
+    escaping = closed.jaxpr.eqns[0].outvars[0]
+    modified = jex.core.ClosedJaxpr(
+        closed.jaxpr.replace(outvars=(*closed.jaxpr.outvars, escaping)), closed.consts
     )
-    names = primitive_names(rewritten)
-    assert names.count("sin") == 2
-    assert "mul" in names
+    graph = tracing.plan(modified, bindings.snapshot())
+    assert all(op.binding != bindings.Binding("gelu") for op in graph.operations)
+    assert graph.closed is modified
 
 
-def test_replace_rewrites_repeated_non_overlapping_matches() -> None:
-    pattern = jaxpr_of(lambda x: jnp.sin(x), X)
-    replacement = jaxpr_of(lambda x: jnp.cos(x), X)
-    subject = jaxpr_of(lambda x: jnp.sin(x) + jnp.sin(x + 1.0), X)
+def test_approximate_gelu_and_spoofed_softplus_name_do_not_match():
+    for function in (jax.nn.gelu, jax.jit(lambda x: x + 1)):
+        closed = capture(function)
+        if closed.jaxpr.eqns[0].primitive.name == "jit":
+            eqn = closed.jaxpr.eqns[0]
+            closed = jex.core.ClosedJaxpr(
+                closed.jaxpr.replace(
+                    eqns=(eqn.replace(params={**eqn.params, "name": "softplus"}),)
+                ),
+                closed.consts,
+            )
+        graph = tracing.plan(closed, bindings.snapshot())
+        assert all(
+            op.binding not in (bindings.Binding("gelu"), bindings.Binding("softplus"))
+            for op in graph.operations
+        )
 
-    rewritten = jaxpr_editor.replace(pattern, replacement, subject)
-    actual = eval_scalar_jaxpr(rewritten, X)
 
-    np.testing.assert_allclose(
-        actual,
-        jnp.cos(X) + jnp.cos(X + 1.0),
-        rtol=1e-6,
-        atol=1e-6,
+def test_effects_and_custom_derivatives_and_control_flow_report_context():
+    @jax.custom_jvp
+    def custom(x):
+        return jnp.sin(x)
+
+    @custom.defjvp
+    def derivative(primals, tangents):
+        return custom(primals[0]), tangents[0]
+
+    def effect(x):
+        jax.debug.print("value {}", x)
+        return x
+
+    for function, message in (
+        (custom, "custom derivative"),
+        (effect, "effects"),
+        (lambda x: jax.lax.cond(x[0] > 0, jnp.sin, jnp.cos, x), "control-flow"),
+    ):
+        with pytest.raises(NotImplementedError, match=message) as error:
+            tracing.plan(capture(function), bindings.snapshot(), path=("test",))
+        assert "test" in str(error.value)
+
+
+def test_nontransparent_jit_donation_is_rejected():
+    with pytest.raises(NotImplementedError, match="donated_invars"):
+        tracing.plan(capture(jax.jit(jnp.sin, donate_argnums=(0,))), bindings.snapshot())
+
+
+def test_registered_captured_composite_requires_equal_constants():
+    constant = jnp.asarray([1.0, 2.0], dtype=jnp.float32)
+    function = lambda x: x + constant
+    registry = bindings.Registry({}, ((function, bindings.Binding("test")),))
+    graph = tracing.plan(capture(function), registry)
+    assert graph.operations[0].binding == bindings.Binding("test")
+    assert len(graph.operations[0].invars) == 2
+    other = jnp.asarray([2.0, 3.0], dtype=jnp.float32)
+    graph = tracing.plan(capture(lambda x: x + other), registry)
+    assert graph.operations[0].binding is None
+
+
+def test_ambiguous_composites_reject_and_larger_composites_win():
+    function = lambda x: jnp.sin(x)
+    other = lambda x: jnp.sin(x)
+    registry = bindings.Registry(
+        {}, ((function, bindings.Binding("a")), (other, bindings.Binding("b")))
     )
-    assert primitive_names(rewritten).count("cos") == 2
-    assert "sin" not in primitive_names(rewritten)
-
-
-def test_replace_leaves_subject_behavior_unchanged_when_pattern_absent() -> None:
-    pattern = jaxpr_of(lambda x: jnp.sin(x), X)
-    replacement = jaxpr_of(lambda x: jnp.cos(x), X)
-    subject = jaxpr_of(lambda x: jnp.tanh(x) + 1.0, X)
-
-    rewritten = jaxpr_editor.replace(pattern, replacement, subject)
-
-    np.testing.assert_allclose(
-        eval_scalar_jaxpr(rewritten, X),
-        eval_scalar_jaxpr(subject, X),
-        rtol=1e-6,
-        atol=1e-6,
+    with pytest.raises(ValueError, match="ambiguous"):
+        tracing.plan(capture(function), registry)
+    bigger = lambda x: jnp.cos(jnp.sin(x))
+    registry = bindings.Registry(
+        {}, ((function, bindings.Binding("a")), (bigger, bindings.Binding("b")))
     )
-    assert primitive_names(rewritten) == primitive_names(subject)
+    graph = tracing.plan(capture(bigger), registry)
+    assert graph.operations[0].binding == bindings.Binding("b")
+    assert len(graph.operations[0].eqns) == 2
 
 
-def test_replace_rejects_input_and_output_arity_mismatches() -> None:
-    pattern = jaxpr_of(lambda x: jnp.sin(x), X)
-    subject = jaxpr_of(lambda x: jnp.sin(x), X)
-    two_input_replacement = jaxpr_of(lambda x, y: x + y, X, Y)
-    two_output_replacement = jaxpr_of(lambda x: (jnp.sin(x), jnp.cos(x)), X)
+def test_native_evaluation_normalizes_single_and_multiple_result_primitives():
+    for function in (jax.jit(jnp.sin), lambda x: jax.lax.top_k(x, 1)):
+        closed = capture(function)
+        eqn = closed.jaxpr.eqns[0]
+        operation = tracing.Operation((eqn,), tuple(eqn.invars), tuple(eqn.outvars))
+        outputs = tracing.eval_operation(operation, (jnp.asarray([1.0, 2.0], dtype=jnp.float32),))
+        expected = jax.core.eval_jaxpr(
+            closed.jaxpr, closed.consts, jnp.asarray([1.0, 2.0], dtype=jnp.float32)
+        )
+        assert len(outputs) == len(expected)
+        for actual, reference in zip(outputs, expected):
+            np.testing.assert_array_equal(actual, reference)
 
-    with pytest.raises(ValueError):
-        jaxpr_editor.replace(pattern, two_input_replacement, subject)
-    with pytest.raises(ValueError):
-        jaxpr_editor.replace(pattern, two_output_replacement, subject)
+
+def test_static_provenance_passes_only_pure_shape_casts_and_never_tracers():
+    closed = capture(lambda x: x.reshape(1, 2))
+    op = tracing.plan(closed, bindings.snapshot()).operations[0]
+    (static,) = tracing.static_outputs(op, (np.array([1.0, 2.0], np.float32),))
+    np.testing.assert_array_equal(static, np.array([[1.0, 2.0]], np.float32))
+    assert tracing.static_outputs(op, (None,)) == (None,)
+
+    def traced(x):
+        assert tracing.static_outputs(op, (x,)) == (None,)
+        return x
+
+    capture(traced)
+    sine = tracing.plan(capture(jnp.sin), bindings.snapshot()).operations[0]
+    assert tracing.static_outputs(sine, (np.array([1.0, 2.0], np.float32),)) == (None,)
 
 
-def test_replace_rejects_pattern_and_replacement_constvars() -> None:
-    captured = jnp.asarray([1.0, 2.0], dtype=jnp.float32)
-    arg = jnp.asarray([3.0, 4.0], dtype=jnp.float32)
-    pattern_with_const = jaxpr_of(lambda x: x + captured, arg)
-    replacement_with_const = jaxpr_of(lambda x: x + captured, arg)
-    pattern_without_const = jaxpr_of(lambda x: jnp.sin(x), arg)
-    replacement_without_const = jaxpr_of(lambda x: jnp.cos(x), arg)
-    subject = jaxpr_of(lambda x: jnp.sin(x), arg)
+def test_registration_snapshot_and_operand_resolver(monkeypatch):
+    monkeypatch.setattr(bindings, "_primitives", dict(bindings._primitives))
+    monkeypatch.setattr(bindings, "_composites", list(bindings._composites))
+    direct = jex.core.Primitive("test_graph_binding_direct")
+    resolved = jex.core.Primitive("test_graph_binding_resolved")
+    original = bindings.snapshot()
+    bindings.register_primitive(direct, bindings.Binding("test"))
+    latest = bindings.snapshot()
+    eqn = capture(jnp.sin).jaxpr.eqns[0].replace(primitive=direct)
+    assert bindings.resolve(original, eqn, (None,)) is None
+    assert bindings.resolve(latest, eqn, (None,)) == bindings.Binding("test")
+    with pytest.raises(TypeError):
+        latest.primitives[direct] = bindings.Binding("other")
+    with pytest.raises(ValueError, match="already registered"):
+        bindings.register_primitive(direct, bindings.Binding("other"))
+    bindings.register_primitive(resolved, lambda eqn, operands: bindings.Binding("resolved"))
+    assert bindings.resolve(
+        bindings.snapshot(), eqn.replace(primitive=resolved), (None,)
+    ) == bindings.Binding("resolved")
+    function = lambda x: x
+    bindings.register_composite(function, bindings.Binding("test"))
+    assert len(original.composites) + 1 == len(bindings.snapshot().composites)
 
-    assert pattern_with_const.constvars
-    assert replacement_with_const.constvars
-    with pytest.raises(NotImplementedError):
-        jaxpr_editor.replace(pattern_with_const, replacement_without_const, subject)
-    with pytest.raises(NotImplementedError):
-        jaxpr_editor.replace(pattern_without_const, replacement_with_const, subject)
+
+def test_static_pow_resolution_and_dynamic_deferral():
+    closed = capture(lambda x: jax.lax.pow(x, jnp.float32(0.3)))
+    op = tracing.plan(closed, bindings.snapshot()).operations[0]
+    assert op.binding is None
+    resolved = bindings.resolve(bindings.snapshot(), op.eqns[0], (None, op.eqns[0].invars[1].val))
+    assert dict(resolved.params)["exponent"] == pytest.approx(0.3)
+    closed = capture(lambda x, p: jax.lax.pow(x, p), X, X)
+    op = tracing.plan(closed, bindings.snapshot()).operations[0]
+    assert op.binding is None
+    with pytest.raises(NotImplementedError, match="static exponent"):
+        bindings.resolve(bindings.snapshot(), op.eqns[0], (None, None))
+
+
+def test_static_shape_casts_remain_concrete_under_outer_trace():
+    closed = capture(lambda x: x.reshape(1, 2).astype(jnp.float32))
+    op = tracing.plan(closed, bindings.snapshot()).operations[0]
+    known = np.asarray([1.0, 2.0], np.float32)
+
+    def function(x):
+        (result,) = tracing.static_outputs(op, (known,))
+        assert result is not None and not isinstance(result, jax.core.Tracer)
+        return x
+
+    capture(function)
+
+
+def test_multivariate_composite_registration_and_local_registry_are_rejected():
+    function = lambda x, y: jnp.sin(y) + x
+    with pytest.raises(ValueError, match="exactly one required positional operand"):
+        bindings.register_composite(function, bindings.Binding("test"))
+    with pytest.raises(ValueError, match="explicit transfer rule"):
+        bindings.Registry({}, ((function, bindings.Binding("test")),))
+
+
+def test_integer_and_boolean_bookkeeping_do_not_trace_builtin_activation_patterns():
+    function = lambda x: (x > 0).astype(jnp.int32)
+    graph = tracing.plan(
+        capture(function, jax.ShapeDtypeStruct((2,), jnp.int32)), bindings.snapshot()
+    )
+    assert all(op.binding is None for op in graph.operations)
+
+
+def test_plan_does_not_resolve_point_only_nonuniform_exponent():
+    base = jnp.asarray([2.0, 3.0], dtype=jnp.float32)
+    exponent = jnp.asarray([0.5, 1.5], dtype=jnp.float32)
+    graph = tracing.plan(capture(lambda x: jax.lax.pow(base, exponent) + x), bindings.snapshot())
+    assert graph.operations[0].binding is None
+    np.testing.assert_array_equal(
+        tracing.eval_operation(graph.operations[0], (base, exponent))[0],
+        jax.lax.pow(base, exponent),
+    )
+
+
+def test_registered_custom_derivative_is_matched_atomically():
+    @jax.custom_jvp
+    def function(x):
+        return jnp.sin(x)
+
+    @function.defjvp
+    def derivative(primals, tangents):
+        return function(primals[0]), jnp.cos(primals[0]) * tangents[0]
+
+    registry = bindings.Registry({}, ((function, bindings.Binding("sin")),))
+    graph = tracing.plan(capture(function), registry)
+    assert len(graph.operations) == 1
+    assert graph.operations[0].binding == bindings.Binding("sin")
+    assert graph.operations[0].body is None

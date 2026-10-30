@@ -1,17 +1,7 @@
-"""Hardened unit tests for ``jnp_bounds.intermediate_enclosures``.
+"""Transfer rules, native point evaluation, and interpreter metadata contracts.
 
-The module's main contributions:
-  - ``constant_intermediate_enclosure``: builds a degenerate-interval
-    intermediate from a scalar/array literal. Dtype contract + structural.
-  - ``pushforward_funs``: returns a dispatch dict from primitive →
-    enclosure-generating function. Structural test: every elementwise
-    primitive in ``primitives.bindings`` must appear, plus the bilinear
-    + pass-through groups.
-  - ``_broadcast_in_dim_pushforward_fun``: smoke + soundness via
-    map_over_enclosure on a small fixture.
-
-Coverage scope: intermediate dispatch surface only. End-to-end taylor-
-bound tests live in ``tests/integration/test_taylor_bounds_mlp.py``.
+Numerical affine-block checks preserve the original arithmetic references;
+structural regressions cover graph bindings, recursive calls and query layout.
 """
 
 from __future__ import annotations
@@ -100,7 +90,7 @@ def test_affine_dot_coefficient_blocks(
         const = ie.constant_intermediate_enclosure(point)
         varying = ie.IntermediateEnclosure(poly)
         lhs, rhs = (varying, const) if reverse else (const, varying)
-        return push(lhs, rhs, eqn.outvars, **eqn.params)
+        return push(lhs, rhs, eqn.outvars, **eqn.params)[0].enclosure
 
     point = b if reverse else a
     out = (jax.jit(run) if compiled else run)(polynomial, point)
@@ -165,7 +155,7 @@ def test_affine_dot_outer_vmap_and_precision(dtype, algorithm):
             ie.IntermediateEnclosure(poly),
             eqn.outvars,
             **eqn.params,
-        )
+        )[0].enclosure
 
     out = jax.jit(jax.vmap(run, in_axes=(1, None), out_axes=1))(poly, w)
     assert out.real_coeffs.shape == (2, 3, 4)
@@ -233,7 +223,7 @@ def test_affine_dot_explicit_sharding(dtype, compiled, reverse, case):
             )
             lhs, rhs = (varying, constant) if reverse else (constant, varying)
             params = dict(eqn.params, out_sharding=eqn.params["out_sharding"] if explicit else None)
-            return push(lhs, rhs, eqn.outvars, **params)
+            return push(lhs, rhs, eqn.outvars, **params)[0].enclosure
 
         for interval_count in (0, 1):
             lo = jnp.full((interval_count, *variable.shape), 0.5, dtype)
@@ -373,23 +363,15 @@ def test_graph_bindings_have_core_primitives():
         jax.lax.sin_p: bindings.Binding("sin"),
         jax.lax.tanh_p: bindings.Binding("tanh"),
     }
-    assert expected.items() <= dict(bindings.ELEMENTWISE).items()
+    assert expected.items() <= dict(bindings.snapshot().primitives).items()
 
 
 # ─── 3. pushforward_funs dispatch dict ────────────────────────────────
 
 
 @pytest.mark.no_required_axes  # dispatch dict membership; dtype-irrelevant
-def test_pushforward_funs_includes_arithmetic_and_elementwise():
-    """The returned dict must dispatch:
-    - core arithmetic primitives (add, mul, neg, sub, div, pow,
-      integer_pow)
-    - bilinear primitives (dot_general; broadcast_in_dim)
-    - all registered elementwise primitives
-    - all pass-through primitives (reshape, squeeze, transpose, etc.)
-    """
-    rng = np.random.default_rng(seed=20240507)
-    val = jnp.asarray(rng.normal(size=(2,)), dtype=jnp.float32)
+def test_pushforward_funs_includes_arithmetic_and_structural_rules():
+    """Arithmetic/structural dispatch is independent of elemental bindings."""
     tr = Interval(jnp.zeros((2,), dtype=jnp.float32), jnp.ones((2,), dtype=jnp.float32))
     arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
     funs = ie.pushforward_funs(arithmetic)
@@ -400,7 +382,6 @@ def test_pushforward_funs_includes_arithmetic_and_elementwise():
         jax.lax.integer_pow_p,
         jax.lax.mul_p,
         jax.lax.neg_p,
-        jax.lax.pow_p,
         jax.lax.sub_p,
     ]
     for prim in expected_arith:
@@ -408,10 +389,6 @@ def test_pushforward_funs_includes_arithmetic_and_elementwise():
 
     assert jax.lax.dot_general_p in funs
     assert jax.lax.broadcast_in_dim_p in funs
-
-    # All registered elementwise primitives must be present.
-    for prim in bindings.ELEMENTWISE:
-        assert prim in funs, f"missing elementwise primitive {prim}"
 
     # All pass-through primitives must be present.
     for prim in ie._PASS_THRU_PRIMITIVES:
@@ -433,56 +410,11 @@ def test_pass_thru_pushforward_fun_applies_primitive_to_each_coeff(dtype):
     # Trace reshape to get its params.
     jaxpr = jax.make_jaxpr(lambda v: v.reshape(6))(val).jaxpr
     eqn = next(e for e in jaxpr.eqns if e.primitive is jax.lax.reshape_p)
-    out_enc = fn(inter, **eqn.params)
+    out_enc = fn(inter, **eqn.params)[0].enclosure
     # The constant's only coeff (val) reshaped to (6,) lives at axis 0.
     assert out_enc.real_coeffs.shape == (1, 6)
     expected = val.reshape(6)
     assert np.array_equal(np.asarray(out_enc.real_coeffs[0]), np.asarray(expected))
-
-
-# ─── 5. get_intermediate dispatch ─────────────────────────────────────
-
-
-@pytest.mark.no_required_axes  # jaxpr-introspection / Literal dispatch; dtype-irrelevant
-def test_get_intermediate_returns_constant_for_literal():
-    """``get_intermediate`` falls back to ``constant_intermediate_enclosure``
-    for jaxpr Literals. Construct one via jax.make_jaxpr."""
-    import jax.extend as jex
-
-    # Build a jaxpr that involves a literal so we can extract one.
-    def f(x):
-        return x + 3.5
-
-    jaxpr = jax.make_jaxpr(f)(jnp.asarray(0.0)).jaxpr
-    # Find a Literal in the eqns.
-    literal = None
-    for eqn in jaxpr.eqns:
-        for invar in eqn.invars:
-            if isinstance(invar, jex.core.Literal):
-                literal = invar
-                break
-        if literal is not None:
-            break
-    if literal is None:
-        pytest.skip("no Literal in this jaxpr — JAX inlined the constant")
-    inter = ie.get_intermediate(literal, var_to_intermediate={})
-    # Must produce a degenerate-interval IntermediateEnclosure.
-    assert float(inter.trust_region.lower) == float(inter.trust_region.upper)
-    assert float(inter.trust_region.lower) == float(literal.val)
-
-
-# ─── 6. get_intermediate Var branch ───────────────────────────────────
-
-
-@pytest.mark.no_required_axes  # dispatch via dict lookup; dtype-irrelevant
-def test_get_intermediate_returns_mapped_intermediate_for_var():
-    """When invar is a jex.core.Var, ``get_intermediate`` must return the
-    mapped IntermediateEnclosure verbatim — by identity, not a copy."""
-    jaxpr = jax.make_jaxpr(lambda x: x + 1.0)(jnp.asarray(0.0)).jaxpr
-    var = jaxpr.invars[0]
-    sentinel = ie.constant_intermediate_enclosure(jnp.asarray(7.0))
-    out = ie.get_intermediate(var, var_to_intermediate={var: sentinel})
-    assert out is sentinel, "Var branch must return the mapped object by identity"
 
 
 # ─── 7. _PASS_THRU_PRIMITIVES registry membership ─────────────────────
@@ -505,42 +437,39 @@ def test_pass_thru_primitives_registry_locked_in():
     assert not missing, f"missing pass-thru primitives: {missing}"
 
 
-# ─── 8. jax.nn wrapper rewrite rules ───────────────────────────────────
-
-
-@pytest.mark.no_required_axes  # binding inspection; dtype-irrelevant
-def test_jax_nn_wrappers_have_rewrite_rules_per_dtype():
-    """Each bound jitted jax.nn wrapper gets its own primitive and one rewrite
-    rule per dtype (mixed-precision dispatch depends on dtype-aware rules)."""
-    import jax.extend as jex
-
-    wrapped = [
-        b.primitive for p, b in bindings.ELEMENTWISE.items() if p.name.startswith("__autobound_")
-    ]
-    assert sorted(wrapped) == ["gelu", "sigmoid", "softplus", "swish"]
-    assert len(bindings.REWRITE_RULES) == 2 * len(wrapped)
-    for rule in bindings.REWRITE_RULES:
-        pattern_jaxpr, replacement_jaxpr = rule()
-        assert isinstance(pattern_jaxpr, jex.core.Jaxpr)
-        assert isinstance(replacement_jaxpr, jex.core.Jaxpr)
-
-
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_only_exact_gelu_is_rewritten(dtype):
-    """Exact GELU binds the gelu provider; JAX's default tanh approximation is a
-    different function, keeps its call and composes from tanh, mul and integer_pow."""
+def test_only_exact_gelu_has_semantic_binding(dtype):
+    """Exact GELU binds its provider; approximate GELU uses its own graph."""
     from jnp_bounds import autobounds as ab
     from jnp_bounds import interval_arithmetic as ia
     from tests._containment import ContainmentCheck
 
     x = jnp.zeros((2,), dtype)
-    names = lambda f: [e.primitive.name for e in ab._rewrite_jaxpr(jax.make_jaxpr(f)(x).jaxpr).eqns]
-    assert names(lambda v: jax.nn.gelu(v, approximate=False)) == ["__autobound_gelu__"]
-    approximate = names(jax.nn.gelu)
-    assert approximate and "__autobound_gelu__" not in approximate
+    from jnp_bounds import tracing
+
+    def bound_names(f):
+        graph = tracing.plan(jax.make_jaxpr(f)(x), bindings.snapshot())
+
+        def names(graph):
+            return [
+                name
+                for operation in graph.operations
+                for name in (
+                    [operation.binding.primitive]
+                    if operation.binding is not None
+                    else names(operation.body)
+                    if operation.body is not None
+                    else []
+                )
+            ]
+
+        return names(graph)
+
+    assert bound_names(lambda v: jax.nn.gelu(v, approximate=False)) == ["gelu"]
+    assert "gelu" not in bound_names(jax.nn.gelu)
 
     center, width = jnp.asarray([0.3, -1.2], dtype), jnp.asarray(1.0, dtype)
-    approximate_gelu = lambda v: jax.nn.gelu(v)  # taylor_bounds reads positional parameters
+    approximate_gelu = lambda v: jax.nn.gelu(v)
     build = ab.taylor_bounds(approximate_gelu, 2)
     bound = jax.jit(lambda c: build(c, trust_region_size=width))(center)
     check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
@@ -578,7 +507,7 @@ def test_pass_thru_pushforward_fun_squeeze_structural(dtype):
     tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
     inter = ie.IntermediateEnclosure(enclosure=enc, trust_region=tr)
     fn = ie._pass_thru_pushforward_fun(jax.lax.squeeze_p)
-    out = fn(inter, dimensions=(0,))
+    out = fn(inter, dimensions=(0,))[0].enclosure
     # Per-coeff shape (1, 3) → (3,) after squeeze on axis 0.
     assert out.real_coeffs.shape == (1, 3)
     assert out.interval_coeffs.lower.shape == (1, 3)
@@ -599,7 +528,7 @@ def test_pass_thru_pushforward_fun_transpose_structural(dtype):
     tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
     inter = ie.IntermediateEnclosure(enclosure=enc, trust_region=tr)
     fn = ie._pass_thru_pushforward_fun(jax.lax.transpose_p)
-    out = fn(inter, permutation=(1, 0))
+    out = fn(inter, permutation=(1, 0))[0].enclosure
     assert out.real_coeffs.shape == (1, 3, 2)
     assert out.interval_coeffs.upper.shape == (1, 3, 2)
     assert np.array_equal(
@@ -619,7 +548,7 @@ def test_pass_thru_pushforward_fun_convert_element_type(dtype):
     inter = ie.constant_intermediate_enclosure(val)
     fn = ie._pass_thru_pushforward_fun(jax.lax.convert_element_type_p)
     target = jnp.float64 if dtype == jnp.float32 else jnp.float32
-    out = fn(inter, new_dtype=target, weak_type=False, sharding=None)
+    out = fn(inter, new_dtype=target, weak_type=False, sharding=None)[0].enclosure
     assert out.real_coeffs.dtype == target
     assert np.allclose(np.asarray(out.real_coeffs[0]), np.asarray(val))
 
@@ -641,7 +570,9 @@ def test_broadcast_in_dim_pushforward_applies_to_each_coeff(dtype):
     tr = Interval(jnp.asarray([0.0], dtype=dtype), jnp.asarray([1.0], dtype=dtype))
     inter = ie.IntermediateEnclosure(enclosure=enc, trust_region=tr)
     # Broadcast (1,) → (1, 4): broadcast_dimensions=(1,)
-    out_enc = ie._broadcast_in_dim_pushforward_fun(inter, shape=(2, 4), broadcast_dimensions=(1,))
+    out_enc = ie._broadcast_in_dim_pushforward_fun(inter, shape=(2, 4), broadcast_dimensions=(1,))[
+        0
+    ].enclosure
     # Each coeff (shape (1,)) gets broadcast to shape (2, 4).
     assert out_enc.real_coeffs.shape == (2, 2, 4)
     expected_c0 = jax.lax.broadcast_in_dim(real[0], (2, 4), (1,))
@@ -662,7 +593,7 @@ def test_pushforward_funs_add_two_constants_numeric(dtype):
     funs = ie.pushforward_funs(arithmetic)
     a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, -1.0], dtype=dtype))
     b = ie.constant_intermediate_enclosure(jnp.asarray([0.5, 4.0], dtype=dtype))
-    out_enc = funs[jax.lax.add_p](a, b)
+    out_enc = funs[jax.lax.add_p](a, b)[0].enclosure
     # Constants only have a degree-0 (single real) coefficient.
     assert out_enc.real_coeffs.shape[0] == 1
     assert np.allclose(
@@ -679,7 +610,7 @@ def test_pushforward_funs_integer_pow_on_constant_numeric(dtype):
     arithmetic = ea.TaylorEnclosureArithmetic(max_degree=3, trust_region=tr)
     funs = ie.pushforward_funs(arithmetic)
     a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, 3.0], dtype=dtype))
-    out_enc = funs[jax.lax.integer_pow_p](a, y=3)
+    out_enc = funs[jax.lax.integer_pow_p](a, y=3)[0].enclosure
     assert out_enc.real_coeffs.shape[0] == 1
     assert np.allclose(
         np.asarray(out_enc.real_coeffs[0]),
@@ -695,52 +626,19 @@ def test_pushforward_funs_neg_numeric(dtype):
     arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
     funs = ie.pushforward_funs(arithmetic)
     a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, -0.5], dtype=dtype))
-    out_enc = funs[jax.lax.neg_p](a)
+    out_enc = funs[jax.lax.neg_p](a)[0].enclosure
     assert np.array_equal(np.asarray(out_enc.real_coeffs[0]), np.asarray([-2.0, 0.5]))
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_pushforward_pow_rejects_nonconstant_exponent(dtype):
-    """``pushforward_pow`` must raise NotImplementedError when the
-    exponent is not a constant intermediate."""
-    tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
-    arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
-    funs = ie.pushforward_funs(arithmetic)
-    base = ie.constant_intermediate_enclosure(jnp.asarray([2.0], dtype=dtype))
-    # Build a non-constant exponent: deg-1 enclosure with 2 real coeffs.
-    real = jnp.asarray([[1.0], [0.5]], dtype=dtype)
-    empty = jnp.asarray([], dtype=dtype).reshape(0, 1)
-    enc_exp = MixedIntervalPolynomial.create(
-        real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=1
-    )
-    exp_intermediate = ie.IntermediateEnclosure(enclosure=enc_exp, trust_region=tr)
-    with pytest.raises(NotImplementedError):
-        funs[jax.lax.pow_p](base, exp_intermediate)
+def test_pow_binding_rejects_runtime_exponent(dtype):
+    from jnp_bounds.autobounds import taylor_bounds
 
-
-# ─── 12. _conv_general_dilated raises NotImplementedError ──────────────
-
-
-@pytest.mark.no_required_axes  # raises path; dtype-irrelevant
-def test_conv_general_dilated_pushforward_is_non_functional():
-    """``_conv_general_dilated_pushforward_fun`` is wired but the surface is
-    non-functional: the inner ``pairwise_batched_bilinear`` body raises
-    NotImplementedError unconditionally, AND the wrapper call into
-    ``arithmetic.arbitrary_bilinear`` is missing the required
-    ``output_data_shape`` kwarg, so the call raises TypeError before ever
-    reaching the bilinear. Lock either failure in: any attempt to use
-    this path must fail loudly, not silently return a bad enclosure."""
-    tr = Interval(jnp.zeros((2,), dtype=jnp.float32), jnp.ones((2,), dtype=jnp.float32))
-    arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
-    fn = ie._conv_general_dilated_pushforward_fun(arithmetic)
-    real = jnp.asarray([[1.0, 2.0]], dtype=jnp.float32)
-    empty = jnp.asarray([], dtype=jnp.float32).reshape(0, 2)
-    enc = MixedIntervalPolynomial.create(
-        real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=2
-    )
-    inter = ie.IntermediateEnclosure(enclosure=enc, trust_region=tr)
-    with pytest.raises((NotImplementedError, TypeError)):
-        fn(inter, inter, outvars=[], dimension_numbers=(((0,), (0,)), ((), ())), precision=None)
+    build = taylor_bounds(lambda exponent, x: jax.lax.pow(x, exponent), 2)
+    with pytest.raises(NotImplementedError, match="static exponent"):
+        jax.jit(
+            lambda exponent: build(exponent, jnp.ones((1,), dtype), trust_region_size=dtype(0.5))
+        )(dtype(1.5))
 
 
 # ─── 13. _elementwise_pushforward_fun numeric on constant input ───────
@@ -768,7 +666,7 @@ def test_elementwise_pushforward_fun_exp_bracket_holds_on_trust_region(dtype):
     inter = ie.IntermediateEnclosure(enclosure=enc_x, trust_region=tr)
 
     fn = ie._elementwise_pushforward_fun(arithmetic, bindings.Binding("exp"))
-    out_enc = fn(inter)
+    out_enc = fn(inter)[0].enclosure
 
     # Bracket-check at sampled points x ∈ [-radius, radius] (the trust region).
     # Reconstruct the MIP as a polynomial in x; interval coeffs contribute a
@@ -811,4 +709,146 @@ def test_elementwise_pushforward_fun_exp_bracket_holds_on_trust_region(dtype):
     )
     assert np.all(truth <= upper + slack), (
         f"upper bound violated: max gap {np.max(truth - upper - slack)}"
+    )
+
+
+def _interpreter_context(dtype, *, batched=False, trace_hook=None):
+    from jnp_bounds.interpreter import Context
+
+    shape = (2, 1) if batched else (1,)
+    region = Interval(jnp.full(shape, -0.25, dtype), jnp.full(shape, 0.25, dtype))
+    make_arithmetic = lambda region: ea.TaylorEnclosureArithmetic(2, region)
+    arithmetic = make_arithmetic(region if not batched else jax.tree.map(lambda v: v[0], region))
+    return Context(
+        arithmetic,
+        make_arithmetic,
+        region,
+        bindings.snapshot(),
+        batched=batched,
+        trace_hook=trace_hook,
+    )
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_interpreter_native_multiple_results_and_dropvar(dtype):
+    """Native point rules obey multiple_results even when one result is dropped."""
+    import jax.extend as jex
+
+    from jnp_bounds import tracing
+    from jnp_bounds.interpreter import Value, evaluate
+
+    primitive = jex.core.Primitive("point_pair")
+    primitive.multiple_results = True
+    primitive.def_impl(lambda x: (x, x + 1))
+    primitive.def_abstract_eval(lambda aval: (aval, aval))
+    point = jnp.asarray([2.0], dtype)
+    context = _interpreter_context(dtype)
+    graph = tracing.plan(jax.make_jaxpr(lambda x: primitive.bind(x)[1])(point), context.registry)
+    outputs = evaluate(graph, (Value(ie.constant_intermediate_enclosure(point)),), context)
+    assert len(outputs) == 1
+    assert outputs[0].intermediate.enclosure.real_coeffs.shape == (1, 1)
+    np.testing.assert_array_equal(outputs[0].intermediate.constant_value(), point + 1)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_recursive_call_preserves_static_magnitude_and_shared_outputs(dtype):
+    from jnp_bounds import tracing
+    from jnp_bounds.interpreter import Value, evaluate
+
+    nested = jax.jit(jax.jit(lambda weight, exponent, x: (weight, exponent.reshape(1), x)))
+    weight = jnp.asarray([[2.0]], dtype)
+    exponent = jnp.asarray(1.5, dtype)
+    points = jnp.asarray([[0.1], [0.2]], dtype)
+    context = _interpreter_context(dtype, batched=True)
+    graph = tracing.plan(jax.make_jaxpr(nested)(weight, exponent, points[0]), context.registry)
+    magnitude = jnp.abs(weight)
+    outputs = evaluate(
+        graph,
+        (
+            Value(ie.constant_intermediate_enclosure(weight), magnitude=magnitude),
+            Value(ie.constant_intermediate_enclosure(exponent), static=exponent),
+            Value(ie.constant_intermediate_enclosure(points), mapped=True),
+        ),
+        context,
+    )
+    assert outputs[0].magnitude is magnitude
+    assert not outputs[0].mapped and not outputs[1].mapped and outputs[2].mapped
+    np.testing.assert_array_equal(outputs[1].static, exponent.reshape(1))
+    assert outputs[2].intermediate.enclosure.real_coeffs.shape == (1, 2, 1)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_interpreter_reports_invalid_rule_output_with_source(dtype, monkeypatch):
+    from jnp_bounds import tracing
+    from jnp_bounds.interpreter import Value, evaluate
+
+    context = _interpreter_context(dtype)
+    center = jnp.asarray([0.0], dtype)
+    graph = tracing.plan(jax.make_jaxpr(jnp.sin)(center), context.registry, path=("shape_check",))
+    identity = MixedIntervalPolynomial.create(
+        jnp.asarray([[0.0], [1.0]], dtype),
+        Interval(jnp.empty((0, 1), dtype), jnp.empty((0, 1), dtype)),
+        dim=1,
+    )
+    monkeypatch.setattr(
+        ie,
+        "apply",
+        lambda *args, **kwargs: (ie.constant_intermediate_enclosure(jnp.zeros((2,), dtype)),),
+    )
+    with pytest.raises(ValueError, match=r"shape_check: sin.*Expected output shape"):
+        evaluate(graph, (Value(ie.IntermediateEnclosure(identity)),), context)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_degree_zero_query_value_stays_mapped_through_nested_call(dtype):
+    from jnp_bounds.autobounds import taylor_bounds
+
+    centers = jnp.asarray([[0.1], [0.4]], dtype)
+    forward = jax.jit(lambda x: jax.jit(lambda v: (v**0 + x, jnp.asarray(3.0, dtype)))(x))
+    bounds, shared = jax.jit(taylor_bounds(forward, 2, batched=True))(
+        centers, trust_region_size=dtype(0.25)
+    )
+    from jnp_bounds import interval_arithmetic as ia
+
+    for endpoint in ia.endpoints(bounds(centers)):
+        np.testing.assert_array_equal(endpoint, 1 + centers)
+    for endpoint in ia.endpoints(shared(centers)):
+        np.testing.assert_array_equal(endpoint, jnp.full((2,), 3, dtype))
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("optimize", [False, True])
+def test_interpreter_observes_actual_fused_operation(dtype, optimize, monkeypatch):
+    """A hook observes one source span when fused, or original steps if disabled."""
+    from dataclasses import replace
+
+    from jnp_bounds import graph_optimizations, tracing
+    from jnp_bounds.interpreter import Value, evaluate
+
+    point = jnp.asarray([2.0], dtype)
+    events = []
+    context = replace(
+        _interpreter_context(dtype, trace_hook=lambda *event: events.append(event)),
+        optimize=optimize,
+    )
+    graph = tracing.plan(jax.make_jaxpr(lambda x: (x + 1) + 2)(point), context.registry)
+    fused_operation = tracing.Operation(
+        tuple(graph.closed.jaxpr.eqns),
+        tuple(graph.closed.jaxpr.invars),
+        tuple(graph.closed.jaxpr.outvars),
+    )
+    fusion = graph_optimizations.Fusion(
+        fused_operation,
+        len(graph.operations),
+        lambda values: (
+            ie.constant_intermediate_enclosure(values[0].intermediate.constant_value() + 3),
+        ),
+    )
+    monkeypatch.setattr(graph_optimizations, "candidates", lambda *args: {0: (fusion,)})
+    outputs = evaluate(graph, (Value(ie.constant_intermediate_enclosure(point)),), context)
+    np.testing.assert_array_equal(outputs[0].intermediate.constant_value(), point + 3)
+    assert len(events) == (1 if optimize else 2)
+    assert len(events[0][0].eqns) == (2 if optimize else 1)
+    assert events[0][0].outvars == (
+        fused_operation.outvars if optimize else graph.operations[0].outvars
     )

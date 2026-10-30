@@ -1,22 +1,13 @@
-"""Graph bindings: which jaxpr primitive computes which catalog primitive.
+"""Frozen graph registrations for catalog transfer rules."""
 
-A binding fixes the primitive's static parameters, so sqrt_p binds
-Binding("pow", (("exponent", 0.5), ("native", "sqrt"))): "native" names the JAX
-function whose forward/JVP chain the fixed coefficients follow. pow_p takes its
-exponent as an operand; pow_binding binds it per equation when it is static.
-
-Jitted ``jax.nn`` wrappers appear as nested calls in a jaxpr. Each gets a
-private primitive and rewrite rules replacing the call, so the walker sees one
-equation per activation.
-"""
-
-from collections.abc import Callable
+import inspect
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import Any
 
 import jax
 import jax.extend as jex
-import jax.numpy as jnp
 import numpy as np
 
 from jnp_bounds.primitives import catalog
@@ -31,7 +22,24 @@ class Binding:
         object.__setattr__(self, "params", tuple(sorted(self.params)))
 
 
-_elementwise: dict[jex.core.Primitive, Binding] = {
+Resolver = Callable[[jex.core.JaxprEqn, tuple[Any | None, ...]], Binding]
+
+
+@dataclass(frozen=True)
+class Registry:
+    """Immutable registration view held by an individual transform."""
+
+    primitives: Mapping[jex.core.Primitive, Binding | Resolver]
+    composites: tuple[tuple[Callable, Binding], ...]
+
+    def __post_init__(self) -> None:
+        for function, binding in self.composites:
+            _validate_composite(function, binding)
+        object.__setattr__(self, "primitives", MappingProxyType(dict(self.primitives)))
+        object.__setattr__(self, "composites", tuple(self.composites))
+
+
+_primitives: dict[jex.core.Primitive, Binding | Resolver] = {
     jax.lax.cos_p: Binding("cos"),
     jax.lax.exp_p: Binding("exp"),
     jax.lax.log_p: Binding("log"),
@@ -40,20 +48,13 @@ _elementwise: dict[jex.core.Primitive, Binding] = {
     jax.lax.tanh_p: Binding("tanh"),
     jax.lax.sqrt_p: Binding("pow", (("exponent", 0.5), ("native", "sqrt"))),
     jax.lax.rsqrt_p: Binding("pow", (("exponent", -0.5), ("native", "rsqrt"))),
-    # The real cube root, odd on negative arguments; never x**(1/3) through pow.
     jax.lax.cbrt_p: Binding("pow", (("exponent", 1 / 3), ("native", "cbrt"))),
 }
-ELEMENTWISE = MappingProxyType(_elementwise)
+_composites: list[tuple[Callable, Binding]] = []
 
 
 def pow_binding(exponent) -> Binding:
-    """Binding of pow_p(x, exponent) for a static exponent operand.
-
-    exponent is the operand's value when it is a jaxpr literal or a closed-over
-    constant, else None (a runtime parameter or a value depending on the bound
-    input). Missing, traced or non-uniform exponents raise: the pow provider
-    compiles one exponent in.
-    """
+    """Resolve one concrete uniform floating exponent without inspecting tracers."""
     if exponent is None or isinstance(exponent, jax.core.Tracer):
         raise NotImplementedError(
             "pow_p needs a static exponent (a literal or concrete constant); "
@@ -67,41 +68,74 @@ def pow_binding(exponent) -> Binding:
     return Binding("pow", (("exponent", float(values[0])), ("native", "pow")))
 
 
-# Callables returning (pattern, replacement) jaxprs. Each is traced when the
-# rule is applied, so the pair matches the active JAX configuration.
-REWRITE_RULES: list[Callable[[], tuple[jex.core.Jaxpr, jex.core.Jaxpr]]] = []
+def register_primitive(
+    primitive: jex.core.Primitive, binding_or_resolver: Binding | Resolver
+) -> None:
+    if not isinstance(binding_or_resolver, Binding) and not callable(binding_or_resolver):
+        raise TypeError("primitive registration needs a Binding or resolver")
+    if primitive in _primitives:
+        raise ValueError(f"primitive {primitive} is already registered")
+    _primitives[primitive] = binding_or_resolver
 
 
-def _bind_function(f: Callable[[jnp.ndarray], jnp.ndarray], binding: Binding) -> None:
-    p = jex.core.Primitive(f"__autobound_{f.__name__}__")
-    p.def_abstract_eval(lambda x: jax.core.ShapedArray(x.shape, x.dtype))
-    # One rule per dtype: an fp32 input under x64 must match an fp32 pattern.
-    # Registration often precedes enabling x64, so build fp64 under x64.
-    for dtype in (jnp.float32, jnp.float64):
-        with jax.enable_x64(dtype == jnp.float64):
-            proto = jnp.array([0.0], dtype=dtype)
-            pattern = jax.make_jaxpr(f)(proto).jaxpr
-            replacement = jax.make_jaxpr(p.bind)(proto).jaxpr
-        REWRITE_RULES.append(
-            lambda pattern=pattern, replacement=replacement: (pattern, replacement)
+def _validate_composite(function: Callable, binding: Binding) -> None:
+    if not callable(function) or not isinstance(binding, Binding):
+        raise TypeError("composite registration needs a callable and Binding")
+    parameters = tuple(inspect.signature(function).parameters.values())
+    required = tuple(
+        p
+        for p in parameters
+        if p.default is inspect.Parameter.empty
+        and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    if len(required) != 1 or any(
+        p.kind is inspect.Parameter.VAR_POSITIONAL
+        or (p.kind is inspect.Parameter.KEYWORD_ONLY and p.default is inspect.Parameter.empty)
+        for p in parameters
+    ):
+        raise ValueError(
+            "composite registration needs exactly one required positional operand; "
+            "multivariate operations need an explicit transfer rule"
         )
-    _elementwise[p] = binding
+
+
+def register_composite(function: Callable, binding: Binding) -> None:
+    """Register a unary scalar provider's graph form.
+
+    The caller is responsible for encoding the function's fixed semantics,
+    including captured constants, in the provider identity and binding params.
+    Matching compares those captured values exactly and retains native equations.
+    """
+    _validate_composite(function, binding)
+    for existing, _ in _composites:
+        if existing is function:
+            raise ValueError("composite callable is already registered")
+    _composites.append((function, binding))
+
+
+def snapshot() -> Registry:
+    return Registry(_primitives, tuple(_composites))
+
+
+def resolve(
+    registry: Registry, eqn: jex.core.JaxprEqn, static_operands: tuple[Any | None, ...]
+) -> Binding | None:
+    entry = registry.primitives.get(eqn.primitive)
+    if entry is None or isinstance(entry, Binding):
+        return entry
+    binding = entry(eqn, static_operands)
+    if not isinstance(binding, Binding):
+        raise TypeError(f"resolver for {eqn.primitive} did not return a Binding")
+    return binding
 
 
 def gelu(x):
-    """Exact GELU x*Phi(x): the pattern is jax.nn.gelu's call with approximate=False.
-
-    The tanh-based approximate GELU (JAX's default) traces to a different call. It
-    is not rewritten and composes from its tanh, mul and integer_pow equations.
-    """
+    """Exact GELU, distinct from JAX's default approximate variant."""
     return jax.nn.gelu(x, approximate=False)
 
 
-# Rules apply in order. silu calls sigmoid, so it must match before sigmoid
-# is rewritten; jax.nn.swish is the same function.
-_bind_function(jax.nn.silu, Binding("swish"))
-_bind_function(jax.nn.sigmoid, Binding("sigmoid"))
-_bind_function(jax.nn.softplus, Binding("softplus"))
-_bind_function(gelu, Binding("gelu"))
-if unbound := {b.primitive for b in _elementwise.values()} - catalog.primitives():
-    raise ValueError(f"Graph bindings name unregistered primitives: {sorted(unbound)}")
+register_primitive(jax.lax.pow_p, lambda eqn, operands: pow_binding(operands[1]))
+register_composite(jax.nn.silu, Binding("swish"))
+register_composite(jax.nn.sigmoid, Binding("sigmoid"))
+register_composite(jax.nn.softplus, Binding("softplus"))
+register_composite(gelu, Binding("gelu"))

@@ -533,7 +533,7 @@ def test_softplus_affine_graph_fusion(
     optimized = taylor_bounds(
         network, 2, precision_mode="fp32" if dtype == jnp.float32 else "fp64", **options
     )
-    observed = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options)
+    observed = taylor_bounds(network, 2, optimize=False, **options)
     kwargs = {"trust_region_size": jnp.asarray(0.04, dtype)}
     got = jax.jit(optimized)(w, b, x, **kwargs)
     want = jax.jit(observed)(w, b, x, **kwargs)
@@ -569,6 +569,13 @@ def test_softplus_affine_graph_fusion(
     if implementation == "warp_fused":
         assert len(ffi[0].invars) == 4  # zero quadratic block: output-only
         assert len(ffi[1].invars) == 6
+    if not batched and consumer == "single":
+        hooked = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options)
+        jax.tree.map(np.testing.assert_array_equal, jax.jit(hooked)(w, b, x, **kwargs), got)
+        hooked_ffi = list(calls(jax.make_jaxpr(hooked)(w, b, x, **kwargs).jaxpr))
+        assert [tuple(v.aval.shape for v in eq.invars) for eq in hooked_ffi] == [
+            tuple(v.aval.shape for v in eq.invars) for eq in ffi
+        ]
 
     # Observe trace-time specialization, independently of generated kernel names.
 
@@ -582,7 +589,7 @@ def test_softplus_affine_graph_fusion(
         return build(*args, **kwargs)
 
     monkeypatch.setattr(softplus, "build_kernel", record)
-    fresh = taylor_bounds(network, 2, **options)
+    fresh = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options)
     jax.make_jaxpr(fresh)(w, b, x, **kwargs)
     eligible = (
         dtype == jnp.float32

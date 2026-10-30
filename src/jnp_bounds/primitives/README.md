@@ -3,7 +3,7 @@
 ```text
 primitives/
 ├── catalog.py    # providers: (primitive, id) -> JAX and/or Warp implementation
-├── bindings.py   # jaxpr primitive -> catalog primitive; jax.nn rewrite rules
+├── bindings.py   # JAX primitives and composite functions -> catalog primitive
 └── dispatch.py   # Selection -> WarpPlan | JaxPlan, before tracing
 ```
 
@@ -57,8 +57,9 @@ into bound propagation.
    ratio=ratio_factory)` (see `warp_kernels/README.md`).
 3. Register it in `catalog.py`:
    `register(Provider("<name>", "<id>", <jax>.IMPLEMENTATION, _warp("<name>")), default=True)`.
-4. Bind its jaxpr primitive in `bindings.py` with a `Binding(primitive, params)`
-   (`_elementwise`, or `_bind_function` for a jitted `jax.nn` wrapper).
+4. Bind its graph form with `bindings.register_primitive(jax_primitive, Binding(name, params))`
+   or `bindings.register_composite(function, Binding(name, params))` before constructing bounds.
+   Nested pure JIT/checkpoint calls inherit bindings; the interpreter and batching need no edits.
 5. Tests: reference in `tests/_primitive_references.py`; scalar and ratio
    profiles in `tests/data/primitive_cases.toml`; expected capabilities in
    `JAX_DEGREES` (`tests/integration/test_taylor_bounds_jax.py`) and

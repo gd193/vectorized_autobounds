@@ -1,13 +1,16 @@
 """Provider catalog contracts: single-backend providers, defaults, selection, parameters."""
 
+import jax
+import jax.extend as jex
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from jnp_bounds import interval_arithmetic as ia
+from jnp_bounds.autobounds import taylor_bounds
 from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
 from jnp_bounds.jax_enclosures.protocols import JaxEnclosureSpec, JaxImplementation
-from jnp_bounds.primitives import catalog
+from jnp_bounds.primitives import bindings, catalog
 from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
 
@@ -31,6 +34,9 @@ def _jax_only(enclosure):
 
 catalog.register(catalog.Provider("test_scale", "test/scale", jax=_jax_only(scaled)), default=True)
 catalog.register(catalog.Provider("test_scale", "test/negated", jax=_jax_only(negated)))
+scale_p = jex.core.Primitive("test_scale")
+scale_p.def_abstract_eval(lambda x: x)
+bindings.register_primitive(scale_p, bindings.Binding("test_scale", (("scale", 2.0),)))
 
 
 def _compose(params, providers=None):
@@ -52,6 +58,9 @@ def test_parameters_and_provider_selection_reach_the_enclosure(provider, sign):
     np.testing.assert_array_equal(result.real_coeffs, [[sign]])
     lower, upper = (np.asarray(x) for x in ia.endpoints(result.interval_coeffs))
     assert lower[0, 0] <= 2.0 * sign <= upper[0, 0]
+    build = taylor_bounds(scale_p.bind, 1, providers=providers)
+    public = jax.jit(build)(jnp.asarray([0.5], jnp.float32), trust_region_size=jnp.float32(2))
+    jax.tree.map(np.testing.assert_array_equal, public.polynomial_enclosure, result)
 
 
 @pytest.mark.parametrize("params", [(), (("exponent", 2.0),), (("scale", 2.0), ("x", 1))])

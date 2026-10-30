@@ -1,6 +1,10 @@
+"""Uniform enclosure transfer rules and elemental backend adapters."""
+
+from __future__ import annotations
+
 import functools
-from collections.abc import Mapping
-from typing import cast
+from collections.abc import Callable
+from typing import TYPE_CHECKING, cast
 
 import jax
 import jax.extend as jex
@@ -9,12 +13,12 @@ from jax.core import ShapedArray
 
 from jnp_bounds import enclosure_arithmetic, interval_arithmetic
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.primitives import bindings, catalog, dispatch
+from jnp_bounds.primitives import bindings, dispatch
 from jnp_bounds.types import *
 
-
-def _is_softplus_primitive(primitive) -> bool:
-    return bindings.ELEMENTWISE.get(primitive) == bindings.Binding("softplus")
+if TYPE_CHECKING:
+    from jnp_bounds.interpreter import Value
+    from jnp_bounds.tracing import Operation
 
 
 # Set of primitives that can be applied separately to each coefficient of a
@@ -37,14 +41,24 @@ def _broadcast_in_dim_pushforward_fun(
     intermediate: IntermediateEnclosure,
     shape: tuple[int, ...],
     broadcast_dimensions: tuple[int, ...],
-) -> IntermediateEnclosure:
+    *,
+    outvars=None,
+    sharding=None,
+    **params,
+) -> tuple[IntermediateEnclosure, ...]:
     """Enclosure-generating function for jax.lax.broadcast_in_dim."""
     enclosure = intermediate.enclosure
 
     def broadcast_ndarray(a: jax_NDArray) -> jax_NDArray:
-        return jax.lax.broadcast_in_dim(a, shape, broadcast_dimensions)
+        return jax.lax.broadcast_in_dim_p.bind(
+            a, shape=shape, broadcast_dimensions=broadcast_dimensions, sharding=sharding, **params
+        )
 
-    return enclosure_arithmetic.map_over_enclosure(enclosure, broadcast_ndarray)
+    return (
+        IntermediateEnclosure(
+            enclosure_arithmetic.map_over_enclosure(enclosure, broadcast_ndarray)
+        ),
+    )
 
 
 def constant_intermediate_enclosure(
@@ -63,50 +77,6 @@ def constant_intermediate_enclosure(
         ),
         trust_region=interval_arithmetic.from_point(val, like=like),
     )
-
-
-def _conv_general_dilated_pushforward_fun(
-    arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic,
-):
-    """Returns function that implements conv_general_dilated on enclosures."""
-
-    def fun(
-        lhs_intermediate: IntermediateEnclosure,
-        rhs_intermediate: IntermediateEnclosure,
-        outvars: list[jex.core.Var],
-        **params,
-    ):
-
-        def pairwise_batched_bilinear(
-            a: jnp.ndarray, b: jnp.ndarray, p: int, q: int
-        ) -> jnp.ndarray:
-            def move_last_n_dims_to_front(x: jnp.ndarray, n: int):
-                if n == 0:
-                    return x
-                perm = tuple(range(x.ndim - n, x.ndim)) + tuple(range(x.ndim - n))
-                transposed = jnp.transpose(x, axes=perm)
-                return jnp.reshape(transposed, (-1, *x.shape[: x.ndim - n]))
-
-            raise NotImplementedError("conv_general_dilated not yet supported with new enclosures")
-            a_reshaped = move_last_n_dims_to_front(a, p)
-            b_reshaped = move_last_n_dims_to_front(b, q)
-
-            c = jax.lax.conv_general_dilated_p.bind(a_reshaped, b_reshaped, **params)
-            if p == 0 and q == 0:
-                return c
-            elif p == 0 or q == 0:
-                raise NotImplementedError((p, q))
-            c_perm = (*range(2, c.ndim), 0, 1)
-            c_transposed = jnp.transpose(c, axes=c_perm)
-            return jnp.reshape(
-                c_transposed, c.shape[2:] + a.shape[a.ndim - p :] + b.shape[b.ndim - q :]
-            )
-
-        return arithmetic.arbitrary_bilinear(
-            lhs_intermediate.enclosure, rhs_intermediate.enclosure, pairwise_batched_bilinear
-        )
-
-    return fun
 
 
 def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic):
@@ -137,7 +107,7 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
                 point_abs=point_abs,
                 **params,
             )
-            return arithmetic._truncate_if_necessary(result)  # pyright: ignore[reportPrivateUsage]
+            return (IntermediateEnclosure(arithmetic._truncate_if_necessary(result)),)
 
         assume_product = bool(output.shape) and rhs.data_shape in (
             (1, output.shape[-1]),
@@ -148,7 +118,11 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
             bilinear=functools.partial(jax.lax.dot_general, **params),
             assume_product=assume_product,
         )
-        return arithmetic.arbitrary_bilinear(lhs, rhs, bilinear, output_data_shape=output.shape)
+        return (
+            IntermediateEnclosure(
+                arithmetic.arbitrary_bilinear(lhs, rhs, bilinear, output_data_shape=output.shape)
+            ),
+        )
 
     return fun
 
@@ -159,85 +133,9 @@ def _elementwise_pushforward_fun(arithmetic, binding: bindings.Binding, *, query
     )
 
     def g(intermediate, **params):
-        return f(intermediate.enclosure, intermediate.trust_region)
+        return (IntermediateEnclosure(f(intermediate.enclosure, intermediate.trust_region)),)
 
     return g
-
-
-def _pow_pushforward_fun(arithmetic, *, query_region=None):
-    """pow_p(base, operand): the pow primitive bound to the operand's static value.
-
-    The bound walk passes exponent, the operand's value when it is a jaxpr literal
-    or closed-over constant, else None (rejected by bindings.pow_binding).
-    """
-
-    def g(base, operand, *, exponent=None, **params):
-        binding = bindings.pow_binding(exponent)
-        return _elementwise_pushforward_fun(arithmetic, binding, query_region=query_region)(base)
-
-    return g
-
-
-def softplus_bias_fusions(jaxpr: jex.core.Jaxpr) -> dict[int, jex.core.JaxprEqn]:
-    """Find adjacent, single-use add -> Softplus pairs at trace time."""
-    from collections import Counter
-
-    uses = Counter(
-        var
-        for var in [*jaxpr.outvars, *(v for eq in jaxpr.eqns for v in eq.invars)]
-        if isinstance(var, jex.core.Var)
-    )
-    return {
-        i: activation
-        for i, (add, activation) in enumerate(zip(jaxpr.eqns, jaxpr.eqns[1:], strict=False))
-        if add.primitive is jax.lax.add_p
-        and len(add.outvars) == 1
-        and uses[add.outvars[0]] == 1
-        and activation.invars == add.outvars
-        and _is_softplus_primitive(activation.primitive)
-    }
-
-
-def softplus_matmul_fusions(jaxpr: jex.core.Jaxpr) -> dict[int, jex.core.JaxprEqn]:
-    """Single-use adjacent Softplus -> dot candidates; eligibility checked by caller."""
-    from collections import Counter
-
-    uses = Counter(
-        var
-        for var in [*jaxpr.outvars, *(v for eq in jaxpr.eqns for v in eq.invars)]
-        if isinstance(var, jex.core.Var)
-    )
-    return {
-        i: dot
-        for i, (activation, dot) in enumerate(zip(jaxpr.eqns, jaxpr.eqns[1:], strict=False))
-        if _is_softplus_primitive(activation.primitive)
-        and len(activation.outvars) == 1
-        and uses[activation.outvars[0]] == 1
-        and dot.primitive is jax.lax.dot_general_p
-        and activation.outvars[0] in dot.invars
-    }
-
-
-def batched_elementwise_funs(arithmetic, query_region):
-    """Rules that consume [C,B,...] directly instead of per-query vmap.
-
-    Primitives with a Warp composition at this degree and dimension qualify.
-    Other rules retain the ordinary single-query interpreter path.
-    """
-    if arithmetic.composition_implementation not in ("warp", "warp_fused"):
-        return {}
-    rules = {
-        graph_primitive: _elementwise_pushforward_fun(
-            arithmetic, binding, query_region=query_region
-        )
-        for graph_primitive, binding in bindings.ELEMENTWISE.items()
-        if dispatch.warp_algorithm(binding.primitive, arithmetic.selection, params=binding.params)
-        is not None
-    }
-    # pow_p binds its exponent per equation; dispatch raises for an unsupported one.
-    if catalog.select("pow", arithmetic.selection.providers).warp is not None:
-        rules[jax.lax.pow_p] = _pow_pushforward_fun(arithmetic, query_region=query_region)
-    return rules
 
 
 def _pass_thru_pushforward_fun(primitive):
@@ -252,8 +150,12 @@ def _pass_thru_pushforward_fun(primitive):
             # Native dispatch preserves the endpoint primitive's rounding order;
             # ia.sum uses different, outward-rounded arithmetic.
             interval_fun = functools.partial(interval_arithmetic.apply_elementwise_fn, fn=array_fun)
-        return enclosure_arithmetic.map_over_enclosure(
-            intermediate.enclosure, array_fun, interval_fun=interval_fun
+        return (
+            IntermediateEnclosure(
+                enclosure_arithmetic.map_over_enclosure(
+                    intermediate.enclosure, array_fun, interval_fun=interval_fun
+                )
+            ),
         )
 
     return fun
@@ -261,15 +163,15 @@ def _pass_thru_pushforward_fun(primitive):
 
 def pushforward_funs(
     arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic,
-) -> dict[jex.core.Primitive, PushforwardFunction]:
-    """Returns dict from primitive to function that inputs/outputs enclosures."""
+) -> dict[jex.core.Primitive, Callable[..., tuple[IntermediateEnclosure, ...]]]:
+    """Structural and arithmetic rules returning ordered enclosure tuples."""
 
     def pushforward_integer_pow(intermediate, y: int, **params):
-        return arithmetic.power(intermediate.enclosure, y)
+        return (IntermediateEnclosure(arithmetic.power(intermediate.enclosure, y)),)
 
     def wrap(f):
         def g(*args, **params):
-            return f(*[intermediate.enclosure for intermediate in args])
+            return (IntermediateEnclosure(f(*[intermediate.enclosure for intermediate in args])),)
 
         return g
 
@@ -279,34 +181,62 @@ def pushforward_funs(
         jax.lax.integer_pow_p: pushforward_integer_pow,
         jax.lax.mul_p: wrap(arithmetic.multiply),
         jax.lax.neg_p: wrap(arithmetic.negative),
-        jax.lax.pow_p: _pow_pushforward_fun(arithmetic),
         jax.lax.sub_p: wrap(arithmetic.subtract),
         # TODO(mstreeter): handle all bilinear primitives in a uniform way.
         jax.lax.dot_general_p: _dot_general_pushforward_fun(arithmetic),
-        # jax.lax.conv_general_dilated_p: _conv_general_dilated_pushforward_fun(arithmetic),
         jax.lax.broadcast_in_dim_p: _broadcast_in_dim_pushforward_fun,
     }
-    primitive_to_enclosure_fun.update(
-        {
-            graph_primitive: _elementwise_pushforward_fun(arithmetic, binding)
-            for graph_primitive, binding in bindings.ELEMENTWISE.items()
-        }
-    )
     primitive_to_enclosure_fun.update(
         {primitive: _pass_thru_pushforward_fun(primitive) for primitive in _PASS_THRU_PRIMITIVES}
     )
     return primitive_to_enclosure_fun
 
 
-def get_intermediate(
-    invar: jex.core.Var | jex.core.Literal,
-    var_to_intermediate: Mapping[jex.core.Var, IntermediateEnclosure]
-    | Mapping[jex.core.Var | jex.core.Literal, IntermediateEnclosure],
+def supports_batched(
+    binding: bindings.Binding | None,
+    arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic,
+) -> bool:
+    """Whether the elemental backend accepts coefficient-major query batches."""
+    return (
+        binding is not None
+        and arithmetic.composition_implementation in ("warp", "warp_fused")
+        and dispatch.warp_algorithm(binding.primitive, arithmetic.selection, params=binding.params)
+        is not None
+    )
+
+
+def apply(
+    operation: Operation,
+    values: tuple[Value, ...],
+    arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic,
+    binding: bindings.Binding | None,
     *,
-    like: IntervalRep | None = None,
-) -> IntermediateEnclosure:
-    if isinstance(invar, jex.core.Var):
-        return var_to_intermediate[invar]
-    else:
-        assert isinstance(invar, jex.core.Literal)
-        return constant_intermediate_enclosure(invar.val, like=like)
+    query_region: IntervalRep | None = None,
+) -> tuple[IntermediateEnclosure, ...]:
+    """Apply one uniform rule, keeping operand-specific metadata in the adapter.
+
+    Elemental bindings select their provider independently of the graph primitive.
+    A binding can consume static parameter operands after its first (bounded)
+    operand; those parameters have already been resolved by the registry.
+    """
+    inputs = tuple(value.intermediate for value in values)
+    if binding is not None:
+        return _elementwise_pushforward_fun(arithmetic, binding, query_region=query_region)(
+            inputs[0]
+        )
+    if len(operation.eqns) != 1:
+        raise NotImplementedError("An unbound multi-equation operation has no transfer rule")
+    eqn = operation.eqns[0]
+    rule = pushforward_funs(arithmetic).get(eqn.primitive)
+    if rule is None:
+        raise NotImplementedError(f"No enclosure transfer rule for {eqn.primitive}")
+    params = eqn.params
+    if eqn.primitive is jax.lax.dot_general_p:
+        magnitudes = [
+            value.magnitude
+            for value in values
+            if value.magnitude is not None and value.intermediate.is_constant()
+        ]
+        if len(magnitudes) == 1:
+            params = dict(params, point_abs=magnitudes[0])
+    return rule(*inputs, outvars=operation.outvars, **params)

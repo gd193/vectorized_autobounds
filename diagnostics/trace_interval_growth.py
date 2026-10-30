@@ -143,7 +143,7 @@ def make_hook(records: list[Record], meta: dict) -> Callable:
     """Returns a trace_hook appending one Record per non-constant eqn."""
     counter = [0]
 
-    def hook(eqn, invar_intermediates, outvar_intermediates, trust_region):
+    def hook(operation, invar_intermediates, outvar_intermediates, trust_region):
         if all(i.is_constant() for i in invar_intermediates):
             return
         in_w = [
@@ -152,7 +152,11 @@ def make_hook(records: list[Record], meta: dict) -> Callable:
             if not i.is_constant()
         ]
         out_w = [_widths(o.enclosure, trust_region) for o in outvar_intermediates]
-        name = _classify(eqn.primitive.name)
+        name = _classify(
+            operation.binding.primitive
+            if operation.binding is not None
+            else operation.eqns[0].primitive.name
+        )
         l1, l2 = (
             _gemm_predictions(invar_intermediates)
             if name == "gemm"
@@ -205,6 +209,7 @@ def run_case(
             mlp,
             max_degree=degree,
             trace_hook=make_hook(out, meta),
+            optimize=False,
             composition_implementation="jax",
         )
         bound_fn(params, x0, trust_region_size=jnp.asarray(radius, jnp.float32))

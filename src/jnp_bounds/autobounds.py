@@ -15,27 +15,22 @@
 """Code for computing Taylor enclosures in JAX."""
 
 import dataclasses
-import inspect
-import math
 from collections.abc import Callable, Mapping
-from functools import partial
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import jax
-import jax.extend as jex
 import jax.numpy as jnp
 from jax import tree_util
 
 from jnp_bounds import (
     enclosure_arithmetic,
     intermediate_enclosures,
+    interpreter,
     interval_arithmetic,
-    jaxpr_editor,
+    tracing,
 )
-
-# from vectorized_autobounds import polynomials_jnp as polynomials
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.primitives import bindings, catalog, dispatch
+from jnp_bounds.primitives import bindings, catalog
 from jnp_bounds.types import (
     DtypePolicy,
     IntermediateEnclosure,
@@ -117,7 +112,8 @@ def taylor_bounds(
     batched: bool = False,
     interval_representation: Literal["endpoints", "midpoint_radius", "scalar_radius"] | None = None,
     providers: Mapping[str, str] | None = None,
-) -> Callable[..., TaylorBounds]:
+    optimize: bool = True,
+) -> Callable[..., Any]:
     """Returns version of f that returns a TaylorBounds object.
 
     Args:
@@ -149,8 +145,10 @@ def taylor_bounds(
 
         ``ValueError`` is raised on mode/dtype mismatches — no silent
         demotion.
-      trace_hook: optional diagnostic callback invoked once per jaxpr eqn as
-        ``hook(eqn, invar_intermediates, outvar_intermediates, trust_region)``.
+      trace_hook: optional diagnostic callback for each executed graph operation:
+        ``hook(operation, inputs, outputs, trust_region)``.
+        ``operation.eqns`` contains its original Jaxpr equations, including
+        fused groups. Use ``optimize=False`` to inspect unfused intermediates.
         Batched walks expose coefficients as ``[C,B,...]`` and regions as
         ``[B,D]``; shared intermediates remain unbatched. Values are tracers
         under JIT.
@@ -177,12 +175,14 @@ def taylor_bounds(
         or uses endpoints when constructing a region from its width.
       providers: primitive -> provider id for every primitive in this bound;
         primitives left out use their default provider (``primitives.catalog``).
+      optimize: enable graph fusion independently of diagnostic observation.
 
     Returns:
       A function ``bound_fn`` whose positional args mirror those of ``f``
       (last is ``x0``), plus ``x_trust_region`` / ``trust_region_size``
-      keywords. Returns a ``TaylorBounds`` such that
-      ``f(*params, x) in bound(x)`` for all ``x`` in the trust region.
+      keyword-only options. Returns the output pytree of ``f``, with each array
+      replaced by a ``TaylorBounds``. A single array output produces one bound.
+      Each leaf encloses the corresponding output over the trust region.
 
     Note on numerical equivalence:
       With params closed-over (``f(x)``), JAX const-folds matmuls against
@@ -212,40 +212,18 @@ def taylor_bounds(
         raise ValueError("Coefficient-major Warp batching requires degree 1, 2, or 3")
     providers = catalog.providers(providers)
 
-    # Count how many positional params ``f`` declares; all but the last are
-    # runtime constants (``params``) of the bound walk. ``n_f_param_args=0``
-    # means the legacy single-arg ``f(x)`` case — bound_fn keeps the
-    # original ``(x0, x_trust_region, trust_region_size)`` calling
-    # convention. With ``f(params, x)``, bound_fn becomes
-    # ``(params, x0, x_trust_region=, trust_region_size=)``.
-    try:
-        _sig = inspect.signature(f)
-        _n_f_pos = sum(
-            1
-            for p in _sig.parameters.values()
-            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-        )
-        n_f_param_args = max(0, _n_f_pos - 1)
-    except (ValueError, TypeError):
-        n_f_param_args = 0  # safe fallback for builtins / C funcs
+    registry = bindings.snapshot()
+    capture = jax.make_jaxpr(f, return_shape=True)
 
     def bound_fun(
         *pos_args: Any,
         x_trust_region: IntervalRep | None = None,
         trust_region_size: jnp.ndarray | None = None,
-    ) -> TaylorBounds:
-        """Computes Taylor bounds on f around x0 over the given trust region.
-
-        Positional layout: ``(params..., x0[, x_trust_region[, trust_region_size]])``.
-        For legacy ``f(x)``, ``params...`` is empty so ``bound_fn(x0, x_tr, ts)``
-        is unchanged.
-        """
-        if len(pos_args) < n_f_param_args + 1:
-            raise ValueError(
-                f"bound_fn expected at least {n_f_param_args + 1} positional args "
-                f"({n_f_param_args} param(s) + x0), got {len(pos_args)}"
-            )
-        supplied_params = pos_args[:n_f_param_args]
+    ) -> Any:
+        """Bound f(*parameters, x) with keyword-only trust-region options."""
+        if not pos_args:
+            raise ValueError("bound_fn requires a bounded input as its last positional argument")
+        supplied_params, x0 = pos_args[:-1], pos_args[-1]
         f_param_args = tuple(
             p.values if isinstance(p, PreparedParameters) else p for p in supplied_params
         )
@@ -264,18 +242,11 @@ def taylor_bounds(
                 ):
                     raise ValueError("Prepared matrix must match parameter shape and dtype")
             flat_magnitudes.extend(magnitudes)
-        x0 = pos_args[n_f_param_args]
-        if batched and (x0.ndim != 2 or 0 in x0.shape):
-            raise ValueError("Batched x0 must have nonempty shape [B, D]")
-        # Allow trust_region kwargs to also be passed positionally for
-        # backwards compat (legacy `bound_fn(x0, x_tr, ts)` calls).
-        extras = pos_args[n_f_param_args + 1 :]
-        if len(extras) >= 1 and x_trust_region is None:
-            x_trust_region = extras[0]
-        if len(extras) >= 2 and trust_region_size is None:
-            trust_region_size = extras[1]
-        if len(extras) > 2:
-            raise ValueError(f"too many positional args: {len(pos_args)}")
+        if batched:
+            if x0.ndim != 2 or 0 in x0.shape:
+                raise ValueError("Batched x0 must have nonempty shape [B, D]")
+        elif x0.ndim != 1 or not x0.shape[0]:
+            raise NotImplementedError("The bounded input must be a nonempty vector [D]")
 
         if trust_region_size is not None and x_trust_region is not None:
             raise ValueError("Only one of x_trust_region or trust_region_size should be provided")
@@ -317,78 +288,25 @@ def taylor_bounds(
 
         # Validate configuration even when the graph returns an input or constant.
         base_arithmetic = make_arithmetic(trust_region[0] if batched else trust_region)
-        base_rules = intermediate_enclosures.pushforward_funs(base_arithmetic)
-        batched_rules = (
-            intermediate_enclosures.batched_elementwise_funs(base_arithmetic, trust_region)
-            if batched
-            else {}
-        )
-        # Trace the original single-query function, preserving JAX promotion semantics.
+        if max_degree == 0:
+            raise NotImplementedError("max_degree=0 not implemented yet")
         query_spec = jax.ShapeDtypeStruct(
             x0.shape[1:] if batched else x0.shape,
             x0.dtype,
             weak_type=getattr(x0, "weak_type", False),
         )
-        closed_jaxpr = jax.make_jaxpr(f)(*f_param_args, query_spec)
-        jaxpr = _rewrite_jaxpr(closed_jaxpr.jaxpr)
-
-        # Constvars: anything ``f`` still closes over (rare once params are
-        # lifted to runtime args, but supported for completeness).
-        var_to_intermediate = {
-            var: intermediate_enclosures.constant_intermediate_enclosure(
-                jnp.asarray(val), like=trust_region
+        closed_jaxpr, output_spec = capture(*f_param_args, query_spec)
+        graph = tracing.plan(closed_jaxpr, registry)
+        flat_param_leaves = jax.tree.leaves(f_param_args)
+        inputs = tuple(
+            interpreter.Value(
+                intermediate_enclosures.constant_intermediate_enclosure(
+                    jnp.asarray(value), like=trust_region
+                ),
+                magnitude=magnitude,
             )
-            for var, val in zip(jaxpr.constvars, closed_jaxpr.consts, strict=True)
-        }
-        # All invars except the last correspond to runtime ``f_param_args``
-        # (flattened across pytrees). They are treated as constant intermediate
-        # enclosures of the bound walk — same role as constvars in the legacy
-        # path, but their values come from ``bound_fn`` arguments rather than
-        # being baked into the trace, so changing them does not retrigger any
-        # XLA compile.
-        # pow_p binds its exponent operand only when it is static: a literal or a
-        # closed-over constant, possibly converted or reshaped, never a runtime
-        # parameter or a traced value. Resolved lazily, at trace time.
-        static_consts = dict(zip(jaxpr.constvars, closed_jaxpr.consts, strict=True))
-        producers = {var: eqn for eqn in jaxpr.eqns for var in eqn.outvars}
-
-        def static_value(operand):
-            if isinstance(operand, jex.core.Literal):
-                return operand.val
-            if operand in static_consts:
-                return static_consts[operand]
-            eqn = producers.get(operand)
-            if eqn is None or eqn.primitive not in _STATIC_SHAPE_PRIMITIVES:
-                return None
-            value = static_value(eqn.invars[0])
-            if value is None:
-                return None
-            with jax.ensure_compile_time_eval():
-                return eqn.primitive.bind(value, **eqn.params)
-
-        def rule_params_of(eqn: jex.core.JaxprEqn) -> dict:
-            if eqn.primitive is not jax.lax.pow_p:
-                return eqn.params
-            return dict(eqn.params, exponent=static_value(eqn.invars[1]))
-
-        flat_param_leaves, _ = jax.tree_util.tree_flatten(f_param_args)
-        n_param_invars = len(jaxpr.invars) - 1
-        if n_param_invars != len(flat_param_leaves):
-            raise ValueError(
-                f"jaxpr has {len(jaxpr.invars)} invars (expected "
-                f"{len(flat_param_leaves)} param leaves + 1 for x0); "
-                f"f signature mismatch"
-            )
-        for var, val in zip(jaxpr.invars[:-1], flat_param_leaves, strict=True):
-            var_to_intermediate[var] = intermediate_enclosures.constant_intermediate_enclosure(
-                jnp.asarray(val), like=trust_region
-            )
-
-        var_to_magnitude = {
-            var: magnitude
-            for var, magnitude in zip(jaxpr.invars[:-1], flat_magnitudes, strict=True)
-            if magnitude is not None
-        }
+            for value, magnitude in zip(flat_param_leaves, flat_magnitudes, strict=True)
+        )
 
         def identity_enclosure(center: jax_NDArray) -> MixedIntervalPolynomial:
             if center.ndim != (2 if batched else 1):
@@ -406,297 +324,35 @@ def taylor_bounds(
                 dim=dim,
             )
 
-        if max_degree == 0:
-            raise NotImplementedError("max_degree=0 not implemented yet")
-        x0_enclosure = identity_enclosure(x0)
-
-        assert len(closed_jaxpr.consts) == len(jaxpr.constvars)
-        # x0 is the LAST invar (param invars precede it); bind its enclosure here.
-        var_to_intermediate[jaxpr.invars[-1]] = intermediate_enclosures.IntermediateEnclosure(
-            enclosure=x0_enclosure
+        context = interpreter.Context(
+            arithmetic=base_arithmetic,
+            make_arithmetic=make_arithmetic,
+            region=trust_region,
+            registry=registry,
+            batched=batched,
+            optimize=optimize,
+            trace_hook=trace_hook,
+        )
+        results = interpreter.evaluate(
+            graph,
+            (
+                *inputs,
+                interpreter.Value(IntermediateEnclosure(identity_enclosure(x0)), mapped=batched),
+            ),
+            context,
         )
 
-        query_vars = {jaxpr.invars[-1]} if batched else set()
-        # JAX axis specifications are integer pytree prefixes, not array values.
-        query_axes = IntermediateEnclosure(cast(Any, 1), cast(Any, 0))
-        bias_fusions = (
-            intermediate_enclosures.softplus_bias_fusions(jaxpr)
-            if trace_hook is None
-            and max_degree == 2
-            and composition_algorithm == "softplus_cheap"
-            and composition_implementation in ("warp", "warp_fused")
-            and precision_mode in (None, "fp32" if x0.dtype == jnp.float32 else "fp64")
-            else {}
+        def output_bound(value: interpreter.Value) -> TaylorBounds:
+            enclosure = value.intermediate.enclosure
+            if batched and not value.mapped:
+                enclosure = jax.tree.map(
+                    lambda a: jnp.broadcast_to(a[:, None], (a.shape[0], x0.shape[0], *a.shape[1:])),
+                    enclosure,
+                )
+            return TaylorBounds(x0=x0, polynomial_enclosure=enclosure, batched=batched)
+
+        return jax.tree.unflatten(
+            jax.tree.structure(output_spec), [output_bound(value) for value in results]
         )
-        producer_fusions = (
-            intermediate_enclosures.softplus_matmul_fusions(jaxpr)
-            if trace_hook is None
-            and max_degree == 2
-            and composition_algorithm == "softplus_cheap"
-            and composition_implementation == "warp_fused"
-            and precision_mode in (None, "fp32")
-            and x0.dtype == jnp.float32
-            and x0.shape[-1] == 3
-            and isinstance(trust_region, MidpointRadius)
-            else {}
-        )
-
-        def compose_activation(
-            inner: MixedIntervalPolynomial, bias: jax_NDArray | None, index: int, mapped: bool
-        ) -> tuple[MixedIntervalPolynomial, jex.core.Var, int]:
-            from jnp_bounds.warp_kernels.api import compose_enclosure
-
-            activation = jaxpr.eqns[index]
-            binding = bindings.ELEMENTWISE[activation.primitive]
-            selected = dispatch.plan(
-                binding.primitive, inner, base_arithmetic.selection, binding.params
-            )
-            assert isinstance(selected, dispatch.WarpPlan)
-            consumer = producer_fusions.get(index)
-            prepare_size = 0
-            contract = None
-            target, last_index = activation.outvars[0], index
-            if consumer is not None:
-                k = 1 - consumer.invars.index(activation.outvars[0])
-                point_var = consumer.invars[k]
-                value = intermediate_enclosures.get_intermediate(
-                    point_var, var_to_intermediate, like=trust_region
-                )
-                output = cast(jax.core.ShapedArray, consumer.outvars[0].aval)
-                if value.is_constant() and not (
-                    isinstance(point_var, jex.core.Var) and point_var in query_vars
-                ):
-                    point = value.constant_value()
-                    if (
-                        inner.num_real_coeffs == 4
-                        and inner.num_interval_coeffs in (0, 6)
-                        and inner.basis == "monomial"
-                        and isinstance(inner.interval_coeffs, MidpointRadius)
-                        and point.ndim == 2
-                        and point.dtype == inner.dtype == output.dtype
-                    ):
-                        axes = consumer.params["dimension_numbers"][0][1 - k]
-                        input_shape = cast(jax.core.ShapedArray, activation.outvars[0].aval).shape
-                        prepare_size = math.prod(input_shape[d] for d in axes)
-                        if prepare_size:
-                            contract = partial(
-                                ipoly.matmul_by_point,
-                                point=point,
-                                point_abs=var_to_magnitude.get(point_var),
-                                polynomial_on_left=k == 1,
-                                output_shape=output.shape,
-                                output_dtype=output.dtype,
-                                **consumer.params,
-                            )
-                            target, last_index = consumer.outvars[0], index + 1
-            result = compose_enclosure(
-                inner,
-                trust_region,
-                primitive=binding.primitive,
-                provider=selected.provider,
-                algorithm=selected.algorithm,
-                params=selected.params,
-                bias=bias,
-                batched=mapped,
-                fused=selected.fused,
-                prepare_matmul=prepare_size,
-            )
-            if contract is not None:
-                result = (
-                    jax.vmap(contract, in_axes=1, out_axes=1)(result)
-                    if mapped
-                    else contract(result)
-                )
-            assert isinstance(result, MixedIntervalPolynomial)
-            return result, target, last_index
-
-        skip_through = -1
-        for eqn_index, eqn in enumerate(jaxpr.eqns):
-            if eqn_index <= skip_through:
-                continue
-            invar_intermediates = [
-                intermediate_enclosures.get_intermediate(
-                    invar, var_to_intermediate, like=trust_region
-                )
-                for invar in eqn.invars
-            ]
-            mapped = any(isinstance(var, jex.core.Var) and var in query_vars for var in eqn.invars)
-
-            if (
-                eqn_index in producer_fusions
-                and invar_intermediates[0].enclosure.num_real_coeffs == 4
-                and invar_intermediates[0].enclosure.num_interval_coeffs in (0, 6)
-                and invar_intermediates[0].enclosure.basis == "monomial"
-            ):
-                inner = invar_intermediates[0].enclosure
-                enclosure, outvar, skip_through = compose_activation(inner, None, eqn_index, mapped)
-                base_arithmetic._validate_taylor_enclosure(enclosure)  # pyright: ignore[reportPrivateUsage]
-                var_to_intermediate[outvar] = IntermediateEnclosure(enclosure=enclosure)
-                if mapped:
-                    query_vars.add(outvar)
-                continue
-
-            activation = bias_fusions.get(eqn_index)
-            if activation is not None:
-                point_indices = [
-                    i
-                    for i, value in enumerate(invar_intermediates)
-                    if value.is_constant()
-                    and not (
-                        isinstance(eqn.invars[i], jex.core.Var) and eqn.invars[i] in query_vars
-                    )
-                ]
-                if len(point_indices) == 1:
-                    k = point_indices[0]
-                    bias = invar_intermediates[k].constant_value()
-                    inner = invar_intermediates[1 - k].enclosure
-                    dim = x0.shape[-1]
-                    feature_shape = inner.data_shape[1:] if mapped else inner.data_shape
-                    eligible = (
-                        inner.num_real_coeffs == dim + 1
-                        and inner.num_interval_coeffs in (0, dim * (dim + 1) // 2)
-                        and inner.basis == "monomial"
-                        and bias.dtype == inner.dtype
-                        and jnp.broadcast_shapes(bias.shape, feature_shape) == feature_shape
-                    )
-                    if eligible:
-                        enclosure, outvar, skip_through = compose_activation(
-                            inner, bias, eqn_index + 1, mapped
-                        )
-                        base_arithmetic._validate_taylor_enclosure(enclosure)  # pyright: ignore[reportPrivateUsage]
-                        var_to_intermediate[outvar] = IntermediateEnclosure(enclosure=enclosure)
-                        if mapped:
-                            query_vars.add(outvar)
-                        continue
-
-            def propagate(
-                region: IntervalRep, *inputs: IntermediateEnclosure, eqn: jex.core.JaxprEqn = eqn
-            ) -> tuple[IntermediateEnclosure, ...]:
-                if any(not i.is_constant() for i in inputs):
-                    arithmetic = make_arithmetic(region) if batched else base_arithmetic
-                    rules = (
-                        intermediate_enclosures.pushforward_funs(arithmetic)
-                        if batched
-                        else base_rules
-                    )
-                    fun = rules.get(eqn.primitive)
-                    if fun is None:
-                        raise NotImplementedError(eqn.primitive)
-                    rule_params = rule_params_of(eqn)
-                    if eqn.primitive == jax.lax.dot_general_p:
-                        magnitudes = [
-                            var_to_magnitude[var]
-                            for var, value in zip(eqn.invars, inputs, strict=True)
-                            if isinstance(var, jex.core.Var)
-                            and var in var_to_magnitude
-                            and value.is_constant()
-                        ]
-                        if len(magnitudes) == 1:
-                            rule_params = dict(rule_params, point_abs=magnitudes[0])
-                    enclosures = fun(*inputs, outvars=eqn.outvars, **rule_params)
-                    if isinstance(enclosures, MixedIntervalPolynomial):
-                        enclosures = (enclosures,)
-                    for enclosure in enclosures:
-                        arithmetic._validate_taylor_enclosure(enclosure)  # pyright: ignore[reportPrivateUsage]
-                    return tuple(IntermediateEnclosure(enclosure=e) for e in enclosures)
-                vals = eqn.primitive.bind(*(i.constant_value() for i in inputs), **eqn.params)
-                if len(eqn.outvars) == 1:
-                    vals = (vals,)
-                return tuple(
-                    intermediate_enclosures.constant_intermediate_enclosure(v, like=region)
-                    for v in vals
-                )
-
-            if (
-                mapped
-                and eqn.primitive in batched_rules
-                and any(not i.is_constant() for i in invar_intermediates)
-            ):
-                enclosure = batched_rules[eqn.primitive](
-                    *invar_intermediates, **rule_params_of(eqn)
-                )
-                base_arithmetic._validate_taylor_enclosure(enclosure)  # pyright: ignore[reportPrivateUsage]
-                outvar_intermediates = (IntermediateEnclosure(enclosure=enclosure),)
-            elif mapped:
-                # Query dependence is independent of polynomial degree: x**0
-                # remains mapped even though its enclosure has one coefficient.
-                input_axes = tuple(
-                    query_axes if isinstance(var, jex.core.Var) and var in query_vars else None
-                    for var in eqn.invars
-                )
-                outvar_intermediates = jax.vmap(
-                    propagate,
-                    in_axes=(0, *input_axes),
-                    out_axes=tuple(query_axes for _ in eqn.outvars),
-                )(trust_region, *invar_intermediates)
-            else:
-                outvar_intermediates = propagate(trust_region, *invar_intermediates)
-
-            # The graph's output shape identifies feature axes independently
-            # of coefficient/query layout, including scalar-valued batches.
-            # Opaque structural transforms may use aligned working radii;
-            # restore compact storage at each bound-walk boundary.
-            compact_intermediates = []
-            for var, value in zip(eqn.outvars, outvar_intermediates, strict=True):
-                polynomial = value.enclosure
-                if isinstance(polynomial.interval_coeffs, ScalarRadius):
-                    top = interval_arithmetic.scalar_radius_compact(
-                        interval_arithmetic.scalar_radius_expand(polynomial.interval_coeffs),
-                        vector_axis=-1 if var.aval.shape else None,
-                    )
-                    value = IntermediateEnclosure(
-                        MixedIntervalPolynomial(
-                            polynomial.real_coeffs, top, basis=polynomial.basis
-                        ),
-                        value.trust_region,
-                    )
-                compact_intermediates.append(value)
-            outvar_intermediates = tuple(compact_intermediates)
-
-            if trace_hook is not None:
-                trace_hook(eqn, invar_intermediates, outvar_intermediates, trust_region)
-
-            for var, intermediate in zip(eqn.outvars, outvar_intermediates, strict=True):
-                if isinstance(var, jex.core.DropVar):
-                    continue  # skip unused output variables
-                assert var not in var_to_intermediate
-
-                var_to_intermediate[var] = intermediate
-                if mapped:
-                    query_vars.add(var)
-
-        assert len(jaxpr.outvars) == 1
-        output_intermediate = intermediate_enclosures.get_intermediate(
-            jaxpr.outvars[0], var_to_intermediate, like=trust_region
-        )
-        enclosure = output_intermediate.enclosure
-        if batched and not (
-            isinstance(jaxpr.outvars[0], jex.core.Var) and jaxpr.outvars[0] in query_vars
-        ):
-
-            def broadcast_queries(a: jax_NDArray) -> jax_NDArray:
-                return jnp.broadcast_to(a[:, None], (a.shape[0], x0.shape[0], *a.shape[1:]))
-
-            enclosure = jax.tree.map(broadcast_queries, enclosure)
-        return TaylorBounds(x0=x0, polynomial_enclosure=enclosure, batched=batched)
 
     return bound_fun
-
-
-# Unary value-preserving primitives a static pow_p exponent may pass through.
-_STATIC_SHAPE_PRIMITIVES = frozenset(
-    [
-        jax.lax.broadcast_in_dim_p,
-        jax.lax.convert_element_type_p,
-        jax.lax.reshape_p,
-        jax.lax.squeeze_p,
-    ]
-)
-
-
-def _rewrite_jaxpr(jaxpr: jex.core.Jaxpr) -> jex.core.Jaxpr:
-    """Rewrite a Jaxpr to make is suitable for use by taylor_bounds()."""
-    for rule_generator in bindings.REWRITE_RULES:
-        pattern, replacement = rule_generator()
-        jaxpr = jaxpr_editor.replace(pattern, replacement, jaxpr)
-    return jaxpr
