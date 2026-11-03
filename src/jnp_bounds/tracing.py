@@ -116,8 +116,12 @@ def _external_vars(eqns):
     return tuple(external)
 
 
+def _signature(var):
+    return (var.aval.shape, var.aval.dtype, var.aval.weak_type)
+
+
 def _reference(function, args, references):
-    signature = tuple((v.aval.shape, v.aval.dtype, v.aval.weak_type) for v in args)
+    signature = tuple(_signature(v) for v in args)
     key = (id(function), signature)
     if key not in references:
         abstract = tuple(
@@ -131,22 +135,32 @@ def _reference(function, args, references):
     return references[key]
 
 
-def _composite_matches(closed, index, registry, references, constants, last_use):
+def _composite_matches(closed, index, registry, references, constants, last_use, available):
     eqns = closed.jaxpr.eqns
     first = eqns[index]
+    # In a unary pattern, every external operand except the callable input
+    # must be a known capture. Usually the input occurs immediately; a prefix
+    # using only literals/captures needs the live signatures available at this
+    # boundary instead. Never scan successively longer tails of the graph.
+    inputs = _external_vars((first,))
+    dynamic = tuple(v for v in inputs if v not in constants)
+    if dynamic:
+        candidates = dynamic
+    else:
+        for signature, (_, end) in tuple(available.items()):
+            if end < index:
+                del available[signature]
+        candidates = tuple(v for v, _ in available.values())
     matches = []
     for function, binding in registry.composites:
-        inputs = _external_vars((first,))
-        if not inputs:
-            continue
-        operands = [(v,) for v in inputs]
         signatures = set()
-        for args in operands:
+        for var in candidates:
+            args = (var,)
             # Scalar enclosure bindings act on floating operands; predicates
             # and integer bookkeeping use ordinary transfer rules.
             if not np.issubdtype(args[0].aval.dtype, np.floating):
                 continue
-            signature = tuple((v.aval.shape, v.aval.dtype, v.aval.weak_type) for v in args)
+            signature = _signature(var)
             if signature in signatures:
                 continue
             signatures.add(signature)
@@ -194,16 +208,50 @@ def _composite_matches(closed, index, registry, references, constants, last_use)
     return largest[0]
 
 
-def plan(closed: jex.core.ClosedJaxpr, registry: bindings.Registry, *, path=()) -> Graph:
-    """Plan pure graph operations while retaining the original ClosedJaxpr."""
+def _concrete_static(value):
+    if any(isinstance(v, jax.core.Tracer) for v in jax.tree_util.tree_leaves(value)):
+        return None
+    return value
+
+
+def plan(
+    closed: jex.core.ClosedJaxpr,
+    registry: bindings.Registry,
+    *,
+    path=(),
+    known_static_inputs=None,
+) -> Graph:
+    """Plan a pure graph; known inputs carry enclosing constant provenance.
+
+    Eager runtime arguments are not known static inputs. The provenance is
+    transient and is never attached to the returned execution plan.
+    """
+    graph, _ = _plan(closed, registry, path, known_static_inputs)
+    return graph
+
+
+def _plan(closed, registry, path, known_static_inputs):
+    """Return planning provenance separately so it cannot outlive planning."""
     if not isinstance(closed, jex.core.ClosedJaxpr):
         raise TypeError("plan needs a ClosedJaxpr")
     if closed.jaxpr.effects:
         bad = next((e for e in closed.jaxpr.eqns if e.effects), None)
         location = _location(path, bad) if bad is not None else "/".join(path)
         raise NotImplementedError(f"effects are unsupported: {location}")
+    if known_static_inputs is None:
+        known_static_inputs = (None,) * len(closed.jaxpr.invars)
+    if len(known_static_inputs) != len(closed.jaxpr.invars):
+        raise ValueError("static input provenance arity does not match graph inputs")
     operations, references = [], {}
-    constants = dict(zip(closed.jaxpr.constvars, closed.consts, strict=True))
+    constants = {
+        var: known
+        for var, value in zip(
+            (*closed.jaxpr.constvars, *closed.jaxpr.invars),
+            (*closed.consts, *known_static_inputs),
+            strict=True,
+        )
+        if (known := _concrete_static(value)) is not None
+    }
     last_use = {
         var: i
         for i, eqn in enumerate(closed.jaxpr.eqns)
@@ -215,11 +263,30 @@ def plan(closed: jex.core.ClosedJaxpr, registry: bindings.Registry, *, path=()) 
         for var in closed.jaxpr.outvars
         if isinstance(var, jex.core.Var)
     )
+    available = {}
+
+    def retain_signatures(variables):
+        for var in variables:
+            if not isinstance(var, jex.core.Var) or not np.issubdtype(var.aval.dtype, np.floating):
+                continue
+            signature = _signature(var)
+            end = last_use.get(var, -1)
+            if signature not in available or end > available[signature][1]:
+                available[signature] = (var, end)
+
+    retain_signatures((*closed.jaxpr.constvars, *closed.jaxpr.invars))
+
+    def known(var):
+        return var.val if isinstance(var, jex.core.Literal) else constants.get(var)
+
     index = 0
     while index < len(closed.jaxpr.eqns):
         eqn = closed.jaxpr.eqns[index]
+        static = None
         nested = _call_body(eqn, (*path, str(index)))
-        operation = _composite_matches(closed, index, registry, references, constants, last_use)
+        operation = _composite_matches(
+            closed, index, registry, references, constants, last_use, available
+        )
         if operation is None:
             entry = registry.primitives.get(eqn.primitive)
             # Operand-dependent resolvers run only for bounded operations in the
@@ -229,7 +296,12 @@ def plan(closed: jex.core.ClosedJaxpr, registry: bindings.Registry, *, path=()) 
             if binding is None:
                 if nested is not None:
                     name = eqn.params.get("name", eqn.primitive.name)
-                    body = plan(nested, registry, path=(*path, f"{index}:{name}"))
+                    body, static = _plan(
+                        nested,
+                        registry,
+                        (*path, f"{index}:{name}"),
+                        tuple(known(v) for v in eqn.invars),
+                    )
                 elif (
                     eqn.primitive.call_primitive
                     or _has_graph(eqn.params)
@@ -240,8 +312,20 @@ def plan(closed: jex.core.ClosedJaxpr, registry: bindings.Registry, *, path=()) 
                     )
             operation = Operation((eqn,), tuple(eqn.invars), tuple(eqn.outvars), binding, body)
         operations.append(operation)
+        if static is None:
+            static = static_outputs(operation, tuple(known(v) for v in operation.invars))
+        if len(static) != len(operation.outvars):
+            raise ValueError("static output provenance arity does not match operation")
+        constants.update(
+            (var, value)
+            for var, value in zip(operation.outvars, static, strict=True)
+            if value is not None and not isinstance(var, jex.core.DropVar)
+        )
+        retain_signatures(var for source in operation.eqns for var in source.outvars)
         index += len(operation.eqns)
-    return Graph(closed, tuple(operations), tuple(path))
+    return Graph(closed, tuple(operations), tuple(path)), tuple(
+        known(v) for v in closed.jaxpr.outvars
+    )
 
 
 def eval_operation(operation: Operation, inputs: tuple[Any, ...]) -> tuple[Any, ...]:
@@ -286,6 +370,8 @@ def static_outputs(
     operation: Operation, known_inputs: tuple[Any | None, ...]
 ) -> tuple[Any | None, ...]:
     """Propagate only concrete static shape/cast operations, never runtime tracers."""
+    if len(known_inputs) != len(operation.invars):
+        raise ValueError("static input provenance arity does not match operation")
     unknown = (None,) * len(operation.outvars)
     if (
         len(operation.eqns) != 1

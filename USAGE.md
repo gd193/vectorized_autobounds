@@ -54,6 +54,34 @@ Without `batched=True`, centers are `[D]` and coefficients are
 `[C,*output_shape]`. A batched bound evaluates one point per query; use ordinary
 `vmap` over a sample axis for multiple points.
 
+## Function and tracing contract
+
+The last supplied positional argument is the bounded input; preceding arguments
+are runtime parameters. Pass `trust_region_size` or `x_trust_region` by keyword.
+Configure callable options with a closure or `functools.partial`. Output pytrees
+are preserved, with each array leaf replaced by a `TaylorBounds` object.
+
+Ordinary pure nested `jax.jit` and `jax.checkpoint` calls are interpreted
+recursively. Effects, general control flow, unknown custom derivative wrappers,
+and explicit call execution constraints such as donation are rejected. Registered
+semantic composites can handle their custom derivative wrappers atomically.
+Bounded inputs remain vectors `[D]` or batches `[B,D]`; degree zero is unsupported.
+
+Composite recognition compares semantic parameters and captures exactly. Known
+captures propagate through ordinary JIT/checkpoint arguments and returns;
+runtime parameters remain dynamic even when supplied as concrete eager arrays.
+An opaque custom-JVP composite can still be rejected under checkpoint: JAX may
+rebuild its derivative thunk, whose equivalence the matcher does not assume.
+Registration alone does not remove this derivative-metadata restriction.
+
+Graph planning retains the original Jaxpr equations and captured constants.
+`optimize=True` enables eligible graph fusion. Set `optimize=False` for unfused
+execution; attaching a `trace_hook` does not change the optimization choice.
+The hook receives `(operation, inputs, outputs, trust_region)` for each executed
+step. `operation.eqns` identifies the original equations, including fused spans;
+unavailable fused intermediates are not reconstructed. Hook values under JIT
+are tracers and must not be retained outside the trace.
+
 ## Composition backends
 
 `composition_implementation` selects `"jax"` (default), `"warp"`, or
@@ -158,10 +186,12 @@ Warp storage/composition protocols, see
   preserves this shape.
 - **Trust-region propagation.** Each elementwise compose computes the arg range
   from the inner polynomial's interval evaluation over the input trust region.
-- **Activation registration.** Activations (`softplus`, `swish`, `sigmoid`,
-  `relu`, …) are hooked via a custom-primitive rewrite at module load time, so
-  `f` can use plain `jax.nn.softplus(...)` rather than a special-cased call.
-  Adding new activations: extend `intermediate_enclosures._JAXPR_REWRITE_RULES`.
+- **Activation registration.** Direct primitive bindings and semantic composite
+  recognition let `f` use ordinary functions such as `jax.nn.softplus`.
+  Register a provider and its graph form in `primitives.bindings` before
+  constructing the transform; each transform freezes its binding registry.
+  New elementwise providers inherit interpretation and batching without edits
+  to those modules. See [Primitive providers](src/jnp_bounds/primitives/README.md).
 - **Type seams (extension points).** The bound walk operates on objects
   satisfying two `typing.Protocol` declarations in `jnp_bounds.types`:
   `IntervalRep` (pytree leaves with logical shape/dtype metadata;

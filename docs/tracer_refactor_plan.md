@@ -123,7 +123,12 @@ Current baseline: 23 selected existing tests passed in 6.86 seconds; 209 warning
 JAX references: https://docs.jax.dev/en/latest/notebooks/Writing_custom_interpreters_in_Jax.html and https://docs.jax.dev/en/latest/jax.extend.html. The custom interpreter model supports a rule registry; higher-order calls require explicit handling. jax.extend exposes internal machinery without cross-release compatibility guarantees, so localize that dependency and test the installed supported version.
 
 
-## Implementation status (2026-10-30)
+## Implementation status (updated 2026-11-01)
+
+The runtime acceptance checks below cover the tested contracts. The Astra
+follow-up below records subsequent extension fixes and the remaining opaque
+custom-derivative restriction. Existing option-validation and numerical
+failures remain separate work.
 
 - [x] Split public API, graph planning, recursive interpretation, binding
   registration, transfer rules, and graph optimization into the modules above.
@@ -135,12 +140,12 @@ JAX references: https://docs.jax.dev/en/latest/notebooks/Writing_custom_interpre
   migrate the diagnostic hook to original-equation operation spans.
 - [x] Extend existing test matrices and review integration across the three
   separately owned Sol-agent work areas.
-- [ ] Complete focused GPU fusion/prepared-parameter regressions.
-- [ ] Compare baseline/refactored lowering, FFI counts, tracing/compilation time,
+- [x] Complete focused GPU fusion/prepared-parameter regressions.
+- [x] Compare baseline/refactored lowering, FFI counts, tracing/compilation time,
   parameter/center cache reuse, and steady-state runtime. No performance claim
   is made by this refactor.
 
-Validation recorded before the commit:
+Validation recorded before the 2026-10-30 checkpoint commit:
 
 - Registered activation dispatch, including target-jitted forms: **912 passed**.
 - Final graph/matcher, transfer-rule, and provider unit checks: **338 passed**.
@@ -152,7 +157,7 @@ Validation recorded before the commit:
 - An earlier integration slice passed 274 cases before fixture/broadcast
   failures were corrected. This overlaps the later runs and is not an additional
   count of unique passing tests.
-- GPU and matched performance validation remain open; the user requested this
+- GPU and matched performance validation were left open; the user requested this
   checkpoint be committed and pushed before leaving.
 
 Deliberate limits remain: bounded inputs are vectors `[D]` or batches `[B,D]`;
@@ -161,3 +166,169 @@ custom derivative wrappers, and degree zero require separate contracts.
 Registered semantic composites can handle their own custom derivative wrappers
 atomically. Graph plans are ephemeral; this implementation relies on JAX's
 capture cache rather than introducing a persistent cache of plans or buffers.
+
+## Acceptance measurements (2026-11-01)
+
+Environment: gorilla, NVIDIA A40, Python 3.14.3, JAX/jaxlib 0.10.2 and Warp
+1.18.0, using `/system/apps/userenv/volkmann/jax_env/bin/python`. This is a
+different JAX version from the original design inspection above. No shared
+environment packages were changed. Warp 1.18 removed `warp.jax_experimental`;
+the common FFI wrapper now imports `jax_kernel` from `warp`. The detached
+`07f1543` benchmark baseline received the same import-only change.
+
+Validation of the architecture and focused GPU contracts:
+
+- CPU graph/matcher, transfer, catalog and public-contract suites: 410 passed,
+  four failed. The same four failures reproduce on `07f1543`: two callable
+  Warp algorithm validation cases and two invalid-settings exception-type cases.
+- Seven new CPU regressions pass: automatic registered-provider batching through
+  nested JIT, frozen transform registrations, and raw/prepared runtime updates
+  without recompilation or tracer leaks for single and batched inputs.
+- Representative CPU nested-JIT/remat, static-exponent and native-JVP/layout
+  integration checks: 30 passed.
+- GPU fusion: all 112 cases passed, including optimized/reference coefficients,
+  shared-use eligibility, outer vmap, prepared-store specialization and unchanged
+  FFI signatures/counts when attaching an observer.
+- Expanded GPU prepared-parameter matrix: all 96 cases passed. It covers
+  supported degree/dimension representatives (1/3, 2/3, 3/1), f32/f64,
+  endpoint/midpoint-radius/scalar-radius storage, single/batched queries, shared
+  consumers, nested target JIT plus outer JIT, and parameter/center updates.
+- Another 16 existing low-level GPU compact-FFI/launch/vmap cases passed,
+  making 224 unique GPU passes in this focused gate. The remaining 50 optional
+  low-level cases were not required or completed; this is not a full Warp-suite run.
+- The full default selection in `tests/integration/test_taylor_bounds_jax.py`
+  on GPU completed: 1073 passed, 149 xfailed, 4 skipped, 70 slow cases deselected,
+  and 31 failed. The failures comprise 13 Softplus-chain and 18 sin–affine–cos
+  cases described below; every failing case also fails on `07f1543`, with all
+  71 per-case numerical diagnostic messages matching byte-for-byte. The full
+  log is `integration/jax-gpu.log` under the artifact directory below;
+  `performance/containment/full-payload-comparison.json` records attribution.
+- Scoped Ruff, formatting and whitespace checks passed. Numerical tolerances
+  and enclosure formulas are unchanged.
+
+Long aggregate GPU runs intermittently stalled in XLA
+`backend_compile_and_load`. The stalled case passed in isolation, including on
+the baseline. All focused cases passed when remaining IDs were run in small
+subprocess groups with per-case coverage tracked; an uninterrupted aggregate
+pass is not claimed. Logs and coverage are in
+`/local00/bioinf/volkmann/autobounds-refactor/gpu/`.
+
+The wider public-bound integration checks also expose existing numerical
+limitations in depth-eight float64 Softplus chains at center 20. Against the
+separately compiled native JAX forward reference, quadratic cases miss the
+upper endpoint by 5 output ULPs (`1.7763568394002505e-14`), and cubic cases by
+6 output ULPs (`2.1316282072803006e-14`). Baseline checks reproduce these in
+the JAX and Warp variants, including quadratic dimensions 1–3. They exceed
+the existing 4-ULP xfail allowance and remain failures; no tolerance or
+mathematical formula was changed. Reproduction scripts and baseline logs are
+under `performance/containment/` in the artifact directory below.
+
+The sin–affine–cos integration test uses a different reference: exact arithmetic
+on stored weights and sampled points, evaluated with mpmath. Its documented
+affine-rounding limitations are retained: fixed affine coefficients are rounded
+but not enclosed, so small-radius tests, especially around center 1000 in f32,
+can miss that reference. These tests do not establish native-forward agreement
+or certify real-arithmetic containment merely by passing other sampled cases.
+The largest observed sin-affine miss is about `1.86e-5`, or 320322 output ULPs,
+at a near-zero reference of about `-6.32e-4` (about 2.95% relative); the baseline
+diagnostic is identical.
+
+The matched workload is a two-layer Softplus network, dimensions 3 -> 32 -> 8,
+degree 2, float32, midpoint/radius storage, coefficient-major batches, runtime
+parameters, and highest matmul precision. The table compares baseline `07f1543`
+with the refactored checkout at `60484d0` plus the import change. Each cell is
+**baseline / refactored**. GPU 1 was dedicated to these measurements.
+
+| Backend | Queries | Transform setup (ms) | Trace/lower (s) | XLA compile (s) | Synchronized warm call (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| JAX | 256 | 0.072 / 0.189 | 2.193 / 2.205 | 10.561 / 10.800 | 0.486 / 0.455 |
+| JAX | 8192 | 0.057 / 0.178 | 2.139 / 2.101 | 11.029 / 10.773 | 2.175 / 2.172 |
+| Warp fused | 256 | 0.071 / 0.192 | 0.395 / 0.601 | 0.865 / 0.939 | 0.107 / 0.101 |
+| Warp fused | 8192 | 0.066 / 0.198 | 0.387 / 0.449 | 1.116 / 0.926 | 0.203 / 0.197 |
+
+JAX's persistent compilation cache was disabled for compilation measurements.
+Warp trace/lower measurements use a warm kernel disk cache; cold Warp kernel
+builds happen during lowering and were logged separately. Warm calls include
+Python dispatch and synchronize every output leaf: medians of 60 calls for
+JAX and 1000 calls for Warp, after warm-up. Short Warp windows varied by tens
+of microseconds, so the longer windows are reported. These measurements show
+no sustained runtime regression on this workload, not a speedup or a guarantee
+for every network. Warp tracing adds about 60–210 ms in the reported runs.
+
+All four output leaves are bitwise identical between baseline and refactor for
+both backends and both batch sizes: absolute, relative and ULP differences are
+zero. JAX StableHLO is byte-identical, with four dots and no custom calls.
+Warp has four dots and two FFI/custom calls with unchanged operand/output
+signatures; its IR only reorders two independent parameter reshapes. Extra
+slice/squeeze operations in the high-level refactored Jaxpr do not add device
+operations in this lowering.
+
+Changing parameters, centers and region widths retains one compiled entry and
+one capture. Introducing `PreparedParameters` creates the expected second
+entry for its different pytree; subsequent prepared-value updates reuse it and
+match ordinary parameters bitwise. Changing batch shape creates a third entry.
+Metadata-cache sizes remain stable across runtime-value updates. Separate
+`jax.checking_leaks()` runs and inspection of persistent metadata caches found
+no escaped tracers. Leak instrumentation changes tracing time, so it is excluded
+from the table; instrumented and ordinary runs have identical coefficients and
+StableHLO.
+
+Temporary harnesses, JSON measurements, coefficient arrays, StableHLO and logs
+are retained on gorilla under
+`/local00/bioinf/volkmann/autobounds-refactor/performance/`. `measure.py` and
+`run.sh` reproduce the workload; `normal-results/` holds ordinary trace/compile
+JAX measurements and `long-results/` holds the reported Warp measurements. These
+are diagnostic artifacts, not a new benchmark framework.
+
+## Astra review follow-up (2026-11-01)
+
+The additional review found extension defects outside the earlier test matrix.
+This pass fixes semantic `name` matching, static-capture provenance across nested
+calls, and recognition of registered composites beginning with constant work:
+
+- Generic parameter mappings compare every key, including `name`. Only the
+  actual JAX JIT primitive's top-level display name is ignored. A public
+  regression protects against matching a negative function to an exp provider.
+- Planning carries known captures through call arguments and returns using
+  the existing conservative static-operation rules. Runtime arrays and tracers
+  remain unknown. Static outputs are returned privately during planning rather
+  than added as cached buffers to the execution plan.
+- A literal/static prefix can use distinct live operand signatures to construct
+  candidate references. References remain local and cached by signature;
+  matching retains exact captures, ambiguity rejection and use-def checks.
+  This avoids graph-tail rescans, but is not an unconditional linear-time claim
+  when a graph has many distinct live shapes.
+- Public extension fixtures now have actual native evaluation/JVP semantics
+  and honest quadratic providers. They check selected providers, center/fixed
+  coefficients, batching, different captures and dynamic parameters.
+
+The stronger checkpoint/custom-JVP reproducer exposed an additional restriction:
+checkpoint can rebuild opaque derivative thunks even without captures. Matching
+reference functions inside checkpoint only fixes identical Python wrappers by
+JAX cache coincidence; it fails equivalent enclosing lambdas. No such workaround
+was retained. This pass conservatively rejects nonmatching opaque derivative
+metadata and tests that rejection explicitly. Ordinary captured composites work
+through checkpoint, while robust opaque custom-JVP checkpoint support remains
+open and would require a separate derivative-equivalence contract. The original
+custom-JVP checkpoint reproduction is therefore not claimed fully resolved.
+
+Astra reviewed the focused production changes and found no further actionable
+defects. New regressions were observed failing before their corresponding fixes.
+Final validation for this pass:
+
+- Graph/matcher suite: 31 passed.
+- Provider/public-contract unit suites: 124 passed, with the four unchanged
+  option-validation failures documented above. The new cases use explicit
+  assertions, not xfails.
+- Registered activation dispatch matrix on CPU: 912 passed; native nested
+  JIT/checkpoint integration checks: 12 passed.
+- Representative GPU fused-Softplus checks: 4 passed across single/batched
+  queries and endpoint/midpoint-radius storage, including observer checks.
+- Static provenance/cache/leak selection: 19 passed (overlaps the unit suites).
+- Scoped Ruff, formatting and whitespace checks passed.
+
+A warm-capture, CPU planning-only smoke measured 4.04 ms before and 4.22 ms
+after for 50 sin/cos equations (20-run medians). This excludes lowering,
+compilation and runtime and is not a general performance claim.
+Follow-up logs and temporary probes are under
+`/local00/bioinf/volkmann/autobounds-review-fixes/`.

@@ -601,20 +601,25 @@ def test_softplus_affine_graph_fusion(
 
 
 @pytest.mark.warp
-@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize(
+    "degree,dim,nested",
+    [(1, 3, True), (2, 3, False), (2, 3, True), (3, 1, True)],
+)
+@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius", "scalar_radius"])
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("shared", [False, True])
-def test_softplus_prepared_parameters(representation, batched, shared):
-    """Prepared weights work with the producer fusion and its ordinary fallback."""
+def test_softplus_prepared_parameters(dtype, degree, dim, nested, representation, batched, shared):
+    """Dynamic magnitudes cross nested calls, fusion and ordinary fallback paths."""
     from jnp_bounds.autobounds import prepare_parameters, taylor_bounds
 
     if not wp.is_cuda_available():
         pytest.skip("CUDA required")
     params = (
-        jnp.asarray([[0.3, -0.7, 0.2], [0.4, 0.1, -0.2]], jnp.float32),
-        jnp.asarray([[0.2, -0.4], [0.1, 0.5]], jnp.float32),
+        jnp.asarray([[0.3, -0.7, 0.2], [0.4, 0.1, -0.2]], dtype)[:, :dim],
+        jnp.asarray([[0.2, -0.4], [0.1, 0.5]], dtype),
     )
-    x = jnp.asarray([[0.2, -0.3, 0.1], [-0.5, 0.1, 0.7]], jnp.float32)
+    x = jnp.asarray([[0.2, -0.3, 0.1], [-0.5, 0.1, 0.7]], dtype)[:, :dim]
     if not batched:
         x = x[0]
 
@@ -623,10 +628,11 @@ def test_softplus_prepared_parameters(representation, batched, shared):
         y = p[1] @ h
         return y + h if shared else y
 
+    target = jax.jit(lambda p, x: jax.jit(network)(p, x)) if nested else network
     bound = jax.jit(
         taylor_bounds(
-            network,
-            2,
+            target,
+            degree,
             batched=batched,
             interval_representation=representation,
             composition_algorithm="softplus_cheap",
@@ -636,8 +642,9 @@ def test_softplus_prepared_parameters(representation, batched, shared):
     for scale in (1.0, -2.0):
         current = jax.tree.map(lambda w: w * scale, params)
         prepared = prepare_parameters(current)
-        got = bound(prepared, x, trust_region_size=jnp.float32(0.04))
-        want = bound(current, x, trust_region_size=jnp.float32(0.04))
+        center = x * scale
+        got = bound(prepared, center, trust_region_size=dtype(0.04))
+        want = bound(current, center, trust_region_size=dtype(0.04))
         jax.tree.map(np.testing.assert_array_equal, got, want)
 
 

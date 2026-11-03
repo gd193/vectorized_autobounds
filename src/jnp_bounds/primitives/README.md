@@ -59,8 +59,20 @@ into bound propagation.
    `register(Provider("<name>", "<id>", <jax>.IMPLEMENTATION, _warp("<name>")), default=True)`.
 4. Bind its graph form with `bindings.register_primitive(jax_primitive, Binding(name, params))`
    or `bindings.register_composite(function, Binding(name, params))` before constructing bounds.
-   Nested pure JIT/checkpoint calls inherit bindings; the interpreter and batching need no edits.
+   Nested pure calls preserve known captures; the interpreter and batching need no edits.
 5. Tests: reference in `tests/_primitive_references.py`; scalar and ratio
    profiles in `tests/data/primitive_cases.toml`; expected capabilities in
    `JAX_DEGREES` (`tests/integration/test_taylor_bounds_jax.py`) and
    `WARP_COMPOSITIONS` (`tests/unit/test_warp_protocols.py`).
+
+Composite matching includes semantic parameters, captured values, dtype and
+weak type. Constant preparation before the callable input's first use is
+supported. JIT/checkpoint planning carries known captures across call arguments
+and returns, but does not treat runtime parameter arrays as static values.
+
+Opaque custom-derivative metadata must also match. Checkpoint can regenerate a
+custom-JVP thunk, causing an otherwise registered composite to be rejected.
+The matcher does not infer equal derivatives from equal primal graphs or from
+JAX cache identity. Robust equivalence of those derivative programs remains
+separate work; use the public extension tests to exercise the exact wrappers
+your primitive supports, including native forward/JVP checks.

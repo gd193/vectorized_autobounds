@@ -14,7 +14,7 @@ def wrap_ffi(
     Remaining outputs alias their corresponding input buffers.
     """
     if return_jax_ffi_flag:
-        from warp.jax_experimental.ffi import jax_kernel
+        from warp import jax_kernel
 
         return jax_kernel(
             kernel,

@@ -5,6 +5,7 @@ import jax.extend as jex
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.interpreters import ad, mlir
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.autobounds import taylor_bounds
@@ -61,6 +62,41 @@ def test_parameters_and_provider_selection_reach_the_enclosure(provider, sign):
     build = taylor_bounds(scale_p.bind, 1, providers=providers)
     public = jax.jit(build)(jnp.asarray([0.5], jnp.float32), trust_region_size=jnp.float32(2))
     jax.tree.map(np.testing.assert_array_equal, public.polynomial_enclosure, result)
+
+
+@pytest.mark.parametrize("provider", [None, "test/negated"])
+def test_registered_provider_inherits_nested_call_query_batching(provider):
+    """A provider needs no interpreter or batch rule beyond its registration."""
+    providers = None if provider is None else {"test_scale": provider}
+    forward = jax.jit(jax.jit(scale_p.bind))
+    centers = jnp.asarray([[0.5], [-0.25]], jnp.float32)
+    width = jnp.float32(0.5)
+    batch = jax.jit(taylor_bounds(forward, 1, batched=True, providers=providers))(
+        centers, trust_region_size=width
+    )
+    single = taylor_bounds(forward, 1, providers=providers)
+    references = [single(center, trust_region_size=width) for center in centers]
+    expected = jax.tree.map(
+        lambda *leaves: jnp.stack(leaves, axis=1),
+        *(reference.polynomial_enclosure for reference in references),
+    )
+    jax.tree.map(np.testing.assert_array_equal, batch.polynomial_enclosure, expected)
+
+
+def test_public_transform_freezes_graph_registrations_before_first_call(monkeypatch):
+    monkeypatch.setattr(bindings, "_primitives", dict(bindings._primitives))
+    primitive = jex.core.Primitive("late_test_scale")
+    primitive.def_abstract_eval(lambda x: x)
+    earlier = taylor_bounds(primitive.bind, 1)
+    bindings.register_primitive(primitive, bindings.Binding("test_scale", (("scale", 2.0),)))
+    later = taylor_bounds(primitive.bind, 1)
+    center = jnp.asarray([0.5], jnp.float32)
+    width = jnp.float32(0.5)
+    with pytest.raises(NotImplementedError, match="No enclosure transfer rule for late_test_scale"):
+        earlier(center, trust_region_size=width)
+    actual = jax.jit(later)(center, trust_region_size=width)
+    expected = taylor_bounds(scale_p.bind, 1)(center, trust_region_size=width)
+    jax.tree.map(np.testing.assert_array_equal, actual, expected)
 
 
 @pytest.mark.parametrize("params", [(), (("exponent", 2.0),), (("scale", 2.0), ("x", 1))])
@@ -166,3 +202,218 @@ def test_registration_contracts():
     with pytest.raises(ValueError, match="Unknown provider"):
         catalog.providers({"test_scale": "test/missing"})
     assert catalog.providers({"test_scale": "test/negated"}) == (("test_scale", "test/negated"),)
+
+
+def test_public_composite_matching_preserves_semantic_name(monkeypatch):
+    """A primitive's semantic name must not inherit jit's display-name exemption."""
+    monkeypatch.setattr(bindings, "_primitives", dict(bindings._primitives))
+    monkeypatch.setattr(bindings, "_composites", list(bindings._composites))
+    primitive = jex.core.Primitive("test_semantic_name")
+
+    def native(x, *, name):
+        return jnp.exp(x) if name == "exp" else -x
+
+    primitive.def_impl(native)
+    primitive.def_abstract_eval(lambda x, **params: x)
+    monkeypatch.setitem(
+        ad.primitive_jvps,
+        primitive,
+        lambda primals, tangents, **params: jax.jvp(
+            lambda x: native(x, **params), primals, tangents
+        ),
+    )
+    mlir.register_lowering(primitive, mlir.lower_fun(native, multiple_results=False))
+    bindings.register_primitive(
+        primitive,
+        lambda eqn, _: (
+            bindings.Binding("exp")
+            if eqn.params["name"] == "exp"
+            else bindings.Binding("test_scale", (("scale", -1.0),))
+        ),
+    )
+    exponential = lambda x: primitive.bind(x, name="exp")
+    bindings.register_composite(exponential, bindings.Binding("exp"))
+    center = jnp.asarray([1.0], jnp.float32)
+    for name in ("negative", "exp"):
+        forward = lambda x: primitive.bind(x, name=name)
+        value, derivative = jax.jvp(forward, (center,), (jnp.ones_like(center),))
+        np.testing.assert_array_equal(jax.jit(forward)(center), value)
+        build = taylor_bounds(forward, 1)
+        for run in (build, jax.jit(build)):
+            bounds = run(center, trust_region_size=jnp.float32(0.25))
+            np.testing.assert_array_equal(bounds.polynomial_enclosure.real_coeffs[0], value)
+            for endpoint in ia.endpoints(bounds(center)):
+                np.testing.assert_array_equal(endpoint, value)
+            if name == "negative":
+                for endpoint in ia.endpoints(bounds.polynomial_enclosure.interval_coeffs):
+                    np.testing.assert_array_equal(endpoint[0], derivative)
+
+
+@pytest.fixture
+def registered_quadratic(monkeypatch):
+    """One honest opaque function and exact/wider quadratic enclosure providers."""
+    monkeypatch.setattr(bindings, "_composites", list(bindings._composites))
+    monkeypatch.setattr(catalog, "_providers", dict(catalog._providers))
+    monkeypatch.setattr(catalog, "_defaults", dict(catalog._defaults))
+
+    @jax.custom_jvp
+    def opaque(scale, x):
+        return scale * (x * x)
+
+    @opaque.defjvp
+    def opaque_jvp(primals, tangents):
+        scale, x = primals
+        dscale, dx = tangents
+        return opaque(scale, x), dscale * (x * x) + scale * (2 * x * dx)
+
+    def enclosure(center, region, *, scale, slack=0.0):
+        fixed = jnp.stack((scale * (center * center), scale * (2 * center)))
+        top = jnp.full_like(center, scale)[None]
+        return MixedIntervalPolynomial.create(
+            fixed, ia.from_endpoints(top - slack, top + slack, like=region), dim=1
+        )
+
+    calls = []
+    for provider, slack in (("exact", 0.0), ("wider", 0.25)):
+
+        def selected(center, region, *, scale, provider=provider, slack=slack):
+            calls.append(provider)
+            return enclosure(center, region, scale=scale, slack=slack)
+
+        catalog.register(
+            catalog.Provider(
+                "test_quadratic",
+                "test/" + provider,
+                jax=JaxImplementation((JaxEnclosureSpec(2, selected, params=("scale",)),)),
+            ),
+            default=provider == "exact",
+        )
+
+    def register(function, scale):
+        bindings.register_composite(
+            function, bindings.Binding("test_quadratic", (("scale", scale),))
+        )
+
+    return opaque, register, calls
+
+
+def _check_native_quadratic(bounds, forward, center):
+    """Reference is native float32 JAX forward/JVP, including its rounded AD."""
+    value, derivative = jax.jvp(forward, (center,), (jnp.ones_like(center),))
+    np.testing.assert_array_equal(
+        bounds.polynomial_enclosure.real_coeffs, jnp.stack((value, derivative))
+    )
+    np.testing.assert_array_equal(jax.jacfwd(forward)(center), jnp.diag(derivative))
+    for endpoint in ia.endpoints(bounds(center)):
+        np.testing.assert_array_equal(endpoint, value)
+
+
+@pytest.mark.parametrize("wrapper", [lambda f: f, jax.jit], ids=["direct", "jit"])
+def test_registered_captured_composite_uses_selected_provider(registered_quadratic, wrapper):
+    opaque, register, calls = registered_quadratic
+    captured = jnp.asarray([1.5], jnp.float32)
+    forward = lambda x: opaque(captured, x)
+    register(forward, 1.5)
+    center = jnp.asarray([0.25], jnp.float32)
+    np.testing.assert_array_equal(jax.jit(wrapper(forward))(center), forward(center))
+    build = taylor_bounds(wrapper(forward), 2, providers={"test_quadratic": "test/wider"})
+    for run in (build, jax.jit(build)):
+        calls.clear()
+        bounds = run(center, trust_region_size=jnp.float32(0.25))
+        assert calls and set(calls) == {"wider"}
+        _check_native_quadratic(bounds, forward, center)
+        lower, upper = ia.endpoints(bounds.polynomial_enclosure.interval_coeffs)
+        assert np.all(np.asarray(lower) <= 1.5)
+        assert np.all(np.asarray(upper) >= 1.5)
+        assert np.any(np.asarray(lower) < np.asarray(upper))
+
+
+def test_checkpoint_rejects_opaque_derivatives_without_selecting_provider(registered_quadratic):
+    """Retraced opaque JVP thunks have no established equivalence contract."""
+    opaque, register, calls = registered_quadratic
+    captured = jnp.asarray([1.5], jnp.float32)
+    forward = lambda x: opaque(captured, x)
+    register(forward, 1.5)
+    center = jnp.asarray([0.25], jnp.float32)
+    for function in (forward, lambda x: forward(x), lambda x: 2 * forward(x)):
+        checkpointed = jax.checkpoint(function)
+        native = jax.jvp(function, (center,), (jnp.ones_like(center),))
+        actual = jax.jvp(checkpointed, (center,), (jnp.ones_like(center),))
+        jax.tree.map(np.testing.assert_array_equal, actual, native)
+        np.testing.assert_array_equal(jax.jit(checkpointed)(center), native[0])
+        calls.clear()
+        with pytest.raises(NotImplementedError, match="custom derivative"):
+            taylor_bounds(checkpointed, 2)(center, trust_region_size=jnp.float32(0.25))
+        assert not calls
+
+
+@pytest.mark.parametrize(
+    "wrapper", [lambda f: f, jax.jit, jax.checkpoint], ids=["direct", "jit", "remat"]
+)
+def test_captured_composite_does_not_match_other_captures_or_runtime_parameters(
+    registered_quadratic, wrapper
+):
+    opaque, register, calls = registered_quadratic
+    captured = jnp.asarray([1.5], jnp.float32)
+    register(lambda x: opaque(captured, x), 1.5)
+    center = jnp.asarray([0.25], jnp.float32)
+    different = jnp.asarray([2.0], jnp.float32)
+    functions = (
+        (lambda x: opaque(different, x), (center,)),
+        (opaque, (captured, center)),
+    )
+    for forward, args in functions:
+        calls.clear()
+        with pytest.raises(NotImplementedError, match="custom derivative"):
+            taylor_bounds(wrapper(forward), 2)(*args, trust_region_size=jnp.float32(0.25))
+        assert not calls
+
+
+def test_composite_capture_provenance_crosses_nested_call_outputs(registered_quadratic):
+    _, register, calls = registered_quadratic
+    captured = jnp.asarray([[1.5]], jnp.float32)
+    flat = captured.reshape((1,))
+    reference = lambda x: flat * (x * x)
+    register(reference, 1.5)
+    reshape = jax.jit(lambda c: c.reshape((1,)))
+    checkpointed = jax.checkpoint(lambda c, x: c * (x * x))
+    network = lambda c, x: checkpointed(reshape(c), x)
+    center = jnp.asarray([0.25], jnp.float32)
+    for runtime in (False, True):
+        function = network if runtime else lambda x: network(captured, x)
+        args = (captured, center) if runtime else (center,)
+        build = taylor_bounds(function, 2, providers={"test_quadratic": "test/wider"})
+        for run in (build, jax.jit(build)):
+            calls.clear()
+            bounds = run(*args, trust_region_size=jnp.float32(0.25))
+            assert set(calls) == (set() if runtime else {"wider"})
+            _check_native_quadratic(bounds, reference, center)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_registered_literal_prefix_composite_uses_whole_provider(registered_quadratic, batched):
+    opaque, register, calls = registered_quadratic
+
+    def forward(x):
+        return jnp.exp(jnp.float32(1.0)) * opaque(jnp.float32(1.0), x)
+
+    register(forward, float(jnp.exp(jnp.float32(1.0))))
+    centers = jnp.asarray([[0.25], [-0.5]], jnp.float32)
+    centers = centers if batched else centers[0]
+    for function in (forward, jax.jit(forward)):
+        build = taylor_bounds(function, 2, batched=batched)
+        for run in (build, jax.jit(build)):
+            calls.clear()
+            bounds = run(centers, trust_region_size=jnp.float32(0.25))
+            assert calls and set(calls) == {"exact"}
+            if batched:
+                expected = jax.vmap(
+                    lambda x: jnp.stack(jax.jvp(forward, (x,), (jnp.ones_like(x),)))
+                )(centers)
+                np.testing.assert_array_equal(
+                    bounds.polynomial_enclosure.real_coeffs, jnp.moveaxis(expected, 1, 0)
+                )
+                for endpoint in ia.endpoints(bounds(centers)):
+                    np.testing.assert_array_equal(endpoint, jax.vmap(forward)(centers))
+            else:
+                _check_native_quadratic(bounds, forward, centers)

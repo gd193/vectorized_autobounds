@@ -22,17 +22,56 @@ def test_closed_matching_compares_captured_constants_and_dtype():
         return capture(jax.jit(lambda x: x + weights))
 
     a, b = closed([1, 2]), closed([2, 3])
-    assert not jaxpr_editor._jaxpr_eqn_params_equiv(a.jaxpr.eqns[0].params, b.jaxpr.eqns[0].params)
+    assert not jaxpr_editor._equiv(a.jaxpr.eqns[0].params, b.jaxpr.eqns[0].params)
     assert jaxpr_editor._equiv(a, closed([1, 2]))
     assert not jaxpr_editor._equiv(np.array([1], np.float32), np.array([1], np.int32))
 
 
 def test_matching_requires_function_identity_and_weak_types():
-    assert not jaxpr_editor._jaxpr_eqn_params_equiv({"fun": lambda x: x}, {"fun": lambda x: x})
+    assert not jaxpr_editor._equiv({"fun": lambda x: x}, {"fun": lambda x: x})
     assert not jaxpr_editor._match_avals(
         jax.core.ShapedArray((), jnp.float32, weak_type=True),
         jax.core.ShapedArray((), jnp.float32, weak_type=False),
     )
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("primitive_name", ["test_semantic_name", "jit"])
+def test_matching_preserves_semantic_names(nested, primitive_name):
+    primitive = jex.core.Primitive(primitive_name)
+
+    def function(name):
+        params = {"name": name}
+        if nested:
+            params = {"options": params}
+        return lambda x: primitive.bind(x, **params)
+
+    primitive.def_abstract_eval(lambda x, **params: x)
+    pattern = capture(function("exp"))
+    subject = capture(function("negative"))
+    assert not jaxpr_editor._equiv(pattern, subject)
+    assert jaxpr_editor.match_equations(pattern.jaxpr.eqns, subject.jaxpr.eqns) is None
+    registry = bindings.Registry({}, ((function("exp"), bindings.Binding("exp")),))
+    graph = tracing.plan(subject, registry)
+    assert graph.operations[0].binding is None
+
+
+def test_matching_ignores_only_jit_display_names():
+    @jax.jit
+    def first_name(x):
+        return jnp.exp(x)
+
+    @jax.jit
+    def second_name(x):
+        return jnp.exp(x)
+
+    pattern, subject = capture(first_name), capture(second_name)
+    assert pattern.jaxpr.eqns[0].params["name"] != subject.jaxpr.eqns[0].params["name"]
+    assert not jaxpr_editor._equiv(pattern.jaxpr.eqns[0].params, subject.jaxpr.eqns[0].params)
+    assert jaxpr_editor._equiv(pattern, subject)
+    assert jaxpr_editor.match_equations(pattern.jaxpr.eqns, subject.jaxpr.eqns) is not None
+    registry = bindings.Registry({}, ((first_name, bindings.Binding("exp")),))
+    assert tracing.plan(subject, registry).operations[0].binding == bindings.Binding("exp")
 
 
 @pytest.mark.parametrize(
@@ -197,6 +236,35 @@ def test_static_provenance_passes_only_pure_shape_casts_and_never_tracers():
     capture(traced)
     sine = tracing.plan(capture(jnp.sin), bindings.snapshot()).operations[0]
     assert tracing.static_outputs(sine, (np.array([1.0, 2.0], np.float32),)) == (None,)
+
+
+def test_planning_static_provenance_requires_matching_input_arity():
+    closed = capture(jnp.sin)
+    for known in ((), (None, None)):
+        with pytest.raises(ValueError, match="static input provenance arity"):
+            tracing.plan(closed, bindings.snapshot(), known_static_inputs=known)
+    operation = tracing.plan(closed, bindings.snapshot()).operations[0]
+    with pytest.raises(ValueError, match="static input provenance arity"):
+        tracing.static_outputs(operation, ())
+
+
+def test_planning_static_inputs_exclude_tracers_and_unmarked_runtime_values():
+    constant = jnp.asarray([1.0, 2.0], jnp.float32)
+    function = lambda x: constant * x
+    registry = bindings.Registry({}, ((function, bindings.Binding("test")),))
+    closed = capture(lambda scale, x: scale * x, X, X)
+    assert tracing.plan(closed, registry).operations[0].binding is None
+    assert tracing.plan(closed, registry, known_static_inputs=(constant, None)).operations[
+        0
+    ].binding == bindings.Binding("test")
+
+    def traced(scale):
+        graph = tracing.plan(closed, registry, known_static_inputs=(scale, None))
+        assert graph.operations[0].binding is None
+        return scale
+
+    with jax.checking_leaks():
+        capture(traced)
 
 
 def test_registration_snapshot_and_operand_resolver(monkeypatch):

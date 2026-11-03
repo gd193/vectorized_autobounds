@@ -138,9 +138,7 @@ def taylor_bounds(
         * ``None`` (default): compute_dtype matches storage dtype — current
           behaviour. Works for fp32 or fp64 input.
         * ``"fp32"``: storage = fp32, compute = fp32. Errors on fp64 input.
-        * ``"mixed"``: storage = fp32, compute = fp64 — strictly tighter
-          bounds than ``"fp32"`` at ~30–50% kernel cost on consumer GPUs.
-          Errors on fp64 input (use ``"fp64"`` for fp64-everywhere).
+        * ``"mixed"``: unsupported by the retained Warp kernels.
         * ``"fp64"``: storage = fp64, compute = fp64. Errors on fp32 input.
 
         ``ValueError`` is raised on mode/dtype mismatches — no silent
@@ -191,7 +189,7 @@ def taylor_bounds(
       which differs from the const-folded fp32 path by ~1e-3 relative.
       For bit-equivalent bounds, set
       ``jax.config.update('jax_default_matmul_precision', 'highest')``
-      or use ``precision_mode='mixed'`` (storage fp32, compute fp64).
+      when comparing the two parameter-passing forms.
     """
     representations = {
         "endpoints": Interval,

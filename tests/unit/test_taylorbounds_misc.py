@@ -413,3 +413,47 @@ def test_prepared_parameters(representation, batched, right, wrapped):
         eq.primitive.name == "abs" and eq.invars[0].aval.shape == w.shape
         for eq in traced.jaxpr.eqns
     )
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_runtime_updates_reuse_compilation_without_leaking_tracers(batched, prepared):
+    """Nested plans never retain runtime arrays or tracers in persistent caches."""
+    from jnp_bounds.autobounds import prepare_parameters
+
+    @jax.jit
+    def forward(parameters, x):
+        return jnp.sin(x @ parameters["weight"] + parameters["bias"])
+
+    build = taylor_bounds(jax.jit(forward), 2, batched=batched)
+    traces = []
+
+    def traced(*args, **kwargs):
+        traces.append(None)
+        return build(*args, **kwargs)
+
+    compiled = jax.jit(traced)
+    centers = jnp.asarray([[0.125, -0.25], [0.5, 0.125]], jnp.float32)
+    if not batched:
+        centers = centers[0]
+    parameters = {
+        "weight": jnp.asarray([[0.5, -0.25], [0.125, 0.5]], jnp.float32),
+        "bias": jnp.asarray([0.125, -0.25], jnp.float32),
+    }
+    # checking_leaks also inspects closures and caches as each trace completes.
+    with jax.checking_leaks():
+        for shift in (0.0, 0.125):
+            current = jax.tree.map(lambda value: value + jnp.float32(shift), parameters)
+            operands = prepare_parameters(current) if prepared else current
+            points = centers + jnp.float32(shift)
+            actual = compiled(operands, points, trust_region_size=jnp.float32(0.25 + shift))
+            reference = (
+                jax.vmap(forward, in_axes=(None, 0))(current, points)
+                if batched
+                else forward(current, points)
+            )
+            # Center agreement checks that cached code consumes the updated operands.
+            for endpoint in interval_arithmetic.endpoints(actual(points)):
+                np.testing.assert_array_equal(endpoint, reference)
+    assert len(traces) == 1
+    assert compiled._cache_size() == 1

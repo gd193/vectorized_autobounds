@@ -34,8 +34,10 @@ def _equiv(v0: Any, v1: Any, *, ignore_shape=False) -> bool:
             v0, v1, ignore_shape
         )
     if isinstance(v0, Mapping):
-        return isinstance(v1, Mapping) and _jaxpr_eqn_params_equiv(
-            v0, v1, ignore_shape=ignore_shape
+        return (
+            isinstance(v1, Mapping)
+            and v0.keys() == v1.keys()
+            and all(_equiv(v0[k], v1[k], ignore_shape=ignore_shape) for k in v0)
         )
     if isinstance(v0, (tuple, list)):
         return (
@@ -65,11 +67,14 @@ def _equiv(v0: Any, v1: Any, *, ignore_shape=False) -> bool:
         return False
 
 
-def _jaxpr_eqn_params_equiv(p0, p1, *, ignore_shape=False) -> bool:
-    # Call display names are diagnostic; body and execution/derivative metadata
-    # still compare exactly. A function name alone never establishes a match.
-    keys0, keys1 = set(p0) - {"name"}, set(p1) - {"name"}
-    return keys0 == keys1 and all(_equiv(p0[k], p1[k], ignore_shape=ignore_shape) for k in keys0)
+def _jaxpr_eqn_params_equiv(e0, e1, *, ignore_shape=False) -> bool:
+    p0, p1 = e0.params, e1.params
+    if e0.primitive is e1.primitive is jex.core.primitives.jit_p:
+        # Only jit's top-level name is diagnostic. Nested mappings and other
+        # primitives may use the same key to select mathematical semantics.
+        p0 = {k: v for k, v in p0.items() if k != "name"}
+        p1 = {k: v for k, v in p1.items() if k != "name"}
+    return _equiv(p0, p1, ignore_shape=ignore_shape)
 
 
 class _EqnData:
@@ -83,7 +88,7 @@ class _EqnData:
             isinstance(other, _EqnData)
             and self.eqn.primitive is other.eqn.primitive
             and self.eqn.effects == other.eqn.effects
-            and _jaxpr_eqn_params_equiv(self.eqn.params, other.eqn.params)
+            and _jaxpr_eqn_params_equiv(self.eqn, other.eqn)
         )
 
 
@@ -153,7 +158,7 @@ def _same_jaxpr_up_to_variable_renaming(j0, j1, ignore_shape=False) -> bool:
         if (
             e0.primitive is not e1.primitive
             or e0.effects != e1.effects
-            or not _jaxpr_eqn_params_equiv(e0.params, e1.params, ignore_shape=ignore_shape)
+            or not _jaxpr_eqn_params_equiv(e0, e1, ignore_shape=ignore_shape)
             or len(e0.invars) != len(e1.invars)
             or len(e0.outvars) != len(e1.outvars)
             or not all(
