@@ -202,6 +202,8 @@ def native_function(exponent: float, native: str):
             return lax.rsqrt
         case "cbrt":
             return lax.cbrt
+        case "reciprocal":
+            return lambda x: lax.integer_pow(x, -1)
         case _:
             # A literal exponent of the input's dtype, as pow_p(x, p) in a jaxpr.
             return lambda x: lax.pow(x, np.asarray(exponent, x.dtype))

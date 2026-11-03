@@ -16,9 +16,9 @@ from jnp_bounds.primitives import catalog
 from jnp_bounds.types import MixedIntervalPolynomial
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
-Algorithm = Literal["standard", "softplus_cheap"]
+Algorithm = Literal["standard", "softplus_cheap", "specialized"]
 Backend = Literal["jax", "warp", "warp_fused"]
-ALGORITHMS = ("standard", "softplus_cheap")
+ALGORITHMS = ("standard", "softplus_cheap", "specialized")
 BACKENDS = ("jax", "warp", "warp_fused")
 
 

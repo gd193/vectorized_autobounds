@@ -16,9 +16,21 @@ permanent, so caches keyed on providers stay valid.
 
 `taylor_bounds(..., providers={"softplus": "<id>"})` selects providers for one
 bound computation; other primitives use their default. The selection is static
-and part of every cache key. `composition_algorithm` (`None` or
-`"softplus_cheap"`) and `composition_implementation` (`"jax"`, `"warp"`,
-`"warp_fused"`) complete the `dispatch.Selection`.
+and part of every cache key. `composition_algorithm` (`None`,
+`"softplus_cheap"`, or `"specialized"`) and `composition_implementation`
+(`"jax"`, `"warp"`, `"warp_fused"`) complete the `dispatch.Selection`.
+
+`"specialized"` selects the existing Softplus cheap transfer, the sin/cos,
+tanh/sigmoid and SiLU/GELU quadratic transfers, and sharp degree-two 1D
+reciprocal composition. Defaults and the other algorithm names are unchanged.
+Reciprocal is implemented by `pow` with static exponent -1: `native="pow"`
+preserves floating-power coefficients, while `native="reciprocal"` preserves
+ordinary `1/x`, `x**-1` and `jnp.reciprocal` forward/JVP semantics. Other pow
+parameters and unsupported degrees/dimensions use generic composition.
+Warp factories make the parameter-value choice during setup; capability
+metadata describe parameter names, not value-specific acceleration.
+See the [chain analysis](../../../docs/nonlinear_chain_composition.md) for
+the mathematical contract, numerical limitations and measured costs.
 
 Dispatch, per elementwise equation:
 

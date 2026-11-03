@@ -397,3 +397,22 @@ GELU = WarpPrimitive(
     setup=setup,
     rules=rules,
 )
+
+
+def derivative_range_function(dtype: type) -> wp.Function:
+    """Outward f' range for composition, from stable coincident degree-1 ratios."""
+    from ...common.scalar_enclosures import derivative_range_function as from_endpoints
+
+    return from_endpoints(
+        dtype,
+        GELU.ratio(dtype, 1),
+        ((-source._GELU_A, source._GELU_SLOPE_TROUGH), (source._GELU_A, source._GELU_SLOPE_PEAK)),
+    )
+
+
+def secant_range_function(dtype: type) -> wp.Function:
+    """Gate-structure bound on the secant between full and linear paths."""
+    from ...common.composition import bounded_gate_secant_range_function
+
+    # The shared peak constant is above Phi'(0) in both supported dtypes.
+    return bounded_gate_secant_range_function(dtype, source._GELU_HESSIAN_PEAK)

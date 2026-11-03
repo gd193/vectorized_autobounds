@@ -28,11 +28,14 @@ A missing specialization falls back to existing generic polynomial arithmetic.
 Softplus's quadratic specialization supports every positive dimension; its cubic
 specialization supports dimension one. This is declared as
 `((2, ANY_DIMENSION), (3, 1))`, using the explicit marker from `protocols`.
-Sin and cos register their quadratic transfer under the `"standard"` algorithm,
-so ordinary `taylor_bounds` uses it at degree 2 in every dimension; its top
-coefficients obey a radius-free bound (see `sin/composition.py`). Shared
-quadratic-layout and elemental-evaluation helpers live in
-`primitives/_composition.py`.
+Sin, cos, tanh, sigmoid, swish and exact GELU register their quadratic transfer
+under `"standard"`, `"softplus_cheap"` and `"specialized"` for affine or mixed
+quadratic inputs in every positive dimension. Shared assembly lives in
+`primitives/_composition.py`; primitives supply derivative ranges and optional
+secant refinements. `"specialized"` also enables the degree-two 1D reciprocal
+composer in `pow/composition.py`; other pow parameters and layouts decline to
+generic composition. See the [chain analysis](../../../docs/nonlinear_chain_composition.md)
+for formulas, numerical safeguards and limits on depth stability.
 Capability dimensions reject `None`; actual composition requests require a
 positive integer dimension, never a wildcard. Each primitive package keeps its JAX
 numerics and per-degree constructors in `enclosures.py` (softplus also its
@@ -58,14 +61,15 @@ Log is defined on x > 0: lanes whose center or region lower endpoint is not
 positive return NaN in every coefficient, in JAX and Warp alike.
 
 Pow (degrees 1–3) is one provider with static parameters `exponent` and
-`native` (the bound JAX function: `sqrt`, `rsqrt`, `cbrt` or `pow`, whose
+`native` (the bound JAX function: `sqrt`, `rsqrt`, `cbrt`, `reciprocal` or `pow`, whose
 forward/JVP chain the fixed coefficients follow). `sqrt_p`, `rsqrt_p`, `cbrt_p`
 (the real cube root) and `pow_p` with a static exponent operand bind it; a
 traced exponent raises. Domains: `x > 0` for fractional powers (`sqrt` also
 `a = 0` when `c > 0`), sign-consistent regions for the real cube root and
 integer powers, and every region where `f^(d+1)` keeps one sign (e.g. `x**2`).
-Invalid lanes return NaN top coefficients. `integer_pow_p` stays with
-polynomial arithmetic.
+Invalid lanes return NaN top coefficients. `1/x`, `x**-1` and `jnp.reciprocal`
+bind to the native reciprocal variant; other `integer_pow_p` operations stay
+with polynomial arithmetic.
 The `pow` exponent must be finite and exactly representable in the selected
 dtype. The real cube root uses exact rational `1/3` in its remainder formulas;
 `pow(x, 1/3)` uses its stored binary exponent and the positive-domain series.

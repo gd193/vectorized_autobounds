@@ -1,5 +1,6 @@
 """Static-exponent pow enclosures for JAX: x**p, sqrt, rsqrt and the real cube root."""
 
+from jnp_bounds.jax_enclosures.primitives.pow.composition import COMPOSITION
 from jnp_bounds.jax_enclosures.primitives.pow.enclosures import (
     degree1,
     degree2,
@@ -18,4 +19,5 @@ IMPLEMENTATION = JaxImplementation(
         JaxEnclosureSpec(2, degree2, params=PARAMS, ratio=pow_ratio_bounds),
         JaxEnclosureSpec(3, degree3, params=PARAMS, ratio=pow_cubic_ratio_bounds),
     ),
+    compositions=(COMPOSITION,),
 )

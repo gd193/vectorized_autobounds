@@ -286,3 +286,146 @@ def integer_power_function(dtype: type, exponent: int):
             return interval(lower, wp.max(left[1], right[1]))
 
     return power
+
+
+@cache
+def reciprocal_interval_function(dtype: type):
+    """Outward reciprocal on a nonzero interval; unbounded across zero."""
+    if dtype not in (wp.float32, wp.float64):
+        raise ValueError("Interval reciprocal requires float32/float64")
+    ctype, suffix, prefix = ("float", "f", "__f") if dtype == wp.float32 else ("double", "", "__d")
+    interval = dtype_to_vec2_map[dtype]
+
+    @wp.func_native(
+        f"""
+        #ifdef __CUDA_ARCH__
+        return upper ? {prefix}div_ru(static_cast<{ctype}>(1), x)
+                     : {prefix}div_rd(static_cast<{ctype}>(1), x);
+        #else
+        {ctype} h = static_cast<{ctype}>(1) / x;
+        if (isinf(x) || fabs(x) == 1) return h;
+        return __builtin_nextafter{suffix}(h, static_cast<{ctype}>(upper ? INFINITY : -INFINITY));
+        #endif
+        """
+    )
+    def endpoint(x: dtype, upper: bool) -> dtype: ...
+
+    @wp.func(module="unique")
+    def reciprocal(value: interval) -> interval:
+        if wp.isnan(value[0]) or wp.isnan(value[1]) or value[0] > value[1]:
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        if value[0] <= dtype(0) and value[1] >= dtype(0):
+            return interval(dtype(-wp.inf), dtype(wp.inf))
+        return interval(endpoint(value[1], False), endpoint(value[0], True))
+
+    return reciprocal
+
+
+@cache
+def normal_product_function(dtype: type):
+    """Whether a scalar product stays in the finite normal-or-zero domain.
+
+    Check the original operands before multiplication: a flushed nonzero product
+    must not masquerade as an exact zero in later checked interval operations.
+    """
+    if dtype not in (wp.float32, wp.float64):
+        raise ValueError("Normal-product checking requires float32/float64")
+    tiny = 2.0**-126 if dtype == wp.float32 else 2.0**-1022
+
+    @wp.func(module="unique")
+    def normal_product(a: dtype, b: dtype) -> bool:
+        if not wp.isfinite(a) or not wp.isfinite(b):
+            return False
+        if a == dtype(0) or b == dtype(0):
+            return True
+        value = a * b
+        return wp.isfinite(value) and wp.abs(value) >= dtype(wp.static(tiny))
+
+    return normal_product
+
+
+@cache
+def normal_interval_arithmetic(dtype: type):
+    """Checked products/quotients for formulas restricted to normal intermediates.
+
+    Returns (normal, add, points, point, multiply, square, reciprocal, divide). Nonzero
+    underflow, overflow, or unresolved quotients produce NaN. This eligibility
+    layer preserves the directed rounding of corrected_interval_arithmetic.
+    """
+    interval = dtype_to_vec2_map[dtype]
+    add, points, point, mul, square, _, _, _ = corrected_interval_arithmetic(dtype)
+    reciprocal = reciprocal_interval_function(dtype)
+    normal_product = normal_product_function(dtype)
+    tiny = 2.0**-126 if dtype == wp.float32 else 2.0**-1022
+
+    @wp.func(module="unique")
+    def normal(value: interval) -> bool:
+        return (
+            wp.isfinite(value[0])
+            and wp.isfinite(value[1])
+            and (value[0] == dtype(0) or wp.abs(value[0]) >= dtype(wp.static(tiny)))
+            and (value[1] == dtype(0) or wp.abs(value[1]) >= dtype(wp.static(tiny)))
+        )
+
+    @wp.func(module="unique")
+    def safe_add(a: interval, b: interval) -> interval:
+        value = add(a, b)
+        if not normal(value):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        if value[0] == dtype(0) and value[1] == dtype(0) and (a[0] != -b[0] or a[1] != -b[1]):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        return value
+
+    @wp.func(module="unique")
+    def safe_square(a: interval) -> interval:
+        if not normal_product(a[0], a[0]) or not normal_product(a[1], a[1]):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        value = square(a)
+        if not normal(value):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        return value
+
+    @wp.func(module="unique")
+    def safe_reciprocal(a: interval) -> interval:
+        value = reciprocal(a)
+        if not normal(value) or value[0] == dtype(0) or value[1] == dtype(0):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        return value
+
+    @wp.func(module="unique")
+    def safe_mul(a: interval, b: interval) -> interval:
+        if not (
+            normal_product(a[0], b[0])
+            and normal_product(a[0], b[1])
+            and normal_product(a[1], b[0])
+            and normal_product(a[1], b[1])
+        ):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        value = mul(a, b)
+        if not normal(value):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        return value
+
+    @wp.func(module="unique")
+    def safe_point(a: interval, b: dtype) -> interval:
+        if not normal_product(a[0], b) or not normal_product(a[1], b):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        value = point(a, b)
+        if not normal(value):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        return value
+
+    @wp.func(module="unique")
+    def safe_points(a: dtype, b: dtype) -> interval:
+        if not normal_product(a, b):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        value = points(a, b)
+        if not normal(value):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        return value
+
+    @wp.func(module="unique")
+    def divide(a: interval, b: interval) -> interval:
+        return safe_mul(a, safe_reciprocal(b))
+
+    return normal, safe_add, safe_points, safe_point, safe_mul, safe_square, safe_reciprocal, divide

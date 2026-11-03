@@ -34,11 +34,12 @@ warp_kernels/
     │       ├── linear.py
     │       ├── quadratic.py
     │       └── cubic_1d.py
-    ├── exp/, tanh/, sigmoid/  # scalar enclosures; generic composition
-    ├── swish/                 # on sigmoid's ratios; generic composition
+    ├── exp/                   # scalar enclosures; generic composition
+    ├── tanh/, sigmoid/        # scalar enclosures; degree-2 transfer
+    ├── swish/                 # on sigmoid's ratios; degree-2 transfer
     ├── log/                   # positive domain; generic composition
-    ├── gelu/                  # exact GELU; generic composition
-    ├── pow/                   # static exponent/native parameters; generic composition
+    ├── gelu/                  # exact GELU; degree-2 transfer
+    ├── pow/                   # static parameters; specialized 1D reciprocal + generic
     ├── sin/                   # periodic core shared with cos, degree-2 transfer
     └── cos/                   # provider only: cos = sin'
 ```
@@ -72,15 +73,26 @@ rounding difference already present with independent midpoint/radius storage.
 
 Exp, log, tanh, sigmoid, swish, exact GELU and pow support degrees 1–3 with `generic` composition.
 Pow compiles its `exponent` and `native` parameters in; its fixed coefficients
-copy XLA's simplified GPU chain of the bound function (`common/native_jax.py`). Sin and
-cos support degrees 1–3; their `standard` algorithm is the degree-2 quadratic
-transfer (dimensions 1–3) that JAX registers under the same name, and they
-also declare `generic`, used by default at degrees 1 and 3.
+copy XLA's simplified GPU chain of the bound function (`common/native_jax.py`).
+Sin, cos, tanh, sigmoid, swish and exact GELU register the shared degree-2
+quadratic transfer (dimensions 1–3) under `standard`, `softplus_cheap` and
+`specialized`, matching JAX. Their `generic` algorithm remains the default at
+degrees 1 and 3. Stored and fused composition share thread-local stages in
+`common/composition.py`, with primitive derivative/secant callbacks. See the
+[chain analysis](../../../docs/nonlinear_chain_composition.md) for formulas,
+numerical safeguards and measured costs.
+
+The `specialized` selector combines those transfers with Softplus's cheap
+algorithm and a sharp degree-two 1D reciprocal composer in `pow/composition.py`.
+The reciprocal factory accepts static exponent -1 with `native="pow"` or
+`native="reciprocal"`; other parameters return common generic stages. Other
+degrees/dimensions use dispatch fallback. Fused composition retains one launch;
+unfused composition retains two.
 
 `compose_enclosure(..., primitive=..., algorithm=..., fused=...)` selects an
 algorithm directly. Bound propagation (`composition_implementation="warp"` or
 `"warp_fused"`) asks each primitive's provider for the selected algorithm
-(`"standard"` by default, or `"softplus_cheap"`) where it supports the degree,
+(`"standard"` by default, `"softplus_cheap"` or `"specialized"`) where it supports the degree,
 dimension and dtype, else its `generic` algorithm: the same fallback JAX makes
 when a composer declines. A primitive without a Warp provider, or an
 unsupported layout, raises; there is no fallback to JAX inside a Warp graph.

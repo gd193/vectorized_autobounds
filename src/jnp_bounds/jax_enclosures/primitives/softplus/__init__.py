@@ -1,6 +1,6 @@
 """Stable scalar Softplus enclosures for JAX."""
 
-from jnp_bounds.jax_enclosures.primitives.softplus.composition import COMPOSITION
+from jnp_bounds.jax_enclosures.primitives.softplus.composition import COMPOSITIONS
 from jnp_bounds.jax_enclosures.primitives.softplus.enclosures import (
     degree0,
     degree1,
@@ -19,5 +19,5 @@ IMPLEMENTATION = JaxImplementation(
         JaxEnclosureSpec(2, degree2, ratio=softplus_ratio_bounds),
         JaxEnclosureSpec(3, degree3, ratio=softplus_cubic_ratio_bounds),
     ),
-    compositions=(COMPOSITION,),
+    compositions=COMPOSITIONS,
 )

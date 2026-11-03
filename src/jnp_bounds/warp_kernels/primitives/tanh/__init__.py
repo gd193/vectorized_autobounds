@@ -1,10 +1,14 @@
-"""Tanh Warp implementation: scalar enclosures with common generic composition."""
+"""Tanh Warp implementation: scalar enclosures and quadratic transfer."""
 
-from .enclosures import TANH
+from .enclosures import TANH, derivative_range_function
 
 __all__ = ["implementation"]
 
 
 def implementation():
     """Describe this primitive without importing launch orchestration."""
-    return TANH.implementation()
+    from ...common.composition import quadratic_transfer_algorithms
+
+    return TANH.implementation(
+        compositions=quadratic_transfer_algorithms(derivative_range_function)
+    )

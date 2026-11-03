@@ -63,3 +63,10 @@ def setup(dtype, degree):
 
 
 SIGMOID = WarpPrimitive("sigmoid", (1, 2, 3), ratio=ratio, native=native, top=top, setup=setup)
+
+
+def derivative_range_function(dtype: type) -> wp.Function:
+    """Outward f' range for composition, from stable coincident degree-1 ratios."""
+    from ...common.scalar_enclosures import derivative_range_function as from_endpoints
+
+    return from_endpoints(dtype, SIGMOID.ratio(dtype, 1), ((0.0, 0.25),), 0.0, 0.25)

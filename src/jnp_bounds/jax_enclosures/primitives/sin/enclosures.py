@@ -201,6 +201,13 @@ def _coefficient_bounds(
     )
 
 
+def sincos_derivative_range(order, lower, upper):
+    """Range of sin^(order+1), including every possible stationary point."""
+    return _derivative_range(
+        order, 1, lower, upper, jnp.sin(lower), jnp.cos(lower), jnp.sin(upper), jnp.cos(upper)
+    )
+
+
 def _ratio_bounds(order: int, x0: jax_NDArray, x: jax_NDArray, degree: int) -> Interval:
     """Outward bound for the remainder ratio of sin^(order) at a single point x."""
     s0, c0 = jnp.sin(x0), jnp.cos(x0)

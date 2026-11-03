@@ -42,6 +42,7 @@ import jax
 import jax.numpy as jnp
 
 from jnp_bounds.jax_enclosures.primitives import _scalar
+from jnp_bounds.jax_enclosures.primitives._composition import derivative_range_from_ratios
 from jnp_bounds.jax_enclosures.primitives._numerics import (
     _endpoint_or_range,
     _guard,
@@ -164,6 +165,13 @@ def swish_cubic_coefficient_bounds(
     Assumes ordered finite endpoints containing x0.
     """
     return _endpoint_or_range(_swish_ratio, x0, lower, upper, 3, _CUBIC_TURNS)
+
+
+swish_derivative_range = functools.partial(
+    derivative_range_from_ratios,
+    linear_ratio=swish_linear_ratio_bounds,
+    turns=((-_SWISH_A, _SWISH_SLOPE_TROUGH), (_SWISH_A, _SWISH_SLOPE_PEAK)),
+)
 
 
 _validate = functools.partial(_scalar.validate, "swish")

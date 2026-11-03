@@ -1,10 +1,16 @@
-"""Exact-GELU Warp implementation: scalar enclosures with common generic composition."""
+"""Exact-GELU Warp implementation: scalar enclosures and quadratic transfer."""
 
-from .enclosures import GELU
+from .enclosures import GELU, derivative_range_function, secant_range_function
 
 __all__ = ["implementation"]
 
 
 def implementation():
     """Describe this primitive without importing launch orchestration."""
-    return GELU.implementation()
+    from ...common.composition import quadratic_transfer_algorithms
+
+    return GELU.implementation(
+        compositions=quadratic_transfer_algorithms(
+            derivative_range_function, secant_factory=secant_range_function
+        )
+    )

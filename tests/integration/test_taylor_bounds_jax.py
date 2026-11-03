@@ -21,6 +21,120 @@ from tests._primitive_references import PRIMITIVES
 
 jax.config.update("jax_enable_x64", True)
 
+_BACKENDS = [
+    "jax",
+    pytest.param("warp", marks=pytest.mark.warp),
+    pytest.param("warp_fused", marks=pytest.mark.warp),
+]
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("degree", [2, 3])
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("spelling", ["division", "reciprocal", "integer_pow", "float_pow"])
+def test_public_reciprocal_spellings_and_native_coefficients(
+    dtype, degree, compiled, spelling, monkeypatch
+):
+    """Common reciprocal spellings retain their native fixed coefficients."""
+    from unittest.mock import Mock
+
+    from jnp_bounds.jax_enclosures.primitives.pow import composition
+
+    functions = {
+        "division": lambda x: 1 / x,
+        "reciprocal": jnp.reciprocal,
+        "integer_pow": lambda x: x**-1,
+        "float_pow": lambda x: x**-1.0,
+    }
+    forward = functions[spelling]
+    implementation = Mock(wraps=composition.reciprocal_quadratic_bounds)
+    monkeypatch.setattr(composition, "reciprocal_quadratic_bounds", implementation)
+    bound_fn = ab.taylor_bounds(forward, degree, composition_algorithm="specialized")
+    build = lambda center: bound_fn(center, trust_region_size=dtype(0.5))
+    build = jax.jit(build) if compiled else build
+    reference = jax.jit(forward) if compiled else forward
+    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+    for center in (-1.25, 1.25):
+        x0 = jnp.asarray([center], dtype)
+        bound = build(x0)
+        polynomial = bound.polynomial_enclosure
+        np.testing.assert_array_equal(polynomial.real_coeffs[0], reference(x0))
+        derivative = jax.jvp(reference, (x0,), (jnp.ones_like(x0),))[1]
+        np.testing.assert_allclose(
+            polynomial.real_coeffs[1], derivative, rtol=8 * np.finfo(np.dtype(dtype)).eps, atol=0
+        )
+        for offset in np.linspace(-0.25, 0.25, 9):
+            x = x0 + dtype(offset)
+            lower, upper = ia.endpoints(bound(x))
+            check.observe(
+                lower,
+                upper,
+                reference(x),
+                msg=f"{spelling} d={degree} {dtype} jit={compiled} offset={offset}",
+            )
+    assert (implementation.call_count > 0) == (degree == 2)
+    check.finish()
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_specialized_preserves_mixed_reciprocal_activation_composers(dtype, monkeypatch):
+    from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
+
+    def generic_was_not_selected(*args, **kwargs):
+        raise AssertionError("The mixed specialized chain selected generic composition")
+
+    monkeypatch.setattr(TaylorEnclosureArithmetic, "_compose_generic", generic_was_not_selected)
+    forward = lambda x: jax.nn.softplus(jax.nn.swish(1 / x))
+    build = ab.taylor_bounds(forward, 2, composition_algorithm="specialized")
+    x0 = jnp.asarray([1.25], dtype)
+    bound = jax.jit(lambda x: build(x, trust_region_size=dtype(0.5)))(x0)
+    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+    for offset in (-0.25, -0.125, 0, 0.125, 0.25):
+        x = x0 + dtype(offset)
+        lower, upper = ia.endpoints(bound(x))
+        check.observe(lower, upper, forward(x), msg=f"mixed specialized {dtype} offset={offset}")
+    check.finish()
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("implementation", _BACKENDS)
+def test_specialized_reciprocal_public_query_batches(dtype, implementation):
+    """Per-query regions broadcast independently across three output features."""
+    if implementation != "jax" and jax.default_backend() != "gpu":
+        pytest.skip("Warp JAX FFI requires CUDA")
+    shifts = jnp.asarray([0, 0.25, 0.5], dtype)
+    forward = lambda x: 1 / (x + shifts)
+    centers = jnp.asarray([[-2], [-1], [1], [2], [3]], dtype)
+    widths = jnp.asarray([[0.1], [0.15], [0.2], [0.25], [0.3]], dtype)
+    build = ab.taylor_bounds(
+        forward,
+        2,
+        batched=True,
+        composition_algorithm="specialized",
+        composition_implementation=implementation,
+    )
+    bound = jax.jit(lambda c, w: build(c, trust_region_size=w))(centers, widths)
+    polynomial = bound.polynomial_enclosure
+    assert polynomial.real_coeffs.shape == (2, 5, 3)
+    assert polynomial.interval_coeffs.shape == (1, 5, 3)
+    np.testing.assert_array_equal(polynomial.real_coeffs[0], jax.jit(forward)(centers))
+    gradient = jax.jit(jax.vmap(jax.jacfwd(forward)))(centers)[..., 0]
+    np.testing.assert_allclose(
+        polynomial.real_coeffs[1], gradient, rtol=8 * np.finfo(np.dtype(dtype)).eps, atol=0
+    )
+    evaluate = jax.jit(lambda b, x: b(x))
+    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+    for fraction in np.linspace(-0.5, 0.5, 9):
+        points = centers + dtype(fraction) * widths
+        lower, upper = ia.endpoints(evaluate(bound, points))
+        check.observe(
+            lower,
+            upper,
+            jax.jit(forward)(points),
+            msg=f"{implementation} {dtype} query batches fraction={fraction}",
+        )
+    check.finish()
+
 
 # Degrees each primitive registers in JAX; softplus also has a degree-0 range.
 JAX_DEGREES = {
@@ -378,14 +492,7 @@ def test_public_softplus_chain_evaluation(
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("degree", [1, 2, pytest.param(3, marks=pytest.mark.slow)])
 @pytest.mark.parametrize("dim", [1, 2, 3])
-@pytest.mark.parametrize(
-    "implementation",
-    [
-        "jax",
-        pytest.param("warp", marks=pytest.mark.warp),
-        pytest.param("warp_fused", marks=pytest.mark.warp),
-    ],
-)
+@pytest.mark.parametrize("implementation", _BACKENDS)
 def test_public_sin_affine_cos_contains_native(dtype, degree, dim, implementation):
     """cos(sin(x @ W1 + b1) @ W2 + b2) through the default path: the sin/cos
     quadratic/generic transfer. Signed weights mix coordinates, so cross terms

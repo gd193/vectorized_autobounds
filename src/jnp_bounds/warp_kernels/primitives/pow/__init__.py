@@ -7,4 +7,9 @@ __all__ = ["implementation"]
 
 def implementation():
     """Describe this primitive without importing launch orchestration."""
-    return POW.implementation()
+    from ...common.composition import generic_composition_algorithm
+    from .composition import specialized_algorithm
+
+    return POW.implementation(
+        compositions=(specialized_algorithm(), generic_composition_algorithm())
+    )

@@ -7,8 +7,9 @@ ratios. The sign of the product orders them; on negative arguments (real odd or
 integer powers) the factor x**(p - d - 1) adds the sign of its parity.
 
 `native` names the JAX primitive whose forward/JVP chain the fixed coefficients
-follow: "sqrt", "rsqrt", "cbrt" (the real cube root) or "pow" (lax.pow with the
-exponent as a literal). The remainder mathematics depends only on p.
+follow: "sqrt", "rsqrt", "cbrt" (the real cube root), "reciprocal" (integer
+power -1 / ordinary division), or "pow" (lax.pow with the exponent as a
+literal). The remainder mathematics depends only on p.
 
 Binomials are exact rationals of the stored binary exponent, rounded once;
 the native real cube root uses the exact rational exponent 1/3.
@@ -22,7 +23,13 @@ from functools import lru_cache
 import numpy as np
 
 # Native JAX function -> the only exponent it computes (None: any).
-NATIVE_EXPONENTS = {"pow": None, "sqrt": 0.5, "rsqrt": -0.5, "cbrt": 1 / 3}
+NATIVE_EXPONENTS = {
+    "pow": None,
+    "sqrt": 0.5,
+    "rsqrt": -0.5,
+    "cbrt": 1 / 3,
+    "reciprocal": -1.0,
+}
 
 # |t| <= t_series, t = (x - c)/c, uses the binomial-tail series of B_{p,d}(t). The
 # subtraction away from the center cancels about binom(p, d) t**d of unit terms,

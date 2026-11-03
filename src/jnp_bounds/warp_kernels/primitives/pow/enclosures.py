@@ -9,6 +9,7 @@ algebraic simplification (``common.native_jax``):
 * sqrt: (s, 0.5*rsqrt(c), ((-(0.5/s)*0.5)*(1/(s*s)))*0.5) with s = sqrt(c);
 * rsqrt: q = (r/c)*-0.5 with r = rsqrt(c), (r, q, (q/c + (r*-1)*(1/(c*c)))*-0.25);
 * cbrt: f1 = (1/(u*u))*fl(1/3), (u, f1, (f1*((1/(u*(u*u)))*-2))*fl(fl(1/3)/2));
+* reciprocal: (1/c, -1/(c*c), 1/(c*(c*c))) via native divisions/products;
 * pow: (P(c, p), P(c, p1)*p, P(c, p2)*fl(p*p1)/2) with p1 = fl(p - 1), p2 = fl(p1 - 1)
   and P(x, e) = 1, x, x*x, x*(x*x) or 1/x for e = 0, 1, 2, 3, -1, else pow(x, e).
 
@@ -35,7 +36,7 @@ from jnp_bounds.warp_kernels.common.scalar_math import endpoint_rule, horner_fun
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 
 KIND = bound_in_setup("KIND")  # constant, polynomial, general, sqrt, rsqrt, cbrt, reciprocal
-NATIVE = bound_in_setup("NATIVE")  # the bound JAX primitive: sqrt, rsqrt, cbrt or pow
+NATIVE = bound_in_setup("NATIVE")  # the bound JAX primitive: sqrt, rsqrt, cbrt, reciprocal or pow
 DOMAIN = bound_in_setup("DOMAIN")  # see primitive_constants.pow.PowPlan.domain
 PLAN = bound_in_setup("PLAN")  # primitive_constants.pow.PowPlan
 INCREASING = bound_in_setup("INCREASING")  # f^(D) increasing for x > 0
@@ -236,6 +237,14 @@ def native(c: Real):
             Real(wp.static(THIRD[1])),
         )
         return u, p1, p2
+    elif wp.static(NATIVE == "reciprocal"):
+        # integer_pow(c,-1): its JVP uses integer powers -2 and -3.
+        square = native_mul(c, c)
+        return (
+            native_div(Real(1), c),
+            -native_div(Real(1), square),
+            native_div(Real(1), native_mul(c, square)),
+        )
     else:
         return (
             native_power0(c),

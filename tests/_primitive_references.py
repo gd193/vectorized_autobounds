@@ -233,6 +233,8 @@ def _jax_power(p):
 SQRT = _pow_reference("sqrt", 0.5, "sqrt", jnp.sqrt)
 RSQRT = _pow_reference("rsqrt", -0.5, "rsqrt", jax.lax.rsqrt)
 CBRT = _pow_reference("cbrt", 1 / 3, "cbrt", jnp.cbrt)
+RECIPROCAL = _pow_reference("reciprocal", -1.0, "reciprocal", jnp.reciprocal)
+NATIVE_POWERS = (SQRT, RSQRT, CBRT, RECIPROCAL)
 # Static pow_p exponents, each representable in float32: the sqrt identities
 # under pow's chain, a fractional power, the reciprocal, polynomial integer
 # powers (exact top coefficients from degree 2 and 3) and float32(1/3).
@@ -347,7 +349,7 @@ COS = PrimitiveReference(
 )
 PRIMITIVES = {
     p.name: p
-    for p in (SOFTPLUS, TANH, SIGMOID, EXP, SIN, COS, SWISH, LOG, GELU, SQRT, RSQRT, CBRT, *POWERS)
+    for p in (SOFTPLUS, TANH, SIGMOID, EXP, SIN, COS, SWISH, LOG, GELU, *NATIVE_POWERS, *POWERS)
 }
 
 # Periodic turning points kept per region: consecutive ones alternate between

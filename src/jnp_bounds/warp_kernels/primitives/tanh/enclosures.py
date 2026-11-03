@@ -206,3 +206,10 @@ TANH = WarpPrimitive(
     helpers=(center, second, third),
     setup=setup,
 )
+
+
+def derivative_range_function(dtype: type) -> wp.Function:
+    """Outward f' range for composition, from stable coincident degree-1 ratios."""
+    from ...common.scalar_enclosures import derivative_range_function as from_endpoints
+
+    return from_endpoints(dtype, TANH.ratio(dtype, 1), ((0.0, 1.0),), 0.0, 1.0)

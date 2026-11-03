@@ -14,6 +14,7 @@ import jax
 import jax.numpy as jnp
 
 from jnp_bounds.jax_enclosures.primitives import _scalar
+from jnp_bounds.jax_enclosures.primitives._composition import derivative_range_from_ratios
 from jnp_bounds.jax_enclosures.primitives._numerics import (
     _endpoint_or_range,
     _guard,
@@ -211,6 +212,13 @@ def gelu_cubic_coefficient_bounds(
 
 def _native(x: jax_NDArray) -> jax_NDArray:
     return jax.nn.gelu(x, approximate=False)
+
+
+gelu_derivative_range = functools.partial(
+    derivative_range_from_ratios,
+    linear_ratio=gelu_linear_ratio_bounds,
+    turns=((-source._GELU_A, source._GELU_SLOPE_TROUGH), (source._GELU_A, source._GELU_SLOPE_PEAK)),
+)
 
 
 _validate = functools.partial(_scalar.validate, "gelu")

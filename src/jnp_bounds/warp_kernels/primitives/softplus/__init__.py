@@ -21,14 +21,17 @@ def implementation():
 
     return SOFTPLUS.implementation(
         compositions=(
-            CompositionAlgorithm(
-                "softplus_cheap",
-                composition_factory,
-                (
-                    CompositionCapability(1, (1, 2, 3)),
-                    CompositionCapability(2, (1, 2, 3)),
-                    CompositionCapability(3, (1,)),
-                ),
+            *(
+                CompositionAlgorithm(
+                    algorithm,
+                    composition_factory,
+                    (
+                        CompositionCapability(1, (1, 2, 3)),
+                        CompositionCapability(2, (1, 2, 3)),
+                        CompositionCapability(3, (1,)),
+                    ),
+                )
+                for algorithm in ("softplus_cheap", "specialized")
             ),
             generic_composition_algorithm(),
         )

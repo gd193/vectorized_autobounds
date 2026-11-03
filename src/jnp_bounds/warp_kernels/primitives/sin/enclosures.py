@@ -263,3 +263,15 @@ def _sincos(name: str, order: int) -> WarpPrimitive:
 
 SIN = _sincos("sin", 0)
 COS = _sincos("cos", 1)
+
+
+@cache
+def slope_range_function(dtype: type, order: int) -> wp.Function:
+    derivative_range = derivative_range_function(dtype, order, 1)
+    interval = dtype_to_vec2_map[dtype]
+
+    @wp.func(module="unique")
+    def slope_range(lo: dtype, hi: dtype) -> interval:
+        return derivative_range(lo, hi, wp.sin(lo), wp.cos(lo), wp.sin(hi), wp.cos(hi))
+
+    return slope_range

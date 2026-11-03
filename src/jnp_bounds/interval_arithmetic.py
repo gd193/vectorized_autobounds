@@ -858,6 +858,93 @@ def prod(a: IntervalInput, axis: int = 0, unroll: bool = True) -> IntervalInput:
 
 
 @_dispatch
+@unary_interval_operator(unary_op=jnp.reciprocal)
+def reciprocal(a: IntervalInput) -> IntervalInput:
+    """Outward elementary reciprocal on sign-consistent floating intervals.
+
+    Each rounded endpoint division receives one representable outward step;
+    +/-one and infinite endpoints are exact. This assumes native RN division
+    on normal inputs/results, with the same FTZ limitations as multiplication.
+    Zero-touching intervals return [-inf, inf]; NaN or unordered endpoints
+    return NaN. This does not change the general negative-power operation.
+    """
+    a = cast(Interval, a)
+    crossing = (a.lower <= 0) & (a.upper >= 0)
+    low_arg = jnp.where(crossing, jnp.ones_like(a.upper), a.upper)
+    high_arg = jnp.where(crossing, jnp.ones_like(a.lower), a.lower)
+    lo = _step_endpoint(1 / low_arg, (jnp.abs(low_arg) != 1) & jnp.isfinite(low_arg), False)
+    hi = _step_endpoint(1 / high_arg, (jnp.abs(high_arg) != 1) & jnp.isfinite(high_arg), True)
+    lo = jnp.where(a.lower > 0, jnp.maximum(lo, 0), lo)
+    hi = jnp.where(a.upper < 0, jnp.minimum(hi, 0), hi)
+    lo, hi = jnp.where(crossing, -jnp.inf, lo), jnp.where(crossing, jnp.inf, hi)
+    invalid = jnp.isnan(a.lower) | jnp.isnan(a.upper) | (a.lower > a.upper)
+    return Interval(jnp.where(invalid, jnp.nan, lo), jnp.where(invalid, jnp.nan, hi))
+
+
+def is_normal_or_zero(x: jax_NDArray) -> jax_NDArray:
+    """Finite normal floating values and exact zero; subnormals are unsupported."""
+    return jnp.isfinite(x) & ((x == 0) | (jnp.abs(x) >= jnp.finfo(x.dtype).tiny))
+
+
+def _finite_normal_result(result: IntervalRep, valid: jax_NDArray) -> IntervalRep:
+    lo, hi = endpoints(result)
+    return from_endpoints(jnp.where(valid, lo, jnp.nan), jnp.where(valid, hi, jnp.nan), like=result)
+
+
+def multiply_finite_normal(a: IntervalRep, b: IntervalRep) -> IntervalRep:
+    """Multiply, rejecting nonfinite/FTZ endpoint arithmetic with NaN.
+
+    Unlike general multiply, callers of this restricted operation require
+    every nonzero endpoint product to remain finite and normal. Check raw
+    products before exact-zero identities can conceal overflow/underflow.
+    """
+    valid = True
+    for x in endpoints(a):
+        for y in endpoints(b):
+            product = x * y
+            valid = (
+                valid
+                & is_normal_or_zero(x)
+                & is_normal_or_zero(y)
+                & jnp.isfinite(product)
+                & (((x == 0) | (y == 0)) | (jnp.abs(product) >= jnp.finfo(x.dtype).tiny))
+            )
+    return _finite_normal_result(multiply(a, b), valid)
+
+
+def add_finite_normal(a: IntervalRep, b: IntervalRep) -> IntervalRep:
+    """Add with NaN for subnormal/nonfinite results or a collapsed cancellation."""
+    result = add(a, b)
+    lo, hi = endpoints(result)
+    exact_zero = (lower(a) == upper(a)) & (lower(b) == upper(b)) & (lower(a) == -lower(b))
+    valid = is_normal_or_zero(lo) & is_normal_or_zero(hi) & (((lo != 0) | (hi != 0)) | exact_zero)
+    return _finite_normal_result(result, valid)
+
+
+def reciprocal_finite_normal(a: IntervalRep) -> IntervalRep:
+    """Reciprocate a finite sign-consistent interval; require normal nonzero results."""
+    result = reciprocal(a)
+    lo, hi = endpoints(result)
+    valid = (
+        is_normal_or_zero(lower(a))
+        & is_normal_or_zero(upper(a))
+        & ((lower(a) > 0) | (upper(a) < 0))
+        & jnp.isfinite(lo)
+        & jnp.isfinite(hi)
+        & (jnp.abs(lo) >= jnp.finfo(lo.dtype).tiny)
+        & (jnp.abs(hi) >= jnp.finfo(hi.dtype).tiny)
+    )
+    return _finite_normal_result(result, valid)
+
+
+def square_finite_normal(a: IntervalRep) -> IntervalRep:
+    """Square with corrected integer power after checking finite normal products."""
+    checked = multiply_finite_normal(a, a)
+    valid = jnp.isfinite(lower(checked)) & jnp.isfinite(upper(checked))
+    return _finite_normal_result(power(a, 2), valid)
+
+
+@_dispatch
 @unary_interval_operator(unary_op=jnp.power)
 def power(a: IntervalInput, exponent: int | jax_NDArray) -> IntervalInput:
     """Interval exponentiation.
@@ -1345,6 +1432,8 @@ class _MidpointRadiusBackend:
                 return a
         return _midrad_endpoint_operation(power, a, exponent)
 
+    reciprocal = staticmethod(functools.partial(_midrad_endpoint_operation, reciprocal))
+
     @staticmethod
     def intersect(a, b):
         a, b = _midrad_point(a), _midrad_point(b)
@@ -1626,6 +1715,7 @@ for _name in (
     "multiply_points",
     "multiply_interval_by_point",
     "power",
+    "reciprocal",
     "intersect",
     "pad",
     "segment_sum",

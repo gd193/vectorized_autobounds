@@ -266,6 +266,22 @@ def tanh_cubic_coefficient_bounds(
     )
 
 
+def tanh_derivative_range(lower, upper):
+    """Range of sech² on a finite span, using the audited coincident secants.
+
+    The derivative is even, increasing below zero and decreasing above zero.
+    Its minimum is at an endpoint; its maximum is at an endpoint or zero.
+    Existing ratio padding and the global [0, 1] range are retained.
+    """
+    left = tanh_linear_ratio_bounds(lower, lower)
+    right = tanh_linear_ratio_bounds(upper, upper)
+    crosses_zero = (lower <= 0) & (upper >= 0)
+    return Interval(
+        jnp.minimum(left.lower, right.lower),
+        jnp.where(crosses_zero, jnp.ones_like(lower), jnp.maximum(left.upper, right.upper)),
+    )
+
+
 _validate = functools.partial(_scalar.validate, "tanh")
 _assemble = functools.partial(_scalar.assemble, jnp.tanh)
 

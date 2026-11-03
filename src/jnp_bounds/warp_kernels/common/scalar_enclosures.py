@@ -117,41 +117,21 @@ def slope_extrema_function(
 
 
 @cache
-def turning_point_range_function(
-    dtype: type,
-    ratio: wp.Function,
-    points: tuple[tuple[float, float], ...],
-    symmetric_window: float | None = None,
-) -> wp.Function:
-    """Endpoint/Corollary 1 rule, with an optional symmetric Theorem 2 window.
-
-    The caller supplies its window policy; e.g. swish uses an inward stored
-    neighbor while GELU's window edge is exactly representable. Turning points
-    and the primitive ratio are static dependencies of this cached factory.
-    """
+def _derivative_extrema_function(dtype, ratio, points):
+    """Endpoint derivative hull, including every possible turning point."""
     interval = dtype_to_vec2_map[dtype]
     turn = turning_point_function(dtype)
     count = len(points)
-    # Capture the complete table in Warp's declaration-time function identity.
-    # Tuple entries indexed inside an unrolled loop are resolved only later.
     turns = wp.types.vector(length=4 * count, dtype=dtype)(
         *(value for bounds in turning_points(dtype, points) for value in bounds)
     )
-    use_window = symmetric_window is not None
-    inner = 0.0 if symmetric_window is None else symmetric_window
 
-    @wp.func
-    def top(c: dtype, lo: dtype, hi: dtype) -> interval:
-        left = ratio(c, lo)
-        right = ratio(c, hi)
-        if wp.static(use_window):  # noqa: SIM102 - static policy, then runtime branch
-            if (lo >= dtype(-inner)) and (hi <= dtype(inner)):
-                peak = ratio(c, wp.clamp(-c, lo, hi))
-                return interval(wp.min(left[0], right[0]), peak[1])
-        at_lo = ratio(lo, lo)
-        at_hi = ratio(hi, hi)
-        low = wp.min(at_lo[0], at_hi[0])
-        high = wp.max(at_lo[1], at_hi[1])
+    @wp.func(module="unique", inline=True)
+    def extrema(lo: dtype, hi: dtype):
+        left = ratio(lo, lo)
+        right = ratio(hi, hi)
+        low = wp.min(left[0], right[0])
+        high = wp.max(left[1], right[1])
         turning = False
         for i in range(wp.static(count)):
             low, high, turning = turn(
@@ -165,8 +145,60 @@ def turning_point_range_function(
                 high,
                 turning,
             )
+        return interval(low, high), turning
+
+    return extrema
+
+
+@cache
+def derivative_range_function(
+    dtype: type,
+    ratio: wp.Function,
+    points: tuple[tuple[float, float], ...],
+    minimum: float = -float("inf"),
+    maximum: float = float("inf"),
+) -> wp.Function:
+    """Range f' from coincident ratios/extrema, intersected with exact global bounds."""
+    interval = dtype_to_vec2_map[dtype]
+    extrema = _derivative_extrema_function(dtype, ratio, points)
+
+    @wp.func(module="unique")
+    def derivative_range(lo: dtype, hi: dtype) -> interval:
+        value, _ = extrema(lo, hi)
+        return interval(wp.max(value[0], dtype(minimum)), wp.min(value[1], dtype(maximum)))
+
+    return derivative_range
+
+
+@cache
+def turning_point_range_function(
+    dtype: type,
+    ratio: wp.Function,
+    points: tuple[tuple[float, float], ...],
+    symmetric_window: float | None = None,
+) -> wp.Function:
+    """Endpoint/Corollary 1 rule, with an optional symmetric Theorem 2 window.
+
+    The caller supplies its window policy; e.g. swish uses an inward stored
+    neighbor while GELU's window edge is exactly representable. Turning points
+    and the primitive ratio are static dependencies of this cached factory.
+    """
+    interval = dtype_to_vec2_map[dtype]
+    extrema = _derivative_extrema_function(dtype, ratio, points)
+    use_window = symmetric_window is not None
+    inner = 0.0 if symmetric_window is None else symmetric_window
+
+    @wp.func
+    def top(c: dtype, lo: dtype, hi: dtype) -> interval:
+        left = ratio(c, lo)
+        right = ratio(c, hi)
+        if wp.static(use_window):  # noqa: SIM102 - static policy, then runtime branch
+            if (lo >= dtype(-inner)) and (hi <= dtype(inner)):
+                peak = ratio(c, wp.clamp(-c, lo, hi))
+                return interval(wp.min(left[0], right[0]), peak[1])
+        value, turning = extrema(lo, hi)
         if turning:
-            return interval(low, high)
+            return value
         return interval(wp.min(left[0], right[0]), wp.max(left[1], right[1]))
 
     return top

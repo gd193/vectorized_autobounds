@@ -129,22 +129,18 @@ def test_static_parameters_reach_warp_factories(dtype):
 
 # Primitive -> {composition algorithm: {degree: supported dimensions}}.
 _ALL = (1, 2, 3)
+_TRANSFERS = ("sin", "cos", "tanh", "sigmoid", "swish", "gelu")
 WARP_COMPOSITIONS = {
-    "softplus": {
-        "softplus_cheap": {1: _ALL, 2: _ALL, 3: (1,)},
-        "generic": {1: _ALL, 2: _ALL, 3: _ALL},
-    },
-    "exp": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
-    "tanh": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
-    "sigmoid": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
-    # Scalar degrees 1-3; "standard" remains the quadratic transfer.
-    "sin": {"standard": {2: _ALL}, "generic": {1: _ALL, 2: _ALL, 3: _ALL}},
-    "cos": {"standard": {2: _ALL}, "generic": {1: _ALL, 2: _ALL, 3: _ALL}},
-    "swish": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
-    "pow": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
-    "log": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
-    "gelu": {"generic": {1: _ALL, 2: _ALL, 3: _ALL}},
+    primitive: {"generic": dict.fromkeys((1, 2, 3), _ALL)}
+    for primitive in ("softplus", "exp", *_TRANSFERS, "pow", "log")
 }
+for _primitive in _TRANSFERS:
+    WARP_COMPOSITIONS[_primitive].update(
+        {algorithm: {2: _ALL} for algorithm in ("standard", "softplus_cheap", "specialized")}
+    )
+for _algorithm in ("softplus_cheap", "specialized"):
+    WARP_COMPOSITIONS["softplus"][_algorithm] = {1: _ALL, 2: _ALL, 3: (1,)}
+WARP_COMPOSITIONS["pow"]["specialized"] = {2: (1,)}
 ALGORITHMS = sorted({a for compositions in WARP_COMPOSITIONS.values() for a in compositions})
 
 
@@ -192,6 +188,50 @@ def test_provider_capabilities(primitive):
             stages = get_composition_functions(dtype, dim, **options)
             assert stages is get_composition_functions(dtype, dim, **options)
             assert stages.enclose is get_enclosure(primitive, dtype, degree, params=params)
+            # Aliases share device functions and their compilation/cache entries.
+            alias = {
+                "softplus_cheap": "standard",
+                "specialized": "softplus_cheap" if primitive == "softplus" else "standard",
+            }.get(algorithm)
+            if alias in compositions:
+                assert stages is get_composition_functions(
+                    dtype, dim, degree=degree, primitive=primitive, algorithm=alias, params=params
+                )
+
+
+@pytest.mark.parametrize("dtype", [wp.float32, wp.float64])
+def test_specialized_pow_parameters_and_generic_stage_identity(dtype):
+    for exponent, native in (
+        (-1.0, "pow"),
+        (-1.0, "reciprocal"),
+        (0.5, "pow"),
+        (0.5, "sqrt"),
+        (-2.0, "pow"),
+    ):
+        params = (("exponent", exponent), ("native", native))
+        stages = get_composition_functions(
+            dtype, 1, degree=2, primitive="pow", algorithm="specialized", params=params
+        )
+        generic = get_composition_functions(
+            dtype, 1, degree=2, primitive="pow", algorithm="generic", params=params
+        )
+        assert stages is get_composition_functions(
+            dtype, 1, degree=2, primitive="pow", algorithm="specialized", params=params
+        )
+        assert stages.enclose is get_enclosure("pow", dtype, 2, params=params)
+        if exponent == -1.0:
+            assert stages is not generic
+        else:
+            assert stages is generic
+        for degree, dim, expected in (
+            (2, 1, "specialized"),
+            (2, 2, "generic"),
+            (2, 3, "generic"),
+            (1, 1, "generic"),
+            (3, 1, "generic"),
+        ):
+            selection = dispatch.Selection(degree, dim, algorithm="specialized", backend="warp")
+            assert dispatch.warp_algorithm("pow", selection, dtype, params) == expected
 
 
 @pytest.mark.parametrize("representation", [Interval, MidpointRadius])
@@ -212,11 +252,15 @@ def test_storage_codec_uses_interval_backend(representation):
         ("exp", 2, 1, "softplus_cheap", "generic"),
         ("exp", 3, 2, None, "generic"),
         ("sin", 2, 3, None, "standard"),
+        ("tanh", 2, 3, None, "standard"),
+        ("sigmoid", 2, 2, "softplus_cheap", "softplus_cheap"),
+        ("swish", 2, 3, None, "standard"),
+        ("gelu", 2, 2, None, "standard"),
         ("cos", 1, 2, None, "generic"),
-        ("cos", 2, 1, "softplus_cheap", "generic"),
+        ("cos", 2, 1, "softplus_cheap", "softplus_cheap"),
         ("sin", 3, 1, None, "generic"),
         ("cos", 3, 3, "softplus_cheap", "generic"),
-        ("swish", 2, 1, "softplus_cheap", "generic"),
+        ("swish", 2, 1, "softplus_cheap", "softplus_cheap"),
         ("swish", 3, 3, None, "generic"),
         ("gelu", 1, 2, "softplus_cheap", "generic"),
         ("gelu", 3, 1, None, "generic"),

@@ -107,7 +107,7 @@ def taylor_bounds(
     max_degree: int,
     precision_mode: str | None = None,
     trace_hook: Callable[..., None] | None = None,
-    composition_algorithm: Literal["softplus_cheap"] | None = None,
+    composition_algorithm: Literal["softplus_cheap", "specialized"] | None = None,
     composition_implementation: enclosure_arithmetic.CompositionImplementation | None = None,
     batched: bool = False,
     interval_representation: Literal["endpoints", "midpoint_radius", "scalar_radius"] | None = None,
@@ -156,8 +156,10 @@ def taylor_bounds(
         Softplus composition: cheap in 1D, secant transfer in higher dimensions,
         and degree-three 1D composition with fixed coefficients below degree
         three. Warp also specializes degree-one transfer in dimensions 1–3.
-        Other JAX cases use standard composition with stable Softplus primitives.
-        Warp supports only these optimized Softplus paths; unsupported cases raise.
+        ``"specialized"`` combines these with registered activation transfers
+        and sharp degree-two 1D reciprocal composition. Other cases use the
+        provider's generic composition where supported. Warp never falls back
+        to JAX for an unsupported provider or layout.
       composition_implementation: backend for the selected algorithm:
         ``"jax"``, ``"warp"``, or ``"warp_fused"``.
       batched: interpret independent queries with centers shaped ``[B, D]``.

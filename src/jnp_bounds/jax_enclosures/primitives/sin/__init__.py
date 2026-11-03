@@ -1,6 +1,8 @@
 """Stable scalar sin enclosures for JAX."""
 
-from jnp_bounds.jax_enclosures.primitives.sin.composition import COMPOSITION
+import functools
+
+from jnp_bounds.jax_enclosures.primitives._composition import quadratic_compositions
 from jnp_bounds.jax_enclosures.primitives.sin.enclosures import (
     degree1,
     degree2,
@@ -8,6 +10,7 @@ from jnp_bounds.jax_enclosures.primitives.sin.enclosures import (
     sin_cubic_ratio_bounds,
     sin_linear_ratio_bounds,
     sin_ratio_bounds,
+    sincos_derivative_range,
 )
 from jnp_bounds.jax_enclosures.protocols import JaxEnclosureSpec, JaxImplementation
 
@@ -17,5 +20,5 @@ IMPLEMENTATION = JaxImplementation(
         JaxEnclosureSpec(2, degree2, ratio=sin_ratio_bounds),
         JaxEnclosureSpec(3, degree3, ratio=sin_cubic_ratio_bounds),
     ),
-    compositions=(COMPOSITION,),
+    compositions=quadratic_compositions(functools.partial(sincos_derivative_range, 0)),
 )

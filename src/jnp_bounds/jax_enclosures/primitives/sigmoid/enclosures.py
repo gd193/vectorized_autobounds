@@ -16,6 +16,7 @@ from jnp_bounds.jax_enclosures.primitives.tanh.enclosures import (
     _tanh_ratio,
     tanh_coefficient_bounds,
     tanh_cubic_coefficient_bounds,
+    tanh_derivative_range,
     tanh_linear_coefficient_bounds,
     tanh_ratio_bounds,
 )
@@ -70,6 +71,12 @@ def sigmoid_cubic_coefficient_bounds(
     """tanh_cubic_coefficient_bounds at halved arguments: turning points 0, +/- 2*beta."""
     bounds = tanh_cubic_coefficient_bounds(x0 / 2, lower / 2, upper / 2)
     return _sigmoid_from_tanh(bounds, x0.dtype, 3)
+
+
+def sigmoid_derivative_range(lower, upper):
+    """sigmoid'(x)=tanh'(x/2)/4, retaining the existing scaling guard."""
+    bounds = _sigmoid_from_tanh(tanh_derivative_range(lower / 2, upper / 2), lower.dtype, degree=1)
+    return Interval(jnp.maximum(bounds.lower, 0), jnp.minimum(bounds.upper, 0.25))
 
 
 _validate = functools.partial(_scalar.validate, "sigmoid")

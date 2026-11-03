@@ -29,7 +29,7 @@ import jax.numpy as jnp
 # before any jax computation; conftest GPU pin still applies.
 jax.config.update("jax_enable_x64", True)
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
+from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial, ScalarRadius
 from tests._helpers import assert_close, assert_dtype
 
 
@@ -45,6 +45,43 @@ def _exact_interval_endpoints(value):
 # Dtype matrix for parametrize widening. Both fp32 and fp64 must hit the
 # same code paths; fp64 is just a wider dtype, not a different algorithm.
 _DTYPES = [jnp.float32, jnp.float64]
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("representation", [Interval, MidpointRadius, ScalarRadius])
+def test_reciprocal_exact_reference(dtype, compiled, representation):
+    """Normal stored endpoints receive an outward elementary division."""
+    value = ia.from_endpoints(
+        jnp.asarray([-17, -1, -0.3, 0.1, 1, 3, 2.0**-50], dtype),
+        jnp.asarray([-3, -1, -0.1, 0.3, 1, 17, 2.0**-49], dtype),
+        like=MidpointRadius if representation is ScalarRadius else representation,
+    )
+    if representation is ScalarRadius:
+        value = ia.scalar_radius_compact(value, vector_axis=None)
+    result = (jax.jit(ia.reciprocal) if compiled else ia.reciprocal)(value)
+    assert isinstance(result, representation)
+    for lo, hi, result_lo, result_hi in zip(
+        *map(np.asarray, (*ia.endpoints(value), *ia.endpoints(result))), strict=True
+    ):
+        assert F(float(result_lo)) <= 1 / F(float(hi))
+        assert F(float(result_hi)) >= 1 / F(float(lo))
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("compiled", [False, True])
+def test_reciprocal_poles_and_invalid_endpoints(dtype, compiled):
+    value = Interval(
+        jnp.asarray([-1, 0, -1, -jnp.inf, jnp.inf, jnp.nan, 2], dtype),
+        jnp.asarray([0, 1, 1, -jnp.inf, jnp.inf, 1, 1], dtype),
+    )
+    result = (jax.jit(ia.reciprocal) if compiled else ia.reciprocal)(value)
+    np.testing.assert_array_equal(result.lower[:3], -jnp.inf)
+    np.testing.assert_array_equal(result.upper[:3], jnp.inf)
+    np.testing.assert_array_equal(result.lower[3:5], jnp.zeros(2, dtype))
+    np.testing.assert_array_equal(result.upper[3:5], jnp.zeros(2, dtype))
+    assert np.all(np.isnan(result.lower[5:]))
+    assert np.all(np.isnan(result.upper[5:]))
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)

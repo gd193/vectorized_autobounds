@@ -113,7 +113,7 @@ class TaylorEnclosureArithmetic:
         trust_region: IntervalRep,
         precision_mode: str | None = None,
         policy: DtypePolicy | None = None,
-        composition_algorithm: Literal["softplus_cheap"] | None = None,
+        composition_algorithm: Literal["softplus_cheap", "specialized"] | None = None,
         composition_implementation: CompositionImplementation | None = None,
         providers: Mapping[str, str] | catalog.Providers | None = None,
     ):
@@ -128,6 +128,9 @@ class TaylorEnclosureArithmetic:
             Softplus: cheap in 1D, secant transfer in higher dimensions, plus
             degree-three 1D inputs with fixed constant/linear/quadratic terms.
             Warp also specializes degree-one transfer in dimensions 1–3.
+            ``"specialized"`` combines these transfers with the other registered
+            activation specializations and degree-two 1D reciprocal composition.
+            Unsupported cases use the provider's generic composition.
             Specialized Warp arithmetic uses native f32/f64 precision.
             Backend fallbacks are described in ``primitives.dispatch``.
           composition_implementation: backend for the selected algorithm:

@@ -364,7 +364,7 @@ center_fractions = [0.0, 1.0]
 # geometry per reference, named profile[reference].
 [[scalar]]
 name = "pow"
-primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
+primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "reciprocal", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
 dtypes = ["float32", "float64"]
 degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
@@ -374,7 +374,7 @@ center_fractions = [0.5]
 
 [[scalar]]
 name = "pow_wide"
-primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
+primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "reciprocal", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
 # Known failure: exact polynomial tops leave no slack for rounded fixed
 # coefficients. For float32 x**3, degree 3, center 19950 on [50, 19950],
 # exact evaluation of the stored polynomial at 50 is -914208 versus native
@@ -389,7 +389,7 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 
 [[scalar]]
 name = "pow_wider"
-primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
+primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "reciprocal", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
 dtypes = ["float32", "float64"]
 degrees = [1, 2, 3]
 backends = ["jax_jit", "warp"]
@@ -400,7 +400,7 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 
 [[scalar]]
 name = "pow_near_zero"
-primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
+primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "reciprocal", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
 dtypes = ["float32", "float64"]
 degrees = [1, 2, 3]
 backends = ["jax_jit", "warp"]
@@ -410,7 +410,7 @@ center_fractions = [0.0, 0.5, 1.0]
 
 [[scalar]]
 name = "pow_tails"
-primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
+primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "reciprocal", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
 dtypes = ["float32", "float64"]
 degrees = [1, 2, 3]
 backends = ["jax_jit", "warp"]
@@ -441,7 +441,7 @@ center_fractions = [0.0001, 0.5, 1.0]
 
 [[scalar]]
 name = "pow_negative"
-primitives = ["cbrt", "pow_m1", "pow_2", "pow_3"]
+primitives = ["cbrt", "pow_m1", "reciprocal", "pow_2", "pow_3"]
 dtypes = ["float32", "float64"]
 degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
@@ -452,7 +452,7 @@ center_fractions = [0.0, 0.5, 1.0]
 
 [[scalar]]
 name = "pow_negative_wide"
-primitives = ["cbrt", "pow_m1", "pow_2", "pow_3"]
+primitives = ["cbrt", "pow_m1", "reciprocal", "pow_2", "pow_3"]
 dtypes = ["float32", "float64"]
 degrees = [1, 2, 3]
 backends = ["jax_jit", "warp"]
@@ -727,6 +727,13 @@ degrees = [1, 2, 3]
 regions = [[1.0, -1.0, 2.0], [1.0, 0.0, 2.0], [-0.5, -1.0, 0.0]]
 
 [[invalid]]
+primitive = "reciprocal"
+dtypes = ["float32", "float64"]
+backends = ["jax", "jax_jit", "warp"]
+degrees = [1, 2, 3]
+regions = [[1.0, -1.0, 2.0], [1.0, 0.0, 2.0], [-0.5, -1.0, 0.0]]
+
+[[invalid]]
 primitive = "pow_3"
 dtypes = ["float32", "float64"]
 backends = ["jax", "jax_jit", "warp"]
@@ -745,10 +752,10 @@ valid = [[1.0, 0.5, 2.0]]
 ratio_points = [[1.0, 0.0], [1.0, -1.0], [0.0, 1.0], [0.0, 0.0], [-1.0, -2.0], [-1.0, 1.0]]
 
 # Degree-2 composition quotients against the mathematical reference. "standard"
-# is the default path: the registered transfer for sin/cos, generic for softplus
-# swish and gelu.
+# is the default path: registered transfers except for generic Softplus.
+# softplus_cheap selects the Softplus optimization and preserves other transfers.
 [quadratic_composition]
-algorithms = { softplus = ["standard", "softplus_cheap"], sin = ["standard"], cos = ["standard"], swish = ["standard"], gelu = ["standard"] }
+algorithms = { softplus = ["standard", "softplus_cheap"], tanh = ["standard", "softplus_cheap"], sigmoid = ["standard", "softplus_cheap"], sin = ["standard", "softplus_cheap"], cos = ["standard", "softplus_cheap"], swish = ["standard", "softplus_cheap"], gelu = ["standard", "softplus_cheap"] }
 dimensions = [1, 2, 3]
 dtypes = ["float32", "float64"]
 centers = [-120.0, -100.0, -40.0, -2.0, 0.0, 2.0, 40.0, 100.0, 120.0]
@@ -772,10 +779,10 @@ offsets = [-1000.0, -10.0, -2.0, -1.0000001, -1.0, -0.9999999, -0.5000001, -0.5,
 # relative offsets t, also at -c and -x for the negative-domain references.
 # +/-0.2499999, +/-0.2500001 straddle the series switch at |t| = 1/4.
 [relative_ratio]
-backends = { sqrt = ["jax", "warp"], rsqrt = ["jax", "warp"], cbrt = ["jax", "warp"], pow_half = ["jax", "warp"], pow_5_2 = ["jax", "warp"], pow_m1 = ["jax", "warp"], pow_m5_2 = ["jax", "warp"], pow_2 = ["jax", "warp"], pow_3 = ["jax", "warp"], pow_third = ["jax", "warp"] }
+backends = { sqrt = ["jax", "warp"], rsqrt = ["jax", "warp"], cbrt = ["jax", "warp"], pow_half = ["jax", "warp"], pow_5_2 = ["jax", "warp"], pow_m1 = ["jax", "warp"], reciprocal = ["jax", "warp"], pow_m5_2 = ["jax", "warp"], pow_2 = ["jax", "warp"], pow_3 = ["jax", "warp"], pow_third = ["jax", "warp"] }
 dtypes = ["float32", "float64"]
-degrees = { sqrt = [1, 2, 3], rsqrt = [1, 2, 3], cbrt = [1, 2, 3], pow_half = [1, 2, 3], pow_5_2 = [1, 2, 3], pow_m1 = [1, 2, 3], pow_m5_2 = [1, 2, 3], pow_2 = [1, 2, 3], pow_3 = [1, 2, 3], pow_third = [1, 2, 3] }
-negative = ["cbrt", "pow_m1", "pow_2", "pow_3"]
+degrees = { sqrt = [1, 2, 3], rsqrt = [1, 2, 3], cbrt = [1, 2, 3], pow_half = [1, 2, 3], pow_5_2 = [1, 2, 3], pow_m1 = [1, 2, 3], reciprocal = [1, 2, 3], pow_m5_2 = [1, 2, 3], pow_2 = [1, 2, 3], pow_3 = [1, 2, 3], pow_third = [1, 2, 3] }
+negative = ["cbrt", "pow_m1", "reciprocal", "pow_2", "pow_3"]
 centers = [0.001, 0.01, 0.37, 1.0, 3.0, 1000.0, 100000.0]
 offsets = [-0.999999, -0.9, -0.5, -0.2500001, -0.25, -0.2499999, -0.1, -0.000001, -0.000000000001, 0.0, 0.000000000001, 0.000001, 0.1, 0.2499999, 0.25, 0.2500001, 1.0, 10.0, 1000.0]
 
@@ -797,6 +804,35 @@ pairs = [[1e-40, 1e38], [1e-310, 1e308]]
 # reference interval's own contribution there. Relative padding is invisible by
 # the first test on narrow regions and by the second on wide ones.
 [sharpness]
-degrees = { softplus = [1, 2, 3], tanh = [1, 2, 3], sigmoid = [1, 2, 3], exp = [1, 2, 3], sin = [1, 2, 3], cos = [1, 2, 3], swish = [1, 2, 3], sqrt = [1, 2, 3], rsqrt = [1, 2, 3], cbrt = [1, 2, 3], pow_half = [1, 2, 3], pow_5_2 = [1, 2, 3], pow_m1 = [1, 2, 3], pow_m5_2 = [1, 2, 3], pow_2 = [1, 2, 3], pow_3 = [1, 2, 3], pow_third = [1, 2, 3], log = [1, 2, 3], gelu = [1, 2, 3] }
+degrees = { softplus = [1, 2, 3], tanh = [1, 2, 3], sigmoid = [1, 2, 3], exp = [1, 2, 3], sin = [1, 2, 3], cos = [1, 2, 3], swish = [1, 2, 3], sqrt = [1, 2, 3], rsqrt = [1, 2, 3], cbrt = [1, 2, 3], pow_half = [1, 2, 3], pow_5_2 = [1, 2, 3], pow_m1 = [1, 2, 3], reciprocal = [1, 2, 3], pow_m5_2 = [1, 2, 3], pow_2 = [1, 2, 3], pow_3 = [1, 2, 3], pow_third = [1, 2, 3], log = [1, 2, 3], gelu = [1, 2, 3] }
 output_ulps = 4
 width_fraction = 0.001
+
+# Exact-real degree-two reciprocal composition on stored input coefficients.
+[reciprocal_composition]
+# c, g, A_lower, A_upper, Z_lower, Z_upper. Every quadratic family avoids zero.
+cases = [
+  [1.0, 0.0, 0.0, 0.0, -1.0, 1.0],
+  [1.0, 1.0, 0.0, 0.5, 0.0, 0.0],
+  [1.0, 1.0, 0.0, 0.0, -0.5, 0.5],
+  [1.0, -2.0, 2.0, 2.0, 0.0, 1.0],
+  [-1.0, 2.0, -2.0, -2.0, 0.0, 1.0],
+  [1.0, 0.0, 0.1, 0.5, -0.5, 0.5],
+  [-1.0, 0.0, -0.5, -0.1, -0.5, 0.5],
+  [2.0, 1.0, 0.0, 0.0, -0.5, 0.25],
+  [1.0, 2.0, -0.2, 0.3, -0.2, 0.1],
+  [-2.0, 0.5, -0.2, 0.1, -0.1, 0.25],
+  [1.0, 1.0, -1.0, -1.0, -0.25, 1.0],
+  [1.0, 1.0, -1.0, -1.0, -0.25, 0.9999990463256836],
+  [1.0, 1.0, -1.0, -1.0, -0.25, 1.0000009536743164],
+  [1.0, -1.0, 0.0, 0.0, 0.0, 0.999755859375],
+  [8.881784197001252e-16, 2.220446049250313e-16, 1.1102230246251565e-16, 1.1102230246251565e-16, -0.25, 0.25],
+  [-8.881784197001252e-16, 2.220446049250313e-16, -1.1102230246251565e-16, -1.1102230246251565e-16, -0.25, 0.25],
+]
+# Endpoint pole, interior double root, interval-family pole, zero center.
+invalid_cases = [
+  [1.0, -1.0, 0.0, 0.0, 0.0, 1.0],
+  [1.0, -4.0, 4.0, 4.0, 0.0, 1.0],
+  [1.0, 0.0, -2.0, 0.0, -1.0, 1.0],
+  [0.0, 1.0, 0.0, 0.0, -0.5, 0.5],
+]

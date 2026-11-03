@@ -226,4 +226,7 @@ def compose_softplus(inner, region, *, degree, dim, supplied_range=None, element
             return None
 
 
-COMPOSITION = JaxComposition("softplus_cheap", ((2, ANY_DIMENSION), (3, 1)), compose_softplus)
+COMPOSITIONS = tuple(
+    JaxComposition(algorithm, ((2, ANY_DIMENSION), (3, 1)), compose_softplus)
+    for algorithm in ("softplus_cheap", "specialized")
+)

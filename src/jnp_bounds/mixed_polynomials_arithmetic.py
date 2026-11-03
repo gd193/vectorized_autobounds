@@ -216,17 +216,25 @@ def add_real_coeffs_only(
     """
     degree_a = dim_coeff_len_to_degree_cache[(dim, poly_a.num_coeffs)]
     degree_b = dim_coeff_len_to_degree_cache[(dim, poly_b.num_coeffs)]
+    data_shape = jnp.broadcast_shapes(poly_a.data_shape, poly_b.data_shape)
+
+    def broadcast_coefficients(poly):
+        # The coefficient axis is structural, never an elementwise broadcast axis.
+        shape = (poly.num_real_coeffs,) + (1,) * (len(data_shape) - len(poly.data_shape))
+        return jnp.broadcast_to(
+            poly.real_coeffs.reshape((*shape, *poly.data_shape)),
+            (poly.num_real_coeffs, *data_shape),
+        )
+
+    real_a, real_b = broadcast_coefficients(poly_a), broadcast_coefficients(poly_b)
     new_intv_coeffs = interval_arithmetic.from_point(
-        jnp.zeros((0, *poly_a.data_shape), dtype=poly_a.dtype), like=poly_a.interval_coeffs
+        jnp.zeros((0, *data_shape), dtype=poly_a.dtype), like=poly_a.interval_coeffs
     )
     if degree_a == degree_b:
-        new_real_coeffs = poly_a.real_coeffs + poly_b.real_coeffs
+        new_real_coeffs = real_a + real_b
     else:
-        higher_degree_poly = poly_a if degree_a > degree_b else poly_b
-        lower_degree_poly = poly_b if degree_a > degree_b else poly_a
-        new_real_coeffs = _add_real_prefix(
-            higher_degree_poly.real_coeffs, lower_degree_poly.real_coeffs
-        )
+        higher, lower = (real_a, real_b) if degree_a > degree_b else (real_b, real_a)
+        new_real_coeffs = _add_real_prefix(higher, lower)
     return MixedIntervalPolynomial.create(
         real_coeffs=new_real_coeffs, interval_coeffs=new_intv_coeffs, dim=dim
     )

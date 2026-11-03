@@ -1,18 +1,16 @@
 """Sin Warp implementation, and the periodic core shared with cos."""
 
-from .enclosures import COS, SIN
+from .enclosures import COS, SIN, slope_range_function
 
 __all__ = ["implementation", "sincos_implementation"]
 
 
 def sincos_implementation(order: int):
-    """Scalar degrees 1-3; the degree-2 transfer as "standard"; generic composition."""
-    from ...common.composition import generic_composition_algorithm
-    from .composition import transfer_algorithm
+    """Scalar degrees 1-3; quadratic transfer under both public algorithm names."""
+    from ...common.composition import quadratic_transfer_algorithms
 
-    primitive = (SIN, COS)[order]
-    return primitive.implementation(
-        compositions=(transfer_algorithm(order), generic_composition_algorithm())
+    return (SIN, COS)[order].implementation(
+        compositions=quadratic_transfer_algorithms(lambda dtype: slope_range_function(dtype, order))
     )
 
 
