@@ -136,6 +136,50 @@ def test_specialized_reciprocal_public_query_batches(dtype, implementation):
     check.finish()
 
 
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("width", [2, 3])
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize(
+    "representation", ["endpoints", "midpoint_radius", "scalar_radius"], indirect=True
+)
+def test_scalar_vector_addition_preserves_coefficients(
+    dtype, width, batched, compiled, representation
+):
+    """Scalar coefficients broadcast across outputs, including equal axis lengths."""
+    shifts = jnp.arange(width, dtype=dtype)
+
+    def forward(x):
+        scalar = jax.nn.softplus(x)[0]
+        vector = jax.nn.softplus(x + shifts)
+        return scalar + vector, scalar + shifts, shifts - scalar
+
+    centers = jnp.asarray([[0.25], [1.25]] if batched else [0.25], dtype)
+    region = ia.from_endpoints(centers - dtype(0.25), centers + dtype(0.25), like=representation)
+    build = ab.taylor_bounds(forward, 2, batched=batched)
+    native = jax.vmap(forward) if batched else forward
+    if compiled:
+        build, native = jax.jit(build), jax.jit(native)
+    bounds = build(centers, x_trust_region=region)
+    values, derivatives = jax.jvp(native, (centers,), (jnp.ones_like(centers),))
+    for bound, value, derivative in zip(bounds, values, derivatives, strict=True):
+        poly = bound.polynomial_enclosure
+        assert poly.real_coeffs.shape == (2, *value.shape)
+        assert poly.interval_coeffs.shape == (1, *value.shape)
+        assert type(poly.interval_coeffs) is representation
+        np.testing.assert_array_equal(poly.real_coeffs[0], value)
+        np.testing.assert_allclose(
+            poly.real_coeffs[1], derivative, rtol=8 * np.finfo(np.dtype(dtype)).eps, atol=0
+        )
+    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+    for offset in (-0.125, 0.0, 0.125):
+        points = centers + dtype(offset)
+        for bound, value in zip(bounds, native(points), strict=True):
+            lower, upper = ia.endpoints(bound(points))
+            check.observe(lower, upper, value, msg=f"width={width} offset={offset}")
+    check.finish()
+
+
 # Degrees each primitive registers in JAX; softplus also has a degree-0 range.
 JAX_DEGREES = {
     "softplus": (0, 1, 2, 3),

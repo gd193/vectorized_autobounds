@@ -192,7 +192,11 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 @pytest.fixture(params=["endpoints", "midpoint_radius"])
 def representation(request):
-    """Shared interval-protocol cases run against every production storage type."""
-    from jnp_bounds.types import Interval, MidpointRadius
+    """Shared storage cases; compact-radius tests can opt in through parametrization."""
+    from jnp_bounds.types import Interval, MidpointRadius, ScalarRadius
 
-    return {"endpoints": Interval, "midpoint_radius": MidpointRadius}[request.param]
+    return {
+        "endpoints": Interval,
+        "midpoint_radius": MidpointRadius,
+        "scalar_radius": ScalarRadius,
+    }[request.param]

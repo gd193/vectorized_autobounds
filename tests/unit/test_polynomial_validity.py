@@ -1384,10 +1384,10 @@ def test_add_with_degenerate_interval_coeffs_unequal_degree_structural(
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize(
     "dim,degree_a,degree_b",
-    [(1, 1, 2), (1, 2, 1), (2, 1, 2), (2, 2, 1)],
+    [(1, 1, 2), (1, 2, 1), (2, 1, 2), (2, 2, 1), (1, 2, 2), (2, 1, 1)],
 )
-def test_add_unequal_degree_exhaustive_real_interval_splits(dim, degree_a, degree_b, dtype):
-    """Exhaust unequal-degree splits using an independent endpoint oracle."""
+def test_add_exhaustive_real_interval_splits(dim, degree_a, degree_b, dtype):
+    """Broadcast scalar/vector coefficients for every split against an endpoint oracle."""
     np_dtype = _np_dtype_for(dtype)
     num_a = _num_coeffs(dim, degree_a)
     num_b = _num_coeffs(dim, degree_b)
@@ -1396,11 +1396,13 @@ def test_add_unequal_degree_exhaustive_real_interval_splits(dim, degree_a, degre
     center_b = np.linspace(0.875, -0.625, num_b, dtype=np_dtype)
     width_a = np.linspace(0.125, 0.375, num_a, dtype=np_dtype)
     width_b = np.linspace(0.25, 0.5, num_b, dtype=np_dtype)
+    center_b = np.stack((center_b, center_b + 0.25), axis=-1)
+    width_b = np.stack((width_b, width_b / 2), axis=-1)
 
     def make_poly(center, width, num_real):
-        real = jnp.asarray(center[:num_real, None], dtype=dtype)
-        lower = jnp.asarray((center - width)[num_real:, None], dtype=dtype)
-        upper = jnp.asarray((center + width)[num_real:, None], dtype=dtype)
+        real = jnp.asarray(center[:num_real], dtype=dtype)
+        lower = jnp.asarray((center - width)[num_real:], dtype=dtype)
+        upper = jnp.asarray((center + width)[num_real:], dtype=dtype)
         return MixedIntervalPolynomial.create(
             real_coeffs=real,
             interval_coeffs=Interval(lower, upper),
@@ -1412,10 +1414,8 @@ def test_add_unequal_degree_exhaustive_real_interval_splits(dim, degree_a, degre
         upper = center.copy()
         lower[num_real:] -= width[num_real:]
         upper[num_real:] += width[num_real:]
-        return (
-            np.pad(lower, (0, num_out - center.size)),
-            np.pad(upper, (0, num_out - center.size)),
-        )
+        padding = ((0, num_out - center.shape[0]),) + ((0, 0),) * (center.ndim - 1)
+        return np.pad(lower, padding), np.pad(upper, padding)
 
     for num_real_a in range(num_a + 1):
         for num_real_b in range(num_b + 1):
@@ -1430,34 +1430,36 @@ def test_add_unequal_degree_exhaustive_real_interval_splits(dim, degree_a, degre
                 higher_num_real, lower_num_real = num_real_b, num_real_a
                 lower_is_all_real = num_real_a == num_a
             expected_num_real = (
-                higher_num_real if lower_is_all_real else min(higher_num_real, lower_num_real)
+                higher_num_real
+                if lower_is_all_real and degree_a != degree_b
+                else min(higher_num_real, lower_num_real)
             )
 
             a_lower, a_upper = padded_bounds(center_a, width_a, num_real_a)
             b_lower, b_upper = padded_bounds(center_b, width_b, num_real_b)
-            expected_lower = a_lower + b_lower
-            expected_upper = a_upper + b_upper
+            expected_lower = a_lower[:, None] + b_lower
+            expected_upper = a_upper[:, None] + b_upper
             case = (
                 f"dim={dim}, degrees=({degree_a},{degree_b}), "
                 f"real_splits=({num_real_a}/{num_a},{num_real_b}/{num_b})"
             )
             assert result.num_real_coeffs == expected_num_real, case
             assert_close(
-                np.asarray(result.real_coeffs).reshape(-1),
+                np.asarray(result.real_coeffs),
                 expected_lower[:expected_num_real],
                 n_ulp=1,
                 dtype=np_dtype,
                 msg=f"{case}: real: ",
             )
             assert_close(
-                np.asarray(result.interval_coeffs.lower).reshape(-1),
+                np.asarray(result.interval_coeffs.lower),
                 expected_lower[expected_num_real:],
                 n_ulp=1,
                 dtype=np_dtype,
                 msg=f"{case}: lower: ",
             )
             assert_close(
-                np.asarray(result.interval_coeffs.upper).reshape(-1),
+                np.asarray(result.interval_coeffs.upper),
                 expected_upper[expected_num_real:],
                 n_ulp=1,
                 dtype=np_dtype,

@@ -201,6 +201,26 @@ def _add_real_prefix(coeffs: jax_NDArray, prefix: jax_NDArray) -> jax_NDArray:
     return updated if n == coeffs.shape[0] else jnp.concatenate((updated, coeffs[n:]), axis=0)
 
 
+def _broadcast_polynomial(
+    poly: MixedIntervalPolynomial, data_shape: tuple[int, ...]
+) -> MixedIntervalPolynomial:
+    """Broadcast output dimensions, keeping the coefficient axis independent."""
+    if poly.data_shape == data_shape:
+        return poly
+
+    def broadcast(coeffs):
+        shape = (coeffs.shape[0],) + (1,) * (len(data_shape) - len(poly.data_shape))
+        return jnp.broadcast_to(
+            coeffs.reshape((*shape, *poly.data_shape)), (coeffs.shape[0], *data_shape)
+        )
+
+    return MixedIntervalPolynomial.create(
+        broadcast(poly.real_coeffs),
+        interval_arithmetic.map_structure(broadcast, poly.interval_coeffs),
+        basis=poly.basis,
+    )
+
+
 @functools.partial(jax.jit, static_argnames=("dim",))
 def add_real_coeffs_only(
     poly_a: MixedIntervalPolynomial, poly_b: MixedIntervalPolynomial, dim: int
@@ -217,16 +237,9 @@ def add_real_coeffs_only(
     degree_a = dim_coeff_len_to_degree_cache[(dim, poly_a.num_coeffs)]
     degree_b = dim_coeff_len_to_degree_cache[(dim, poly_b.num_coeffs)]
     data_shape = jnp.broadcast_shapes(poly_a.data_shape, poly_b.data_shape)
-
-    def broadcast_coefficients(poly):
-        # The coefficient axis is structural, never an elementwise broadcast axis.
-        shape = (poly.num_real_coeffs,) + (1,) * (len(data_shape) - len(poly.data_shape))
-        return jnp.broadcast_to(
-            poly.real_coeffs.reshape((*shape, *poly.data_shape)),
-            (poly.num_real_coeffs, *data_shape),
-        )
-
-    real_a, real_b = broadcast_coefficients(poly_a), broadcast_coefficients(poly_b)
+    real_a, real_b = (
+        _broadcast_polynomial(poly, data_shape).real_coeffs for poly in (poly_a, poly_b)
+    )
     new_intv_coeffs = interval_arithmetic.from_point(
         jnp.zeros((0, *data_shape), dtype=poly_a.dtype), like=poly_a.interval_coeffs
     )
@@ -247,6 +260,8 @@ def add(
     """Adds two mixed interval polynomials."""
     if poly_a.num_interval_coeffs == 0 and poly_b.num_interval_coeffs == 0:
         return add_real_coeffs_only(poly_a, poly_b, dim)
+    data_shape = jnp.broadcast_shapes(poly_a.data_shape, poly_b.data_shape)
+    poly_a, poly_b = (_broadcast_polynomial(poly, data_shape) for poly in (poly_a, poly_b))
     degree_a = dim_coeff_len_to_degree_cache[(dim, poly_a.num_coeffs)]
     degree_b = dim_coeff_len_to_degree_cache[(dim, poly_b.num_coeffs)]
 
