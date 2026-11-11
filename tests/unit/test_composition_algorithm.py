@@ -923,19 +923,24 @@ def test_quadratic_transfer_dimension_four_and_batch_layout(primitive, represent
 @pytest.mark.parametrize("dim", [1, 2, 3])
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
-def test_public_api_reaches_softplus_cheap(monkeypatch, dim, dtype, representation):
+@pytest.mark.parametrize("scalar", [False, True])
+def test_public_api_reaches_softplus_cheap(monkeypatch, dim, dtype, representation, scalar):
     from jnp_bounds.jax_enclosures.primitives.softplus import composition as sc
 
     name = "compose_softplus_cheap" if dim == 1 else "compose_softplus_secant"
     implementation = Mock(wraps=getattr(sc, name))
     monkeypatch.setattr(sc, name, implementation)
-    forward = lambda x: jax.nn.softplus(jax.nn.softplus(x))
+
+    def forward(x):
+        return jax.nn.softplus(jax.nn.softplus(jnp.sum(x) if scalar else x))
+
     bound = autobounds.taylor_bounds(
         forward, 2, composition_algorithm="softplus_cheap", interval_representation=representation
     )
     x0 = jnp.full((dim,), 0.3, dtype=dtype)
     result = jax.jit(lambda x: bound(x, trust_region_size=jnp.array(1.0)))(x0)
     assert implementation.call_count >= 1
+    assert result.polynomial_enclosure.data_shape == (() if scalar else x0.shape)
     np.testing.assert_array_equal(result.polynomial_enclosure.real_coeffs[0], jax.jit(forward)(x0))
     # Degree-one monomials are in reverse coordinate order (grlex).
     np.testing.assert_array_equal(

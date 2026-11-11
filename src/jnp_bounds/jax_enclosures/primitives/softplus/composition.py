@@ -210,7 +210,7 @@ def compose_softplus(inner, region, *, degree, dim, supplied_range=None, element
             elemental_region = softplus_cheap_argument_range(inner, region, supplied_range)
             outer = (
                 _elemental(inner.real_coeffs[0], elemental_region, elemental_provider, degree)
-                if isinstance(elemental_region, ScalarRadius)
+                if isinstance(elemental_region, ScalarRadius) or inner.data_shape == ()
                 else jax.vmap(elemental_provider, in_axes=(0, 0, None), out_axes=1)(
                     inner.real_coeffs[0], elemental_region, degree
                 )

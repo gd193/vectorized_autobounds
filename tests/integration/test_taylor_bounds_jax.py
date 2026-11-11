@@ -150,7 +150,7 @@ def test_scalar_vector_addition_preserves_coefficients(
     shifts = jnp.arange(width, dtype=dtype)
 
     def forward(x):
-        scalar = jax.nn.softplus(x)[0]
+        scalar = jax.nn.softplus(x[0])
         vector = jax.nn.softplus(x + shifts)
         return scalar + vector, scalar + shifts, shifts - scalar
 
@@ -177,6 +177,42 @@ def test_scalar_vector_addition_preserves_coefficients(
         for bound, value in zip(bounds, native(points), strict=True):
             lower, upper = ia.endpoints(bound(points))
             check.observe(lower, upper, value, msg=f"width={width} offset={offset}")
+    check.finish()
+
+
+@pytest.mark.parametrize("degree", [1, 2, 3])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize(
+    "representation", ["endpoints", "midpoint_radius", "scalar_radius"], indirect=True
+)
+def test_scalar_nonlinearity_after_reduction(degree, dtype, representation):
+    """A scalar result still has a polynomial in every bounded input coordinate."""
+    from jnp_bounds.polynomial_layout import MonomialLayout
+
+    forward = lambda x: jnp.exp(jnp.sum(x))
+    centers = jnp.asarray([[0.25, -0.5, 0.125], [0.5, 0.25, -0.25]], dtype)
+    radii = jnp.asarray([[0.125], [0.25]], dtype)
+    region = ia.from_endpoints(centers - radii, centers + radii, like=representation)
+    build = jax.jit(ab.taylor_bounds(forward, degree, batched=True))
+    bounds = build(centers, x_trust_region=region)
+    poly = bounds.polynomial_enclosure
+    fixed = MonomialLayout(3, degree - 1).coeff_len
+    assert poly.real_coeffs.shape == (fixed, 2)
+    assert poly.interval_coeffs.shape == (MonomialLayout(3, degree).coeff_len - fixed, 2)
+    assert type(poly.interval_coeffs) is representation
+    native = jax.jit(jax.vmap(forward))
+    np.testing.assert_array_equal(poly.real_coeffs[0], native(centers))
+    if degree >= 2:
+        gradient = jax.jit(jax.vmap(jax.jacfwd(forward)))(centers)
+        np.testing.assert_allclose(
+            poly.real_coeffs[1:4], gradient.T, rtol=8 * np.finfo(np.dtype(dtype)).eps, atol=0
+        )
+    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+    evaluate = jax.jit(lambda b, x: b(x))
+    for direction in ((0, 0, 0), (-0.5, 0.25, 0.5), (0.5, -0.25, -0.5)):
+        points = centers + radii * jnp.asarray(direction, dtype)
+        lower, upper = ia.endpoints(evaluate(bounds, points))
+        check.observe(lower, upper, native(points), msg=f"degree={degree} direction={direction}")
     check.finish()
 
 
@@ -213,12 +249,12 @@ def test_registered_degrees(primitive):
 def test_registered_activation_dispatch(
     primitive, degree, dtype, compiled, wrapped, representation, monkeypatch
 ):
-    """Scalar dispatch and eager/JIT bounds all reach the catalog provider."""
+    """Provider dispatch covers vector outputs and wrapped scalar intermediates."""
     from jnp_bounds import interval_arithmetic as ia
     from jnp_bounds.primitives import catalog
 
     spec = PRIMITIVES[primitive]
-    native = jax.jit(spec.native) if wrapped else spec.native
+    native = jax.jit(lambda x: spec.native(x[0])) if wrapped else spec.native
     center = jnp.asarray([0.25 + spec.origin], dtype)
     region = ia.from_endpoints(center - 0.5, center + 0.5, like=representation)
     provider = catalog.get(spec.primitive)
@@ -246,6 +282,7 @@ def test_registered_activation_dispatch(
     )
     evaluate = lambda x: build(x, trust_region_size=jnp.asarray(1, dtype))
     result = (jax.jit(evaluate) if compiled else evaluate)(center).polynomial_enclosure
+    assert result.data_shape == (() if wrapped else center.shape)
     assert calls and all(t is representation for t in calls)
     assert type(result.interval_coeffs) is representation
     # Native AD is context-dependent: XLA may simplify the compiled JVP (sqrt

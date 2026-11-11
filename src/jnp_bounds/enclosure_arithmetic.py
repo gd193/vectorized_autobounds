@@ -320,8 +320,8 @@ class TaylorEnclosureArithmetic:
     ) -> TaylorEnclosure:
         """Elemental enclosure over the argument range, then polynomial composition."""
         if isinstance(arg_enclosure.interval_coeffs, ScalarRadius):
-            # Generic scalar composition maps the feature axis. Its working
-            # radii must be aligned during that map; only the final vector is
+            # Generic composition needs aligned working radii when mapping
+            # the feature axis; only the final output is
             # reboxed, keeping coefficient and query axes independent.
             def expanded(value):
                 return (
@@ -366,24 +366,18 @@ class TaylorEnclosureArithmetic:
         x0 = arg_enclosure[0]
         if interval_arithmetic.is_interval(x0):
             x0 = interval_arithmetic.endpoints(x0)[0]
-        if arg_trust_region.ndim == 0:
-            raise ValueError(
-                arg_trust_region.ndim
-            )  # x0 is a scalar, need to implement without vmap
-        else:
-            # axis 0 is the coefficient axis of the polynomial, so we vmap over axis 1 else the coefficents get mixed up
-            elementwise_enclosure = jax.vmap(elemental, in_axes=(0, 0, None), out_axes=1)(
-                x0, arg_trust_region, self.max_degree
-            )
-            elementwise_enclosure = cast(ElementwiseTaylorEnclosure, elementwise_enclosure)
-            # compose enclosures handles vmap internally (might change it in the future to be consistent with other functions)
-            composition_enclosure = self.compose_enclosures(
-                elementwise_enclosure, arg_enclosure, self.dim
-            )
-            # composition_enclosure = jax.vmap(self.compose_enclosures, in_axes=(1, 1, None), out_axes=1)(elementwise_enclosure, arg_enclosure, self.dim)
-            return jax.vmap(self._truncate_if_necessary, in_axes=(1,), out_axes=(1))(
-                composition_enclosure
-            )
+        scalar = arg_enclosure.data_shape == ()
+        enclose = elemental if scalar else jax.vmap(elemental, in_axes=(0, 0, None), out_axes=1)
+        elementwise_enclosure = cast(
+            ElementwiseTaylorEnclosure, enclose(x0, arg_trust_region, self.max_degree)
+        )
+        composition_enclosure = self.compose_enclosures(
+            elementwise_enclosure, arg_enclosure, self.dim
+        )
+        if scalar:
+            return self._truncate_if_necessary(composition_enclosure)
+        # Axis 0 stores coefficients; axis 1 indexes output features.
+        return jax.vmap(self._truncate_if_necessary, in_axes=1, out_axes=1)(composition_enclosure)
 
     def multiply(
         self,
