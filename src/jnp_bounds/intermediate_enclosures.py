@@ -22,10 +22,10 @@ if TYPE_CHECKING:
 
 
 # Set of primitives that can be applied separately to each coefficient of a
-# TaylorEnclosure.
+# TaylorEnclosure. Dtype conversions do not commute with polynomial evaluation
+# and are unsupported for bounded operands.
 _PASS_THRU_PRIMITIVES = frozenset(
     [
-        jax.lax.convert_element_type_p,
         jax.lax.reshape_p,
         jax.lax.slice_p,
         jax.lax.reduce_sum_p,
@@ -143,7 +143,6 @@ def _pass_thru_pushforward_fun(primitive):
         array_fun = functools.partial(primitive.bind, **params)
         interval_fun = None
         if primitive in (
-            jax.lax.convert_element_type_p,
             jax.lax.reduce_sum_p,
             jax.lax.reduce_window_sum_p,
         ):

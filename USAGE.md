@@ -85,6 +85,9 @@ recursively. Effects, general control flow, unknown custom derivative wrappers,
 and explicit call execution constraints such as donation are rejected. Registered
 semantic composites can handle their custom derivative wrappers atomically.
 Bounded inputs remain vectors `[D]` or batches `[B,D]`; degree zero is unsupported.
+Type conversions of bounded values (such as `x.astype(...)`) are rejected,
+including widening casts. Supply inputs and parameters in the intended dtype
+before building bounds.
 
 Composite recognition compares semantic parameters and captures exactly. Known
 captures propagate through ordinary JIT/checkpoint arguments and returns;

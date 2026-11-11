@@ -389,6 +389,7 @@ def test_pushforward_funs_includes_arithmetic_and_structural_rules():
 
     assert jax.lax.dot_general_p in funs
     assert jax.lax.broadcast_in_dim_p in funs
+    assert jax.lax.convert_element_type_p not in funs
 
     # All pass-through primitives must be present.
     for prim in ie._PASS_THRU_PRIMITIVES:
@@ -425,7 +426,6 @@ def test_pass_thru_primitives_registry_locked_in():
     """Pin the pass-through primitive set. Dropping one silently breaks
     every jaxpr that uses that primitive in a bound walk."""
     expected = {
-        jax.lax.convert_element_type_p,
         jax.lax.reshape_p,
         jax.lax.reduce_sum_p,
         jax.lax.reduce_window_sum_p,
@@ -541,16 +541,30 @@ def test_pass_thru_pushforward_fun_transpose_structural(dtype):
     )
 
 
-@pytest.mark.parametrize("dtype", _DTYPES)
-def test_pass_thru_pushforward_fun_convert_element_type(dtype):
-    """convert_element_type changes coeff dtype but preserves values."""
-    val = jnp.asarray([1.0, 2.0, 3.0], dtype=dtype)
-    inter = ie.constant_intermediate_enclosure(val)
-    fn = ie._pass_thru_pushforward_fun(jax.lax.convert_element_type_p)
-    target = jnp.float64 if dtype == jnp.float32 else jnp.float32
-    out = fn(inter, new_dtype=target, weak_type=False, sharding=None)[0].enclosure
-    assert out.real_coeffs.dtype == target
-    assert np.allclose(np.asarray(out.real_coeffs[0]), np.asarray(val))
+@pytest.mark.parametrize(
+    "dtype,target",
+    [
+        (jnp.float64, jnp.float32),
+        (jnp.float32, jnp.float64),
+        (jnp.float32, jnp.float16),
+        (jnp.float32, jnp.int32),
+        (jnp.float32, jnp.bool_),
+    ],
+)
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+def test_bounds_rejects_dtype_conversions(dtype, target, compiled, batched):
+    """Casts of bounded values must fail, including inside a nested JIT call."""
+    from jnp_bounds.autobounds import taylor_bounds
+
+    forward = lambda x: x.astype(target)
+    build = taylor_bounds(jax.jit(forward) if compiled else forward, 2, batched=batched)
+    build = jax.jit(build) if compiled else build
+    centers = jnp.full((2, 1) if batched else (1,), 1.25, dtype)
+    with pytest.raises(
+        NotImplementedError, match="No enclosure transfer rule for convert_element_type"
+    ):
+        build(centers, trust_region_size=dtype(0.5))
 
 
 # ─── 10. _broadcast_in_dim_pushforward_fun soundness ──────────────────

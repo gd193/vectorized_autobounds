@@ -276,8 +276,8 @@ def test_bounds_preserves_weak_input_type_when_tracing(batched: bool) -> None:
         assert jax.typeof(centers).weak_type
 
         def forward(x):
-            promoted = x + jnp.asarray(0.0, dtype=jnp.float32)
-            return jnp.asarray(jnp.finfo(promoted.dtype).eps, dtype=promoted.dtype)
+            promoted_dtype = jnp.result_type(x, jnp.float32)
+            return jnp.asarray(jnp.finfo(promoted_dtype).eps, dtype=promoted_dtype)
 
         native = jax.vmap(forward)(centers) if batched else forward(centers)
         np.testing.assert_array_equal(native, jnp.full(native.shape, jnp.finfo(jnp.float32).eps))
