@@ -84,14 +84,8 @@ successful dispatch do not certify enclosure containment; the tests keep these
 failures visible under the repository's output-ULP policy.
 
 The scalar Softplus provider supports degree 0; the public graph API still
-requires a positive degree. Requests for unsupported degrees or dtypes of a migrated
-primitive raise explicitly instead of falling back to legacy formulas.
-Legacy primitives in `primitive_enclosures` are not bound.
+requires a positive degree. Requests for unsupported primitives, degrees or
+dtypes raise explicitly.
 Selection happens in Python during tracing; this adds no GPU kernel dispatch.
-Every migrated primitive also has a Warp provider; see `warp_kernels/README.md`
+Every built-in primitive also has a Warp provider; see `warp_kernels/README.md`
 for algorithm routing.
-
-Scalar entry points are resolved through `primitives.catalog`. The legacy
-`primitive_enclosures` module neither re-exports nor routes to them. Legacy function/range dispatch no longer
-implements sigmoid; its shared derivative algebra remains as the legacy Softplus
-and swish reference.

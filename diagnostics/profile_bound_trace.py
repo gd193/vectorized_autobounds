@@ -4,7 +4,7 @@ per-kernel device timings + inter-kernel gaps from the produced
 Perfetto proto (saved in XPlane JSON-ish format by JAX).
 
 Usage:
-    python testing_notebooks/profile_bound_trace.py --depth 9 --batch 1024
+    python diagnostics/profile_bound_trace.py --depth 9 --batches 1024
     # then open the saved perfetto JSON in https://ui.perfetto.dev
     # for visual inspection; the script also prints summary stats.
 

@@ -6,6 +6,10 @@
   Interval-aware root solving belongs in jnp_bounds. Never suggest branch-and-bound for this approach.
 - Keep code/file growth controlled; consolidate existing implementations and
   tests. This is research code with only us as users: no compatibility shims.
+- Target Python 3.14 and the current API. Remove replaced implementations,
+  callers, and old-only tests; Git preserves their history. Do not retain legacy
+  implementations as reference modules. Use independent mathematical or native
+  JAX references for current tests.
 - Keep coefficients below degree d fixed (`real_coeffs`); only degree d has
   interval coefficients. "Real" means fixed floating-point values, not exact
   arithmetic. Preserve this formulation rather than adding an error-state model.

@@ -84,7 +84,7 @@ def test_get_layout_rejects_unknown_basis() -> None:
         get_layout("lagrange", dim=2, degree=1)
 
 
-def test_monomial_layout_exponent_metadata_matches_legacy_caches() -> None:
+def test_monomial_layout_exponent_metadata_matches_coefficient_caches() -> None:
     layout = get_layout("monomial", dim=2, degree=2)
 
     np.testing.assert_array_equal(
@@ -105,7 +105,7 @@ def test_monomial_layout_exponent_metadata_matches_legacy_caches() -> None:
     )
 
 
-def test_monomial_layout_operation_metadata_matches_legacy_caches() -> None:
+def test_monomial_layout_operation_metadata_matches_coefficient_caches() -> None:
     layout = get_layout("monomial", dim=2, degree=1)
 
     np.testing.assert_array_equal(

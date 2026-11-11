@@ -30,7 +30,6 @@ from jnp_bounds.utils.integer_power import (
     generate_k_tuples_numba,
     get_n_real_coeffs,
     integer_power_helper_cache,
-    iter_partitions_numba,
     precompute_integer_power_helpers,
 )
 from jnp_bounds.utils.numeric import get_indices_void_view, split_inverse_indices
@@ -56,19 +55,6 @@ def test_compute_sorted_k_vecs_numba_reverses_generator_order():
     generated = np.asarray(generate_k_tuples_numba(2, 3))
     sorted_rows = np.asarray(compute_sorted_k_vecs_numba(2, 3))
     np.testing.assert_array_equal(sorted_rows, generated[::-1])
-
-
-@pytest.mark.xfail(
-    reason="iter_partitions_numba currently fails Numba nopython typing on Python 3.14"
-)
-def test_iter_partitions_numba_rows_satisfy_partition_equation():
-    rows = np.asarray(iter_partitions_numba(3, 3, 2))
-    assert rows.shape[1] == 2
-    assert np.all(rows >= 0)
-    # Contract from _fill_partitions: sum((k-i) * row[i]) == n, sum(row) <= m.
-    weights = np.arange(rows.shape[1], 0, -1)
-    assert np.all(rows @ weights == 3)
-    assert np.all(rows.sum(axis=1) <= 3)
 
 
 def test_find_mapping_sort_maps_rows_from_b_into_a():

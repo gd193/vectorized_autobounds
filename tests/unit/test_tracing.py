@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jnp_bounds import jaxpr_editor, tracing
+from jnp_bounds import _composite_matching, tracing
 from jnp_bounds.primitives import bindings
 
 X = jax.ShapeDtypeStruct((2,), jnp.float32)
@@ -16,20 +16,69 @@ def capture(function, *args):
     return jax.make_jaxpr(function)(*(args or (X,)))
 
 
+def test_composite_matching_returns_consistent_injective_variable_map():
+    function = lambda x, y: (x + y) * x
+    pattern, subject = capture(function, X, X), capture(function, X, X)
+    mapping = _composite_matching.match_equations(pattern.jaxpr.eqns, subject.jaxpr.eqns)
+    assert mapping is not None
+    assert tuple(mapping[v] for v in pattern.jaxpr.invars) == tuple(subject.jaxpr.invars)
+    assert tuple(mapping[v] for v in pattern.jaxpr.outvars) == tuple(subject.jaxpr.outvars)
+    assert len(mapping) == len(set(mapping.values())) == 4
+
+
+def test_composite_matching_rejects_arity_primitive_effect_and_length_differences():
+    (equation,) = capture(lambda x, y: x + y, X, X).jaxpr.eqns
+    subjects = (
+        (),
+        (equation.replace(primitive=jax.lax.mul_p),),
+        (equation.replace(invars=equation.invars[:1]),),
+        (equation.replace(outvars=(*equation.outvars, *equation.outvars)),),
+        (equation.replace(effects=frozenset({"test effect"})),),
+    )
+    for subject in subjects:
+        assert _composite_matching.match_equations((equation,), subject) is None
+
+
+@pytest.mark.parametrize(
+    "pattern,subject",
+    [
+        (lambda x, y: x + y, lambda x, y: x + x),
+        (lambda x, y: x + x, lambda x, y: x + y),
+        (lambda x, y: (x + y) * x, lambda x, y: (x + y) * y),
+    ],
+)
+def test_composite_matching_rejects_aliasing_and_inconsistent_repeated_variables(pattern, subject):
+    p, s = capture(pattern, X, X), capture(subject, X, X)
+    assert _composite_matching.match_equations(p.jaxpr.eqns, s.jaxpr.eqns) is None
+    assert not _composite_matching.equivalent(p, s)
+
+
+def test_composite_matching_requires_exact_literals_and_operand_avals():
+    pattern = capture(lambda x: x + jnp.float32(0))
+    for subject in (
+        capture(lambda x: x + jnp.float32(-0.0)),
+        capture(lambda x: x + jnp.float32(1)),
+        capture(lambda x: x + jnp.int32(0), jax.ShapeDtypeStruct((2,), jnp.int32)),
+        capture(lambda x: x + jnp.float32(0), jax.ShapeDtypeStruct((3,), jnp.float32)),
+    ):
+        assert _composite_matching.match_equations(pattern.jaxpr.eqns, subject.jaxpr.eqns) is None
+    assert _composite_matching.match_equations(pattern.jaxpr.eqns, pattern.jaxpr.eqns) is not None
+
+
 def test_closed_matching_compares_captured_constants_and_dtype():
     def closed(values):
         weights = jnp.asarray(values, dtype=jnp.float32)
         return capture(jax.jit(lambda x: x + weights))
 
     a, b = closed([1, 2]), closed([2, 3])
-    assert not jaxpr_editor._equiv(a.jaxpr.eqns[0].params, b.jaxpr.eqns[0].params)
-    assert jaxpr_editor._equiv(a, closed([1, 2]))
-    assert not jaxpr_editor._equiv(np.array([1], np.float32), np.array([1], np.int32))
+    assert not _composite_matching.equivalent(a.jaxpr.eqns[0].params, b.jaxpr.eqns[0].params)
+    assert _composite_matching.equivalent(a, closed([1, 2]))
+    assert not _composite_matching.equivalent(np.array([1], np.float32), np.array([1], np.int32))
 
 
 def test_matching_requires_function_identity_and_weak_types():
-    assert not jaxpr_editor._equiv({"fun": lambda x: x}, {"fun": lambda x: x})
-    assert not jaxpr_editor._match_avals(
+    assert not _composite_matching.equivalent({"fun": lambda x: x}, {"fun": lambda x: x})
+    assert not _composite_matching._match_avals(
         jax.core.ShapedArray((), jnp.float32, weak_type=True),
         jax.core.ShapedArray((), jnp.float32, weak_type=False),
     )
@@ -49,8 +98,8 @@ def test_matching_preserves_semantic_names(nested, primitive_name):
     primitive.def_abstract_eval(lambda x, **params: x)
     pattern = capture(function("exp"))
     subject = capture(function("negative"))
-    assert not jaxpr_editor._equiv(pattern, subject)
-    assert jaxpr_editor.match_equations(pattern.jaxpr.eqns, subject.jaxpr.eqns) is None
+    assert not _composite_matching.equivalent(pattern, subject)
+    assert _composite_matching.match_equations(pattern.jaxpr.eqns, subject.jaxpr.eqns) is None
     registry = bindings.Registry({}, ((function("exp"), bindings.Binding("exp")),))
     graph = tracing.plan(subject, registry)
     assert graph.operations[0].binding is None
@@ -67,9 +116,11 @@ def test_matching_ignores_only_jit_display_names():
 
     pattern, subject = capture(first_name), capture(second_name)
     assert pattern.jaxpr.eqns[0].params["name"] != subject.jaxpr.eqns[0].params["name"]
-    assert not jaxpr_editor._equiv(pattern.jaxpr.eqns[0].params, subject.jaxpr.eqns[0].params)
-    assert jaxpr_editor._equiv(pattern, subject)
-    assert jaxpr_editor.match_equations(pattern.jaxpr.eqns, subject.jaxpr.eqns) is not None
+    assert not _composite_matching.equivalent(
+        pattern.jaxpr.eqns[0].params, subject.jaxpr.eqns[0].params
+    )
+    assert _composite_matching.equivalent(pattern, subject)
+    assert _composite_matching.match_equations(pattern.jaxpr.eqns, subject.jaxpr.eqns) is not None
     registry = bindings.Registry({}, ((first_name, bindings.Binding("exp")),))
     assert tracing.plan(subject, registry).operations[0].binding == bindings.Binding("exp")
 

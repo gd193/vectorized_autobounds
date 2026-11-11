@@ -53,9 +53,8 @@ those names; it receives them as keyword arguments. A composition declares the
 names it needs, receives only those, and gets an elemental enclosure already
 bound to all of them. A Warp factory compiles them in as constants.
 
-Only catalog primitives are bound. `primitive_enclosures.py` and
-`elementwise_functions.py` are legacy mathematical references and are not wired
-into bound propagation.
+Only catalog primitives are bound. Resolve scalar enclosures through
+`catalog.jax_enclosure`; construct graph bounds through `taylor_bounds`.
 
 ## Adding a primitive
 

@@ -2,7 +2,7 @@
 
 import dataclasses
 from collections.abc import Callable, Sequence
-from typing import Any, Literal, Protocol, Union, cast, runtime_checkable
+from typing import Any, Literal, Protocol, Union, runtime_checkable
 
 import jax.numpy as jnp
 from jax.tree_util import register_pytree_node_class
@@ -62,8 +62,8 @@ class DtypePolicy:
 
     @classmethod
     def from_x0(
-        cls, x0: "jnp.ndarray | IntervalRep", precision_mode: str | None = None
-    ) -> "DtypePolicy":
+        cls, x0: jnp.ndarray | IntervalRep, precision_mode: str | None = None
+    ) -> DtypePolicy:
         """Build a policy from x0's dtype + the precision_mode flag.
 
         precision_mode='mixed' → storage=x0.dtype (must be fp32),
@@ -119,12 +119,12 @@ class IntervalRep(Protocol):
     @property
     def ndim(self) -> int: ...
 
-    def __getitem__(self, idx: Any) -> "IntervalRep": ...
+    def __getitem__(self, idx: Any) -> IntervalRep: ...
 
     def tree_flatten(self) -> tuple[Any, Any]: ...
 
     @classmethod
-    def tree_unflatten(cls, aux_data: Any, children: Any) -> "IntervalRep": ...
+    def tree_unflatten(cls, aux_data: Any, children: Any) -> IntervalRep: ...
 
 
 class PolynomialEnclosureRep(Protocol):
@@ -134,7 +134,7 @@ class PolynomialEnclosureRep(Protocol):
     """
 
     real_coeffs: jax_NDArray
-    interval_coeffs: "IntervalRep"
+    interval_coeffs: IntervalRep
     basis: PolynomialBasis
 
 
@@ -195,17 +195,17 @@ class Interval:
     def dtype(self):
         return self.lower.dtype
 
-    def __getitem__(self, idx: Any) -> "Interval":
+    def __getitem__(self, idx: Any) -> Interval:
         """Supports indexing and slicing."""
         return Interval(self.lower[idx], self.upper[idx])
 
-    def at_set(self, idx: int | slice, value: "Interval") -> "Interval":
+    def at_set(self, idx: int | slice, value: Interval) -> Interval:
         """Functional equivalent of __setitem__: returns a new Interval with updated elements."""
         new_lower = self.lower.at[idx].set(value.lower)
         new_upper = self.upper.at[idx].set(value.upper)
         return Interval(lower=new_lower, upper=new_upper)
 
-    def reshape(self, *shape: int) -> "Interval":
+    def reshape(self, *shape: int) -> Interval:
         """Returns a reshaped copy of the interval."""
         return Interval(self.lower.reshape(*shape), self.upper.reshape(*shape))
 
@@ -410,18 +410,11 @@ class MixedIntervalPolynomial:
         """Specifies how to flatten the class for JAX. ``basis`` is a
         static string tag, carried as auxiliary data (not a child)."""
         children = (self.real_coeffs, self.interval_coeffs)
-        aux_data = {"basis": self.basis}
-        return (children, aux_data)
+        return children, self.basis
 
     @classmethod
-    def tree_unflatten(cls, aux_data, children: tuple[jax_NDArray, IntervalRep]):
-        """Recreate from flattened data. Tolerates older pickles with
-        aux_data=None by defaulting basis to 'monomial'."""
-        basis = "monomial"
-        if isinstance(aux_data, dict):
-            basis = aux_data.get("basis", "monomial")
-        basis = cast(PolynomialBasis, basis)
-        # Order must match tree_flatten
+    def tree_unflatten(cls, basis: PolynomialBasis, children: tuple[jax_NDArray, IntervalRep]):
+        """Recreate coefficients and the static basis tag from tree_flatten."""
         return cls(real_coeffs=children[0], interval_coeffs=children[1], basis=basis)
 
     @property
@@ -437,7 +430,7 @@ class MixedIntervalPolynomial:
         return self.interval_coeffs.shape[0]
 
     def __getitem__(self, idx: int) -> jax_NDArray | IntervalRep:
-        if not (-self.num_coeffs < idx < self.num_coeffs):
+        if not (-self.num_coeffs <= idx < self.num_coeffs):
             raise IndexError("Coefficient index out of range.")
         if idx < 0:
             idx = self.num_coeffs + idx
@@ -480,13 +473,8 @@ class MixedIntervalPolynomial:
         return cls(real_coeffs=real_coeffs, interval_coeffs=interval_coeffs, basis=basis)
 
 
-# Type aliases for documentation. Both resolve to MixedIntervalPolynomial;
-# previously these were `NewType` wrappers, but NewType has no runtime
-# semantics — every call site had to write `TaylorEnclosure(mip)` as a
-# no-op wrap, which added clutter without adding any check. The aliases
-# stay as names so type annotations like `: TaylorEnclosure` keep
-# documenting intent; constructions go through `MixedIntervalPolynomial`
-# directly.
+# Semantic annotation names for scalar and multivariate enclosures.
+# Construct both through MixedIntervalPolynomial.
 ElementwiseTaylorEnclosure = MixedIntervalPolynomial
 TaylorEnclosure = MixedIntervalPolynomial
 
@@ -532,10 +520,3 @@ class IntermediateEnclosure:
     @classmethod
     def create(cls, enclosure: TaylorEnclosure, trust_region: IntervalRep | None = None):
         return cls(enclosure=enclosure, trust_region=trust_region)
-
-
-# A pushforward function for an underlying primitive with K inputs and N
-# outputs takes K IntermediateEnclosure as arguments, plus kwargs for any
-# parameters the primitive has, and returns a tuple of N TaylorEnclosures (or
-# in the special case N=1, a single TaylorEnclosure rather than a tuple).
-PushforwardFunction = Callable[..., TaylorEnclosure | tuple[TaylorEnclosure, ...]]

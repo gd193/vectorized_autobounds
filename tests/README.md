@@ -179,7 +179,7 @@ representation are evaluated in one batched call, padded to a power-of-two size 
 eager JAX reuses compilations. Each case is then checked as a pytest subtest, so
 pass/xfail/fail is reported per case (`SUBXFAIL[...]`, `SUBFAILED[...]`).
 mpmath references are cached per point and shared across backends. JAX providers
-resolve through the new API; exp has a small temporary legacy adapter.
+resolve through the primitive registry and current enclosure API.
 
 To add a primitive, add its independent mathematical/native references and a TOML
 profile. The shared assertions do not change. Unsupported requested providers

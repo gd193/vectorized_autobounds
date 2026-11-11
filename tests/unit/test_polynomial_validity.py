@@ -269,7 +269,7 @@ def _sympy_coeff_at(expr, syms, exponents):
     poly = sp.Poly(sp.expand(expr), *syms)
     try:
         c = poly.coeff_monomial(tuple(int(e) for e in exponents))
-    except (sp.PolynomialError, KeyError):
+    except sp.PolynomialError, KeyError:
         c = sp.Integer(0)
     return float(c)
 

@@ -1,5 +1,6 @@
 {
     "typeCheckingMode": "strict",
+    "pythonVersion": "3.14",
     
     "reportMissingTypeStubs": "none",
 
@@ -18,7 +19,6 @@
         "src/.venv",
         "diagnostics",
         "scratch_space",
-        "src/jnp_bounds/jaxpr_editor.py",
         "**.ipynb"
     ],
 

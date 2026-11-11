@@ -1,5 +1,24 @@
 # Usage
 
+## Python and test commands
+
+The supported runtime is Python 3.14. On the lab machines, the shared environment
+is `/system/apps/userenv/volkmann/jax_env`; it currently provides Python 3.14.3.
+The system `python` is a different interpreter. Make selects the lab's `jax_env`
+when present; otherwise it uses `python3.14`. Override `PY` to select another
+Python 3.14 environment. Pytest always runs through that interpreter.
+
+```bash
+make test-fast
+make test-jax PY=/path/to/python3.14
+# Optional parallel tests after installing the test extra (includes pytest-xdist):
+make test-fast PYTEST_ARGS="-n 2"
+```
+
+Install the package and test dependencies with the chosen interpreter:
+`python3.14 -m pip install -e './src[test]'`. JAX's accelerator packages must
+match the machine's CUDA installation. The lab environment already supplies them.
+
 ## Coefficient-major JAX queries
 
 Use `batched=True` for independent queries. The network is traced for one input
@@ -87,11 +106,11 @@ are tracers and must not be retained outside the trace.
 `composition_implementation` selects `"jax"` (default), `"warp"`, or
 `"warp_fused"`. `composition_algorithm="softplus_cheap"` opts into specialized
 Softplus composition: degree 1/2 in dimensions 1–3 and degree 3 in 1D.
-JAX retains general composition. The bound-propagation Warp backends route
-these optimized Softplus kernels; unsupported primitives, degrees and layouts
-raise `NotImplementedError`. The lower-level Warp enclosure API additionally
-supports explicitly selected generic composition for registered scalar factories;
-see its architecture guide below.
+`composition_algorithm="specialized"` also selects registered activation transfers
+and degree-two 1D reciprocal composition. Other supported cases use the provider's
+generic composition. JAX and Warp resolve the same catalog of primitives;
+unsupported providers, degrees and layouts raise explicitly. See the architecture
+guide below for the lower-level enclosure and composition interfaces.
 
 These Warp paths support `batched=True` with the same
 coefficient-major layout. Ordinary outer `vmap` remains supported.
@@ -172,9 +191,7 @@ The optimized Warp kernels support native f32 and f64:
 | `"fp64"` | fp64; rejects fp32 storage |
 | `"mixed"` | unsupported by retained Warp kernels |
 
-Legacy mixed-precision kernels and their performance/accuracy claims no longer
-apply. The JAX mathematics remains available. For enclosure registration and
-Warp storage/composition protocols, see
+For enclosure registration and Warp storage/composition protocols, see
 [src/jnp_bounds/warp_kernels/README.md](src/jnp_bounds/warp_kernels/README.md).
 
 ### Design choices

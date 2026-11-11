@@ -1,9 +1,8 @@
 # Warp enclosure layer
 
-The optimized Softplus scalar and transfer functions remain. Legacy Warp
-primitive collections, launchers and reduction kernels were removed; their
-sources remain in Git. The common composition and reduction below are new
-register-local implementations using the current JAX monomial metadata.
+Scalar enclosure providers share the launch, composition, and reduction layers
+below. Composition and reduction operate in registers using the current JAX
+monomial metadata.
 
 ```text
 warp_kernels/
@@ -26,9 +25,7 @@ warp_kernels/
 │       └── intervals.py      # native interval storage codecs
 └── primitives/
     ├── softplus/
-    │   ├── degree1.py
-    │   ├── degree2.py
-    │   ├── degree3.py
+    │   ├── enclosures.py      # degree 1–3 scalar formulas
     │   ├── numerics.py        # shared transcendental/secant helpers
     │   └── compositions/
     │       ├── linear.py

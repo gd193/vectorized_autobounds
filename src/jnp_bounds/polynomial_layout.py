@@ -118,7 +118,7 @@ class MonomialLayout:
             raise ValueError(f"dim must be positive; got {self.dim}")
         if self.degree < 0:
             raise ValueError(f"degree must be non-negative; got {self.degree}")
-        # Touch the cache once for validation and to preserve legacy eager errors.
+        # Validate the cache key eagerly.
         dim_degree_to_coeff_len_cache[(self.dim, self.degree)]
 
     @property

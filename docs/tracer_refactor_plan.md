@@ -23,14 +23,15 @@ Preserve MixedIntervalPolynomial, IntermediateEnclosure, TaylorEnclosureArithmet
 | Rewrite of a graph containing debug.print | Graph/equation effects are dropped. Source/debug metadata is also not carried through reconstruction. |
 | checkpoint or unregistered custom_jvp wrapper | Unsupported remat2/custom_jvp_call. Their semantics need separate decisions. |
 
-Source anchors: autobounds.py:215, 340, 371, 435, 572, 602, 666; jaxpr_editor.py:192, 236; primitives/bindings.py:75; intermediate_enclosures.py:181, 221, 262.
+The baseline source is preserved at commit `07f1543`; its old editor modules and
+API are removed from the current tree.
 
 ## Module boundaries
 
 | Module | Ownership |
 | --- | --- |
 | autobounds.py | Public API, region validation/construction, parameter preparation, input/output pytrees, TaylorBounds. |
-| tracing.py, replacing jaxpr_editor.py in the bound path | Capture and analyze ClosedJaxpr; resolve bindings/composites; nested-call adapters; static operand provenance; source context and plan validation. Keep JAX-version-sensitive handling here. |
+| tracing.py and _composite_matching.py | Capture and analyze ClosedJaxpr; resolve bindings/composites; nested-call adapters; static operand provenance; source context and plan validation. Keep JAX-version-sensitive handling here. |
 | interpreter.py | Environment reads/writes, literals/constants, planned rule execution, recursive calls, query batching, result validation. No primitive-specific branches or Warp imports. |
 | intermediate_enclosures.py | Uniform transfer-rule table and adapters to existing arithmetic. Optional native batch rule; generic vmap adapter otherwise. Remove dead convolution implementation. |
 | primitives/bindings.py | Registration and resolution of direct primitives, operand-dependent bindings, and semantic composites. |

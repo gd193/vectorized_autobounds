@@ -1,6 +1,5 @@
-from typing import Any, TypeAlias
+from typing import Any
 
-import numba as nb
 import numpy as np
 import scipy
 from numba import njit
@@ -17,8 +16,6 @@ from jnp_bounds.utils.types import (
     PowerHelperCacheValueNP,
     PowerHelperCacheValueStatic,
 )
-
-nb_list: TypeAlias = list[tuple[int, ...]]
 
 
 @njit
@@ -96,55 +93,6 @@ def generate_k_tuples_numba(num_terms: int, total_sum: int) -> np_NDArray[np.int
     _fill_k_tuples_recursive(out, out_idx, k_vec_buffer, 0, total_sum, num_terms)
 
     return out
-
-
-@njit
-def _fill_partitions(
-    result_list: nb_list, n: int, m: int, k: int, current_partition: tuple[int, ...]
-) -> None:  # type: ignore
-    """
-    Recursive helper to find partitions and append them to a Numba typed list.
-    """
-    if k == 1:
-        if n == 0:
-            result_list.append((*current_partition, m))  # type: ignore
-        return
-
-    # Loop and recurse
-    limit = min(m + 1, n // (k - 1) + 1)
-    for z in range(limit):
-        _fill_partitions(result_list, n - (k - 1) * z, m - z, k - 1, (*current_partition, z))  # type: ignore
-
-
-@njit
-def iter_partitions_numba(n: int, m: int, k: int) -> np_NDArray[np.int64]:
-    """
-    Numba-optimized version of _iter_partitions.
-    """
-    # Numba requires type information for list creation
-    result_list: nb_list = nb.typed.List()  # type: ignore
-    if n < 0 or m < 0 or k <= 0:
-        # Or raise an error, but returning empty is often safer in JIT code
-        return np.empty((0, 0), dtype=np.int64)
-
-    # Initial empty partition to start recursion
-    initial_partition: tuple[int, ...] = ()
-
-    # In the original code, the yielded tuple seems to be built backwards.
-    # We will build it forwards and reverse it at the end to match.
-    _fill_partitions(result_list, n, m, k, initial_partition)  # type: ignore
-
-    # Convert the list of tuples to a 2D NumPy array
-    if not result_list:
-        return np.empty((0, k), dtype=np.int64)
-
-    # Allocate array and fill it
-    out_array = np.empty((len(result_list), k), dtype=np.int64)  # type: ignore
-    for i, p in enumerate(result_list):  # type: ignore
-        # Reverse the tuple to match the original's `p + (z,)` logic
-        out_array[i, :] = p[::-1]
-
-    return out_array
 
 
 def compute_sorted_k_vecs_numba(n_coeff: int, exponent: int):

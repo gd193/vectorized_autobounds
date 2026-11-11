@@ -10,9 +10,9 @@
 # Benchmarks and diagnostics are NOT run by any test target — they're
 # tools, not gates.
 
-PY ?= python
-PYTEST ?= pytest
-PYTEST_ARGS ?= -n auto
+PY ?= $(or $(wildcard /system/apps/userenv/$(USER)/jax_env/bin/python),python3.14)
+PYTEST ?= $(PY) -m pytest
+PYTEST_ARGS ?=
 RUFF ?= ruff
 PYRIGHT ?= pyright
 PYTHONPATH := $(CURDIR)/src

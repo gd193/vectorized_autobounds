@@ -31,16 +31,3 @@ def enclosure_type(dtype: type, degree: int) -> type:
             name, (), {"__annotations__": annotations, "__qualname__": name, "__module__": __name__}
         )
     )
-
-
-dtype_and_dim_to_tr_map: dict[tuple[type[wp_dtype], int], type[wp_tr1_t | wp_tr2_t | wp_tr3_t]] = {
-    (wp.float16, 1): wp.vec2h,
-    (wp.float32, 1): wp.vec2f,
-    (wp.float64, 1): wp.vec2d,
-    (wp.float16, 2): wp.mat22h,
-    (wp.float32, 2): wp.mat22f,
-    (wp.float64, 2): wp.mat22d,
-    (wp.float16, 3): wp.mat33h,
-    (wp.float32, 3): wp.mat33f,
-    (wp.float64, 3): wp.mat33d,
-}

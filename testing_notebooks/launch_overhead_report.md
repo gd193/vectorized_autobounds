@@ -1,6 +1,6 @@
 # Launch-overhead measurement: autobound MLP pipeline
 
-Measures how much wall-clock time the JIT'd `ab.taylor_bounds(use_warp=True)`
+Measures how much wall-clock time the JIT'd `ab.taylor_bounds(composition_implementation="warp_fused")`
 pipeline spends in host-side dispatch vs actual GPU compute, and
 whether the cuBLAS↔Warp-FFI boundary specifically is expensive.
 
@@ -107,24 +107,24 @@ Warp side.
 
 ## Files produced
 
-- `testing_notebooks/measure_hlo_boundaries.py` — Layer 1 static
+- `diagnostics/measure_hlo_boundaries.py` — Layer 1 static
   analysis. Counts entry-level launches per depth.
-- `testing_notebooks/profile_bound_trace.py` — Layer 2 runner with
+- `diagnostics/profile_bound_trace.py` — Layer 2 runner with
   batch-sweep linear fit separating host floor from compute.
-- `testing_notebooks/bench_chain_overhead.py` — Layer 3 controlled
-  chain microbench with per-transition overhead extraction.
+- The Layer 3 controlled-chain harness used for the historical measurements
+  is no longer shipped; its results are retained above.
 - HLO dumps under `/tmp/bound_hlo_D{2,3,5,9}_{stable,post}.txt` if
   `--dump` is passed to Layer 1.
 - Perfetto trace proto under `/tmp/bound_trace/D{depth}_H{hidden}_B{batch}/`
   if Layer 2 is run without `--skip-trace` (open in
   `https://ui.perfetto.dev/`).
 
-## Update (2026-04-25): TinyNN stage-2a vs use_warp=True on Blackwell
+## Historical update (2026-04-25): TinyNN stage-2a vs Warp on Blackwell
 
 After Fix-B + switching to Blackwell Pro 6000 (sm_120) + CUDA 13
 driver, the host-floor story has shifted:
 
-- `use_warp=True` pure-jit path at D=9, d_hidden=32, B=1024:
+- Warp pure-jit path at D=9, d_hidden=32, B=1024:
   **453 µs** (71 compile-time HLO launches, but all inside one
   `jax.jit` envelope so XLA dispatches them efficiently at ~6 µs each).
 - Post-N2 TinyNN stage-2a pipeline (18 Warp-FFI launches via
@@ -144,7 +144,7 @@ bottleneck.
 - **Stage-2a (glue existing compose)**: ruled out. Each compose +
   TinyNN Dense pair crosses the boundary, so 18 × ~100 µs dominates.
 - **Stage-2b (inline compose in PTX)**: would collapse to 1-3 Warp
-  launches. Could recover or beat use_warp=True, but compose body is
+  launches. Could recover or beat the Warp path, but compose body is
   ~207 lines of Warp Python depending on cached polynomial metadata —
   porting to raw PTX is substantial (~300-400 lines).
 - **Alternative: JAX-FFI-wrap TinyNN Dense**: expose the TinyNN Dense

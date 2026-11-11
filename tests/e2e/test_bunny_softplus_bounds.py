@@ -9,16 +9,17 @@ on a real Equinox MLP (3 -> 32 -> 32 -> 32 -> 1, softplus). Tests:
   3. Path parity:        use_warp=True == use_warp=False (per dtype)
   4. Cross precision:    fp32 vs fp64 agree within fp32 floor
 
-The autobounds library captures dtype-dependent state at import time
-(the rewrite-rule patterns and the FACTORIALS table). Mixing fp32 and
-fp64 inside one process produces dtype-mismatch errors. We side-step
-this by re-invoking the script as two subprocesses with --worker
-{fp32,fp64}, dumping per-dtype bound dumps, then doing the
-cross-precision comparison in a final orchestrator pass.
+Each precision runs in a subprocess with --worker {fp32,fp64}, so JAX's
+x64 setting, compilation and caches are isolated. The workers dump their
+bounds for cross-precision comparison in a final orchestrator pass.
 
 Run:
-    python testing_notebooks/test_bunny_softplus_bounds.py            # full
-    python testing_notebooks/test_bunny_softplus_bounds.py --quick    # small grid
+    python tests/e2e/test_bunny_softplus_bounds.py            # full
+    python tests/e2e/test_bunny_softplus_bounds.py --quick    # small grid
+
+The shipped weights are loaded from the repository root. Centers default to
+deterministic samples in the bunny AABB; set BUNNY_MESH_PATH to an OBJ mesh
+to sample vertices instead (requires trimesh).
 """
 
 import argparse
@@ -26,12 +27,12 @@ import os
 import pickle
 import subprocess
 import sys
+from pathlib import Path
 
 import jax
 
 # ---- worker mode: enable x64 ONLY for the fp64 worker --------------------
-# The orchestrator does NOT import jnp_bounds (so it never freezes a
-# dtype). Workers below import the library after setting x64.
+# Workers import jnp_bounds after setting their JAX precision configuration.
 _WORKER_DTYPE = None
 for i, a in enumerate(sys.argv):
     if a == "--worker":
@@ -44,11 +45,11 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 
-# Make the repo importable when running from the repo root
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+# Make direct invocation work independently of the current directory.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "src"))
 
-# Library imports are deferred to worker mode (importing them in the
-# orchestrator would freeze module-level dtype state — see top of file).
+# Library imports are deferred to workers to keep the orchestrator lightweight.
 if _WORKER_DTYPE is not None:
     from jnp_bounds import autobounds as ab
     from jnp_bounds.utils.dim_degree_coefficients import (
@@ -59,10 +60,8 @@ if _WORKER_DTYPE is not None:
     _DT = jnp.float32 if _WORKER_DTYPE == "fp32" else jnp.float64
 
 
-EQX_PATH = os.path.expanduser(
-    "~/implicit_surfaces_project/assets/equinox_models/bunny_softplus.eqx"
-)
-MESH_PATH = os.path.expanduser("~/implicit_surfaces_project/assets/meshes/stanford-bunny.obj")
+EQX_PATH = REPO_ROOT / "bunny_softplus.eqx"
+MESH_PATH = os.environ.get("BUNNY_MESH_PATH")
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -74,9 +73,8 @@ def load_bunny_mlp(dtype):
     """Load the eqx model, cast all float leaves to `dtype`.
 
     Returns a plain Python callable `forward(x) -> (1,)` built from the
-    deserialised weights/biases. We avoid `mlp(x)` directly because
-    `eqx.nn.MLP.__call__` injects a `jit_p` primitive into the jaxpr,
-    which the autobounds machinery does not recognise.
+    deserialised weights/biases, making each affine layer and activation
+    explicit in the function traced by autobounds.
     """
     skeleton = eqx.nn.MLP(
         in_size=3,
@@ -109,14 +107,13 @@ def load_bunny_mlp(dtype):
 
 
 def load_x0_batch(n_pts, dtype):
-    """Pick `n_pts` deterministic vertices from the bunny mesh as x0 batch."""
-    try:
+    """Pick deterministic bunny AABB centers, or vertices of an optional mesh."""
+    if MESH_PATH is not None:
         import trimesh
 
-        mesh = trimesh.load(MESH_PATH, process=False)
+        mesh = trimesh.load(os.path.expanduser(MESH_PATH), process=False)
         verts = np.asarray(mesh.vertices)
-    except (ImportError, OSError, ValueError) as e:
-        print(f"WARN: mesh unavailable ({e}); falling back to AABB-uniform x0")
+    else:
         rng = np.random.default_rng(0)
         verts = rng.uniform(
             low=[-0.095, 0.033, -0.062],
@@ -187,7 +184,7 @@ def build_batched_bound_fn(f, max_degree, use_warp):
     # vmap over x0 only; trust_region_size scalar shared across batch
     batched = jax.jit(
         jax.vmap(
-            lambda x0, ts: per_sample(x0, None, ts),
+            lambda x0, ts: per_sample(x0, trust_region_size=ts),
             in_axes=(0, None),
         )
     )
@@ -737,8 +734,8 @@ pytestmark = pytest.mark.warp
 def test_bunny_softplus_bounds_orchestrated():
     """End-to-end soundness gate on bunny_softplus.eqx.
 
-    Spawns fp32 + fp64 subprocess workers (forced because the library
-    captures dtype state at import time). Each worker runs:
+    Spawns fp32 + fp64 subprocess workers with independent JAX precision
+    configuration. Each worker runs:
       1. Self-consistency (lo<=hi, finite, real(0)==f(x0), monotone width)
       2. Validity sweep (10k uniform + 26 boundary + 2x16x64 PGD samples)
       3. Path parity (use_warp=True == use_warp=False)

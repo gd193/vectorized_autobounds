@@ -12,7 +12,7 @@ import jax.extend as jex
 import numpy as np
 from jax._src import ad_checkpoint, pjit, sharding_impls, source_info_util
 
-from jnp_bounds import jaxpr_editor
+from jnp_bounds import _composite_matching
 from jnp_bounds.primitives import bindings
 
 
@@ -22,7 +22,7 @@ class Operation:
     invars: tuple[jex.core.Var | jex.core.Literal, ...]
     outvars: tuple[jex.core.Var | jex.core.DropVar, ...]
     binding: bindings.Binding | None = None
-    body: "Graph | None" = None
+    body: Graph | None = None
 
 
 @dataclass(frozen=True)
@@ -129,7 +129,7 @@ def _reference(function, args, references):
         )
         try:
             references[key] = jax.make_jaxpr(function)(*abstract)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             # This callable has no reference pattern for the operand dtype/shape.
             references[key] = None
     return references[key]
@@ -171,13 +171,13 @@ def _composite_matches(closed, index, registry, references, constants, last_use,
             span = tuple(eqns[index : index + count])
             if not count or len(span) != count or reference.jaxpr.effects:
                 continue
-            mapping = jaxpr_editor.match_equations(reference.jaxpr.eqns, span)
+            mapping = _composite_matching.match_equations(reference.jaxpr.eqns, span)
             if mapping is None or any(v not in mapping for v in reference.jaxpr.invars):
                 continue
             if any(
                 p not in mapping
                 or mapping[p] not in constants
-                or not jaxpr_editor._equiv(c, constants[mapping[p]])
+                or not _composite_matching.equivalent(c, constants[mapping[p]])
                 for p, c in zip(reference.jaxpr.constvars, reference.consts, strict=True)
             ):
                 continue

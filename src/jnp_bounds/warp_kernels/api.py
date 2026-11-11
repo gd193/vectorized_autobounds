@@ -48,7 +48,7 @@ def _degree(poly, dim: int):
 
     try:
         return layout_from_coeff_len(poly.basis, dim, poly.num_coeffs).degree
-    except (KeyError, ValueError):
+    except KeyError, ValueError:
         return None
 
 

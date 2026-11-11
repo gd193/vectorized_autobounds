@@ -256,15 +256,13 @@ def test_batched_bounds_rejects_invalid_shapes(argument: str, shape: tuple[int, 
 
 
 @pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
-@pytest.mark.parametrize("degree,algorithm", [(4, None), (2, lambda *args: None)])
-def test_batched_bounds_rejects_unsupported_warp_at_factory(implementation, degree, algorithm):
+def test_batched_bounds_rejects_unsupported_warp_degree_at_factory(implementation):
     # A constant function must reject too, before any Warp code is needed.
     with pytest.raises(ValueError, match="Coefficient-major Warp batching"):
         taylor_bounds(
             lambda x: 1.0,
-            degree,
+            4,
             batched=True,
-            composition_algorithm=algorithm,
             composition_implementation=implementation,
         )
 
@@ -293,16 +291,17 @@ def test_bounds_preserves_weak_input_type_when_tracing(batched: bool) -> None:
 
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize(
-    "settings,error",
+    "settings",
     [
-        ({"composition_implementation": "invalid"}, ValueError),
-        ({"composition_algorithm": 123}, TypeError),
+        {"composition_implementation": "invalid"},
+        {"composition_algorithm": "invalid"},
+        {"composition_algorithm": 123},
     ],
 )
-def test_bounds_rejects_invalid_settings_for_identity(batched, settings, error) -> None:
+def test_bounds_rejects_invalid_settings_for_identity(batched, settings) -> None:
     """Validation must not depend on whether a graph has enclosure operations."""
     centers = jnp.ones((3, 2) if batched else (2,))
-    with pytest.raises(error):
+    with pytest.raises(ValueError, match="composition"):
         build = taylor_bounds(lambda x: x, 2, batched=batched, **settings)
         build(centers, trust_region_size=jnp.asarray(0.5))
 

@@ -1,5 +1,6 @@
 """Expand configured scalar profiles into batched groups of named cases."""
 
+import tomllib
 from dataclasses import dataclass
 from functools import cache
 from itertools import product
@@ -7,11 +8,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10 only.
-    import tomli as tomllib
 
 
 @cache

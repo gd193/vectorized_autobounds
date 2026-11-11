@@ -134,6 +134,7 @@ def _evaluate_execution(execution: tuple) -> dict:
         assert type(top) is REPRESENTATIONS[representation]
         fixed = np.asarray(enclosure.real_coeffs).reshape(len(centers), degree)
     assert fixed.shape == (size, degree) and fixed.dtype == np.dtype(dtype)
+    assert all(x.dtype == np.dtype(dtype) for x in jax.tree.leaves(top))
     regions, tops = exact_endpoints(region)[:n], exact_endpoints(top)[:n]
     results, start = {}, 0
     for g in groups:
@@ -263,8 +264,14 @@ def test_scalar_native_forward_jvp_coefficients(group, subtests):
     reference = np.asarray(
         native_coefficients(group.primitive, group.degree)(jnp.asarray(result.centers))
     )
-    for label, fixed, native in zip(group.labels(), result.fixed, reference, strict=True):
+    exact = {("exp", 0.0): (1.0, 1.0, 0.5), ("log", 1.0): (0.0, 1.0, -0.5)}
+    for label, center, fixed, native in zip(
+        group.labels(), result.centers, result.fixed, reference, strict=True
+    ):
         with subtests.test(msg=label):
+            # Exactly representable constants must not fall through to ULP xfails.
+            if (expected := exact.get((group.primitive, center))) is not None:
+                np.testing.assert_array_equal(fixed[:3], expected[: group.degree])
             check = ContainmentCheck(dtype=group.dtype, ulp_tolerance=4)
             check.observe(fixed, fixed, native, msg=f"{group.id} {label}: fixed vs native JVP")
             check.finish()

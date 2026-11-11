@@ -330,9 +330,8 @@ which uses
 $$g(x)=\tfrac12x\left[1+\tanh\!\left(\sqrt{2/\pi}(x+0.044715x^3)\right)\right].$$
 
 The [JAX API](https://docs.jax.dev/en/latest/_autosummary/jax.nn.gelu.html)
-explicitly distinguishes this from `approximate=False`. The legacy formulas
-in `elementwise_functions.py` describe the exact Gaussian identity. Bind the
-approximation choice explicitly; the formulas for `f` cannot be reused for
+explicitly distinguishes this from `approximate=False`. Bind the approximation
+choice explicitly; the exact Gaussian formulas for `f` cannot be reused for
 `g` without a separate proof.
 
 **Proposal:** implement exact GELU degree 2 first. For approximate GELU, generic

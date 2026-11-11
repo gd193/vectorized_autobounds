@@ -97,14 +97,8 @@ class TaylorEnclosureArithmetic:
 
         op(arg_0(x), arg_1(x)) in f(x)  for x-x0 in trust_region.
 
-    Example usage:
-      import jax.numpy as jnp
-      trust_region = (jnp.zeros((3,)), jnp.array([1, 2, 3]))
-      arithmetic = TaylorEnclosureArithmetic(2, trust_region)
-      arithmetic.power(
-          TaylorEnclosure((0, 1),
-          4
-      )  # ==> quadratic TaylorEnclosure of x**4, valid for x in trust_region
+    Inputs are MixedIntervalPolynomial instances. Construct the trust region
+    through an interval representation such as Interval(lower, upper).
     """
 
     def __init__(

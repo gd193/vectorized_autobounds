@@ -7,9 +7,9 @@ subsequent layers can sanity-check the GPU-trace numbers against the
 HLO's op count.
 
 Usage:
-    python testing_notebooks/measure_hlo_boundaries.py
-    python testing_notebooks/measure_hlo_boundaries.py --depth 9
-    python testing_notebooks/measure_hlo_boundaries.py --depth 3 --max-degree 2 --dump /tmp/bound_hlo_D3.txt
+    python diagnostics/measure_hlo_boundaries.py
+    python diagnostics/measure_hlo_boundaries.py --depth 9
+    python diagnostics/measure_hlo_boundaries.py --depth 3 --max-degree 2 --dump /tmp/bound_hlo_D3.txt
 """
 
 from __future__ import annotations
@@ -244,11 +244,13 @@ def build_jitted_bound_fn(
     bound_fn = ab.taylor_bounds(
         lambda x: net(params, x),
         max_degree,
-        False,
         composition_implementation=implementation,
     )
-    jitted = jax.jit(jax.vmap(bound_fn, in_axes=(0, None, None)))
-    return jitted, (x0, tr, None)
+    jitted = jax.jit(
+        jax.vmap(lambda center, region: bound_fn(center, x_trust_region=region),
+                 in_axes=(0, None))
+    )
+    return jitted, (x0, tr)
 
 
 def report(
