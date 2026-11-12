@@ -105,6 +105,10 @@ def plan(
 
     params are the primitive's static parameters, e.g. (("exponent", 0.5),).
     """
+    if inner.dim != selection.dim:
+        raise ValueError(
+            f"Polynomial dimension {inner.dim} does not match composition dimension {selection.dim}"
+        )
     provider = catalog.select(primitive, selection.providers)
     names = catalog.param_names(params)
     if selection.backend != "jax":

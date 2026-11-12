@@ -15,10 +15,14 @@ enclosure = scalar(center, absolute_region)
 center. Scalar providers return `MixedIntervalPolynomial` with coefficient axis
 first, fixed floating-point coefficients below the final degree, and one interval
 coefficient at that degree. The native scalar interface accepts scalar or
-singleton centers; use `jax.vmap` to batch independent scalar calls. Region
+singleton centers; use `jax.vmap(..., out_axes=1)` to batch scalar calls while
+keeping coefficients on axis zero. Region
 endpoints must be scalar or match the center shape and share its dtype. Interval
 representations are checked at the Python/trace boundary and preserved through
 `interval_arithmetic.endpoints` and `from_endpoints(..., like=region)`.
+Scalar results carry static `dim=1`; composition preserves the inner polynomial's
+input dimension, independently of its output shape. Dispatch rejects mismatched
+polynomial, selection and region dimensions before device execution.
 
 Composers take an inner polynomial and a region of offsets from the original
 input center. Their supplied argument range, when present, is absolute.
@@ -37,12 +41,15 @@ composer in `pow/composition.py`; other pow parameters and layouts decline to
 generic composition. See the [chain analysis](../../../docs/nonlinear_chain_composition.md)
 for formulas, numerical safeguards and limits on depth stability.
 Capability dimensions reject `None`; actual composition requests require a
-positive integer dimension, never a wildcard. Each primitive package keeps its JAX
-numerics and per-degree constructors in `enclosures.py` (softplus also its
-softplus_cheap algorithm in `composition.py`); constants shared with Warp live in
-`jnp_bounds.primitive_constants`.
+positive integer dimension, never a wildcard. Primitive packages keep JAX
+numerics and degree declarations in `enclosures.py`; cos shares sin's module.
+Softplus also keeps its softplus_cheap algorithm in `composition.py`.
+Constants and turning-point tables shared with Warp live in `jnp_bounds.primitive_constants`.
 Shared scalar validation/assembly lives in `primitives/_scalar.py`; numerical
 guards and reusable turning-point rules live in `primitives/_numerics.py`.
+`_scalar.specs` binds `(degree, coefficient_bounds, ratio)` rows to native fixed
+coefficients once during setup. Parameterized pow and log's domain handling keep
+explicit constructors using the same validation/assembly helpers.
 
 To add a primitive, put its scalar construction and optional composer in a
 primitive package exporting `IMPLEMENTATION = JaxImplementation(...)`, then

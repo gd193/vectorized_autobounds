@@ -41,8 +41,7 @@ if WORKER_FLAG in sys.argv:
 
     import jax
 
-    if x64:
-        jax.config.update("jax_enable_x64", True)
+    jax.config.update("jax_enable_x64", x64)
     if precision_mode == "mixed":
         jax.config.update("jax_default_matmul_precision", "highest")
 
@@ -64,6 +63,7 @@ if WORKER_FLAG in sys.argv:
     result: dict[str, Any] = {
         "precision_mode": precision_mode,
         "x64": x64,
+        "actual_x64": jax.config.x64_enabled,
         "use_warp": use_warp,
     }
     try:
@@ -192,11 +192,13 @@ try:
     @pytest.mark.parametrize("precision_mode", [None, "fp32", "mixed", "fp64"])
     @pytest.mark.parametrize("x64", [False, True])
     @pytest.mark.parametrize("use_warp", [False, pytest.param(True, marks=pytest.mark.warp)])
-    def test_taylor_bounds_dispatch(precision_mode, x64, use_warp):
+    def test_taylor_bounds_dispatch(precision_mode, x64, use_warp, monkeypatch):
         skip = _expected_skip(precision_mode, x64)
         if skip:
             pytest.skip(skip)
+        monkeypatch.setenv("JAX_ENABLE_X64", "0" if x64 else "1")
         r = _run_cell(precision_mode, x64, use_warp)
+        assert r.get("actual_x64") is x64, r
         if use_warp and precision_mode == "mixed":
             assert not r["ok"] and r["err_type"] == "ValueError"
             assert "mixed precision" in r["err"]

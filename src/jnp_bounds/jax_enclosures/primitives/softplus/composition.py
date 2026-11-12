@@ -23,6 +23,7 @@ import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.primitives._composition import (
+    _check_dimensions,
     _elemental,
     _hull,
     _point,
@@ -44,6 +45,7 @@ def softplus_cheap_argument_range(
     supplied_range: IntervalRep | None = None,
 ) -> IntervalRep:
     """Absolute elemental domain containing center, linear, and full paths."""
+    _check_dimensions(inner, region, 1)
     c, g = inner.real_coeffs[:2]
     z = region[0]
     linear = ia.add(_point(c, like=inner.interval_coeffs), ia.multiply_interval_by_point(z, g))
@@ -59,6 +61,9 @@ def compose_softplus_cheap(outer, inner, region):
     ``outer`` must be the elemental Softplus enclosure evaluated on the range
     returned by :func:`softplus_cheap_argument_range`.
     """
+    _check_dimensions(inner, region, 1)
+    if outer.dim != 1:
+        raise ValueError("Elemental providers must return a polynomial with dim=1")
     _, g = inner.real_coeffs[:2]
     a_lower = ia.lower(inner.interval_coeffs)[0]
     a_upper = ia.upper(inner.interval_coeffs)[0]
@@ -94,7 +99,7 @@ def compose_softplus_cheap(outer, inner, region):
     return MixedIntervalPolynomial.create(
         real_coeffs=jnp.stack((outer.real_coeffs[0], s * g)),
         interval_coeffs=ia.from_endpoints(lower[None], upper[None], like=inner.interval_coeffs),
-        dim=1,
+        dim=inner.dim,
     )
 
 
@@ -111,6 +116,7 @@ def compose_softplus_cubic(
     v=g+z*w. All signs of z/A/v are allowed. Floating-point fixed
     coefficients retain the same limitations as quadratic composition.
     """
+    _check_dimensions(inner, region, 1)
     c, g, h = inner.real_coeffs[:3]
     z = region[0]
     a = (
@@ -142,7 +148,7 @@ def compose_softplus_cubic(
     return MixedIntervalPolynomial.create(
         real_coeffs=jnp.stack((outer.real_coeffs[0], s * g, s * h + k * g * g)),
         interval_coeffs=ia.map_structure(lambda x: x[None], top),
-        dim=1,
+        dim=inner.dim,
     )
 
 
@@ -196,11 +202,12 @@ def compose_softplus_secant(inner, region, softplus_enclosure):
     )
     top = ia.map_structure(lambda new, old: jnp.where(choose, new, old), alternative, top)
     fixed = jnp.concatenate((outer.real_coeffs[:1], outer.real_coeffs[1] * inner.real_coeffs[1:]))
-    return MixedIntervalPolynomial.create(fixed, top, dim=region.shape[0])
+    return MixedIntervalPolynomial.create(fixed, top, dim=inner.dim)
 
 
 def compose_softplus(inner, region, *, degree, dim, supplied_range=None, elemental_provider):
     """Return a specialized enclosure, or None for the generic polynomial path."""
+    _check_dimensions(inner, region, dim)
     if inner.basis != "monomial":
         return None
     match degree, dim, inner.num_real_coeffs, inner.num_interval_coeffs:

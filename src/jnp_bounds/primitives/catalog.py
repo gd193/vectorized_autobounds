@@ -132,7 +132,10 @@ def jax_enclosure(provider: Provider, degree: int, dtype, params: Params = ()) -
     def checked(center, region):
         if np.dtype(center.dtype) != selected:
             raise TypeError(f"Selected JAX provider expects {selected}, got {center.dtype}")
-        return enclosure(center, region, **bound)
+        result = enclosure(center, region, **bound)
+        if result.dim != 1:
+            raise ValueError("Scalar JAX providers must return a polynomial with dim=1")
+        return result
 
     return checked
 

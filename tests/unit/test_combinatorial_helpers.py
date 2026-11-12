@@ -14,9 +14,6 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
-from jnp_bounds.utils.addition import (
-    indices_of_low_degree_coefficients_in_higher_degree,
-)
 from jnp_bounds.utils.bilinear import exponents_bilinear_form_numpy
 from jnp_bounds.utils.degree_reduction import (
     compute_dim_degree_to_reduction_degree,
@@ -26,13 +23,12 @@ from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents
 from jnp_bounds.utils.integer_power import (
     combinations,
     compute_sorted_k_vecs_numba,
-    find_mapping_sort,
     generate_k_tuples_numba,
     get_n_real_coeffs,
     integer_power_helper_cache,
     precompute_integer_power_helpers,
 )
-from jnp_bounds.utils.numeric import get_indices_void_view, split_inverse_indices
+from jnp_bounds.utils.numeric import get_indices_void_view
 
 
 @pytest.mark.parametrize("n,k", [(0, 0), (5, 0), (5, 2), (8, 3), (8, 9)])
@@ -57,24 +53,15 @@ def test_compute_sorted_k_vecs_numba_reverses_generator_order():
     np.testing.assert_array_equal(sorted_rows, generated[::-1])
 
 
-def test_find_mapping_sort_maps_rows_from_b_into_a():
-    a = np.asarray([[2, 0], [0, 0], [1, 1], [0, 2]], dtype=np.int64)
-    b = np.asarray([[0, 2], [2, 0], [1, 1]], dtype=np.int64)
-    idx = find_mapping_sort(a, b)
-    np.testing.assert_array_equal(a[idx], b)
-
-
-def test_get_indices_void_view_maps_rows_from_b_into_a():
-    a = np.asarray([[0, 0], [0, 1], [1, 0], [0, 2]], dtype=np.int64)
-    b = np.asarray([[1, 0], [0, 2], [0, 0]], dtype=np.int64)
+@pytest.mark.parametrize("dtype", [np.int32, np.int64])
+@pytest.mark.parametrize("strided", [False, True])
+def test_get_indices_void_view_maps_rows_from_b_into_a(dtype, strided):
+    a = np.asarray([[2, 0], [0, 0], [1, 1], [0, 2]], dtype=dtype)
+    b = np.asarray([[0, 2], [2, 0], [1, 1]], dtype=dtype)
+    if strided:
+        a, b = a[:, ::-1], b[:, ::-1]
     idx = get_indices_void_view(a, b)
     np.testing.assert_array_equal(a[idx], b)
-
-
-def test_split_inverse_indices_splits_and_rebases_interval_indices():
-    real, interval = split_inverse_indices(3, (0, 2, 3, 5, 1, 4))
-    assert real == (0, 2, 1)
-    assert interval == (0, 2, 1)
 
 
 def test_precompute_integer_power_helpers_maps_expanded_terms_to_basis():
@@ -92,14 +79,6 @@ def test_get_n_real_coeffs_all_real_input_keeps_all_power_coeffs_real():
     key = (1, 2, 2)
     _, unique_exponents, _, _ = integer_power_helper_cache.np[key]
     assert get_n_real_coeffs(poly_num_real_coeffs=3, key=key) == len(unique_exponents)
-
-
-def test_indices_of_low_degree_coefficients_are_prefix_stable():
-    (idx,) = indices_of_low_degree_coefficients_in_higher_degree((2, 1, 3))
-    low = dim_degree_to_exponents((2, 1))[0]
-    high = dim_degree_to_exponents((2, 3))[0]
-    np.testing.assert_array_equal(high[idx], low)
-    np.testing.assert_array_equal(idx, np.arange(low.shape[0]))
 
 
 def test_exponents_bilinear_form_numpy_coalesces_products_to_degree_sum_basis():

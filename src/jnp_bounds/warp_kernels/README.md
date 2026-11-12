@@ -50,6 +50,10 @@ Algorithms independently declare degree/dimension/dtype support; scalar support
 alone implies no composition capability. Both launch modes use the same math.
 Storage and compute precision must match. Endpoint, midpoint/radius and
 scalar-radius box storage are supported through the interval backend registry.
+Composition reshapes coefficient buffers from `[C,B,H]` (coefficients, queries,
+neurons) to `[C,B*H]` at the Warp boundary and restores the original shape on
+return. Shared coefficient I/O uses these 2D buffers, including outer `vmap`
+launch offsets; polynomial dimension and degree are independent of array rank.
 For `ScalarRadius`, midpoint coefficients stay `[C,...,H]`, while radii stay
 `[C,...,1]`: each coefficient and query has its own equal-radius box. Scalar
 outputs use `vector_axis=None` and aligned radius storage. The FFI reads these

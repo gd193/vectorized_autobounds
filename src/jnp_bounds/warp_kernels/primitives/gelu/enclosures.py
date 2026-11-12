@@ -366,23 +366,14 @@ def rules(dtype, degree, functions):
         rule = turning_point_range_function(
             dtype,
             ratio,
-            (
-                (-source._GELU_B, source._GELU_HESSIAN_TROUGH),
-                (0.0, source._GELU_HESSIAN_PEAK),
-                (source._GELU_B, source._GELU_HESSIAN_TROUGH),
-            ),
+            source.HESSIAN_TURNS,
             symmetric_window=source._GELU_B,
         )
     else:
         rule = turning_point_range_function(
             dtype,
             ratio,
-            (
-                (-source._GELU_C2, -source._GELU_CUBIC_C2),
-                (-source._GELU_C1, source._GELU_CUBIC_C1),
-                (source._GELU_C1, -source._GELU_CUBIC_C1),
-                (source._GELU_C2, source._GELU_CUBIC_C2),
-            ),
+            source.CUBIC_TURNS,
         )
     return {"TOP": rule}
 
@@ -406,7 +397,7 @@ def derivative_range_function(dtype: type) -> wp.Function:
     return from_endpoints(
         dtype,
         GELU.ratio(dtype, 1),
-        ((-source._GELU_A, source._GELU_SLOPE_TROUGH), (source._GELU_A, source._GELU_SLOPE_PEAK)),
+        source.SLOPE_TURNS,
     )
 
 

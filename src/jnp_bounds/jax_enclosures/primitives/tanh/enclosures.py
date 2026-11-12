@@ -37,8 +37,6 @@ high-precision references; they are not a formal rounding-error proof.
 
 from __future__ import annotations
 
-import functools
-
 import jax.numpy as jnp
 
 from jnp_bounds.jax_enclosures.primitives import _scalar
@@ -54,7 +52,7 @@ from jnp_bounds.primitive_constants.tanh import (
     _TANH_T_SERIES,
     _series,
 )
-from jnp_bounds.types import ElementwiseTaylorEnclosure, Interval, IntervalRep, jax_NDArray
+from jnp_bounds.types import Interval, jax_NDArray
 
 
 def _center_terms(a: jax_NDArray) -> tuple[jax_NDArray, jax_NDArray, jax_NDArray]:
@@ -282,23 +280,12 @@ def tanh_derivative_range(lower, upper):
     )
 
 
-_validate = functools.partial(_scalar.validate, "tanh")
-_assemble = functools.partial(_scalar.assemble, jnp.tanh)
-
-
-def degree2(center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
-    bounds = tanh_coefficient_bounds(center, lower, upper)
-    return _assemble(center, region, 2, bounds.lower, bounds.upper)
-
-
-def degree1(center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
-    bounds = tanh_linear_coefficient_bounds(center, lower, upper)
-    return _assemble(center, region, 1, bounds.lower, bounds.upper)
-
-
-def degree3(center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
-    bounds = tanh_cubic_coefficient_bounds(center, lower, upper)
-    return _assemble(center, region, 3, bounds.lower, bounds.upper)
+SPECS = _scalar.specs(
+    "tanh",
+    jnp.tanh,
+    (
+        (1, tanh_linear_coefficient_bounds, tanh_linear_ratio_bounds),
+        (2, tanh_coefficient_bounds, tanh_ratio_bounds),
+        (3, tanh_cubic_coefficient_bounds, tanh_cubic_ratio_bounds),
+    ),
+)

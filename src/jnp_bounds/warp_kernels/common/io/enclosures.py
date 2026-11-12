@@ -41,14 +41,12 @@ def coefficient_reader(
     top_t = wp.types.vector(length=2 * count, dtype=dtype)
     stored_t = wp.types.vector(length=num_real, dtype=dtype)
     options = {"contiguous": contiguous, "volatile": volatile}
-    rr = create_real_coeff_io(2, num_real, dtype, (batch,), **options).reader
+    rr = create_real_coeff_io(num_real, dtype, batch, **options).reader
     if num_intv:
-        io = create_mixed_coeff_io(2, num_real, num_intv, dtype, (batch,), **options)
+        io = create_mixed_coeff_io(num_real, num_intv, dtype, batch, **options)
         ra, rb = io.read_intv_l, io.read_intv_u
         if codec.compact:
-            radius_io = create_real_coeff_io(
-                2, num_intv, dtype, (batch // vector_features,), **options
-            )
+            radius_io = create_real_coeff_io(num_intv, dtype, batch // vector_features, **options)
             read_radius, radius_t = radius_io.reader, radius_io.vec_t
     else:
         ra = rb = None
@@ -102,17 +100,12 @@ def region_reader(
     converted = codec.requires_conversion
     _, unpack = codec.device_functions(dtype)
     interval = dtype_to_vec2_map[dtype]
-    io = create_real_coeff_io(2, dim, dtype, (batch,), contiguous=contiguous, volatile=volatile)
+    io = create_real_coeff_io(dim, dtype, batch, contiguous=contiguous, volatile=volatile)
     rz, z_t = io.reader, io.vec_t
     stored_dim = dim if radius_dim is None else radius_dim
     if codec.compact:
         radius_io = create_real_coeff_io(
-            2,
-            stored_dim,
-            dtype,
-            (batch // radius_features,),
-            contiguous=contiguous,
-            volatile=volatile,
+            stored_dim, dtype, batch // radius_features, contiguous=contiguous, volatile=volatile
         )
         read_radius, radius_t = radius_io.reader, radius_io.vec_t
     arr = wp.array2d(dtype=dtype)
@@ -161,7 +154,7 @@ def coefficient_writer(
     pack, _ = codec.device_functions(dtype)
     interval = dtype_to_vec2_map[dtype]
     alpha, beta = prepared_matmul or (0.0, 1.0)
-    io = create_mixed_coeff_io(2, num_real, count, dtype, (batch,), contiguous=contiguous)
+    io = create_mixed_coeff_io(num_real, count, dtype, batch, contiguous=contiguous)
     wr, wa, wb = io.write_real, io.write_intv_l, io.write_intv_u
     real_t, top_t = io.real_t, io.intv_t
     radii_t = wp.types.vector(length=count, dtype=dtype)
@@ -193,7 +186,7 @@ def coefficient_writer(
 @cache
 def radius_writer(dtype, count, batch, *, contiguous=False):
     """Write one compact radius vector after all features have been reduced."""
-    return create_real_coeff_io(2, count, dtype, (batch,), contiguous=contiguous).writer
+    return create_real_coeff_io(count, dtype, batch, contiguous=contiguous).writer
 
 
 @cache
@@ -203,7 +196,7 @@ def interval_writer(dtype, batch: int, *, interval_representation="endpoints", c
     converted = codec.requires_conversion
     pack, _ = codec.device_functions(dtype)
     interval = dtype_to_vec2_map[dtype]
-    io = create_real_coeff_io(2, 1, dtype, (batch,), contiguous=contiguous)
+    io = create_real_coeff_io(1, dtype, batch, contiguous=contiguous)
     write_one, one_t = io.writer, io.vec_t
     arr = wp.array2d(dtype=dtype)
 

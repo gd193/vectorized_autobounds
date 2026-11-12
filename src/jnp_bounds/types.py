@@ -127,17 +127,6 @@ class IntervalRep(Protocol):
     def tree_unflatten(cls, aux_data: Any, children: Any) -> IntervalRep: ...
 
 
-class PolynomialEnclosureRep(Protocol):
-    """Polynomial enclosure: real coefficients, interval-valued
-    coefficients, plus a basis tag for dispatch. Satisfied
-    structurally by `MixedIntervalPolynomial`.
-    """
-
-    real_coeffs: jax_NDArray
-    interval_coeffs: IntervalRep
-    basis: PolynomialBasis
-
-
 # An interval is represented as a pair (a, b) of jax arrays of the same shape.
 # It represents the set of jnp arrays {x: a <= x <= b}, where the inequalities
 # are elementwise.
@@ -352,37 +341,36 @@ class ScalarRadius:
 
 @register_pytree_node_class
 class MixedIntervalPolynomial:
-    """
-    A class representing a polynomial with a mix of fixed and interval coefficients.
+    """Fixed leading coefficients followed by interval coefficients.
 
-    This class is designed to efficiently handle polynomials where some coefficients are fixed
-    by not waisting memory on zero-width intervals. It is registered as a pytree node class to
-    integrate seamlessly with JAX's functional programming model (jit, vmap, grad, etc.).
+    ``dim`` counts independent input variables. It and ``basis`` are static
+    pytree metadata; only coefficient arrays are passed to compiled functions.
 
     The coefficient axis is always zero. For explicit query batches, each
     coefficient has shape ``(B, *output_shape)``: arrays are ``[C, B, ...]``.
     Single-query arithmetic operates on ``[C, *output_shape]`` by mapping B
     with ordinary ``vmap(in_axes=1, out_axes=1)``.
-
-    Assume a single coeff has a shape t = (n1, ..., nk)
-    Attributes:
-        real_coeffs: jnp.ndarray of shape (m, *t) where m is the number of fixed coefficients.
-            These are the fixed coefficients of the polynomial.
-        interval_coeffs: Interval of shape (l, *t) where l is the number of interval coefficients.
-            These are the interval coefficients of the polynomial.
     """
 
     # Define attributes for type checker
     real_coeffs: jax_NDArray
     interval_coeffs: IntervalRep
     basis: PolynomialBasis
+    dim: int
 
     def __init__(
         self,
         real_coeffs: jax_NDArray,
         interval_coeffs: IntervalRep,
+        *,
+        dim: int,
         basis: PolynomialBasis = "monomial",
     ):
+        if type(dim) is not int:
+            raise TypeError("Polynomial dim must be a Python integer")
+        if dim < 1:
+            raise ValueError("Polynomial dim must be positive")
+        layout_from_coeff_len(basis, dim, real_coeffs.shape[0] + interval_coeffs.shape[0])
         self.real_coeffs = real_coeffs
         if (
             isinstance(interval_coeffs, ScalarRadius)
@@ -396,26 +384,39 @@ class MixedIntervalPolynomial:
             )
         self.interval_coeffs = interval_coeffs
         self.basis = basis
+        self.dim = dim
 
     def __repr__(self):
         # Use a context manager to temporarily set numpy print options for clarity
         with jnp.printoptions(precision=3, suppress=True):
             return (
                 f"MixedIntervalPolynomial(real_coeffs={self.real_coeffs}, "
-                f"interval_coeffs={self.interval_coeffs}, basis={self.basis!r})"
+                f"interval_coeffs={self.interval_coeffs}, dim={self.dim}, basis={self.basis!r})"
             )
 
     # --- JAX PyTree registration methods ---
     def tree_flatten(self):
-        """Specifies how to flatten the class for JAX. ``basis`` is a
-        static string tag, carried as auxiliary data (not a child)."""
+        """Array leaves with the domain dimension and basis as static metadata."""
         children = (self.real_coeffs, self.interval_coeffs)
-        return children, self.basis
+        return children, (self.basis, self.dim)
 
     @classmethod
-    def tree_unflatten(cls, basis: PolynomialBasis, children: tuple[jax_NDArray, IntervalRep]):
-        """Recreate coefficients and the static basis tag from tree_flatten."""
-        return cls(real_coeffs=children[0], interval_coeffs=children[1], basis=basis)
+    def tree_unflatten(cls, metadata, children):
+        """Reconstruct without validation or array work, including JAX placeholders."""
+        obj = cls.__new__(cls)
+        obj.real_coeffs, obj.interval_coeffs = children
+        obj.basis, obj.dim = metadata
+        top = obj.interval_coeffs
+        # Mapping a singleton feature axis leaves aligned scalar coefficients;
+        # the coefficient axis must not become a shared-radius vector axis.
+        if (
+            isinstance(top, ScalarRadius)
+            and getattr(top.midpoint, "ndim", None) == 1
+            and top.vector_axis is not None
+            and getattr(top.radius, "shape", None) == top.midpoint.shape
+        ):
+            obj.interval_coeffs = ScalarRadius.tree_unflatten(None, (top.midpoint, top.radius))
+        return obj
 
     @property
     def num_coeffs(self) -> int:
@@ -439,18 +440,18 @@ class MixedIntervalPolynomial:
         else:
             return self.interval_coeffs[idx - self.num_real_coeffs]
 
-    def degree(self, dim: int) -> int:
-        return layout_from_coeff_len(self.basis, dim, self.num_coeffs).degree
+    @property
+    def degree(self) -> int:
+        return layout_from_coeff_len(self.basis, self.dim, self.num_coeffs).degree
 
-    def exponents(self, dim: int) -> jax_NDArray:
-        return layout_from_coeff_len(self.basis, dim, self.num_coeffs).exponents_jnp[0]
+    @property
+    def exponents(self) -> jax_NDArray:
+        return layout_from_coeff_len(self.basis, self.dim, self.num_coeffs).exponents_jnp[0]
 
     @property
     def data_shape(self) -> tuple[int, ...]:
-        if self.num_real_coeffs > 0:
-            return self.real_coeffs[0].shape
-        else:
-            return self.interval_coeffs[0].shape
+        coeffs = self.real_coeffs if self.num_real_coeffs else self.interval_coeffs
+        return coeffs.shape[1:]
 
     @property
     def dtype(self):
@@ -464,13 +465,11 @@ class MixedIntervalPolynomial:
         cls,
         real_coeffs: jax_NDArray,
         interval_coeffs: IntervalRep,
-        dim: int | None = None,
+        *,
+        dim: int,
         basis: PolynomialBasis = "monomial",
     ):
-        coeff_len = real_coeffs.shape[0] + interval_coeffs.shape[0]
-        if dim is not None:
-            layout_from_coeff_len(basis, dim, coeff_len)
-        return cls(real_coeffs=real_coeffs, interval_coeffs=interval_coeffs, basis=basis)
+        return cls(real_coeffs, interval_coeffs, dim=dim, basis=basis)
 
 
 # Semantic annotation names for scalar and multivariate enclosures.
@@ -515,8 +514,4 @@ class IntermediateEnclosure:
     @classmethod
     def tree_unflatten(cls, aux_data: None, children: tuple[TaylorEnclosure, IntervalRep | None]):
         enclosure, trust_region = children
-        return cls(enclosure=enclosure, trust_region=trust_region)
-
-    @classmethod
-    def create(cls, enclosure: TaylorEnclosure, trust_region: IntervalRep | None = None):
         return cls(enclosure=enclosure, trust_region=trust_region)

@@ -8,20 +8,20 @@ from __future__ import annotations
 
 import functools
 import math
-from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
 
 from jnp_bounds.jax_enclosures.primitives import _scalar
-from jnp_bounds.jax_enclosures.primitives._composition import derivative_range_from_ratios
 from jnp_bounds.jax_enclosures.primitives._numerics import (
     _endpoint_or_range,
     _guard,
     _linear_coefficient_bounds,
+    _quadratic_window_bounds,
+    derivative_range_from_ratios,
 )
 from jnp_bounds.primitive_constants import gelu as source
-from jnp_bounds.types import ElementwiseTaylorEnclosure, Interval, IntervalRep, jax_NDArray
+from jnp_bounds.types import Interval, jax_NDArray
 
 _INV_SQRT_2PI = 1 / math.sqrt(2 * math.pi)
 
@@ -176,30 +176,12 @@ def gelu_linear_coefficient_bounds(
     )
 
 
-_HESSIAN_TURNS = (
-    (-source._GELU_B, source._GELU_HESSIAN_TROUGH),
-    (0.0, source._GELU_HESSIAN_PEAK),
-    (source._GELU_B, source._GELU_HESSIAN_TROUGH),
-)
-_CUBIC_TURNS = (
-    (-source._GELU_C2, -source._GELU_CUBIC_C2),
-    (-source._GELU_C1, source._GELU_CUBIC_C1),
-    (source._GELU_C1, -source._GELU_CUBIC_C1),
-    (source._GELU_C2, source._GELU_CUBIC_C2),
-)
-
-
 def gelu_coefficient_bounds(x0: jax_NDArray, lower: jax_NDArray, upper: jax_NDArray) -> Interval:
     """Symmetric rule on [-2, 2]; endpoint/derivative-range rule elsewhere."""
     # The window edge 2 is exact in both dtypes, so the closed window is used.
     window = (lower >= -source._GELU_B) & (upper <= source._GELU_B)
-    left = _gelu_ratio(x0, lower, 2)
-    right = _gelu_ratio(x0, upper, 2)
-    peak = _gelu_ratio(x0, jnp.clip(-x0, lower, upper), 2)
-    outside = _endpoint_or_range(_gelu_ratio, x0, lower, upper, 2, _HESSIAN_TURNS)
-    return Interval(
-        jnp.where(window, jnp.minimum(left.lower, right.lower), outside.lower),
-        jnp.where(window, peak.upper, outside.upper),
+    return _quadratic_window_bounds(
+        _gelu_ratio, x0, lower, upper, window=window, turns=source.HESSIAN_TURNS
     )
 
 
@@ -207,7 +189,7 @@ def gelu_cubic_coefficient_bounds(
     x0: jax_NDArray, lower: jax_NDArray, upper: jax_NDArray
 ) -> Interval:
     """Endpoint or derivative-range rule; assumes endpoints containing x0."""
-    return _endpoint_or_range(_gelu_ratio, x0, lower, upper, 3, _CUBIC_TURNS)
+    return _endpoint_or_range(_gelu_ratio, x0, lower, upper, 3, source.CUBIC_TURNS)
 
 
 def _native(x: jax_NDArray) -> jax_NDArray:
@@ -217,25 +199,16 @@ def _native(x: jax_NDArray) -> jax_NDArray:
 gelu_derivative_range = functools.partial(
     derivative_range_from_ratios,
     linear_ratio=gelu_linear_ratio_bounds,
-    turns=((-source._GELU_A, source._GELU_SLOPE_TROUGH), (source._GELU_A, source._GELU_SLOPE_PEAK)),
+    turns=source.SLOPE_TURNS,
 )
 
 
-_validate = functools.partial(_scalar.validate, "gelu")
-_assemble = functools.partial(_scalar.assemble, _native)
-
-
-def _enclosure(
-    degree: int,
-    coefficient_bounds: Callable[[jax_NDArray, jax_NDArray, jax_NDArray], Interval],
-    center: jax_NDArray,
-    region: IntervalRep,
-) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
-    bounds = coefficient_bounds(center, lower, upper)
-    return _assemble(center, region, degree, bounds.lower, bounds.upper)
-
-
-degree1 = functools.partial(_enclosure, 1, gelu_linear_coefficient_bounds)
-degree2 = functools.partial(_enclosure, 2, gelu_coefficient_bounds)
-degree3 = functools.partial(_enclosure, 3, gelu_cubic_coefficient_bounds)
+SPECS = _scalar.specs(
+    "gelu",
+    _native,
+    (
+        (1, gelu_linear_coefficient_bounds, gelu_linear_ratio_bounds),
+        (2, gelu_coefficient_bounds, gelu_ratio_bounds),
+        (3, gelu_cubic_coefficient_bounds, gelu_cubic_ratio_bounds),
+    ),
+)

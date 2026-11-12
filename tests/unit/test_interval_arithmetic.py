@@ -12,18 +12,12 @@ Tolerance discipline (see tests/_helpers.py):
     widening is documented.
 """
 
-import os
-import sys
 from fractions import Fraction as F
-
-import numpy as np
-import pytest
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+import pytest
 
 # Enable x64 so fp64 dtype-axis tests can run alongside fp32. Must be set
 # before any jax computation; conftest GPU pin still applies.
@@ -162,55 +156,6 @@ def _arr(x, dtype=jnp.float32):
 
 def _iv(lo, hi, dtype=jnp.float32, *, representation):
     return ia.from_endpoints(_arr(lo, dtype), _arr(hi, dtype), like=representation)
-
-
-@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
-# ─── add / subtract / negative ───────────────────────────────────────
-
-
-def test_add_interval_interval(representation):
-    """Single fused add per element — bit-precise (n_ulp=1)."""
-    a = _iv([0.0, 1.0], [1.0, 2.0], representation=representation)
-    b = _iv([2.0, -3.0], [4.0, -2.0], representation=representation)
-    r = ia.add(a, b)
-    assert_close(ia.lower(r), np.float32([2.0, -2.0]), n_ulp=1)
-    assert_close(ia.upper(r), np.float32([5.0, 0.0]), n_ulp=1)
-
-
-@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
-def test_add_interval_array(representation):
-    a = _iv([0.0, 1.0], [1.0, 2.0], representation=representation)
-    b = _arr([10.0, -1.0])
-    r = ia.add(a, b)
-    assert_close(ia.lower(r), np.float32([10.0, 0.0]), n_ulp=1)
-    assert_close(ia.upper(r), np.float32([11.0, 1.0]), n_ulp=1)
-
-
-@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
-def test_add_array_array_passes_through():
-    a = _arr([1.0, 2.0])
-    b = _arr([3.0, 4.0])
-    r = ia.add(a, b)
-    assert_close(r, np.float32([4.0, 6.0]), n_ulp=1)
-
-
-@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
-def test_subtract_interval_interval(representation):
-    """[0,2] - [1,3] = [0-3, 2-1] = [-3, 1]."""
-    a = _iv([0.0], [2.0], representation=representation)
-    b = _iv([1.0], [3.0], representation=representation)
-    r = ia.subtract(a, b)
-    assert_close(ia.lower(r), np.float32([-3.0]), n_ulp=1)
-    assert_close(ia.upper(r), np.float32([1.0]), n_ulp=1)
-
-
-@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
-def test_negative_interval(representation):
-    """-[1,3] = [-3,-1];  -[-2,-1] = [1,2] (single fused negation)."""
-    a = _iv([1.0, -2.0], [3.0, -1.0], representation=representation)
-    r = ia.negative(a)
-    assert_close(ia.lower(r), np.float32([-3.0, 1.0]), n_ulp=1)
-    assert_close(ia.upper(r), np.float32([-1.0, 2.0]), n_ulp=1)
 
 
 # ─── multiply (mixed sign cases) ─────────────────────────────────────
@@ -561,29 +506,6 @@ def test_append_concatenates_intervals(representation):
 
 
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
-# ─── at_set / at_add ─────────────────────────────────────────────────
-
-
-def test_at_set_interval_to_interval(representation):
-    """at_set is a structural op (assignment); n_ulp=0 modulo dtype."""
-    a = _iv([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], representation=representation)
-    new = ia.from_endpoints(_arr(1.0), _arr(2.0), like=representation)
-    r = ia.at_set(a, 1, new)
-    assert_close(
-        ia.lower(r),
-        np.float32([0.0, 1.0, 0.0]),
-        n_ulp=0,
-        abs_floor=np.finfo(np.float32).tiny,
-    )
-    assert_close(
-        ia.upper(r),
-        np.float32([0.0, 2.0, 0.0]),
-        n_ulp=0,
-        abs_floor=np.finfo(np.float32).tiny,
-    )
-
-
-@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_at_add_array_to_interval(representation):
     """at_add: 1 add per modified element."""
     a = _iv([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], representation=representation)
@@ -633,6 +555,9 @@ def _check_result(r, expected):
     [
         # scalar interval + scalar interval
         ((1, 2), (10, 20), (11, 22)),
+        (([0, 1], [1, 2]), ([2, -3], [4, -2]), ([2, -2], [5, 0])),
+        (([0, 1], [1, 2]), [10, -1], ([10, 0], [11, 1])),
+        ([1, 2], [3, 4], [4, 6]),
         # scalar + scalar interval
         (1, (10, 20), (11, 21)),
         # scalar interval + scalar
@@ -681,6 +606,7 @@ def test_add_full_cross_product(a, b, expected, representation):
     "a,b,expected",
     [
         ((10, 20), (1, 2), (8, 19)),
+        ((0, 2), (1, 3), (-3, 1)),
         (10, (1, 2), (8, 9)),
         ((10, 20), 1, (9, 19)),
         (10, 1, 9),
@@ -720,6 +646,7 @@ def test_subtract_full_cross_product(a, b, expected, representation):
     "a,expected",
     [
         ((1, 2), (-2, -1)),
+        (([1, -2], [3, -1]), ([-3, 1], [-1, 2])),
         (np.array([-1, 2]), np.array([1, -2])),
         (
             (np.array([-1, 2]), np.array([10, 20])),
@@ -852,50 +779,6 @@ def test_power_vectorized_array_form(representation):
     r = ia.power(a, jnp.asarray(2, dtype=jnp.int32))
     assert_close(ia.lower(r), np.float32([0.0, 4.0, 4.0]), n_ulp=2)
     assert_close(ia.upper(r), np.float32([9.0, 9.0, 9.0]), n_ulp=2)
-
-
-@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
-# ─── arbitrary_bilinear: dot and matmul bilinears ────────────────────
-
-
-def test_arbitrary_bilinear_dot_intervals(representation):
-    """Bilinear=dot product on two interval vectors. Upstream:
-    [(2,3), (5,7)] · [(11,13), (17,19)] = (61, 218).
-
-    Truth via 4-corner enumeration of the dot products: each component-
-    wise mul has 4 sign-combinations of the bounds, then sum. Lower
-    bound is sum of per-element minimums of the corner products."""
-    a = _iv(np.float32([2, 3]), np.float32([5, 7]), representation=representation)
-    b = _iv(np.float32([11, 13]), np.float32([17, 19]), representation=representation)
-    bilinear = lambda x, y: jnp.dot(x, y)
-    r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
-    # Upstream expected (61, 218) — but `arbitrary_bilinear` is
-    # conservative when both args straddle zero; here both are strictly
-    # positive so the sign-pattern split is exact. n_ulp=4 + 2 ulps for
-    # the K=2 sum.
-    assert_close(ia.lower(r), np.float32(61.0), n_ulp=6)
-    assert_close(ia.upper(r), np.float32(218.0), n_ulp=6)
-
-
-@pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
-def test_arbitrary_bilinear_matmul_diag_intervals(representation):
-    """Bilinear=matmul, both args interval-valued diagonal matrices.
-    diag([2,3]) @ [11,13] = [22, 39].
-    diag([5,7]) @ [17,19] = [85, 133].
-    Upstream test_arbitrary_bilinear case."""
-    a_lo = jnp.diag(_arr([2, 3]))
-    a_hi = jnp.diag(_arr([5, 7]))
-    b_lo = _arr([11, 13])
-    b_hi = _arr([17, 19])
-    bilinear = lambda x, y: jnp.matmul(x, y)
-    r = ia.arbitrary_bilinear(
-        ia.from_endpoints(a_lo, a_hi, like=representation),
-        ia.from_endpoints(b_lo, b_hi, like=representation),
-        bilinear,
-        assume_product=False,
-    )
-    assert_close(ia.lower(r), np.float32([22, 39]), n_ulp=4)
-    assert_close(ia.upper(r), np.float32([85, 133]), n_ulp=4)
 
 
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
@@ -2184,22 +2067,22 @@ def test_zeros_like_pass_through_on_array_input(representation):
 
 
 @pytest.mark.no_required_axes  # at_set Interval base + Interval value, fp32 fixture
-def test_at_set_interval_base_interval_value(representation):
-    """Production lines 504-507 (at_set branch 3): Interval base + Interval
-    value — replace at index in both lower and upper independently."""
-    a = _iv([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], representation=representation)
-    new = ia.from_endpoints(_arr(2.0), _arr(3.0), like=representation)
+@pytest.mark.parametrize("base_upper,new_lower,new_upper", [(0.0, 1.0, 2.0), (1.0, 2.0, 3.0)])
+def test_at_set_interval_base_interval_value(representation, base_upper, new_lower, new_upper):
+    """Assignment replaces endpoints independently for point and non-point bases."""
+    a = _iv([0.0] * 3, [base_upper] * 3, representation=representation)
+    new = ia.from_endpoints(_arr(new_lower), _arr(new_upper), like=representation)
     r = ia.at_set(a, 1, new)
     assert isinstance(r, representation)
     assert_close(
         np.asarray(ia.lower(r)),
-        np.float32([0.0, 2.0, 0.0]),
+        np.float32([0.0, new_lower, 0.0]),
         n_ulp=0,
         abs_floor=np.finfo(np.float32).tiny,
     )
     assert_close(
         np.asarray(ia.upper(r)),
-        np.float32([1.0, 3.0, 1.0]),
+        np.float32([base_upper, new_upper, base_upper]),
         n_ulp=0,
         abs_floor=np.finfo(np.float32).tiny,
     )
@@ -2833,10 +2716,24 @@ def test_scalar_radius_structure_and_scalar_queries(dtype):
     assert summed.radius.shape == (2, 3)
     np.testing.assert_array_less(np.asarray(a.radius[..., 0]) * 3.9, np.asarray(summed.radius))
     coefficients = MixedIntervalPolynomial(
-        jnp.empty((0,), dtype), ScalarRadius(jnp.ones((3,), dtype), jnp.ones((1,), dtype))
+        jnp.empty((0,), dtype), ScalarRadius(jnp.ones((3,), dtype), jnp.ones((1,), dtype)), dim=1
     )
     assert coefficients.interval_coeffs.vector_axis is None
     assert coefficients.interval_coeffs.radius.shape == (3,)
+    column = MixedIntervalPolynomial(
+        jnp.empty((0, 1), dtype),
+        ScalarRadius(jnp.ones((3, 1), dtype), jnp.ones((3, 1), dtype)),
+        dim=1,
+    )
+
+    def scalar_coefficients(poly):
+        assert poly.dim == 1 and poly.interval_coeffs.vector_axis is None
+        return poly
+
+    mapped = jax.jit(jax.vmap(scalar_coefficients, in_axes=1, out_axes=1))(column)
+    assert mapped.dim == 1 and mapped.interval_coeffs.radius.shape == (3, 1)
+    for actual, expected in zip(jax.tree.leaves(mapped), jax.tree.leaves(column), strict=True):
+        np.testing.assert_array_equal(actual, expected)
     template = ScalarRadius(jnp.asarray(0, dtype), jnp.asarray(0, dtype))
     scalar_box = ia.from_endpoints(
         jnp.zeros((3,), dtype), jnp.asarray([1, 2, 4], dtype), like=template

@@ -223,7 +223,9 @@ def envelope_roots(
     Only fixed lower-degree coefficients and an interval top degree, or all-fixed
     polynomials, are supported. Negative domains are rejected via INVALID_INPUT.
     """
-    _top_degree_layout(poly, 1)
+    if poly.dim != 1:
+        raise ValueError("Envelope roots require a univariate polynomial")
+    _top_degree_layout(poly)
     lower, upper = ia.endpoints(poly.interval_coeffs)
     top = jnp.where(jnp.asarray(side) == 1, upper, lower)
     coefficients = jnp.concatenate([poly.real_coeffs, top], axis=0)

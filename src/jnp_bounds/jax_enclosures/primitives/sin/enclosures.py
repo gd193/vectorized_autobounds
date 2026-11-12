@@ -67,7 +67,7 @@ from jnp_bounds.primitive_constants.sincos import (
     _SINCOS_T_SERIES,
     _series,
 )
-from jnp_bounds.types import ElementwiseTaylorEnclosure, Interval, IntervalRep, jax_NDArray
+from jnp_bounds.types import Interval, jax_NDArray
 
 
 def _derivative(order: int, sine: jax_NDArray, cosine: jax_NDArray) -> jax_NDArray:
@@ -216,30 +216,17 @@ def _ratio_bounds(order: int, x0: jax_NDArray, x: jax_NDArray, degree: int) -> I
     return _padded(*_ratio(s, k, x - x0, degree, fx), degree)
 
 
-def sin_linear_ratio_bounds(x0: jax_NDArray, x: jax_NDArray) -> Interval:
-    """Return an outward bound for the degree-1 sin remainder ratio."""
-    return _ratio_bounds(0, x0, x, 1)
-
-
-def sin_ratio_bounds(x0: jax_NDArray, x: jax_NDArray) -> Interval:
-    """Return an outward bound for the degree-2 sin remainder ratio."""
-    return _ratio_bounds(0, x0, x, 2)
-
-
-def sin_cubic_ratio_bounds(x0: jax_NDArray, x: jax_NDArray) -> Interval:
-    """Return an outward bound for the degree-3 sin remainder ratio."""
-    return _ratio_bounds(0, x0, x, 3)
-
-
-def _enclosure(
-    order: int, name: str, degree: int, center: jax_NDArray, region: IntervalRep
-) -> ElementwiseTaylorEnclosure:
-    function = (jnp.sin, jnp.cos)[order]
-    lower, upper = _scalar.validate(name, center, region)
-    bounds = _coefficient_bounds(order, center, lower, upper, degree)
-    return _scalar.assemble(function, center, region, degree, bounds.lower, bounds.upper)
-
-
-degree1 = functools.partial(_enclosure, 0, "sin", 1)
-degree2 = functools.partial(_enclosure, 0, "sin", 2)
-degree3 = functools.partial(_enclosure, 0, "sin", 3)
+def sincos_specs(order: int):
+    """Bind sin/cos degrees to the same periodic coefficient and ratio rules."""
+    return _scalar.specs(
+        ("sin", "cos")[order],
+        (jnp.sin, jnp.cos)[order],
+        (
+            (
+                degree,
+                functools.partial(_coefficient_bounds, order, degree=degree),
+                functools.partial(_ratio_bounds, order, degree=degree),
+            )
+            for degree in (1, 2, 3)
+        ),
+    )

@@ -32,9 +32,6 @@ from jnp_bounds.types import (
     ScalarRadius,
     TaylorEnclosure,
 )
-from jnp_bounds.utils.dim_degree_coefficients import (
-    dim_coeff_len_to_degree_cache,
-)
 
 # Mixed-precision modes accepted by ``TaylorEnclosureArithmetic``:
 #   "fp32"   storage = fp32, compute = fp32 (current fp32 path)
@@ -163,12 +160,11 @@ class TaylorEnclosureArithmetic:
 
     @property
     def dim(self) -> int:
-        # return self.trust_region.shape[-1]
         return self.trust_region.shape[0]
 
     def add(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
         """Returns the (possibly-truncated) sum of two TaylorEnclosures."""
-        sum_ab = ipoly.add(a, b, self.dim)
+        sum_ab = ipoly.add(a, b)
         return self._truncate_if_necessary(sum_ab)
 
     def arbitrary_bilinear(
@@ -237,7 +233,7 @@ class TaylorEnclosureArithmetic:
         self._validate_taylor_enclosure(a)
         self._validate_taylor_enclosure(b)
         bil_result_polynomial = ipoly.arbitrary_bilinear(
-            a, b, pairwise_bilinear, output_data_shape=output_data_shape, dim=self.dim
+            a, b, pairwise_bilinear, output_data_shape=output_data_shape
         )
         return self._truncate_if_necessary(bil_result_polynomial)
 
@@ -245,19 +241,16 @@ class TaylorEnclosureArithmetic:
         self,
         elementwise_enclosure: ElementwiseTaylorEnclosure,
         arg_enclosure: TaylorEnclosure,
-        dim_arg_enclosure: int,
     ) -> MixedIntervalPolynomial:
         """Generic JAX polynomial composition of an elementwise and an argument enclosure."""
         self._validate_taylor_enclosure(arg_enclosure)
-        if dim_arg_enclosure != self.dim:
-            raise ValueError((dim_arg_enclosure, self.dim))
         if self.composition_implementation != "jax":
             raise NotImplementedError(
                 f"JAX polynomial composition requested with composition_implementation="
                 f"{self.composition_implementation!r}; Warp composition is selected by "
                 "primitives.dispatch and never falls back to JAX"
             )
-        return ipoly.compose_polynomials(elementwise_enclosure, arg_enclosure, dim_arg_enclosure)
+        return ipoly.compose_polynomials(elementwise_enclosure, arg_enclosure)
 
     def divide(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
         raise NotImplementedError("Division is not yet implemented.")
@@ -303,6 +296,7 @@ class TaylorEnclosureArithmetic:
                     elemental_provider=selected.elemental,
                 )
                 if specialized is not None:
+                    self._validate_taylor_enclosure(specialized)
                     return specialized
             if query_region is not None:
                 raise NotImplementedError(
@@ -341,6 +335,7 @@ class TaylorEnclosureArithmetic:
                 MixedIntervalPolynomial(
                     arg_enclosure.real_coeffs,
                     expanded(arg_enclosure.interval_coeffs),
+                    dim=arg_enclosure.dim,
                     basis=arg_enclosure.basis,
                 ),
                 expanded(arg_trust_region),
@@ -350,6 +345,7 @@ class TaylorEnclosureArithmetic:
                 interval_arithmetic.scalar_radius_compact(
                     result.interval_coeffs, vector_axis=-1 if result.data_shape else None
                 ),
+                dim=result.dim,
                 basis=result.basis,
             )
         if arg_trust_region is None:
@@ -371,9 +367,7 @@ class TaylorEnclosureArithmetic:
         elementwise_enclosure = cast(
             ElementwiseTaylorEnclosure, enclose(x0, arg_trust_region, self.max_degree)
         )
-        composition_enclosure = self.compose_enclosures(
-            elementwise_enclosure, arg_enclosure, self.dim
-        )
+        composition_enclosure = self.compose_enclosures(elementwise_enclosure, arg_enclosure)
         if scalar:
             return self._truncate_if_necessary(composition_enclosure)
         # Axis 0 stores coefficients; axis 1 indexes output features.
@@ -409,16 +403,14 @@ class TaylorEnclosureArithmetic:
             from jnp_bounds.warp_kernels.api import multiply_enclosures
 
             return multiply_enclosures(a, b, self.trust_region, degree=self.max_degree)
-        product = ipoly.multiply_interval_polynomials(a, b, self.dim)
+        product = ipoly.multiply_interval_polynomials(a, b)
         return self._truncate_if_necessary(product)
 
     def _warp_product(self, a: TaylorEnclosure, b: TaylorEnclosure) -> bool:
         from jnp_bounds.warp_kernels.api import supported_product
 
         compute = _resolve_compute_dtype(self.precision_mode, a.dtype)
-        return jnp.dtype(compute) == jnp.dtype(a.dtype) and supported_product(
-            a, b, self.dim, self.max_degree
-        )
+        return jnp.dtype(compute) == jnp.dtype(a.dtype) and supported_product(a, b, self.max_degree)
 
     def negative(self, a: TaylorEnclosure) -> TaylorEnclosure:
         """Returns the negative of a TaylorEnclosure."""
@@ -426,13 +418,15 @@ class TaylorEnclosureArithmetic:
         return MixedIntervalPolynomial.create(
             real_coeffs=-a.real_coeffs,
             interval_coeffs=interval_arithmetic.negative(a.interval_coeffs),
+            dim=a.dim,
+            basis=a.basis,
         )
 
     def power(self, a: TaylorEnclosure, p: float) -> TaylorEnclosure:
         """Returns a TaylorEnclosure for a**p, of degree <= self.max_degree."""
         self._validate_taylor_enclosure(a)
         if p >= 0 and p.is_integer():
-            result = ipoly.integer_power(a, round(p), self.dim)
+            result = ipoly.integer_power(a, round(p))
             return self._truncate_if_necessary(result)
         else:
             raise NotImplementedError("Non-integer powers are not yet implemented.")
@@ -446,7 +440,9 @@ class TaylorEnclosureArithmetic:
         return ipoly.enclose_in_trust_region(a, self.trust_region, self.max_degree)
 
     def _validate_taylor_enclosure(self, a: TaylorEnclosure):
-        degree_a = dim_coeff_len_to_degree_cache[(self.dim, a.num_coeffs)]
+        if a.dim != self.dim:
+            raise ValueError(f"Polynomial dimension {a.dim} does not match arithmetic {self.dim}")
+        degree_a = a.degree
         if degree_a > self.max_degree:
             raise ValueError((degree_a, self.max_degree, a))
 
@@ -470,5 +466,8 @@ def map_over_enclosure(
             vector_axis=-1 if new_interval_coeffs.ndim > 1 else None,
         )
     return MixedIntervalPolynomial.create(
-        real_coeffs=mapped_fun(a.real_coeffs), interval_coeffs=new_interval_coeffs
+        real_coeffs=mapped_fun(a.real_coeffs),
+        interval_coeffs=new_interval_coeffs,
+        dim=a.dim,
+        basis=a.basis,
     )

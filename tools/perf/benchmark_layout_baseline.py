@@ -88,7 +88,9 @@ def _make_poly(
             jnp.empty((0, batch_size), dtype=dtype),
             jnp.empty((0, batch_size), dtype=dtype),
         )
-    return MixedIntervalPolynomial.create(real, interval, dim=dim)
+    poly = MixedIntervalPolynomial.create(real, interval, dim=dim)
+    assert poly.dtype == jnp.dtype(dtype), f"Requested {dtype_name}, got {poly.dtype}"
+    return poly
 
 
 def _make_point(dim: int, dtype_name: DTypeName) -> jax.Array:
@@ -113,7 +115,7 @@ def _time_call(fn: Callable[[], ArrayTree]) -> float:
 def _bench_metadata(
     dim: int, degree: int, dtype_name: DTypeName, batch_size: int, repeat: int
 ) -> dict[str, Any]:
-    # Pure Python metadata path that Task 4 will change first: create(), degree(), exponents().
+    # Pure Python construction and degree/exponent metadata lookup.
     # Coefficient arrays are prepared outside the timed region so this tracks constructor and
     # metadata lookup overhead rather than device allocation/transfer noise.
     prepared = _make_poly(dim, degree, dtype_name, batch_size)
@@ -130,8 +132,8 @@ def _bench_metadata(
     for _ in range(repeat):
         start = time.perf_counter()
         poly = MixedIntervalPolynomial.create(real_coeffs, interval_coeffs, dim=dim)
-        got_degree = poly.degree(dim)
-        got_exponents = poly.exponents(dim)
+        got_degree = poly.degree
+        got_exponents = poly.exponents
         _block_until_ready(got_exponents)
         if int(got_degree) != degree:
             raise AssertionError((got_degree, degree))
@@ -170,12 +172,12 @@ def _bench_jit_op(
         poly_b = _make_poly(dim, degree, dtype_name, batch_size)
 
         def call() -> ArrayTree:
-            return mpa.add(poly_a, poly_b, dim)
+            return mpa.add(poly_a, poly_b)
     elif op == "integer_power2_jit":
         poly = _make_poly(dim, degree, dtype_name, batch_size)
 
         def call() -> ArrayTree:
-            return mpa.integer_power(poly, 2, dim)
+            return mpa.integer_power(poly, 2)
     elif op == "enclose_to_degree_minus1_jit":
         if degree < 1:
             raise ValueError("degree must be >= 1")
@@ -324,6 +326,8 @@ def main() -> None:
     dims = [int(x) for x in args.dims.split(",") if x]
     degrees = [int(x) for x in args.degrees.split(",") if x]
     dtypes = [x for x in args.dtypes.split(",") if x]
+    if "float64" in dtypes:
+        jax.config.update("jax_enable_x64", True)
     batches = [int(x) for x in args.batch_sizes.split(",") if x]
     operations = [x for x in args.operations.split(",") if x]
     valid_operations = {

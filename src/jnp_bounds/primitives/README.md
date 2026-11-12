@@ -55,6 +55,8 @@ bound to all of them. A Warp factory compiles them in as constants.
 
 Only catalog primitives are bound. Resolve scalar enclosures through
 `catalog.jax_enclosure`; construct graph bounds through `taylor_bounds`.
+Scalar providers must return a polynomial with static `dim=1`. Composers retain
+`inner.dim`, which dispatch checks against the selected input dimension.
 
 ## Adding a primitive
 

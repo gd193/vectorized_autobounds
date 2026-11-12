@@ -6,8 +6,6 @@ sigmoid(x) = (1 + tanh(x/2))/2, so every sigmoid bound is the tanh bound at
 
 from __future__ import annotations
 
-import functools
-
 import jax
 import jax.numpy as jnp
 
@@ -20,7 +18,7 @@ from jnp_bounds.jax_enclosures.primitives.tanh.enclosures import (
     tanh_linear_coefficient_bounds,
     tanh_ratio_bounds,
 )
-from jnp_bounds.types import ElementwiseTaylorEnclosure, Interval, IntervalRep, jax_NDArray
+from jnp_bounds.types import Interval, jax_NDArray
 
 
 def _sigmoid_from_tanh(bounds: Interval, dtype, degree: int = 2) -> Interval:
@@ -79,23 +77,12 @@ def sigmoid_derivative_range(lower, upper):
     return Interval(jnp.maximum(bounds.lower, 0), jnp.minimum(bounds.upper, 0.25))
 
 
-_validate = functools.partial(_scalar.validate, "sigmoid")
-_assemble = functools.partial(_scalar.assemble, jax.nn.sigmoid)
-
-
-def degree2(center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
-    bounds = sigmoid_coefficient_bounds(center, lower, upper)
-    return _assemble(center, region, 2, bounds.lower, bounds.upper)
-
-
-def degree1(center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
-    bounds = sigmoid_linear_coefficient_bounds(center, lower, upper)
-    return _assemble(center, region, 1, bounds.lower, bounds.upper)
-
-
-def degree3(center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
-    bounds = sigmoid_cubic_coefficient_bounds(center, lower, upper)
-    return _assemble(center, region, 3, bounds.lower, bounds.upper)
+SPECS = _scalar.specs(
+    "sigmoid",
+    jax.nn.sigmoid,
+    (
+        (1, sigmoid_linear_coefficient_bounds, sigmoid_linear_ratio_bounds),
+        (2, sigmoid_coefficient_bounds, sigmoid_ratio_bounds),
+        (3, sigmoid_cubic_coefficient_bounds, sigmoid_cubic_ratio_bounds),
+    ),
+)

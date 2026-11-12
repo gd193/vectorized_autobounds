@@ -20,7 +20,7 @@ coefficients; native fixed coefficients are retained.
 import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.jax_enclosures.primitives._composition import _hull, _point
+from jnp_bounds.jax_enclosures.primitives._composition import _check_dimensions, _hull, _point
 from jnp_bounds.jax_enclosures.primitives._scalar import native_coefficients
 from jnp_bounds.jax_enclosures.primitives.pow.enclosures import native_function
 from jnp_bounds.jax_enclosures.protocols import JaxComposition
@@ -164,6 +164,7 @@ def compose_reciprocal(
     inner, region, *, degree, dim, supplied_range=None, elemental_provider, exponent, native
 ):
     """Specialize the reciprocal only; other static requests use generic composition."""
+    _check_dimensions(inner, region, dim)
     if (
         degree != 2
         or dim != 1
@@ -194,7 +195,7 @@ def compose_reciprocal(
     return MixedIntervalPolynomial.create(
         fixed,
         ia.from_endpoints(top.lower[None], top.upper[None], like=inner.interval_coeffs),
-        dim=1,
+        dim=inner.dim,
     )
 
 

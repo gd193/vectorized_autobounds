@@ -241,7 +241,7 @@ class WarpPrimitive:
                 )
                 for degree in self.degrees
             ),
-            compositions=(generic_composition_algorithm(),)
+            compositions=(generic_composition_algorithm(degrees=self.degrees),)
             if compositions is None
             else compositions,
         )

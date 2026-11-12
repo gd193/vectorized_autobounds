@@ -29,6 +29,26 @@ _DTYPES = [jnp.float32, jnp.float64]
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius", "scalar_radius"])
+def test_repeated_multiplication_preserves_fixed_coefficients(dtype, representation):
+    """Fixed products stay fixed until terms above the requested degree are enclosed."""
+    from jnp_bounds import interval_arithmetic as ia
+    from jnp_bounds.autobounds import taylor_bounds
+
+    build = taylor_bounds(lambda x: x * x * x * x, 3, interval_representation=representation)
+    center = jnp.ones((1,), dtype)
+    for run in (build, jax.jit(build)):
+        bounds = run(center, trust_region_size=jnp.asarray(0.25, dtype))
+        poly = bounds.polynomial_enclosure
+        assert poly.num_real_coeffs == 3 and poly.num_interval_coeffs == 1
+        np.testing.assert_array_equal(poly.real_coeffs[:, 0], [1, 4, 6])
+        for value in (0.875, 1.0, 1.125):
+            point = jnp.asarray([value], dtype)
+            lower, upper = ia.endpoints(bounds(point))
+            assert np.all(lower <= point**4) and np.all(point**4 <= upper)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("counts", [(3, 2), (3, 0), (0, 1), (1, 0)])
@@ -87,7 +107,7 @@ def test_affine_dot_coefficient_blocks(
     push = ie._dot_general_pushforward_fun(arithmetic)
 
     def run(poly, point):
-        const = ie.constant_intermediate_enclosure(point)
+        const = ie.constant_intermediate_enclosure(point, dim=1)
         varying = ie.IntermediateEnclosure(poly)
         lhs, rhs = (varying, const) if reverse else (const, varying)
         return push(lhs, rhs, eqn.outvars, **eqn.params)[0].enclosure
@@ -135,7 +155,7 @@ def test_affine_dot_outer_vmap_and_precision(dtype, algorithm):
     w = jnp.arange(12, dtype=dtype).reshape(4, 3) / 8
     real = jnp.arange(18, dtype=dtype).reshape(2, 3, 3) / 16
     lo = real[:1] - dtype(0.25)
-    poly = MixedIntervalPolynomial.create(real, Interval(lo, lo + dtype(0.5)))
+    poly = MixedIntervalPolynomial.create(real, Interval(lo, lo + dtype(0.5)), dim=1)
     params = {
         "dimension_numbers": (((1,), (0,)), ((), ())),
         "precision": precision,
@@ -151,7 +171,7 @@ def test_affine_dot_outer_vmap_and_precision(dtype, algorithm):
 
     def run(poly, w):
         return push(
-            ie.constant_intermediate_enclosure(w),
+            ie.constant_intermediate_enclosure(w, dim=1),
             ie.IntermediateEnclosure(poly),
             eqn.outvars,
             **eqn.params,
@@ -219,7 +239,7 @@ def test_affine_dot_explicit_sharding(dtype, compiled, reverse, case):
         def run(poly, point, *, explicit):
             varying, constant = (
                 ie.IntermediateEnclosure(poly),
-                ie.constant_intermediate_enclosure(point),
+                ie.constant_intermediate_enclosure(point, dim=1),
             )
             lhs, rhs = (varying, constant) if reverse else (constant, varying)
             params = dict(eqn.params, out_sharding=eqn.params["out_sharding"] if explicit else None)
@@ -228,7 +248,7 @@ def test_affine_dot_explicit_sharding(dtype, compiled, reverse, case):
         for interval_count in (0, 1):
             lo = jnp.full((interval_count, *variable.shape), 0.5, dtype)
             poly = MixedIntervalPolynomial.create(
-                jnp.stack((variable, variable * 2)), Interval(lo, lo + 1)
+                jnp.stack((variable, variable * 2)), Interval(lo, lo + 1), dim=1
             )
             build = lambda p, w: run(p, w, explicit=True)
             actual = (jax.jit(build) if compiled else build)(poly, point)
@@ -261,9 +281,9 @@ def test_affine_dot_rejects_unsupported_sharding(dtype):
         2, Interval(jnp.array([-1], dtype), jnp.array([1], dtype))
     )
     with pytest.raises(NotImplementedError, match=r"NamedSharding or None.*SingleDeviceSharding"):
-        ie._dot_general_pushforward_fun(arithmetic)(  # pyright: ignore[reportPrivateUsage]
-            ie.constant_intermediate_enclosure(a),
-            ie.constant_intermediate_enclosure(b),
+        ie._dot_general_pushforward_fun(arithmetic)(
+            ie.constant_intermediate_enclosure(a, dim=1),
+            ie.constant_intermediate_enclosure(b, dim=1),
             eqn.outvars,
             **dict(eqn.params, out_sharding=SingleDeviceSharding(jax.devices()[0])),
         )
@@ -311,14 +331,15 @@ pytestmark = pytest.mark.required_axes(
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_constant_intermediate_enclosure_structural(dtype):
+@pytest.mark.parametrize("dim", [1, 3])
+def test_constant_intermediate_enclosure_structural(dtype, dim):
     """Structural: returned IntermediateEnclosure has
       - real_coeffs == [val] expanded along axis 0
       - empty interval_coeffs (zero-length)
       - trust_region = [val, val] (degenerate)
     Dtype must be preserved."""
     val = jnp.asarray([1.0, 2.0, 3.0], dtype=dtype)
-    inter = ie.constant_intermediate_enclosure(val)
+    inter = ie.constant_intermediate_enclosure(val, dim=dim)
 
     # Trust region is the degenerate point [val, val].
     assert np.array_equal(np.asarray(inter.trust_region.lower), np.asarray(val))
@@ -328,6 +349,7 @@ def test_constant_intermediate_enclosure_structural(dtype):
     # Enclosure has 1 real coeff (the constant), 0 interval coeffs.
     enc = inter.enclosure
     assert isinstance(enc, MixedIntervalPolynomial)
+    assert enc.dim == dim and enc.degree == 0
     assert enc.real_coeffs.shape == (1, *val.shape)
     assert np.array_equal(np.asarray(enc.real_coeffs[0]), np.asarray(val))
     assert enc.interval_coeffs.lower.shape == (0, *val.shape)
@@ -342,7 +364,8 @@ def test_constant_intermediate_enclosure_structural(dtype):
 def test_constant_intermediate_enclosure_scalar_input(dtype):
     """Scalar input — real_coeffs gets a leading axis of length 1."""
     val = jnp.asarray(0.5, dtype=dtype)
-    inter = ie.constant_intermediate_enclosure(val)
+    inter = ie.constant_intermediate_enclosure(val, dim=3)
+    assert inter.enclosure.dim == 3
     assert inter.enclosure.real_coeffs.shape == (1,)
     assert float(inter.enclosure.real_coeffs[0]) == 0.5
     assert inter.trust_region.lower.dtype == dtype
@@ -406,12 +429,13 @@ def test_pass_thru_pushforward_fun_applies_primitive_to_each_coeff(dtype):
     reshape primitive: the output's real_coeffs[0] must equal
     ``primitive.bind(real_coeffs[0], **params)``."""
     val = jnp.asarray([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=dtype)
-    inter = ie.constant_intermediate_enclosure(val)
+    inter = ie.constant_intermediate_enclosure(val, dim=2)
     fn = ie._pass_thru_pushforward_fun(jax.lax.reshape_p)
     # Trace reshape to get its params.
     jaxpr = jax.make_jaxpr(lambda v: v.reshape(6))(val).jaxpr
     eqn = next(e for e in jaxpr.eqns if e.primitive is jax.lax.reshape_p)
     out_enc = fn(inter, **eqn.params)[0].enclosure
+    assert out_enc.dim == inter.enclosure.dim == 2
     # The constant's only coeff (val) reshaped to (6,) lives at axis 0.
     assert out_enc.real_coeffs.shape == (1, 6)
     expected = val.reshape(6)
@@ -605,8 +629,8 @@ def test_pushforward_funs_add_two_constants_numeric(dtype):
     tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
     arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
     funs = ie.pushforward_funs(arithmetic)
-    a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, -1.0], dtype=dtype))
-    b = ie.constant_intermediate_enclosure(jnp.asarray([0.5, 4.0], dtype=dtype))
+    a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, -1.0], dtype=dtype), dim=1)
+    b = ie.constant_intermediate_enclosure(jnp.asarray([0.5, 4.0], dtype=dtype), dim=1)
     out_enc = funs[jax.lax.add_p](a, b)[0].enclosure
     # Constants only have a degree-0 (single real) coefficient.
     assert out_enc.real_coeffs.shape[0] == 1
@@ -623,7 +647,7 @@ def test_pushforward_funs_integer_pow_on_constant_numeric(dtype):
     tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
     arithmetic = ea.TaylorEnclosureArithmetic(max_degree=3, trust_region=tr)
     funs = ie.pushforward_funs(arithmetic)
-    a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, 3.0], dtype=dtype))
+    a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, 3.0], dtype=dtype), dim=1)
     out_enc = funs[jax.lax.integer_pow_p](a, y=3)[0].enclosure
     assert out_enc.real_coeffs.shape[0] == 1
     assert np.allclose(
@@ -639,7 +663,7 @@ def test_pushforward_funs_neg_numeric(dtype):
     tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
     arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
     funs = ie.pushforward_funs(arithmetic)
-    a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, -0.5], dtype=dtype))
+    a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, -0.5], dtype=dtype), dim=1)
     out_enc = funs[jax.lax.neg_p](a)[0].enclosure
     assert np.array_equal(np.asarray(out_enc.real_coeffs[0]), np.asarray([-2.0, 0.5]))
 
@@ -758,7 +782,7 @@ def test_interpreter_native_multiple_results_and_dropvar(dtype):
     point = jnp.asarray([2.0], dtype)
     context = _interpreter_context(dtype)
     graph = tracing.plan(jax.make_jaxpr(lambda x: primitive.bind(x)[1])(point), context.registry)
-    outputs = evaluate(graph, (Value(ie.constant_intermediate_enclosure(point)),), context)
+    outputs = evaluate(graph, (Value(ie.constant_intermediate_enclosure(point, dim=1)),), context)
     assert len(outputs) == 1
     assert outputs[0].intermediate.enclosure.real_coeffs.shape == (1, 1)
     np.testing.assert_array_equal(outputs[0].intermediate.constant_value(), point + 1)
@@ -779,9 +803,9 @@ def test_recursive_call_preserves_static_magnitude_and_shared_outputs(dtype):
     outputs = evaluate(
         graph,
         (
-            Value(ie.constant_intermediate_enclosure(weight), magnitude=magnitude),
-            Value(ie.constant_intermediate_enclosure(exponent), static=exponent),
-            Value(ie.constant_intermediate_enclosure(points), mapped=True),
+            Value(ie.constant_intermediate_enclosure(weight, dim=1), magnitude=magnitude),
+            Value(ie.constant_intermediate_enclosure(exponent, dim=1), static=exponent),
+            Value(ie.constant_intermediate_enclosure(points, dim=1), mapped=True),
         ),
         context,
     )
@@ -807,7 +831,9 @@ def test_interpreter_reports_invalid_rule_output_with_source(dtype, monkeypatch)
     monkeypatch.setattr(
         ie,
         "apply",
-        lambda *args, **kwargs: (ie.constant_intermediate_enclosure(jnp.zeros((2,), dtype)),),
+        lambda *args, **kwargs: (
+            ie.constant_intermediate_enclosure(jnp.zeros((2,), dtype), dim=1),
+        ),
     )
     with pytest.raises(ValueError, match=r"shape_check: sin.*Expected output shape"):
         evaluate(graph, (Value(ie.IntermediateEnclosure(identity)),), context)
@@ -855,11 +881,11 @@ def test_interpreter_observes_actual_fused_operation(dtype, optimize, monkeypatc
         fused_operation,
         len(graph.operations),
         lambda values: (
-            ie.constant_intermediate_enclosure(values[0].intermediate.constant_value() + 3),
+            ie.constant_intermediate_enclosure(values[0].intermediate.constant_value() + 3, dim=1),
         ),
     )
     monkeypatch.setattr(graph_optimizations, "candidates", lambda *args: {0: (fusion,)})
-    outputs = evaluate(graph, (Value(ie.constant_intermediate_enclosure(point)),), context)
+    outputs = evaluate(graph, (Value(ie.constant_intermediate_enclosure(point, dim=1)),), context)
     np.testing.assert_array_equal(outputs[0].intermediate.constant_value(), point + 3)
     assert len(events) == (1 if optimize else 2)
     assert len(events[0][0].eqns) == (2 if optimize else 1)

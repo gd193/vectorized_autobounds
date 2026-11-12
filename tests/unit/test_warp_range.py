@@ -13,7 +13,7 @@ from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.types import Interval, MidpointRadius
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
 from jnp_bounds.warp_kernels.api import polynomial_range, supported_range
-from tests.unit.test_warp_product import HIGH, LOW, OFFSETS, exact_range, layouts, operand
+from tests._polynomial_references import HIGH, LOW, OFFSETS, exact_range, layouts, operand
 
 pytestmark = pytest.mark.warp
 jax.config.update("jax_enable_x64", True)
@@ -39,8 +39,8 @@ def endpoints(value):
 @pytest.mark.parametrize("dim,degree,layout", CASES)
 def test_range_contains_polynomial_on_box(dtype, representation, dim, degree, layout):
     """Exact containment of every pointwise polynomial range on an offset grid."""
-    poly = operand(layouts(dim, degree)[layout], dtype, representation, 0, shape=(3,))
-    assert supported_range(poly, dim)
+    poly = operand(layouts(dim, degree)[layout], dtype, representation, 0, shape=(3,), dim=dim)
+    assert supported_range(poly)
     result = jax.jit(lambda p: polynomial_range(p, *box(dim, dtype)))(poly)
     assert type(result) is representation
     lower, upper = endpoints(result)
@@ -57,7 +57,7 @@ def test_range_contains_polynomial_on_box(dtype, representation, dim, degree, la
 @pytest.mark.parametrize("dim,degree", [(1, 3), (2, 2), (3, 1), (3, 2), (3, 3)])
 def test_range_agrees_with_eval(dtype, dim, degree):
     """Same algorithm as eval: no wider than eval beyond rounding."""
-    poly = operand(layouts(dim, degree)["top"], dtype, Interval, 2, shape=(5,))
+    poly = operand(layouts(dim, degree)["top"], dtype, Interval, 2, shape=(5,), dim=dim)
     lower, upper = box(dim, dtype)
     warp = endpoints(polynomial_range(poly, lower, upper))
     reference = endpoints(ipoly.eval(poly, Interval(lower=lower, upper=upper)))
@@ -68,7 +68,7 @@ def test_range_agrees_with_eval(dtype, dim, degree):
 
 def test_batched_boxes_match_single_boxes():
     dim, dtype = 3, np.float32
-    poly = operand(layouts(dim, 2)["top"], dtype, Interval, 1, shape=(2, 3))
+    poly = operand(layouts(dim, 2)["top"], dtype, Interval, 1, shape=(2, 3), dim=dim)
     lows = jnp.asarray([[LOW] * dim, [0.0] * dim, [-0.125, 0.0, -0.25]], dtype)
     highs = jnp.asarray([[HIGH] * dim, [0.125] * dim, [0.0, 0.25, 0.125]], dtype)
     batched = endpoints(polynomial_range(poly, lows, highs, batched=True))
@@ -85,11 +85,11 @@ def test_scalar_radius_range_compact_batch_and_vmap(dtype):
     from jnp_bounds.types import MixedIntervalPolynomial, ScalarRadius
 
     dim = 2
-    poly = operand(layouts(dim, 2)["top"], dtype, ScalarRadius, 1, shape=(2, 4))
+    poly = operand(layouts(dim, 2)["top"], dtype, ScalarRadius, 1, shape=(2, 4), dim=dim)
     lows = jnp.asarray([[LOW, LOW], [-0.125, 0.0]], dtype)
     highs = jnp.asarray([[HIGH, HIGH], [0.0, 0.125]], dtype)
     dense = MixedIntervalPolynomial.create(
-        poly.real_coeffs, ia.scalar_radius_expand(poly.interval_coeffs)
+        poly.real_coeffs, ia.scalar_radius_expand(poly.interval_coeffs), dim=poly.dim
     )
     result = jax.jit(lambda p: polynomial_range(p, lows, highs, batched=True))(poly)
     reference = polynomial_range(dense, lows, highs, batched=True)
@@ -187,7 +187,7 @@ def test_scalar_radius_ray_roots_read_compact_coefficients(dtype, degree):
 def test_per_column_boxes_match_single_boxes():
     """A [D, columns] box gives each column its own region."""
     dim, dtype = 2, np.float64
-    poly = operand(layouts(dim, 2)["top"], dtype, Interval, 3, shape=(4,))
+    poly = operand(layouts(dim, 2)["top"], dtype, Interval, 3, shape=(4,), dim=dim)
     lows = jnp.asarray(np.linspace(LOW, 0, 4)[None].repeat(dim, 0), dtype)
     highs = jnp.asarray(np.linspace(0.0625, HIGH, 4)[None].repeat(dim, 0), dtype)
     per_column = endpoints(polynomial_range(poly, lows, highs))
@@ -199,7 +199,9 @@ def test_per_column_boxes_match_single_boxes():
 
 def test_vmap_matches_individual_launches():
     dim, dtype = 3, np.float32
-    polys = [operand(layouts(dim, 2)["top"], dtype, Interval, s, shape=(2,)) for s in range(3)]
+    polys = [
+        operand(layouts(dim, 2)["top"], dtype, Interval, s, shape=(2,), dim=dim) for s in range(3)
+    ]
     boxes = [box(dim, dtype, LOW * (s + 1) / 2, HIGH) for s in range(3)]
     stack = lambda xs: jax.tree.map(lambda *v: jnp.stack(v), *xs)
     lows, highs = (jnp.stack([b[i] for b in boxes]) for i in (0, 1))
@@ -212,10 +214,13 @@ def test_vmap_matches_individual_launches():
 
 def test_supported_range_rejections():
     dim, dtype = 3, np.float32
-    assert not supported_range(operand((1, 0), dtype, Interval, 0), dim)
-    assert not supported_range(operand(layouts(dim, 4)["top"], dtype, Interval, 0), dim)
-    assert not supported_range(operand((1, 9), dtype, Interval, 0), dim)
-    assert not supported_range(operand(layouts(4, 2)["top"], dtype, Interval, 0), 4)
+    assert not supported_range(operand((1, 0), dtype, Interval, 0, dim=dim))
+    assert not supported_range(operand(layouts(dim, 4)["top"], dtype, Interval, 0, dim=dim))
+    assert not supported_range(operand((1, 9), dtype, Interval, 0, dim=dim))
+    assert not supported_range(operand(layouts(4, 2)["top"], dtype, Interval, 0, dim=4))
+    poly = operand(layouts(dim, 2)["top"], dtype, Interval, 0, dim=dim)
+    with pytest.raises(ValueError, match="dimensions must match"):
+        polynomial_range(poly, *box(1, dtype))
 
 
 @pytest.mark.parametrize("batched", [False, True])
@@ -224,8 +229,8 @@ def test_range_over_box_routes_or_raises(batched):
     lower, upper = box(dim, dtype)
     if batched:
         lower, upper = jnp.stack([lower, lower / 2]), jnp.stack([upper, upper / 2])
-    poly = operand(layouts(dim, 2)["top"], dtype, Interval, 0, shape=(2,))
-    unsupported = operand((1, 9), dtype, Interval, 0, shape=(2,))
+    poly = operand(layouts(dim, 2)["top"], dtype, Interval, 0, shape=(2,), dim=dim)
+    unsupported = operand((1, 9), dtype, Interval, 0, shape=(2,), dim=dim)
     jax_result = endpoints(ipoly.range_over_box(poly, lower, upper, batched=batched))
     warp_result = endpoints(
         ipoly.range_over_box(poly, lower, upper, implementation="warp", batched=batched)

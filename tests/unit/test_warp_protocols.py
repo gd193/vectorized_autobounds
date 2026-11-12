@@ -150,6 +150,20 @@ def test_registry_contracts():
     with pytest.raises(ValueError, match="already registered"):
         register_warp_only("test_identity", "test/identity")
 
+    from jnp_bounds.warp_kernels.common.primitive import WarpPrimitive
+    from jnp_bounds.warp_kernels.primitives.exp.enclosures import native, ratio, setup, top
+
+    for degrees in ((1,), (2,), (3,), (1, 3)):
+        primitive = WarpPrimitive(
+            "test_partial_exp", degrees, ratio=ratio, native=native, top=top, setup=setup
+        )
+        implementation = primitive.implementation()
+        assert tuple(spec.degree for spec in implementation.enclosures) == degrees
+        assert (
+            tuple(row.degree for row in implementation.algorithm("generic").capabilities) == degrees
+        )
+        assert primitive.implementation(compositions=()).compositions == ()
+
 
 @pytest.mark.parametrize("primitive", sorted(PRIMITIVES))
 def test_provider_capabilities(primitive):
@@ -288,6 +302,17 @@ def test_unsupported_warp_composition_raises(implementation):
     )
     with pytest.raises(NotImplementedError, match=rf"No {implementation} composition.*degree 4"):
         arithmetic.get_elementwise_fun("sin")(inner)
+    from jnp_bounds.warp_kernels.api import compose_enclosure
+
+    with pytest.raises(ValueError, match="dimensions must match"):
+        compose_enclosure(
+            inner,
+            Interval(-jnp.ones(2), jnp.ones(2)),
+            primitive="softplus",
+            algorithm="softplus_cheap",
+            degree=2,
+            fused=implementation == "warp_fused",
+        )
 
 
 @pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
@@ -300,7 +325,7 @@ def test_jax_polynomial_composition_rejects_warp_configuration(implementation):
         dim=1,
     )
     with pytest.raises(NotImplementedError, match="never falls back to JAX"):
-        arithmetic.compose_enclosures(inner, inner, 1)
+        arithmetic.compose_enclosures(inner, inner)
 
 
 def test_unregistered_storage_is_rejected():

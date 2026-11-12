@@ -24,9 +24,6 @@ from jnp_bounds.utils.types import (
     DimDegreeExponentsCacheValueJNP,
     DimDegreeExponentsCacheValueNP,
     DimDegreeExponentsCacheValueStatic,
-    LowHighAdditionCacheValueJNP,
-    LowHighAdditionCacheValueNP,
-    LowHighAdditionCacheValueStatic,
     PowerHelperCacheValueJNP,
     PowerHelperCacheValueNP,
     PowerHelperCacheValueStatic,
@@ -71,14 +68,6 @@ class PolynomialLayout(Protocol):
     def degree_for_coeff_len(self, coeff_len: int) -> int: ...
 
     def num_coeffs_leq(self, leq_degree: int) -> int: ...
-
-    def low_degree_indices(self, high_degree: int) -> LowHighAdditionCacheValueNP: ...
-
-    def low_degree_indices_np(self, low_degree: int) -> LowHighAdditionCacheValueNP: ...
-
-    def low_degree_indices_static(self, low_degree: int) -> LowHighAdditionCacheValueStatic: ...
-
-    def low_degree_indices_jnp(self, low_degree: int) -> LowHighAdditionCacheValueJNP: ...
 
     def bilinear_metadata_np(self, degree_b: int) -> BilinearExponentsCacheValueNP: ...
 
@@ -142,26 +131,6 @@ class MonomialLayout:
 
     def num_coeffs_leq(self, leq_degree: int) -> int:
         return dim_degree_leq_degree_cache[(self.dim, self.degree, leq_degree)]
-
-    def low_degree_indices(self, high_degree: int) -> LowHighAdditionCacheValueNP:
-        from jnp_bounds.utils.addition import low_high_addition_cache
-
-        return low_high_addition_cache.np[(self.dim, self.degree, high_degree)]
-
-    def low_degree_indices_np(self, low_degree: int) -> LowHighAdditionCacheValueNP:
-        from jnp_bounds.utils.addition import low_high_addition_cache
-
-        return low_high_addition_cache.np[(self.dim, low_degree, self.degree)]
-
-    def low_degree_indices_static(self, low_degree: int) -> LowHighAdditionCacheValueStatic:
-        from jnp_bounds.utils.addition import low_high_addition_cache
-
-        return low_high_addition_cache.static[(self.dim, low_degree, self.degree)]
-
-    def low_degree_indices_jnp(self, low_degree: int) -> LowHighAdditionCacheValueJNP:
-        from jnp_bounds.utils.addition import low_high_addition_cache
-
-        return low_high_addition_cache.jnp[(self.dim, low_degree, self.degree)]
 
     def bilinear_metadata_np(self, degree_b: int) -> BilinearExponentsCacheValueNP:
         from jnp_bounds.utils.bilinear import bilinear_exponents_cache

@@ -7,7 +7,7 @@ integration, e2e) on the same physical GPU.
 
 Set at module import time so it lands before any `import jax` in test
 modules (pytest imports conftest before collecting tests). Honors a
-caller-set CUDA_VISIBLE_DEVICES; otherwise pins to GPU 1.
+caller-set CUDA_VISIBLE_DEVICES; otherwise pins to GPU 0.
 """
 
 import os
@@ -125,7 +125,7 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
         )
         if marker_list is not None:
             return True
-    return False
+    return None
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

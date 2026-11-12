@@ -677,7 +677,7 @@ def test_coefficient_major_batched_affine_matches_forward_ad(dtype, dim, width):
     assert coeffs.shape == (dim + 1, 5, width)
     np.testing.assert_array_equal(coeffs[0], value)
     # Monomial linear coefficient order follows the existing exponent table.
-    exponents = np.asarray(bounds.polynomial_enclosure.exponents(dim))[1:]
+    exponents = np.asarray(bounds.polynomial_enclosure.exponents)[1:]
     np.testing.assert_array_equal(coeffs[1:], np.einsum("bhd,cd->cbh", derivative, exponents))
     points = centers + jnp.asarray(0.03125, dtype)
     np.testing.assert_array_equal(

@@ -113,23 +113,14 @@ def rules(dtype, degree, functions):
         rule = turning_point_range_function(
             dtype,
             ratio,
-            (
-                (-source._SWISH_B, source._SWISH_HESSIAN_TROUGH),
-                (0.0, source._SWISH_HESSIAN_PEAK),
-                (source._SWISH_B, source._SWISH_HESSIAN_TROUGH),
-            ),
+            source.HESSIAN_TURNS,
             symmetric_window=inner,
         )
     else:
         rule = turning_point_range_function(
             dtype,
             ratio,
-            (
-                (-source._SWISH_C2, -source._SWISH_CUBIC_C2),
-                (-source._SWISH_C1, source._SWISH_CUBIC_C1),
-                (source._SWISH_C1, -source._SWISH_CUBIC_C1),
-                (source._SWISH_C2, source._SWISH_CUBIC_C2),
-            ),
+            source.CUBIC_TURNS,
         )
     return {"TOP": rule}
 
@@ -153,10 +144,7 @@ def derivative_range_function(dtype: type) -> wp.Function:
     return from_endpoints(
         dtype,
         SWISH.ratio(dtype, 1),
-        (
-            (-source._SWISH_A, source._SWISH_SLOPE_TROUGH),
-            (source._SWISH_A, source._SWISH_SLOPE_PEAK),
-        ),
+        source.SLOPE_TURNS,
     )
 
 

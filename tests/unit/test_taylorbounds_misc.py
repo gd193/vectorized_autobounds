@@ -13,7 +13,6 @@ from jnp_bounds import interval_arithmetic
 from jnp_bounds.autobounds import TaylorBounds, taylor_bounds
 from jnp_bounds.enclosure_arithmetic import map_over_enclosure
 from jnp_bounds.types import Interval, MixedIntervalPolynomial
-from jnp_bounds.utils.numeric import pow_kth_deriv_sign
 from tests._helpers import assert_close
 
 
@@ -89,6 +88,7 @@ def test_taylor_bounds_pytree_roundtrip(dtype: Any) -> None:
     rebuilt = jax.tree_util.tree_unflatten(treedef, leaves)
 
     assert isinstance(rebuilt, TaylorBounds)
+    assert rebuilt.polynomial_enclosure.dim == poly.dim == 1
     assert_close(rebuilt.x0, bounds.x0, n_ulp=0, abs_floor=np.finfo(np.float32).tiny)
     assert_close(
         rebuilt.polynomial_enclosure.real_coeffs,
@@ -133,6 +133,7 @@ def test_batched_bounds_returns_and_static_pytree(dtype: Any, case: str) -> None
         np.testing.assert_array_equal(rebuilt.x0, centers)
         expected = jax.vmap(forward, in_axes=(None, 0))(params, points)
         poly = rebuilt.polynomial_enclosure
+        assert poly.dim == centers.shape[-1]
         assert poly.real_coeffs.shape == (3 if case == "identity" else 1, *expected.shape)
         assert poly.interval_coeffs.lower.shape == (0, *expected.shape)
         assert poly.interval_coeffs.upper.shape == (0, *expected.shape)
@@ -337,31 +338,6 @@ def test_map_over_enclosure_maps_real_and_interval_coefficients() -> None:
         n_ulp=0,
         abs_floor=np.finfo(np.float32).tiny,
     )
-
-
-@pytest.mark.parametrize(
-    "x_sign,p,k,expected",
-    [
-        (1, 3.0, 0, 1),
-        (1, 3.0, 4, 0),
-        (1, -1.0, 1, -1),
-        (-1, 4.0, 1, -1),
-        (-1, 4.0, 2, 1),
-        (-1, 3.0, 3, 1),
-    ],
-)
-def test_pow_kth_deriv_sign_matches_closed_form(
-    x_sign: int, p: float, k: int, expected: int
-) -> None:
-    assert pow_kth_deriv_sign(x_sign, p, k) == expected
-
-
-@pytest.mark.parametrize("args", [(0, 2.0, 1), (-1, 0.5, 1)])
-def test_pow_kth_deriv_sign_rejects_invalid_domains(
-    args: tuple[int, float, int],
-) -> None:
-    with pytest.raises(ValueError):
-        pow_kth_deriv_sign(*args)
 
 
 @pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])

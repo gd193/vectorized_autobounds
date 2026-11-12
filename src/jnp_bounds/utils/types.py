@@ -29,17 +29,6 @@ DimCoeffLenCacheKey: TypeAlias = tuple[
 ]
 
 
-################### Caches for addition of Polynomails with different Degrees ###################
-LowHighAdditionCacheKey: TypeAlias = tuple[
-    int,  # dim
-    int,  # low_degree
-    int,  # high_degree
-]
-LowHighAdditionCacheValueNP: TypeAlias = tuple[np_NDArray[np.intp]]
-LowHighAdditionCacheValueJNP: TypeAlias = tuple[jnp_Int[jnp_NDArray, "n_coeffs_low_degree"]]
-LowHighAdditionCacheValueStatic: TypeAlias = tuple[tuple[int, ...]]
-
-
 ################### Caches for Integer Power of Polynomials ###################
 PowerHelperCacheKey: TypeAlias = tuple[
     int,  # dim

@@ -62,7 +62,7 @@ def _broadcast_in_dim_pushforward_fun(
 
 
 def constant_intermediate_enclosure(
-    val: jax_NDArray, *, like: IntervalRep | None = None
+    val: jax_NDArray, *, dim: int, like: IntervalRep | None = None
 ) -> IntermediateEnclosure:
     val = jnp.asarray(val)
     # Pin empty interval-coeff arrays to val's dtype: under x64=True with
@@ -73,7 +73,7 @@ def constant_intermediate_enclosure(
     empty = jnp.empty((0, *val.shape), dtype=val.dtype)
     return IntermediateEnclosure(
         enclosure=MixedIntervalPolynomial.create(
-            jnp.expand_dims(val, axis=0), interval_arithmetic.from_point(empty, like=like)
+            jnp.expand_dims(val, axis=0), interval_arithmetic.from_point(empty, like=like), dim=dim
         ),
         trust_region=interval_arithmetic.from_point(val, like=like),
     )

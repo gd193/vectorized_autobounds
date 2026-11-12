@@ -301,7 +301,7 @@ def taylor_bounds(
         inputs = tuple(
             interpreter.Value(
                 intermediate_enclosures.constant_intermediate_enclosure(
-                    jnp.asarray(value), like=trust_region
+                    jnp.asarray(value), dim=base_arithmetic.dim, like=trust_region
                 ),
                 magnitude=magnitude,
             )

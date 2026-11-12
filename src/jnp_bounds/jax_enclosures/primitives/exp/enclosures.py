@@ -37,7 +37,7 @@ import numpy as np
 from jnp_bounds.jax_enclosures.primitives import _scalar
 from jnp_bounds.jax_enclosures.primitives._numerics import _horner
 from jnp_bounds.primitive_constants.exp import _EXP_T_SERIES, _K_EXP, _series
-from jnp_bounds.types import ElementwiseTaylorEnclosure, Interval, IntervalRep, jax_NDArray
+from jnp_bounds.types import Interval, jax_NDArray
 
 
 def _ratio_bounds(x0: jax_NDArray, x: jax_NDArray, degree: int) -> Interval:
@@ -105,16 +105,13 @@ def exp_coefficient_bounds(
     return Interval(_ratio_bounds(x0, lower, degree).lower, _ratio_bounds(x0, upper, degree).upper)
 
 
-_validate = functools.partial(_scalar.validate, "exp")
-_assemble = functools.partial(_scalar.assemble, jnp.exp)
-
-
-def _enclosure(degree: int, center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
-    bounds = exp_coefficient_bounds(center, lower, upper, degree)
-    return _assemble(center, region, degree, bounds.lower, bounds.upper)
-
-
-degree1 = functools.partial(_enclosure, 1)
-degree2 = functools.partial(_enclosure, 2)
-degree3 = functools.partial(_enclosure, 3)
+SPECS = _scalar.specs(
+    "exp",
+    jnp.exp,
+    (
+        (degree, functools.partial(exp_coefficient_bounds, degree=degree), ratio)
+        for degree, ratio in enumerate(
+            (exp_linear_ratio_bounds, exp_ratio_bounds, exp_cubic_ratio_bounds), start=1
+        )
+    ),
+)

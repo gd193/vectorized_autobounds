@@ -36,6 +36,27 @@ def _contains(lower: jax_NDArray, upper: jax_NDArray, point: float) -> jax_NDArr
     )
 
 
+def _derivative_extrema(lower, upper, *, ratio, turns, like):
+    """Coincident-ratio endpoint hull and contained turning points, with existing guards."""
+    left, right = ratio(lower, lower), ratio(upper, upper)
+    lo = jnp.minimum(left.lower, right.lower)
+    hi = jnp.maximum(left.upper, right.upper)
+    turning = jnp.zeros_like(lower, dtype=bool)
+    for point, value in turns:
+        inside = _contains(lower, upper, point)
+        bounds = _padded_constant(value, like)
+        lo = jnp.where(inside, jnp.minimum(lo, bounds.lower), lo)
+        hi = jnp.where(inside, jnp.maximum(hi, bounds.upper), hi)
+        turning = turning | inside
+    return Interval(lo, hi), turning
+
+
+def derivative_range_from_ratios(lower, upper, *, linear_ratio, turns):
+    """Range of f' from coincident degree-one ratios and every stationary point."""
+    bounds, _ = _derivative_extrema(lower, upper, ratio=linear_ratio, turns=turns, like=lower)
+    return bounds
+
+
 def _endpoint_or_range(
     ratio_bounds: Callable[[jax_NDArray, jax_NDArray, int], Interval],
     x0: jax_NDArray,
@@ -51,19 +72,24 @@ def _endpoint_or_range(
     contained turning points (Corollary 1).
     """
     left, right = ratio_bounds(x0, lower, degree), ratio_bounds(x0, upper, degree)
-    at_lower, at_upper = ratio_bounds(lower, lower, degree), ratio_bounds(upper, upper, degree)
-    lo = jnp.minimum(at_lower.lower, at_upper.lower)
-    hi = jnp.maximum(at_lower.upper, at_upper.upper)
-    turning = jnp.zeros_like(lower, dtype=bool)
-    for point, value in turns:
-        inside = _contains(lower, upper, point)
-        bounds = _padded_constant(value, x0)
-        lo = jnp.where(inside, jnp.minimum(lo, bounds.lower), lo)
-        hi = jnp.where(inside, jnp.maximum(hi, bounds.upper), hi)
-        turning = turning | inside
+    bounds, turning = _derivative_extrema(
+        lower, upper, ratio=lambda a, b: ratio_bounds(a, b, degree), turns=turns, like=x0
+    )
     return Interval(
-        jnp.where(turning, lo, jnp.minimum(left.lower, right.lower)),
-        jnp.where(turning, hi, jnp.maximum(left.upper, right.upper)),
+        jnp.where(turning, bounds.lower, jnp.minimum(left.lower, right.lower)),
+        jnp.where(turning, bounds.upper, jnp.maximum(left.upper, right.upper)),
+    )
+
+
+def _quadratic_window_bounds(ratio_bounds, x0, lower, upper, *, window, turns):
+    """Symmetric quadratic rule inside the caller's window, endpoint/range rule outside."""
+    left = ratio_bounds(x0, lower, 2)
+    right = ratio_bounds(x0, upper, 2)
+    peak = ratio_bounds(x0, jnp.clip(-x0, lower, upper), 2)
+    outside = _endpoint_or_range(ratio_bounds, x0, lower, upper, 2, turns)
+    return Interval(
+        jnp.where(window, jnp.minimum(left.lower, right.lower), outside.lower),
+        jnp.where(window, peak.upper, outside.upper),
     )
 
 

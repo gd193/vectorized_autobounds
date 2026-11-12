@@ -114,7 +114,9 @@ def test_cubic_deflation_recovers_small_roots(dtype, representation):
     assert result.roots[0, 3] == 2
     # Both actual interval envelopes retain a small positive root. The large
     # negative root used for deflation lies outside the requested domain.
-    poly = MixedIntervalPolynomial(c[:3], ia.from_endpoints(c[3:], 2 * c[3:], like=representation))
+    poly = MixedIntervalPolynomial(
+        c[:3], ia.from_endpoints(c[3:], 2 * c[3:], like=representation), dim=1
+    )
     for side in (-1, 1):
         result = jax.jit(lambda p: envelope_roots(p, side=side, domain=(0.0, 2.0)))(poly)
         assert np.all(result.status == RootStatus.OK)
@@ -133,7 +135,7 @@ def test_cubic_deflation_recovers_small_roots(dtype, representation):
 def test_envelope_roots_and_batching(representation):
     # Each column has -1+[1,4]*t^2; lower root=1, upper root=1/2.
     interval = ia.from_endpoints(jnp.ones((1, 2)), jnp.full((1, 2), 4.0), like=representation)
-    poly = MixedIntervalPolynomial(jnp.array([[-1.0, -1.0], [0.0, 0.0]]), interval)
+    poly = MixedIntervalPolynomial(jnp.array([[-1.0, -1.0], [0.0, 0.0]]), interval, dim=1)
     result = jax.jit(lambda p: envelope_roots(p, side=jnp.array([-1, 1])))(poly)
     np.testing.assert_allclose(first_root(result)[1], [1.0, 0.5])
     assert np.all(envelope_roots(poly, side=0).status == RootStatus.INVALID_INPUT)
@@ -404,6 +406,7 @@ def test_warp_ray_roots(dtype, representation, degree, dim):
     poly = MixedIntervalPolynomial(
         jnp.asarray(coefficients[:fixed], dtype),
         ia.from_endpoints(lower, lower + dtype(0.125), like=representation),
+        dim=dim,
     )
     directions = jnp.asarray([[1, -0.5, 0.25], [-0.25, 1, 0], [0.5, 0.25, 1]][:dim], dtype)
     sides = jnp.asarray([1, -1, 1])
@@ -455,8 +458,14 @@ def test_warp_ray_root_statuses(dtype, all_fixed, degree):
         )
     split = degree + 1 if all_fixed else degree
     poly = MixedIntervalPolynomial(
-        coefficients[:split], Interval(coefficients[split:], coefficients[split:])
+        coefficients[:split], Interval(coefficients[split:], coefficients[split:]), dim=1
     )
+    from jnp_bounds.warp_kernels.api import ray_envelope_roots as warp_ray_roots
+
+    with pytest.raises(ValueError, match="dimensions must match"):
+        warp_ray_roots(
+            poly, jnp.ones(2, dtype), side=1, domain=(0.0, 2.0), lower_open=False, level=0.0
+        )
     for lower_open in (False, True):
         for side, domain in [
             (1, (0.0, 2.0)),
@@ -504,7 +513,9 @@ def test_warp_cubic_deflation_and_known_roots(dtype, representation):
             for _ in range(20):
                 x -= (((a * x + b) * x + e) * x + d) / ((3 * a * x + 2 * b) * x + e)
             expected.append(float(x))
-    poly = MixedIntervalPolynomial(c[:3], ia.from_endpoints(c[3:], c[3:], like=representation))
+    poly = MixedIntervalPolynomial(
+        c[:3], ia.from_endpoints(c[3:], c[3:], like=representation), dim=1
+    )
     result = jax.jit(
         lambda p: ray_envelope_roots(
             p, jnp.ones(1, dtype), side=1, domain=(0.0, 2.0), implementation="warp"
@@ -519,7 +530,7 @@ def test_warp_cubic_deflation_and_known_roots(dtype, representation):
     # and the open lower endpoint must exclude just its own root.
     known = jnp.asarray([-6, 11, -6, 1], dtype)
     poly = MixedIntervalPolynomial(
-        known[:3], ia.from_endpoints(known[3:], known[3:], like=representation)
+        known[:3], ia.from_endpoints(known[3:], known[3:], like=representation), dim=1
     )
     for lower_open in (False, True):
         result = jax.jit(
@@ -556,8 +567,7 @@ def test_warp_ray_roots_fixed_polynomial(dtype, degree):
             ]
         )
     poly = MixedIntervalPolynomial(
-        coefficients,
-        Interval(jnp.empty(0, dtype), jnp.empty(0, dtype)),
+        coefficients, Interval(jnp.empty(0, dtype), jnp.empty(0, dtype)), dim=3
     )
 
     def solve(implementation):
@@ -630,7 +640,7 @@ def test_warp_root_builders_with_strided_arrays(dtype, representation):
     real = jnp.asarray([[-6, 2, -1, 0], [11, -3, 0, 1], [-6, 0, 1, 0]], dtype)
     lower = jnp.asarray([[1, 1, 1e-5, 0]], dtype)
     poly = MixedIntervalPolynomial(
-        real, ia.from_endpoints(lower, lower + dtype(0.125), like=representation)
+        real, ia.from_endpoints(lower, lower + dtype(0.125), like=representation), dim=1
     )
     codec = interval_codec(representation)
     directions = jnp.ones((1, batch), dtype)

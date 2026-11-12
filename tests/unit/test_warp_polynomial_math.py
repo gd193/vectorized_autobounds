@@ -26,6 +26,7 @@ from jnp_bounds.warp_kernels import (
 )
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, enclosure_type
 from tests._containment import ContainmentCheck
+from tests._polynomial_references import exact_evaluate
 from tests._primitive_references import PRIMITIVES, turning_points
 
 pytestmark = pytest.mark.warp
@@ -248,20 +249,6 @@ def test_new_primitive_uses_common_composition(dtype, degree, dim, fused, repres
     assert output[0][0] == inner[0][0] ** degree
 
 
-def _exact_evaluate(real, lower, upper, exponents, offset):
-    """evaluate() in mpmath, for output coefficients that are not dyadic."""
-    monomials = [mp.mpf(1) for _ in exponents]
-    for i, alpha in enumerate(exponents):
-        for z, k in zip(offset, alpha, strict=True):
-            monomials[i] *= mp.mpf(z) ** int(k)
-    fixed = len(real)
-    base = sum(mp.mpf(float(c)) * m for c, m in zip(real, monomials[:fixed], strict=True))
-    tail = list(zip(lower, upper, monomials[fixed:], strict=True))
-    low = sum((mp.mpf(float(lo if m >= 0 else hi)) * m for lo, hi, m in tail), mp.mpf(0))
-    high = sum((mp.mpf(float(hi if m >= 0 else lo)) * m for lo, hi, m in tail), mp.mpf(0))
-    return base + low, base + high
-
-
 @compose_layouts
 @pytest.mark.parametrize(
     "primitive", sorted(p for p, s in PRIMITIVES.items() if s.increasing or 0 in s.extrema)
@@ -293,7 +280,7 @@ def test_primitive_uses_generic_composition(primitive, dtype, degree, dim, fused
     inner_ranges = [evaluate(real, lower, upper, exponents, z) for z in offsets]
     reference = np.asarray(native(jnp.asarray(np.asarray(inner_ranges, dtype=dtype))))
     with mp.workdps(60):
-        bounds = [_exact_evaluate(rr, al, au, exponents, z) for z in offsets]
+        bounds = [exact_evaluate(rr, al, au, exponents, z) for z in offsets]
         check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
         output_lower, output_upper = (np.array(side, dtype=object) for side in zip(*bounds))
         for end in (0, 1):

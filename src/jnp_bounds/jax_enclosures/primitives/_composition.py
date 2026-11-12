@@ -6,10 +6,9 @@ import jax
 import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.jax_enclosures.primitives._numerics import _contains, _padded_constant
 from jnp_bounds.jax_enclosures.protocols import ANY_DIMENSION, JaxComposition
 from jnp_bounds.polynomial_layout import quadratic_layout
-from jnp_bounds.types import Interval, IntervalRep, MixedIntervalPolynomial, ScalarRadius
+from jnp_bounds.types import IntervalRep, MixedIntervalPolynomial, ScalarRadius
 
 
 def _point(x, *, like=None):
@@ -22,9 +21,15 @@ def _hull(a: IntervalRep, b: IntervalRep) -> IntervalRep:
     )
 
 
+def _check_dimensions(inner, region, dim):
+    if inner.dim != dim or region.ndim < 1 or region.shape[0] != dim:
+        raise ValueError("Polynomial, composition and region dimensions must match")
+
+
 def _quadratic_parts(inner, region):
     """Center, linear and packed quadratic coefficients, and the linear/full input ranges."""
-    dim = region.shape[0]
+    dim = inner.dim
+    _check_dimensions(inner, region, dim)
     axes, pairs = quadratic_layout(dim)
     if inner.basis != "monomial" or inner.num_real_coeffs != dim + 1:
         raise ValueError("Requires fixed constant/linear monomial coefficients")
@@ -60,6 +65,8 @@ def _elemental(c, domain, enclosure, degree=2):
     out = jax.vmap(one, out_axes=1)(
         c.reshape(-1), ia.lower(domain).reshape(-1), ia.upper(domain).reshape(-1)
     )
+    if out.dim != 1:
+        raise ValueError("Elemental providers must return a polynomial with dim=1")
     top = ia.map_structure(lambda x: x.reshape(1, *c.shape), out.interval_coeffs)
     if isinstance(top, ScalarRadius):
         top = ia.scalar_radius_compact(
@@ -94,6 +101,7 @@ def compose_quadratic_transfer(
     bound. supplied_range is unnecessary: both path ranges are computed here.
     Unsupported coefficient layouts decline to generic composition.
     """
+    _check_dimensions(inner, region, dim)
     if (
         inner.basis != "monomial"
         or degree != 2
@@ -115,7 +123,7 @@ def compose_quadratic_transfer(
     factor = jnp.where(i == j, 1, 2).reshape((-1,) + (1,) * c.ndim)
     top = ia.add(ia.multiply_interval_by_point(curve, factor), ia.multiply(d, a))
     fixed = jnp.concatenate((outer.real_coeffs[:1], outer.real_coeffs[1] * inner.real_coeffs[1:]))
-    return MixedIntervalPolynomial.create(fixed, top, dim=dim)
+    return MixedIntervalPolynomial.create(fixed, top, dim=inner.dim)
 
 
 def bounded_gate_secant_range(linear, full, *, derivative_upper):
@@ -133,24 +141,6 @@ def bounded_gate_secant_range(linear, full, *, derivative_upper):
     slope = ia.from_endpoints(zero, jnp.full_like(lo, derivative_upper), like=linear)
     # Constant last avoids an observed XLA simplification of the add residual.
     return ia.add(ia.multiply(linear, slope), gate)
-
-
-def derivative_range_from_ratios(lower, upper, *, linear_ratio, turns):
-    """Derivative endpoints and all possible stationary points on the span.
-
-    A coincident degree-one remainder ratio is f'(x). turns supplies every
-    stationary location of f' and its value, using existing scalar-enclosure
-    guards for rounded locations and constants.
-    """
-    left, right = linear_ratio(lower, lower), linear_ratio(upper, upper)
-    lo = jnp.minimum(left.lower, right.lower)
-    hi = jnp.maximum(left.upper, right.upper)
-    for point, value in turns:
-        inside = _contains(lower, upper, point)
-        bounds = _padded_constant(value, lower)
-        lo = jnp.where(inside, jnp.minimum(lo, bounds.lower), lo)
-        hi = jnp.where(inside, jnp.maximum(hi, bounds.upper), hi)
-    return Interval(lo, hi)
 
 
 def quadratic_compositions(

@@ -203,7 +203,8 @@ For enclosure registration and Warp storage/composition protocols, see
   remainder (interval) coefficients. The first `coeff_len(dim, N-1)` slots hold
   computed Taylor coefficients of degree `< N`; the remaining slots hold an
   Interval over the degree-`N` monomials, valid on `trust_region`. Compose
-  preserves this shape.
+  preserves this shape. Polynomials with entirely fixed coefficients can keep
+  that form until degree reduction is required.
 - **Trust-region propagation.** Each elementwise compose computes the arg range
   from the inner polynomial's interval evaluation over the input trust region.
 - **Activation registration.** Direct primitive bindings and semantic composite
@@ -212,16 +213,15 @@ For enclosure registration and Warp storage/composition protocols, see
   constructing the transform; each transform freezes its binding registry.
   New elementwise providers inherit interpretation and batching without edits
   to those modules. See [Primitive providers](src/jnp_bounds/primitives/README.md).
-- **Type seams (extension points).** The bound walk operates on objects
-  satisfying two `typing.Protocol` declarations in `jnp_bounds.types`:
-  `IntervalRep` (pytree leaves with logical shape/dtype metadata;
-  `Interval`, `MidpointRadius` and `ScalarRadius` implement it; endpoints are extracted
-  through `interval_arithmetic`, not required storage accessors) and `PolynomialEnclosureRep` (`.real_coeffs`,
-  `.interval_coeffs`, `.basis`). `MixedIntervalPolynomial.basis` defaults
-  to `"monomial"`; the tag is reserved for future Bernstein/Chebyshev
-  parallel implementations registered against the same dispatcher.
-  Allocations inside the bound walk go through
-  `arithmetic.policy.{empty,zeros,array}` (a `DtypePolicy` that pins
-  storage dtype) — kills the `jnp.array([])` → fp64 leak class under
-  x64=True. Protocols are mypy-checked only; runtime safety comes from
-  `DtypePolicy` discipline, not annotations.
+- **Representation and dtype contracts.** `IntervalRep` in `jnp_bounds.types`
+  describes interval pytrees with logical shape/dtype metadata. `Interval`,
+  `MidpointRadius` and `ScalarRadius` implement it; endpoints are extracted
+  through `interval_arithmetic`. `MixedIntervalPolynomial` requires a positive
+  Python integer `dim`, including for constants in their ambient input domain.
+  The dimension and basis tag are static JAX pytree metadata; coefficient arrays
+  are the only leaves. Arithmetic derives the dimension from the polynomial and
+  rejects mismatched domains. Scalar elemental enclosures have `dim=1`; composing
+  them preserves the inner polynomial's dimension. The supported basis is `"monomial"`.
+  Allocations inside the bound walk use
+  `arithmetic.policy.{empty,zeros,array}`. This `DtypePolicy` pins storage dtype,
+  including empty coefficient buffers when JAX x64 is enabled.

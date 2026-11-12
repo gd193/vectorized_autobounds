@@ -17,12 +17,10 @@ from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_to_exponents_cache,
 )
 from jnp_bounds.warp_kernels.api import multiply_enclosures, supported_product
+from tests._polynomial_references import HIGH, LOW, OFFSETS, exact_range, layouts, operand, region
 
 pytestmark = pytest.mark.warp
 jax.config.update("jax_enable_x64", True)
-
-LOW, HIGH = -0.5, 0.25
-OFFSETS = [LOW, -0.125, 0.0, 0.125, HIGH]
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -32,7 +30,7 @@ def test_scalar_radius_product_compact_storage(dtype, dim, degree):
     from jnp_bounds.types import ScalarRadius
 
     a, b = (
-        operand(layouts(dim, degree)["top"], dtype, ScalarRadius, seed, shape=(2, 4))
+        operand(layouts(dim, degree)["top"], dtype, ScalarRadius, seed, shape=(2, 4), dim=dim)
         for seed in (0, 1)
     )
     box = region(dim, dtype, Interval)
@@ -61,54 +59,6 @@ def test_scalar_radius_product_compact_storage(dtype, dim, degree):
                 assert lo <= min(corners) and hi >= max(corners)
 
 
-def layouts(dim, degree):
-    """Every accepted operand layout: top intervals, affine, all fixed."""
-    fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
-    total = dim_degree_to_coeff_len_cache[dim, degree]
-    return {"top": (fixed, total - fixed), "affine": (dim + 1, 0), "fixed": (total, 0)}
-
-
-def operand(layout, dtype, representation, seed, shape=(1,)):
-    """Dyadic coefficients, so operand ranges and fixed products are exact."""
-    num_real, num_intv = layout
-    k = np.arange(num_real + num_intv)[:, None] + np.arange(int(np.prod(shape)))[None] + seed
-    real = ((3 * k[:num_real] % 7 - 3) / 16).astype(dtype)
-    lower = (-(k[num_real:] % 3 + 1) / 32).astype(dtype)
-    upper = ((k[num_real:] % 5) / 32).astype(dtype)
-    return MixedIntervalPolynomial.create(
-        jnp.asarray(real.reshape(num_real, *shape)),
-        ia.from_endpoints(
-            jnp.asarray(lower.reshape(num_intv, *shape)),
-            jnp.asarray(upper.reshape(num_intv, *shape)),
-            like=representation,
-        ),
-    )
-
-
-def region(dim, dtype, representation):
-    return ia.from_endpoints(
-        jnp.full(dim, LOW, dtype=dtype), jnp.full(dim, HIGH, dtype=dtype), like=representation
-    )
-
-
-def exact_range(poly, column, exponents, offset):
-    """Polynomial range at one offset, evaluated in mpmath."""
-    columns = lambda x: np.asarray(x).reshape(x.shape[0], int(np.prod(x.shape[1:])))[:, column]
-    real = columns(poly.real_coeffs)
-    lower, upper = (columns(x) for x in ia.endpoints(poly.interval_coeffs))
-    monomials = []
-    for alpha in exponents[: poly.num_coeffs]:
-        m = mp.mpf(1)
-        for z, power in zip(offset, alpha, strict=True):
-            m *= mp.mpf(z) ** int(power)
-        monomials.append(m)
-    base = sum((mp.mpf(float(c)) * m for c, m in zip(real, monomials, strict=False)), mp.mpf(0))
-    tail = list(zip(lower, upper, monomials[poly.num_real_coeffs :], strict=True))
-    low = sum((mp.mpf(float(lo if m >= 0 else hi)) * m for lo, hi, m in tail), mp.mpf(0))
-    high = sum((mp.mpf(float(hi if m >= 0 else lo)) * m for lo, hi, m in tail), mp.mpf(0))
-    return base + low, base + high
-
-
 CASES = [
     (dim, degree, a, b)
     for dim, degree in [(1, 1), (3, 1), (1, 2), (2, 2), (3, 2)]
@@ -122,9 +72,9 @@ CASES = [
 def test_product_contains_operand_products(dtype, representation, dim, degree, layout_a, layout_b):
     """Exact containment of the pointwise interval product on an offset grid."""
     shapes = layouts(dim, degree)
-    a = operand(shapes[layout_a], dtype, representation, 0)
-    b = operand(shapes[layout_b], dtype, representation, 1)
-    assert supported_product(a, b, dim, degree)
+    a = operand(shapes[layout_a], dtype, representation, 0, dim=dim)
+    b = operand(shapes[layout_b], dtype, representation, 1, dim=dim)
+    assert supported_product(a, b, degree)
     out = jax.jit(
         lambda a, b: multiply_enclosures(a, b, region(dim, dtype, representation), degree=degree)
     )(a, b)
@@ -150,12 +100,12 @@ def test_product_contains_operand_products(dtype, representation, dim, degree, l
 def test_product_agrees_with_jax(dtype, dim, degree):
     """Same fixed coefficients, and top intervals no wider than JAX's beyond rounding."""
     shapes = layouts(dim, degree)
-    a = operand(shapes["top"], dtype, Interval, 0, shape=(4,))
-    b = operand(shapes["top"], dtype, Interval, 1, shape=(4,))
+    a = operand(shapes["top"], dtype, Interval, 0, shape=(4,), dim=dim)
+    b = operand(shapes["top"], dtype, Interval, 1, shape=(4,), dim=dim)
     box = region(dim, dtype, Interval)
     warp = multiply_enclosures(a, b, box, degree=degree)
     reference = ipoly.enclose_in_trust_region(
-        ipoly.multiply_interval_polynomials(a, b, dim), box, degree
+        ipoly.multiply_interval_polynomials(a, b), box, degree
     )
     np.testing.assert_array_equal(warp.real_coeffs, reference.real_coeffs)
     (wl, wu), (jl, ju) = (
@@ -171,14 +121,15 @@ def test_single_column_operand_is_shared(shape_b):
     """A one-column operand gives the same bits as its explicit broadcast."""
     dim, degree, dtype = 3, 2, np.float32
     shapes = layouts(dim, degree)
-    a = operand(shapes["top"], dtype, Interval, 0, shape=(5,))
-    b = operand(shapes["top"], dtype, Interval, 1, shape=shape_b)
+    a = operand(shapes["top"], dtype, Interval, 0, shape=(5,), dim=dim)
+    b = operand(shapes["top"], dtype, Interval, 1, shape=shape_b, dim=dim)
     wide = MixedIntervalPolynomial.create(
         jnp.broadcast_to(b.real_coeffs.reshape(-1, 1), (b.num_real_coeffs, 5)),
         ia.map_structure(
             lambda x: jnp.broadcast_to(x.reshape(-1, 1), (b.num_interval_coeffs, 5)),
             b.interval_coeffs,
         ),
+        dim=b.dim,
     )
     box = region(dim, dtype, Interval)
     for left, right in ((a, b), (b, a)):
@@ -196,8 +147,8 @@ def test_single_column_operand_is_shared(shape_b):
 def test_vmap_matches_individual_launches():
     dim, degree, dtype = 3, 2, np.float32
     shapes = layouts(dim, degree)
-    a = [operand(shapes["top"], dtype, Interval, s, shape=(2,)) for s in range(3)]
-    b = [operand(shapes["affine"], dtype, Interval, s + 5, shape=(2,)) for s in range(3)]
+    a = [operand(shapes["top"], dtype, Interval, s, shape=(2,), dim=dim) for s in range(3)]
+    b = [operand(shapes["affine"], dtype, Interval, s + 5, shape=(2,), dim=dim) for s in range(3)]
     boxes = [
         ia.from_endpoints(
             jnp.full(dim, LOW * (s + 1), dtype=dtype), jnp.full(dim, HIGH, dtype=dtype)
@@ -220,19 +171,25 @@ def test_vmap_matches_individual_launches():
 def test_supported_product_rejections():
     dim, dtype = 3, np.float32
     shapes = layouts(dim, 2)
-    top = operand(shapes["top"], dtype, Interval, 0, shape=(4,))
-    point = operand((1, 0), dtype, Interval, 0, shape=(4,))
-    assert supported_product(top, top, dim, 2)
-    assert not supported_product(point, top, dim, 2)
+    top = operand(shapes["top"], dtype, Interval, 0, shape=(4,), dim=dim)
+    point = operand((1, 0), dtype, Interval, 0, shape=(4,), dim=dim)
+    assert supported_product(top, top, 2)
+    assert not supported_product(point, top, 2)
     assert not supported_product(
-        top, operand(shapes["top"], dtype, Interval, 0, shape=(3,)), dim, 2
+        top, operand(shapes["top"], dtype, Interval, 0, shape=(3,), dim=dim), 2
     )
-    assert not supported_product(top, top, dim, 3)
+    assert not supported_product(top, top, 3)
     assert not supported_product(
-        top, operand(shapes["top"], dtype, MidpointRadius, 0, (4,)), dim, 2
+        top, operand(shapes["top"], dtype, MidpointRadius, 0, (4,), dim=dim), 2
     )
-    lower_interval = operand((1, dim), dtype, Interval, 0, shape=(4,))
-    assert not supported_product(top, lower_interval, dim, 2)
+    lower_interval = operand((1, dim), dtype, Interval, 0, shape=(4,), dim=dim)
+    assert not supported_product(top, lower_interval, 2)
+    different_domain = MixedIntervalPolynomial(top.real_coeffs, top.interval_coeffs, dim=1)
+    assert not supported_product(top, different_domain, 2)
+    with pytest.raises(ValueError, match="dimensions must match"):
+        multiply_enclosures(top, different_domain, region(dim, dtype, Interval), degree=2)
+    with pytest.raises(ValueError, match="dimensions must match"):
+        multiply_enclosures(top, top, region(1, dtype, Interval), degree=2)
 
 
 def test_point_operand_scales_without_pairwise_product():
@@ -240,14 +197,14 @@ def test_point_operand_scales_without_pairwise_product():
     dim, dtype = 3, np.float32
     box = region(dim, dtype, Interval)
     arithmetic = TaylorEnclosureArithmetic(2, box)
-    poly = operand(layouts(dim, 2)["top"], dtype, Interval, 0, shape=(4,))
+    poly = operand(layouts(dim, 2)["top"], dtype, Interval, 0, shape=(4,), dim=dim)
     for point in (
-        operand((1, 0), dtype, Interval, 3, shape=(4,)),
-        operand((1, 0), dtype, Interval, 3, ()),
+        operand((1, 0), dtype, Interval, 3, shape=(4,), dim=dim),
+        operand((1, 0), dtype, Interval, 3, (), dim=dim),
     ):
         for left, right in ((point, poly), (poly, point)):
             scaled = arithmetic.multiply(left, right)
-            generic = ipoly.multiply_interval_polynomials(left, right, dim)
+            generic = ipoly.multiply_interval_polynomials(left, right)
             np.testing.assert_array_equal(scaled.real_coeffs, generic.real_coeffs)
             for x, y in zip(
                 ia.endpoints(scaled.interval_coeffs),
@@ -264,7 +221,7 @@ def test_unsupported_warp_product_raises(implementation):
     arithmetic = TaylorEnclosureArithmetic(
         3, region(dim, dtype, Interval), composition_implementation=implementation
     )
-    poly = operand(layouts(dim, 3)["top"], dtype, Interval, 0, shape=(4,))
+    poly = operand(layouts(dim, 3)["top"], dtype, Interval, 0, shape=(4,), dim=dim)
     with pytest.raises(NotImplementedError, match=f"No {implementation} product at degree 3"):
         arithmetic.multiply(poly, poly)
 

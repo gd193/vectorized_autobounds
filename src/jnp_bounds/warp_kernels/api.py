@@ -43,21 +43,19 @@ PRODUCT_DEGREES = (1, 2)
 RANGE_DEGREES = (1, 2, 3)
 
 
-def _degree(poly, dim: int):
-    from jnp_bounds.polynomial_layout import layout_from_coeff_len
-
+def _degree(poly):
     try:
-        return layout_from_coeff_len(poly.basis, dim, poly.num_coeffs).degree
+        return poly.degree
     except KeyError, ValueError:
         return None
 
 
-def _readable(poly, dim: int, degree: int) -> bool:
+def _readable(poly, degree: int) -> bool:
     """Whether stage readers load poly in the layout of degree: a monomial f32/f64
     non-point of at most that degree, with intervals exactly in the top block or none."""
-    fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
-    layout = (fixed, dim_degree_to_coeff_len_cache[(dim, degree)] - fixed)
-    own = _degree(poly, dim)
+    fixed = dim_degree_to_coeff_len_cache[(poly.dim, degree - 1)]
+    layout = (fixed, dim_degree_to_coeff_len_cache[(poly.dim, degree)] - fixed)
+    own = _degree(poly)
     return (
         poly.basis == "monomial"
         and poly.dtype in (jnp.dtype("float32"), jnp.dtype("float64"))
@@ -147,17 +145,16 @@ def _region_storage(codec, region, shape, *, batched=False):
     return features, midpoint, radius, options
 
 
-def supported_product(a, b, dim: int, degree: int) -> bool:
+def supported_product(a, b, degree: int) -> bool:
     """Whether multiply_enclosures accepts the operands. Data shapes must match,
     or one operand is a single column shared by every output."""
-    if degree not in PRODUCT_DEGREES or dim not in STAGE_DIMENSIONS:
+    if degree not in PRODUCT_DEGREES or a.dim not in STAGE_DIMENSIONS or a.dim != b.dim:
         return False
     if a.dtype != b.dtype or type(a.interval_coeffs) is not type(b.interval_coeffs):
         return False
     shape = a.data_shape if prod(b.data_shape) == 1 else b.data_shape
     return all(
-        _readable(x, dim, degree) and (x.data_shape == shape or prod(x.data_shape) == 1)
-        for x in (a, b)
+        _readable(x, degree) and (x.data_shape == shape or prod(x.data_shape) == 1) for x in (a, b)
     )
 
 
@@ -172,8 +169,10 @@ def multiply_enclosures(a, b, region, *, degree):
 
     from .common.composition import product_stage
 
-    dim = region.shape[0]
-    if not supported_product(a, b, dim, degree):
+    dim = a.dim
+    if b.dim != dim or region.ndim < 1 or region.shape[0] != dim:
+        raise ValueError("Polynomial and region dimensions must match")
+    if not supported_product(a, b, degree):
         raise ValueError("Unsupported Warp product operands; check supported_product first")
     ia.validate(region)
     if region.dtype != a.dtype:
@@ -215,10 +214,10 @@ def multiply_enclosures(a, b, region, *, degree):
     )
 
 
-def supported_range(poly, dim: int) -> bool:
+def supported_range(poly) -> bool:
     """Whether polynomial_range accepts poly, at its own degree."""
-    degree = _degree(poly, dim)
-    return dim in STAGE_DIMENSIONS and degree in RANGE_DEGREES and _readable(poly, dim, degree)
+    degree = _degree(poly)
+    return poly.dim in STAGE_DIMENSIONS and degree in RANGE_DEGREES and _readable(poly, degree)
 
 
 def polynomial_range(poly, lower, upper, *, batched=False):
@@ -232,11 +231,13 @@ def polynomial_range(poly, lower, upper, *, batched=False):
 
     from .common.degree_reduction import range_stage
 
-    dim = lower.shape[-1] if batched else lower.shape[0]
-    if not supported_range(poly, dim):
-        raise ValueError("Unsupported Warp range polynomial; check supported_range first")
-    if lower.shape != upper.shape or (batched and lower.ndim != 2):
+    if lower.shape != upper.shape or lower.ndim < 1 or (batched and lower.ndim != 2):
         raise ValueError("Box endpoints must match, as [B, D] when batched")
+    dim = poly.dim
+    if (lower.shape[-1] if batched else lower.shape[0]) != dim:
+        raise ValueError("Polynomial and box dimensions must match")
+    if not supported_range(poly):
+        raise ValueError("Unsupported Warp range polynomial; check supported_range first")
     if lower.dtype != poly.dtype or upper.dtype != poly.dtype:
         raise TypeError("Coefficients and box must share a dtype")
     shape, columns = poly.data_shape, prod(poly.data_shape)
@@ -254,7 +255,7 @@ def polynomial_range(poly, lower, upper, *, batched=False):
         batch, poly_columns, region = columns, ("shared", 1), ("shared", region_features)
     arrays, layout = _operand(poly, codec, columns)
     kernel = build_stage_kernel(
-        range_stage(wp.dtype_from_jax(poly.dtype), dim, _degree(poly, dim)),
+        range_stage(wp.dtype_from_jax(poly.dtype), dim, _degree(poly)),
         poly.dtype,
         dim,
         batch,
@@ -310,7 +311,6 @@ def compose_enclosure(
     """
     from jnp_bounds import interval_arithmetic as ia
     from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
-    from jnp_bounds.polynomial_layout import layout_from_coeff_len
     from jnp_bounds.types import MixedIntervalPolynomial
 
     # Metadata-only checks run while constructing/tracing the call. No validation
@@ -334,10 +334,10 @@ def compose_enclosure(
     if prepare_matmul and not fused:
         raise ValueError("Prepared matmul output requires fused composition")
     dtype = inner.real_coeffs.dtype
-    dim = region.shape[1] if batched else region.shape[0]
+    dim = inner.dim
     shape = inner.real_coeffs.shape[1:]
-    if dim < 1:
-        raise ValueError("Composition regions must have a positive dimension")
+    if (region.shape[1] if batched else region.shape[0]) != dim:
+        raise ValueError("Polynomial and region dimensions must match")
     if batched and (not shape or region.shape[0] != shape[0]):
         raise ValueError("Query regions must be [B,D] for coefficients [C,B,...]")
     if (
@@ -346,8 +346,7 @@ def compose_enclosure(
         and jnp.broadcast_shapes(region.shape[1:], shape) != shape
     ):
         raise ValueError("Region trailing dimensions must broadcast to coefficient data")
-    input_layout = layout_from_coeff_len(inner.basis, dim, inner.num_coeffs)
-    if input_layout.degree > degree:
+    if inner.degree > degree:
         raise ValueError("Input degree exceeds the selected composition degree; reduce explicitly")
     num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
     n = dim_degree_to_coeff_len_cache[(dim, degree)] - num_real
@@ -423,6 +422,7 @@ def compose_enclosure(
         return PreparedMatmulPolynomial(
             r.reshape(num_real, *shape),
             ia.PreparedMatmulOperand(lo.reshape(n, *shape), hi.reshape(n, *shape), prepare_matmul),
+            dim=inner.dim,
         )
     return MixedIntervalPolynomial.create(
         r.reshape(num_real, *shape),
@@ -443,9 +443,11 @@ def ray_envelope_roots(poly, direction, *, side, domain, lower_open, level):
     direction = jnp.asarray(direction)
     if direction.ndim < 1 or direction.dtype != poly.dtype:
         raise TypeError("Direction must have a dimension axis and match coefficient dtype")
-    dim = direction.shape[0]
-    degree = _degree(poly, dim)
-    if degree not in (1, 2, 3) or not _readable(poly, dim, degree):
+    dim = poly.dim
+    if direction.shape[0] != dim:
+        raise ValueError("Polynomial and direction dimensions must match")
+    degree = _degree(poly)
+    if degree not in (1, 2, 3) or not _readable(poly, degree):
         raise NotImplementedError(
             "Warp ray roots require monomial degree 1/2/3 with fixed lower coefficients"
         )

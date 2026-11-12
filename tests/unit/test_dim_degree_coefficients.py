@@ -13,30 +13,13 @@ every polynomial in the codebase:
     ``degree`` such that the basis ``(dim, degree)`` has at least
     ``coeff_len`` slots.
 
-The last cache is **load-bearing for the dead-code guard** at
-``mixed_polynomials_arithmetic.py:471-475``:
-
-    try:
-        dim_coeff_len_to_degree_cache[(1, outer_poly.num_coeffs)]
-    except KeyError:
-        raise ValueError("The outer polynomial must be univariate.")
-
-The intent is "if the outer polynomial isn't univariate, reject". The
-code uses the lookup cache as a guard, but ``LazyCache.get`` populates
-on demand — it never raises ``KeyError`` — so the ``try/except`` is dead
-and any non-univariate outer is silently re-interpreted as univariate.
-The pin test for that production bug already lives at
-``test_polynomial_validity.py::test_compose_non_univariate_outer_silent_misinterpretation_pin``.
-This file documents the actual contract via tests so the meaning of
-the lookup is locked in.
-
 **Contract — ``dim_coeff_len_to_degree_cache[(dim, coeff_len)]``**:
 Returns the smallest ``degree`` such that the graded-lex basis of size
 ``(dim, degree)`` has at least ``coeff_len`` slots. (Computed by
-sequential search starting at degree=0 — see lines 43-50 of the module
-under test.) **Never raises** — for any (dim ≥ 1, coeff_len ≥ 1) it
-keeps growing ``degree`` until the basis fits. Hence the "univariate
-guard" in compose_polynomials cannot rely on it.
+sequential search starting at degree=0.) For positive dimensions and
+coefficient counts, it keeps growing ``degree`` until the basis fits.
+Polynomial construction separately checks that the count exactly matches
+the declared dimension; composition requires an outer polynomial with dim=1.
 """
 
 from __future__ import annotations
@@ -133,7 +116,7 @@ def test_dim_degree_to_coeff_len_matches_binomial_count(dim, degree, expected):
 
 
 # ---------------------------------------------------------------------------
-# dim_coeff_len_to_degree: inverse direction (the dead-code-guard subject)
+# dim_coeff_len_to_degree: smallest fitting degree
 # ---------------------------------------------------------------------------
 
 
@@ -183,37 +166,12 @@ def test_dim_coeff_len_to_degree_smallest_fitting_degree(dim, coeff_len, expecte
     ],
 )
 def test_dim_coeff_len_to_degree_non_basis_size_does_not_raise(dim, coeff_len):
-    """The lookup populates on demand for ANY (dim ≥ 1, coeff_len ≥ 1)
-    pair. It never raises ``KeyError`` — which is why the
-    ``try/except KeyError`` guard at compose_polynomials lines 471-475
-    is dead and cannot be used as a univariate-only check.
-    """
+    """The lookup finds a fitting degree; exact layout validation belongs to the constructor."""
     deg = dim_coeff_len_to_degree_cache[(dim, coeff_len)]
     # Smallest fitting degree contract still holds for non-exact lengths.
     assert dim_degree_to_coeff_len((dim, deg)) >= coeff_len
     if deg > 0:
         assert dim_degree_to_coeff_len((dim, deg - 1)) < coeff_len
-
-
-def test_dim_coeff_len_to_degree_does_not_reject_multivariate_outer():
-    """Direct demonstration of the dead-code-guard's failure mode.
-
-    The intent at compose_polynomials:471-475 is "the outer polynomial
-    must be univariate; use the (1, num_coeffs) cache lookup, and if it
-    raises KeyError treat that as a non-univariate input". A
-    multivariate outer with N coeffs has N != C(1+k, 1) = k+1 only when
-    N is a basis size of dim>1 that's not 2, 3, 4, ... — but the
-    lookup never raises regardless. This test pins that fact: feeding
-    the cache a length that came from a non-univariate polynomial
-    silently returns a degree, masquerading as univariate.
-
-    Pinned production bug exposure — see
-    ``test_polynomial_validity.py::test_compose_non_univariate_outer_silent_misinterpretation_pin``.
-    """
-    # A 2D degree-1 polynomial has 3 coefficients ('1', 'x', 'y').
-    # Treated as (dim=1, coeff_len=3) the lookup returns degree 2.
-    # The guard expects it to raise; it does not.
-    assert dim_coeff_len_to_degree_cache[(1, 3)] == 2  # silent acceptance
 
 
 # ---------------------------------------------------------------------------

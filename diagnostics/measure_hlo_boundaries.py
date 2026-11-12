@@ -354,9 +354,7 @@ def main():
     args = p.parse_args()
 
     depths = [args.depth] if args.depth else [2, 3, 5, 9]
-    use_warps = [True]
-    if args.no_warp:
-        use_warps.append(False)
+    use_warps = [not args.no_warp]
     for use_warp in use_warps:
         for d in depths:
             report(

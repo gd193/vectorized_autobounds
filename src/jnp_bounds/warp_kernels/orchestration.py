@@ -633,11 +633,11 @@ def build_ray_roots_kernel(
     direction_columns = shared_columns(batch, "direction_features", direction_features)
     direction_column = shared_column(direction_features)
     direction_io = create_real_coeff_io(
-        2, dim, dtype, (direction_columns,), contiguous=return_jax_ffi_flag
+        dim, dtype, direction_columns, contiguous=return_jax_ffi_flag
     )
-    query_io = create_real_coeff_io(2, 4, dtype, (batch,), contiguous=return_jax_ffi_flag)
-    root_io = create_real_coeff_io(2, 3, dtype, (batch,), contiguous=return_jax_ffi_flag)
-    status_io = create_real_coeff_io(2, 1, wp.int32, (batch,), contiguous=return_jax_ffi_flag)
+    query_io = create_real_coeff_io(4, dtype, batch, contiguous=return_jax_ffi_flag)
+    root_io = create_real_coeff_io(3, dtype, batch, contiguous=return_jax_ffi_flag)
+    status_io = create_real_coeff_io(1, wp.int32, batch, contiguous=return_jax_ffi_flag)
     read_direction, direction_t = direction_io.reader, direction_io.vec_t
     read_query, query_t = query_io.reader, query_io.vec_t
     write_roots, write_status, status_t = root_io.writer, status_io.writer, status_io.vec_t
@@ -687,8 +687,8 @@ def build_cubic_bound_kernel(dtype, batch, steps, *, return_jax_ffi_flag=True):
     from .common.io.coefficients import create_real_coeff_io
     from .common.polynomial_roots import cubic_bound_function
 
-    inputs = create_real_coeff_io(2, 4, dtype, (batch,), contiguous=return_jax_ffi_flag)
-    output = create_real_coeff_io(2, 1, dtype, (batch,), contiguous=return_jax_ffi_flag)
+    inputs = create_real_coeff_io(4, dtype, batch, contiguous=return_jax_ffi_flag)
+    output = create_real_coeff_io(1, dtype, batch, contiguous=return_jax_ffi_flag)
     read, input_t = inputs.reader, inputs.vec_t
     write, output_t = output.writer, output.vec_t
     solve = cubic_bound_function(dtype, steps)
@@ -709,9 +709,9 @@ def build_quadratic_distance_kernel(dtype, dim, batch, steps, *, return_jax_ffi_
     from .common.io.coefficients import create_real_coeff_io
     from .common.polynomial_roots import quadratic_distance_function
 
-    vectors = create_real_coeff_io(2, dim, dtype, (batch,), contiguous=return_jax_ffi_flag)
-    scalars = create_real_coeff_io(2, 2, dtype, (batch,), contiguous=return_jax_ffi_flag)
-    output = create_real_coeff_io(2, 1, dtype, (batch,), contiguous=return_jax_ffi_flag)
+    vectors = create_real_coeff_io(dim, dtype, batch, contiguous=return_jax_ffi_flag)
+    scalars = create_real_coeff_io(2, dtype, batch, contiguous=return_jax_ffi_flag)
+    output = create_real_coeff_io(1, dtype, batch, contiguous=return_jax_ffi_flag)
     read_vector, vector_t = vectors.reader, vectors.vec_t
     read_scalar, scalar_t = scalars.reader, scalars.vec_t
     write, output_t = output.writer, output.vec_t

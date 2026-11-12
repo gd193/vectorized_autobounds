@@ -42,11 +42,12 @@ import jax
 import jax.numpy as jnp
 
 from jnp_bounds.jax_enclosures.primitives import _scalar
-from jnp_bounds.jax_enclosures.primitives._composition import derivative_range_from_ratios
 from jnp_bounds.jax_enclosures.primitives._numerics import (
     _endpoint_or_range,
     _guard,
     _linear_coefficient_bounds,
+    _quadratic_window_bounds,
+    derivative_range_from_ratios,
 )
 from jnp_bounds.jax_enclosures.primitives.sigmoid.enclosures import (
     sigmoid_cubic_ratio_bounds,
@@ -58,16 +59,13 @@ from jnp_bounds.primitive_constants.swish import (
     _K_SWISH_SIGMOID,
     _SWISH_A,
     _SWISH_B,
-    _SWISH_C1,
-    _SWISH_C2,
-    _SWISH_CUBIC_C1,
-    _SWISH_CUBIC_C2,
-    _SWISH_HESSIAN_PEAK,
-    _SWISH_HESSIAN_TROUGH,
     _SWISH_SLOPE_PEAK,
     _SWISH_SLOPE_TROUGH,
+    CUBIC_TURNS,
+    HESSIAN_TURNS,
+    SLOPE_TURNS,
 )
-from jnp_bounds.types import ElementwiseTaylorEnclosure, Interval, IntervalRep, jax_NDArray
+from jnp_bounds.types import Interval, jax_NDArray
 
 
 def _sigmoid_bounds(x0: jax_NDArray, x: jax_NDArray) -> Interval:
@@ -126,19 +124,6 @@ def swish_linear_coefficient_bounds(
     )
 
 
-_HESSIAN_TURNS = (
-    (-_SWISH_B, _SWISH_HESSIAN_TROUGH),
-    (0.0, _SWISH_HESSIAN_PEAK),
-    (_SWISH_B, _SWISH_HESSIAN_TROUGH),
-)
-_CUBIC_TURNS = (
-    (-_SWISH_C2, -_SWISH_CUBIC_C2),
-    (-_SWISH_C1, _SWISH_CUBIC_C1),
-    (_SWISH_C1, -_SWISH_CUBIC_C1),
-    (_SWISH_C2, _SWISH_CUBIC_C2),
-)
-
-
 def swish_coefficient_bounds(x0: jax_NDArray, lower: jax_NDArray, upper: jax_NDArray) -> Interval:
     """Theorem 2 about 0 inside [-beta, beta], else Theorem 1 or Corollary 1.
 
@@ -147,13 +132,8 @@ def swish_coefficient_bounds(x0: jax_NDArray, lower: jax_NDArray, upper: jax_NDA
     beta = jnp.full_like(x0, _SWISH_B)
     inner = jnp.nextafter(beta, jnp.full_like(beta, -jnp.inf))
     window = (lower >= -inner) & (upper <= inner)
-    left = _swish_ratio(x0, lower, 2)
-    right = _swish_ratio(x0, upper, 2)
-    peak = _swish_ratio(x0, jnp.clip(-x0, lower, upper), 2)
-    outside = _endpoint_or_range(_swish_ratio, x0, lower, upper, 2, _HESSIAN_TURNS)
-    return Interval(
-        jnp.where(window, jnp.minimum(left.lower, right.lower), outside.lower),
-        jnp.where(window, peak.upper, outside.upper),
+    return _quadratic_window_bounds(
+        _swish_ratio, x0, lower, upper, window=window, turns=HESSIAN_TURNS
     )
 
 
@@ -164,33 +144,22 @@ def swish_cubic_coefficient_bounds(
 
     Assumes ordered finite endpoints containing x0.
     """
-    return _endpoint_or_range(_swish_ratio, x0, lower, upper, 3, _CUBIC_TURNS)
+    return _endpoint_or_range(_swish_ratio, x0, lower, upper, 3, CUBIC_TURNS)
 
 
 swish_derivative_range = functools.partial(
     derivative_range_from_ratios,
     linear_ratio=swish_linear_ratio_bounds,
-    turns=((-_SWISH_A, _SWISH_SLOPE_TROUGH), (_SWISH_A, _SWISH_SLOPE_PEAK)),
+    turns=SLOPE_TURNS,
 )
 
 
-_validate = functools.partial(_scalar.validate, "swish")
-_assemble = functools.partial(_scalar.assemble, jax.nn.silu)
-
-
-def degree1(center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
-    bounds = swish_linear_coefficient_bounds(center, lower, upper)
-    return _assemble(center, region, 1, bounds.lower, bounds.upper)
-
-
-def degree2(center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
-    bounds = swish_coefficient_bounds(center, lower, upper)
-    return _assemble(center, region, 2, bounds.lower, bounds.upper)
-
-
-def degree3(center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
-    bounds = swish_cubic_coefficient_bounds(center, lower, upper)
-    return _assemble(center, region, 3, bounds.lower, bounds.upper)
+SPECS = _scalar.specs(
+    "swish",
+    jax.nn.silu,
+    (
+        (1, swish_linear_coefficient_bounds, swish_linear_ratio_bounds),
+        (2, swish_coefficient_bounds, swish_ratio_bounds),
+        (3, swish_cubic_coefficient_bounds, swish_cubic_ratio_bounds),
+    ),
+)

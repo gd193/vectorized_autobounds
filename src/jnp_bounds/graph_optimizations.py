@@ -72,6 +72,8 @@ def _candidate(
 
     def apply(values: tuple[Value, ...]) -> tuple[IntermediateEnclosure, ...] | None:
         arithmetic = context.arithmetic
+        if any(value.intermediate.enclosure.dim != arithmetic.dim for value in values):
+            return None
         mapped = any(value.mapped for value in values)
         bias_value = None
         if with_bias:

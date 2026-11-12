@@ -2,11 +2,13 @@
 
 import math
 from collections.abc import Callable
+from functools import partial
 
 import jax
 import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic as ia
+from jnp_bounds.jax_enclosures.protocols import JaxEnclosureSpec
 from jnp_bounds.types import (
     ElementwiseTaylorEnclosure,
     IntervalRep,
@@ -66,4 +68,22 @@ def assemble(
         real_coeffs=coeffs,
         interval_coeffs=ia.from_endpoints(lower, upper, like=region),
         dim=1,
+    )
+
+
+def _enclosure(name, function, degree, coefficient_bounds, center, region):
+    lower, upper = validate(name, center, region)
+    bounds = coefficient_bounds(center, lower, upper)
+    return assemble(function, center, region, degree, bounds.lower, bounds.upper)
+
+
+def specs(name, function, rules) -> tuple[JaxEnclosureSpec, ...]:
+    """Bind (degree, coefficient bounds, ratio) rows once during primitive setup."""
+    return tuple(
+        JaxEnclosureSpec(
+            degree,
+            partial(_enclosure, name, function, degree, coefficient_bounds),
+            ratio=ratio,
+        )
+        for degree, coefficient_bounds, ratio in rules
     )

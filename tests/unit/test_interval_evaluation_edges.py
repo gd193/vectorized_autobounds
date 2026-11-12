@@ -162,10 +162,10 @@ def test_composition_interval_product_without_real_coefficient_error(dtype):
     def compose(s):
         point = jnp.reshape(s, (1, 1))
         zeros = jnp.zeros_like(point)
-        p = MixedIntervalPolynomial(jnp.zeros((2, 1), dtype), Interval(point, point))
-        q = MixedIntervalPolynomial(jnp.concatenate([zeros, point]), Interval(zeros, zeros))
+        p = MixedIntervalPolynomial(jnp.zeros((2, 1), dtype), Interval(point, point), dim=1)
+        q = MixedIntervalPolynomial(jnp.concatenate([zeros, point]), Interval(zeros, zeros), dim=1)
         return ipoly.enclose_in_trust_region(
-            ipoly.compose_polynomials(q, p, 1),
+            ipoly.compose_polynomials(q, p),
             Interval(jnp.asarray([-1.0], dtype), jnp.asarray([1.0], dtype)),
             2,
         )
@@ -188,7 +188,7 @@ def test_reduction_static_power_exact_range(dtype, exponent):
     s = dtype(1 + 2 ** (-13 if dtype == np.float32 else -27))
     real = jnp.zeros((exponent + 3, 1), dtype).at[-1, 0].set(1)
     empty = jnp.empty((0, 1), dtype)
-    poly = MixedIntervalPolynomial(real, Interval(empty, empty))
+    poly = MixedIntervalPolynomial(real, Interval(empty, empty), dim=1)
     regions = Interval(
         jnp.asarray([[-s], [-s], [0], [s]], dtype), jnp.asarray([[-s], [s], [s], [s]], dtype)
     )

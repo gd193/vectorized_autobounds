@@ -706,11 +706,11 @@ def test_composition_and_roots_share_register_functions(dtype, degree, dim, repr
         wd, (fixed, count), (fixed, count), batch, interval_representation=representation
     )
     read_region = region_reader(wd, dim, 1, interval_representation=representation)
-    direction_io = create_real_coeff_io(2, dim, wd, (batch,))
-    query_io = create_real_coeff_io(2, 4, wd, (batch,))
-    root_io = create_real_coeff_io(2, 3, wd, (batch,))
-    status_io = create_real_coeff_io(2, 1, wp.int32, (batch,))
-    radius_io = create_real_coeff_io(2, 1, wd, (batch,))
+    direction_io = create_real_coeff_io(dim, wd, batch)
+    query_io = create_real_coeff_io(4, wd, batch)
+    root_io = create_real_coeff_io(3, wd, batch)
+    status_io = create_real_coeff_io(1, wp.int32, batch)
+    radius_io = create_real_coeff_io(1, wd, batch)
     read_direction, direction_t = direction_io.reader, direction_io.vec_t
     read_query, query_t = query_io.reader, query_io.vec_t
     write_roots = root_io.writer

@@ -96,7 +96,9 @@ def _boundary(operation, outputs, mapped, context, *, compact=True):
                 vector_axis=-1 if var.aval.shape else None,
             )
             output = IntermediateEnclosure(
-                MixedIntervalPolynomial(polynomial.real_coeffs, top, basis=polynomial.basis),
+                MixedIntervalPolynomial(
+                    polynomial.real_coeffs, top, dim=polynomial.dim, basis=polynomial.basis
+                ),
                 output.trust_region,
             )
         compacted.append(output)
@@ -110,19 +112,26 @@ def evaluate(
     jaxpr = graph.closed.jaxpr
     if len(inputs) != len(jaxpr.invars):
         raise ValueError(f"{graph.path}: expected {len(jaxpr.invars)} inputs, got {len(inputs)}")
+    if any(value.intermediate.enclosure.dim != context.arithmetic.dim for value in inputs):
+        raise ValueError(f"{graph.path}: input polynomial dimension does not match the bound walk")
     if len(graph.closed.consts) != len(jaxpr.constvars):
         raise ValueError(f"{graph.path}: closed constants do not match constvars")
     env = dict(zip(jaxpr.invars, inputs, strict=True))
     for var, constant in zip(jaxpr.constvars, graph.closed.consts, strict=True):
         env[var] = Value(
-            rules.constant_intermediate_enclosure(constant, like=context.region),
+            rules.constant_intermediate_enclosure(
+                constant, dim=context.arithmetic.dim, like=context.region
+            ),
             static=None if isinstance(constant, jax.core.Tracer) else constant,
         )
 
     def read(var):
         if isinstance(var, jex.core.Literal):
             return Value(
-                rules.constant_intermediate_enclosure(var.val, like=context.region), static=var.val
+                rules.constant_intermediate_enclosure(
+                    var.val, dim=context.arithmetic.dim, like=context.region
+                ),
+                static=var.val,
             )
         return env[var]
 
@@ -204,7 +213,9 @@ def evaluate(
                             operation, tuple(value.constant_value() for value in intermediates)
                         )
                         return tuple(
-                            rules.constant_intermediate_enclosure(value, like=region)
+                            rules.constant_intermediate_enclosure(
+                                value, dim=context.arithmetic.dim, like=region
+                            )
                             for value in native
                         )
                     arithmetic = context.make_arithmetic(region) if mapped else context.arithmetic

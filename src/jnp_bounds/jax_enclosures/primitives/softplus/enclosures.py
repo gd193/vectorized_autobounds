@@ -43,7 +43,6 @@ softplus_secant from here.
 
 from __future__ import annotations
 
-import functools
 import math
 
 import jax
@@ -63,9 +62,7 @@ from jnp_bounds.primitive_constants.softplus import (
     _coeffs,
 )
 from jnp_bounds.types import (
-    ElementwiseTaylorEnclosure,
     Interval,
-    IntervalRep,
     MixedIntervalPolynomial,
     jax_NDArray,
 )
@@ -278,35 +275,34 @@ def softplus_cubic_coefficient_bounds(
     )
 
 
-_validate = functools.partial(_scalar.validate, "Softplus")
-_assemble = functools.partial(_scalar.assemble, jax.nn.softplus)
-
-
-def degree1(center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
+def _linear_coefficient_bounds(center, lower, upper):
     left = softplus_linear_ratio_bounds(center, lower)
     right = softplus_linear_ratio_bounds(center, upper)
-    return _assemble(center, region, 1, left.lower, right.upper)
+    return Interval(left.lower, right.upper)
 
 
-def degree2(center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
+def _quadratic_coefficient_bounds(center, lower, upper):
     middle = jnp.clip(-center, lower, upper)
     left = softplus_ratio_bounds(center, lower)
     right = softplus_ratio_bounds(center, upper)
     peak = softplus_ratio_bounds(center, middle)
-    return _assemble(center, region, 2, jnp.minimum(left.lower, right.lower), peak.upper)
+    return Interval(jnp.minimum(left.lower, right.lower), peak.upper)
 
 
-def degree3(center: jax_NDArray, region: IntervalRep) -> ElementwiseTaylorEnclosure:
-    lower, upper = _validate(center, region)
-    bounds = softplus_cubic_coefficient_bounds(center, lower, upper)
-    return _assemble(center, region, 3, bounds.lower, bounds.upper)
+SPECS = _scalar.specs(
+    "Softplus",
+    jax.nn.softplus,
+    (
+        (1, _linear_coefficient_bounds, softplus_linear_ratio_bounds),
+        (2, _quadratic_coefficient_bounds, softplus_ratio_bounds),
+        (3, softplus_cubic_coefficient_bounds, softplus_cubic_ratio_bounds),
+    ),
+)
 
 
 def degree0(center, region):
     """Range enclosure retained for the degree-zero public scalar request."""
-    lower, upper = _validate(center, region)
+    lower, upper = _scalar.validate("Softplus", center, region)
     return MixedIntervalPolynomial.create(
         jnp.zeros((0, *center.shape), dtype=center.dtype),
         ia.from_endpoints(

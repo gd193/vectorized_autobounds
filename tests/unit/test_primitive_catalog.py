@@ -10,7 +10,7 @@ from jax.interpreters import ad, mlir
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.autobounds import taylor_bounds
 from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
-from jnp_bounds.jax_enclosures.protocols import JaxEnclosureSpec, JaxImplementation
+from jnp_bounds.jax_enclosures.protocols import JaxComposition, JaxEnclosureSpec, JaxImplementation
 from jnp_bounds.primitives import bindings, catalog
 from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
@@ -120,6 +120,61 @@ def test_scalar_resolution_enforces_its_dtype():
     center = np.float64(0.5)
     with pytest.raises(TypeError, match="expects float32, got float64"):
         enclosure(center, Interval(center, center))
+
+
+def test_provider_results_preserve_declared_dimensions(monkeypatch):
+    def multivariate(center, region):
+        coefficients = jnp.ones((3, *center.shape), center.dtype)
+        top = ia.from_point(coefficients[1:], like=region)
+        return MixedIntervalPolynomial(coefficients[:1], top, dim=2)
+
+    provider = catalog.Provider(
+        "test_multivariate",
+        "test/multivariate",
+        jax=JaxImplementation((JaxEnclosureSpec(1, multivariate),)),
+    )
+    enclosure = catalog.jax_enclosure(provider, 1, np.float32)
+    center = jnp.asarray([0.5], jnp.float32)
+    with pytest.raises(ValueError, match="dim=1"):
+        enclosure(center, Interval(center, center))
+    monkeypatch.setattr(catalog, "_providers", dict(catalog._providers))
+    monkeypatch.setattr(catalog, "_defaults", dict(catalog._defaults))
+    catalog.register(
+        catalog.Provider(
+            "test_invalid_composer",
+            "test/invalid-composer",
+            jax=JaxImplementation(
+                (JaxEnclosureSpec(1, lambda c, r: scaled(c, r, scale=1)),),
+                (
+                    JaxComposition(
+                        "standard",
+                        ((1, 1),),
+                        lambda inner, region, **kwargs: multivariate(inner.real_coeffs[0], region),
+                    ),
+                ),
+            ),
+        ),
+        default=True,
+    )
+    empty = jnp.empty((0, 1), jnp.float32)
+    inner = MixedIntervalPolynomial(jnp.ones((2, 1), jnp.float32), Interval(empty, empty), dim=1)
+    arithmetic = TaylorEnclosureArithmetic(1, Interval(-center, center))
+    with pytest.raises(ValueError, match="dimension"):
+        arithmetic.get_elementwise_fun("test_invalid_composer")(inner)
+
+
+@pytest.mark.parametrize("implementation", ["jax", "warp", "warp_fused"])
+def test_composition_rejects_input_dimension_mismatch(implementation):
+    # The error precedes backend dispatch and needs no Warp launch.
+    arithmetic = TaylorEnclosureArithmetic(
+        2,
+        Interval(-jnp.ones(1, jnp.float32), jnp.ones(1, jnp.float32)),
+        composition_implementation=implementation,
+    )
+    empty = jnp.empty((0, 1), jnp.float32)
+    inner = MixedIntervalPolynomial(jnp.ones((3, 1), jnp.float32), Interval(empty, empty), dim=2)
+    with pytest.raises(ValueError, match="dimension"):
+        arithmetic.get_elementwise_fun("exp")(inner)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -301,7 +356,7 @@ def _check_native_quadratic(bounds, forward, center):
     """Reference is native float32 JAX forward/JVP, including its rounded AD."""
     value, derivative = jax.jvp(forward, (center,), (jnp.ones_like(center),))
     np.testing.assert_array_equal(
-        bounds.polynomial_enclosure.real_coeffs, jnp.stack((value, derivative))
+        bounds.polynomial_enclosure.real_coeffs[:2], jnp.stack((value, derivative))
     )
     np.testing.assert_array_equal(jax.jacfwd(forward)(center), jnp.diag(derivative))
     for endpoint in ia.endpoints(bounds(center)):

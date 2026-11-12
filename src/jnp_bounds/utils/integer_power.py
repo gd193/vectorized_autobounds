@@ -1,5 +1,3 @@
-from typing import Any
-
 import numpy as np
 import scipy
 from numba import njit
@@ -10,6 +8,7 @@ from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_to_coeff_len_cache,
     dim_degree_to_exponents,
 )
+from jnp_bounds.utils.numeric import get_indices_void_view
 from jnp_bounds.utils.types import (
     PowerHelperCacheKey,
     PowerHelperCacheValueJNP,
@@ -121,38 +120,6 @@ def _multinomial_coefficient(n: int, ks: np_NDArray[np.integer]) -> np_NDArray[n
     return np.exp(log_result)
 
 
-def find_mapping_sort(a: np_NDArray[Any], b: np_NDArray[Any]) -> np_NDArray[np.intp]:
-    """
-    Finds mapping p such that a[p] == b using sorting.
-    This is highly efficient and works on all data types.
-    """
-
-    # Ensure 'a' and 'b' are C-contiguous, which the 'void' view requires
-    a_cont = np.ascontiguousarray(a)
-    b_cont = np.ascontiguousarray(b)
-
-    # 1. Create a "void" type that represents a single row.
-    #    This allows us to sort/compare entire rows at once.
-    dtype_row = np.dtype((np.void, a_cont.dtype.itemsize * a_cont.shape[1]))
-
-    a_void = a_cont.view(dtype_row).flatten()
-    b_void = b_cont.view(dtype_row).flatten()
-
-    # 2. Sort 'a_void' and get the indices that would perform the sort
-    a_idx = np.argsort(a_void)
-    a_sorted = a_void[a_idx]
-
-    # 3. Find the insertion points of b_void elements into a_sorted
-    #    This tells us which row in 'a_sorted' matches each row in 'b'
-    insert_indices = np.searchsorted(a_sorted, b_void)
-
-    # 4. Map these insertion indices back to the original 'a' indices
-    #    This is the final mapping from b -> a
-    p = a_idx[insert_indices]
-
-    return p
-
-
 def get_n_real_coeffs(poly_num_real_coeffs: int, key: PowerHelperCacheKey) -> int:
     k_vecs, unique_exponents, inverse_indices, _ = integer_power_helper_cache.np[key]
     n_real_coeffs = 0
@@ -182,7 +149,7 @@ def precompute_integer_power_helpers(P: PowerHelperCacheKey) -> PowerHelperCache
     exponents_multi_index = dim_degree_to_exponents((dim, degree))[0]
     kvec_exponents = np.matmul(k_vecs, exponents_multi_index)
     unique_exponents = dim_degree_to_exponents((dim, degree * power))[0]
-    inverse_indices = find_mapping_sort(unique_exponents, kvec_exponents)
+    inverse_indices = get_indices_void_view(unique_exponents, kvec_exponents)
     multi_coeff = _multinomial_coefficient(power, k_vecs)
     return k_vecs, unique_exponents, inverse_indices, multi_coeff
 
