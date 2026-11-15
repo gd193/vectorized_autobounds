@@ -56,7 +56,10 @@ def _broadcast_in_dim_pushforward_fun(
 
     return (
         IntermediateEnclosure(
-            enclosure_arithmetic.map_over_enclosure(enclosure, broadcast_ndarray)
+            enclosure_arithmetic.map_over_enclosure(enclosure, broadcast_ndarray),
+            None
+            if intermediate.trust_region is None
+            else interval_arithmetic.map_structure(broadcast_ndarray, intermediate.trust_region),
         ),
     )
 
@@ -75,7 +78,7 @@ def constant_intermediate_enclosure(
         enclosure=MixedIntervalPolynomial.create(
             jnp.expand_dims(val, axis=0), interval_arithmetic.from_point(empty, like=like), dim=dim
         ),
-        trust_region=interval_arithmetic.from_point(val, like=like),
+        trust_region=Interval(val, val),
     )
 
 
@@ -107,7 +110,25 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
                 point_abs=point_abs,
                 **params,
             )
-            return (IntermediateEnclosure(arithmetic._truncate_if_necessary(result)),)
+            value_range = None
+            varying = rhs_intermediate if lhs_is_point else lhs_intermediate
+            if lhs_is_point and rhs.num_coeffs == rhs.num_real_coeffs == 1:
+                value_range = Interval(result.real_coeffs[0], result.real_coeffs[0])
+            elif varying.trust_region is not None:
+                lhs_range = (
+                    lhs.real_coeffs[0]
+                    if lhs_is_point
+                    else _value_range(lhs_intermediate, arithmetic)
+                )
+                rhs_range = (
+                    rhs.real_coeffs[0]
+                    if not lhs_is_point
+                    else _value_range(rhs_intermediate, arithmetic)
+                )
+                value_range = interval_arithmetic.matrix_multiplication(
+                    lhs_range, rhs_range, point_abs=point_abs, **params
+                )
+            return (IntermediateEnclosure(arithmetic._truncate_if_necessary(result), value_range),)
 
         assume_product = bool(output.shape) and rhs.data_shape in (
             (1, output.shape[-1]),
@@ -120,20 +141,34 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
         )
         return (
             IntermediateEnclosure(
-                arithmetic.arbitrary_bilinear(lhs, rhs, bilinear, output_data_shape=output.shape)
+                arithmetic.arbitrary_bilinear(lhs, rhs, bilinear, output_data_shape=output.shape),
+                bilinear(
+                    _value_range(lhs_intermediate, arithmetic),
+                    _value_range(rhs_intermediate, arithmetic),
+                ),
             ),
         )
 
     return fun
 
 
+def _value_range(intermediate, arithmetic, *, query_region=None):
+    value = intermediate.trust_region
+    if value is None:
+        return arithmetic.value_range(intermediate.enclosure, query_region=query_region)
+    return Interval(*interval_arithmetic.endpoints(value))
+
+
 def _elementwise_pushforward_fun(arithmetic, binding: bindings.Binding, *, query_region=None):
     f = arithmetic.get_elementwise_fun(
-        binding.primitive, params=binding.params, query_region=query_region
+        binding.primitive,
+        params=binding.params,
+        query_region=query_region,
+        return_intermediate=True,
     )
 
     def g(intermediate, **params):
-        return (IntermediateEnclosure(f(intermediate.enclosure, intermediate.trust_region)),)
+        return (f(intermediate.enclosure, intermediate.trust_region),)
 
     return g
 
@@ -149,11 +184,19 @@ def _pass_thru_pushforward_fun(primitive):
             # Native dispatch preserves the endpoint primitive's rounding order;
             # ia.sum uses different, outward-rounded arithmetic.
             interval_fun = functools.partial(interval_arithmetic.apply_elementwise_fn, fn=array_fun)
+        value_range = intermediate.trust_region
+        if value_range is not None:
+            value_range = (
+                interval_arithmetic.sum(value_range, axis=params["axes"])
+                if primitive is jax.lax.reduce_sum_p
+                else interval_arithmetic.apply_elementwise_fn(value_range, fn=array_fun)
+            )
         return (
             IntermediateEnclosure(
                 enclosure_arithmetic.map_over_enclosure(
                     intermediate.enclosure, array_fun, interval_fun=interval_fun
-                )
+                ),
+                value_range,
             ),
         )
 
@@ -166,21 +209,38 @@ def pushforward_funs(
     """Structural and arithmetic rules returning ordered enclosure tuples."""
 
     def pushforward_integer_pow(intermediate, y: int, **params):
-        return (IntermediateEnclosure(arithmetic.power(intermediate.enclosure, y)),)
+        return (
+            IntermediateEnclosure(
+                arithmetic.power(intermediate.enclosure, y),
+                interval_arithmetic.power(_value_range(intermediate, arithmetic), y),
+            ),
+        )
 
-    def wrap(f):
+    def wrap(f, interval_fun):
         def g(*args, **params):
-            return (IntermediateEnclosure(f(*[intermediate.enclosure for intermediate in args])),)
+            return (
+                IntermediateEnclosure(
+                    f(*[intermediate.enclosure for intermediate in args]),
+                    None
+                    if any(intermediate.trust_region is None for intermediate in args)
+                    else interval_fun(
+                        *[_value_range(intermediate, arithmetic) for intermediate in args]
+                    ),
+                ),
+            )
 
         return g
 
     primitive_to_enclosure_fun = {
-        jax.lax.add_p: wrap(arithmetic.add),
-        jax.lax.div_p: wrap(arithmetic.divide),
+        jax.lax.add_p: wrap(arithmetic.add, interval_arithmetic.add),
+        jax.lax.div_p: wrap(
+            arithmetic.divide,
+            lambda a, b: interval_arithmetic.multiply(a, interval_arithmetic.reciprocal(b)),
+        ),
         jax.lax.integer_pow_p: pushforward_integer_pow,
-        jax.lax.mul_p: wrap(arithmetic.multiply),
-        jax.lax.neg_p: wrap(arithmetic.negative),
-        jax.lax.sub_p: wrap(arithmetic.subtract),
+        jax.lax.mul_p: wrap(arithmetic.multiply, interval_arithmetic.multiply),
+        jax.lax.neg_p: wrap(arithmetic.negative, interval_arithmetic.negative),
+        jax.lax.sub_p: wrap(arithmetic.subtract, interval_arithmetic.subtract),
         # TODO(mstreeter): handle all bilinear primitives in a uniform way.
         jax.lax.dot_general_p: _dot_general_pushforward_fun(arithmetic),
         jax.lax.broadcast_in_dim_p: _broadcast_in_dim_pushforward_fun,

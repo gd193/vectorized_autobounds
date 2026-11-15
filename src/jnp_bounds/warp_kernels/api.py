@@ -291,6 +291,8 @@ def compose_enclosure(
     batched=False,
     bias=None,
     prepare_matmul=0,
+    supplied_range=None,
+    return_value_range=False,
     degree=2,
     primitive,
     algorithm,
@@ -301,8 +303,12 @@ def compose_enclosure(
 
     prepare_matmul returns a PreparedMatmulPolynomial for the next dot, not
     an enclosure. Its Q buffer must not be interpreted as an interval radius.
-    Like the ND JAX algorithm, recompute the domain rather than trusting an
-    optional full-range hint. Affine inputs carry an empty quadratic block;
+    supplied_range independently encloses the actual argument. Eligible stages
+    intersect it with their full polynomial range inside the kernel.
+    return_value_range also returns the primitive's interval image, computed in
+    the composition launch. Without supplied_range its input range is computed
+    from the polynomial in that launch. Separate endpoint buffers need no pack.
+    Affine inputs carry an empty quadratic block;
     its exact-zero coefficients are constructed inside the kernel. Cubics
     similarly pad affine inputs with a zero fixed quadratic coefficient;
     linear inputs move fixed slopes into point intervals before launch.
@@ -311,7 +317,7 @@ def compose_enclosure(
     """
     from jnp_bounds import interval_arithmetic as ia
     from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
-    from jnp_bounds.types import MixedIntervalPolynomial
+    from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
     # Metadata-only checks run while constructing/tracing the call. No validation
     # kernels or device-side dispatch are introduced at the FFI boundary.
@@ -412,28 +418,45 @@ def compose_enclosure(
         vector_features=vector_features,
         **region_options,
     )
-    if fused:
-        result = build(shape, dtype, dim, "fused")(zl, zu, bias, *coeff_inputs)
+    if supplied_range is None:
+        actual_l = actual_u = jnp.empty((0, batch), dtype=dtype)
     else:
-        outer = build(shape, dtype, dim, "enclose")(zl, zu, bias, real, lower, upper)
-        result = build(shape, dtype, dim, "compose")(zl, zu, bias, *outer, *coeff_inputs)
-    r, lo, hi = result
+        ia.validate(supplied_range)
+        if supplied_range.dtype != dtype:
+            raise TypeError("Supplied value range must have the coefficient dtype")
+        actual_l, actual_u = (
+            jnp.broadcast_to(endpoint, shape).reshape(1, batch)
+            for endpoint in ia.endpoints(supplied_range)
+        )
+    build = partial(build, supplied_range=supplied_range is not None)
+    outer = (jnp.empty((0, batch), dtype=dtype),) * 3
+    if not fused:
+        outer = build(shape, dtype, dim, "enclose")(
+            zl, zu, bias, actual_l, actual_u, real, lower, upper
+        )
+    result = build(
+        shape, dtype, dim, "fused" if fused else "compose", return_value_range=return_value_range
+    )(zl, zu, bias, actual_l, actual_u, *outer, *coeff_inputs)
+    r, lo, hi = result[:3]
+    image = Interval(*(x.reshape(shape) for x in result[3:])) if return_value_range else None
     if prepare_matmul:
-        return PreparedMatmulPolynomial(
+        output = PreparedMatmulPolynomial(
             r.reshape(num_real, *shape),
             ia.PreparedMatmulOperand(lo.reshape(n, *shape), hi.reshape(n, *shape), prepare_matmul),
             dim=inner.dim,
         )
-    return MixedIntervalPolynomial.create(
-        r.reshape(num_real, *shape),
-        _rebuild(
-            codec,
-            lo.reshape(n, *shape),
-            hi.reshape(n, *_radius_shape(codec, shape, inner.interval_coeffs)),
-            inner.interval_coeffs,
-        ),
-        dim=dim,
-    )
+    else:
+        output = MixedIntervalPolynomial.create(
+            r.reshape(num_real, *shape),
+            _rebuild(
+                codec,
+                lo.reshape(n, *shape),
+                hi.reshape(n, *_radius_shape(codec, shape, inner.interval_coeffs)),
+                inner.interval_coeffs,
+            ),
+            dim=dim,
+        )
+    return (output, image) if return_value_range else output
 
 
 def ray_envelope_roots(poly, direction, *, side, domain, lower_open, level):

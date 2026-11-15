@@ -72,6 +72,22 @@ def test_registered_identity_kernel(dtype):
     np.testing.assert_array_equal(real.numpy()[0], center.numpy())
     np.testing.assert_array_equal(lower.numpy(), np.ones((1, 3)))
     np.testing.assert_array_equal(upper.numpy(), np.ones((1, 3)))
+    # The graph transfer must not require a JAX implementation from this provider.
+    from jnp_bounds import intermediate_enclosures as rules
+    from jnp_bounds.primitives.bindings import Binding
+
+    jdtype = jnp.float32 if dtype == wp.float32 else jnp.float64
+    region = Interval(jnp.array([-0.25], jdtype), jnp.array([0.25], jdtype))
+    arithmetic = TaylorEnclosureArithmetic(1, region, composition_implementation="warp_fused")
+    inner = MixedIntervalPolynomial.create(
+        jnp.array([[0.5]], jdtype),
+        Interval(jnp.ones((1, 1), jdtype), jnp.ones((1, 1), jdtype)),
+        dim=1,
+    )
+    actual = Interval(jnp.array([0.25], jdtype), jnp.array([0.75], jdtype))
+    transfer = rules._elementwise_pushforward_fun(arithmetic, Binding("test_identity"))
+    result = jax.jit(transfer)(rules.IntermediateEnclosure(inner, actual))[0]
+    jax.tree.map(np.testing.assert_array_equal, result.enclosure, inner)
 
 
 @cache
@@ -141,6 +157,8 @@ for _primitive in _TRANSFERS:
 for _algorithm in ("softplus_cheap", "specialized"):
     WARP_COMPOSITIONS["softplus"][_algorithm] = {1: _ALL, 2: _ALL, 3: (1,)}
 WARP_COMPOSITIONS["pow"]["specialized"] = {2: (1,)}
+for _primitive in ("exp", "log"):
+    WARP_COMPOSITIONS[_primitive]["specialized"] = {2: _ALL}
 ALGORITHMS = sorted({a for compositions in WARP_COMPOSITIONS.values() for a in compositions})
 
 
@@ -265,6 +283,12 @@ def test_storage_codec_uses_interval_backend(representation):
         ("softplus", 2, 2, None, "generic"),
         ("exp", 2, 1, "softplus_cheap", "generic"),
         ("exp", 3, 2, None, "generic"),
+        ("exp", 2, 3, "specialized", "specialized"),
+        ("exp", 1, 2, "specialized", "generic"),
+        ("exp", 3, 1, "specialized", "generic"),
+        ("log", 2, 2, "specialized", "specialized"),
+        ("log", 1, 1, "specialized", "generic"),
+        ("log", 3, 3, "specialized", "generic"),
         ("sin", 2, 3, None, "standard"),
         ("tanh", 2, 3, None, "standard"),
         ("sigmoid", 2, 2, "softplus_cheap", "softplus_cheap"),

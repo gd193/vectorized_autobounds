@@ -8,6 +8,8 @@ rounding (``common.native_jax``). Off the domain every output is NaN.
 See ``common.primitive`` for ``Real``, ``Interval`` and the bound names.
 """
 
+from functools import cache
+
 import numpy as np
 import warp as wp
 
@@ -165,3 +167,30 @@ def setup(dtype, degree):
 LOG = WarpPrimitive(
     "log", (1, 2, 3), ratio=ratio, native=native, top=top, domain=domain, setup=setup
 )
+
+
+@cache
+def value_range(dtype):
+    """Monotone image through the existing padded secant, matching JAX's rule."""
+    from ...common.interval_arithmetic import (
+        corrected_interval_arithmetic,
+        normal_interval_arithmetic,
+    )
+    from ...common.types import dtype_to_vec2_map
+
+    interval = dtype_to_vec2_map[dtype]
+    linear_ratio = LOG.ratio(dtype, 1)
+    add = corrected_interval_arithmetic(dtype)[0]
+    multiply = normal_interval_arithmetic(dtype)[4]
+
+    @wp.func
+    def endpoint(x: dtype) -> interval:
+        delta = add(interval(x, x), interval(dtype(-1), dtype(-1)))
+        return multiply(linear_ratio(dtype(1), x), delta)
+
+    @wp.func
+    def image(region: interval) -> interval:
+        lo, hi = endpoint(region[0]), endpoint(region[1])
+        return interval(lo[0], hi[1])
+
+    return image

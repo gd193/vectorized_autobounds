@@ -224,7 +224,7 @@ class WarpPrimitive:
             self._enclosures[key] = enclose
         return self._enclosures[key]
 
-    def implementation(self, compositions: tuple | None = None):
+    def implementation(self, compositions: tuple | None = None, *, value_range=None):
         """WarpImplementation with ``compositions``; the common generic one by default."""
         from jnp_bounds.warp_kernels.common.composition import generic_composition_algorithm
         from jnp_bounds.warp_kernels.protocols import WarpEnclosureSpec, WarpImplementation
@@ -244,6 +244,7 @@ class WarpPrimitive:
             compositions=(generic_composition_algorithm(degrees=self.degrees),)
             if compositions is None
             else compositions,
+            value_range=value_range,
         )
 
 

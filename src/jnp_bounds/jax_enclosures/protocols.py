@@ -105,6 +105,8 @@ class JaxImplementation:
 
     enclosures: tuple[JaxEnclosureSpec, ...]
     compositions: tuple[JaxComposition, ...] = ()
+    # Independent actual-value interval image; None uses the output polynomial range.
+    value_range: Callable[[IntervalRep], IntervalRep] | None = None
 
     def __post_init__(self) -> None:
         degrees = [spec.degree for spec in self.enclosures]

@@ -106,14 +106,14 @@ def test_affine_dot_coefficient_blocks(
     monkeypatch.setattr(ia, "arbitrary_bilinear", forbidden)
     push = ie._dot_general_pushforward_fun(arithmetic)
 
-    def run(poly, point):
+    def run(poly, point, actual=None):
         const = ie.constant_intermediate_enclosure(point, dim=1)
-        varying = ie.IntermediateEnclosure(poly)
+        varying = ie.IntermediateEnclosure(poly, actual)
         lhs, rhs = (varying, const) if reverse else (const, varying)
-        return push(lhs, rhs, eqn.outvars, **eqn.params)[0].enclosure
+        return push(lhs, rhs, eqn.outvars, **eqn.params)[0]
 
     point = b if reverse else a
-    out = (jax.jit(run) if compiled else run)(polynomial, point)
+    out = (jax.jit(run) if compiled else run)(polynomial, point).enclosure
     out_shape = eqn.outvars[0].aval.shape
     assert out.real_coeffs.shape == (nr, *out_shape)
     assert out.interval_coeffs.shape == (ni, *out_shape)
@@ -139,6 +139,25 @@ def test_affine_dot_coefficient_blocks(
     traced = jax.make_jaxpr(run)(polynomial, point).jaxpr
     dots = [e for e in traced.eqns if e.primitive is jax.lax.dot_general_p]
     assert len(dots) == bool(nr) + 3 * bool(ni)
+
+    actual = Interval(variable - dtype(0.25), variable + dtype(0.25))
+    value = (jax.jit(run) if compiled else run)(polynomial, point, actual)
+    assert value.trust_region.shape == out_shape
+    # Correlated endpoint witnesses are independent native evaluations; interval
+    # transport must enclose them even though it permits more combinations.
+    samples = (
+        [variable - dtype(0.25), variable, variable + dtype(0.25)]
+        if (nr, ni) != (1, 0)
+        else [real[0]]
+    )
+    for sample in samples:
+        truth = (
+            jax.lax.dot_general(sample, point, **params)
+            if reverse
+            else jax.lax.dot_general(point, sample, **params)
+        )
+        assert np.all(ia.lower(value.trust_region) <= truth)
+        assert np.all(truth <= ia.upper(value.trust_region))
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -528,10 +547,13 @@ def test_pass_thru_pushforward_fun_squeeze_structural(dtype):
     with both real + interval coeffs so the interval-branch vmap also
     executes."""
     enc = _enclosure_with_intervals((1, 3), dtype)
-    tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
+    tr = Interval(jnp.full(enc.data_shape, -100.0, dtype), jnp.full(enc.data_shape, 100.0, dtype))
     inter = ie.IntermediateEnclosure(enclosure=enc, trust_region=tr)
     fn = ie._pass_thru_pushforward_fun(jax.lax.squeeze_p)
-    out = fn(inter, dimensions=(0,))[0].enclosure
+    result = fn(inter, dimensions=(0,))[0]
+    np.testing.assert_array_equal(result.trust_region.lower, tr.lower[0])
+    np.testing.assert_array_equal(result.trust_region.upper, tr.upper[0])
+    out = result.enclosure
     # Per-coeff shape (1, 3) → (3,) after squeeze on axis 0.
     assert out.real_coeffs.shape == (1, 3)
     assert out.interval_coeffs.lower.shape == (1, 3)
@@ -549,10 +571,13 @@ def test_pass_thru_pushforward_fun_squeeze_structural(dtype):
 def test_pass_thru_pushforward_fun_transpose_structural(dtype):
     """Transpose permutes axes on each coeff (real + interval branches)."""
     enc = _enclosure_with_intervals((2, 3), dtype)
-    tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
+    tr = Interval(jnp.full(enc.data_shape, -100.0, dtype), jnp.full(enc.data_shape, 100.0, dtype))
     inter = ie.IntermediateEnclosure(enclosure=enc, trust_region=tr)
     fn = ie._pass_thru_pushforward_fun(jax.lax.transpose_p)
-    out = fn(inter, permutation=(1, 0))[0].enclosure
+    result = fn(inter, permutation=(1, 0))[0]
+    np.testing.assert_array_equal(result.trust_region.lower, tr.lower.T)
+    np.testing.assert_array_equal(result.trust_region.upper, tr.upper.T)
+    out = result.enclosure
     assert out.real_coeffs.shape == (1, 3, 2)
     assert out.interval_coeffs.upper.shape == (1, 3, 2)
     assert np.array_equal(

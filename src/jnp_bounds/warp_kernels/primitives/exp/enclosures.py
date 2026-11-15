@@ -6,6 +6,7 @@ so unused arms need no benign arguments. See ``common.primitive`` for ``Real``,
 ``Interval`` and the bound names ``D``, ``EPS`` and ``GUARD``.
 """
 
+from functools import cache
 from math import factorial
 
 import numpy as np
@@ -88,3 +89,20 @@ def setup(dtype, degree):
 
 
 EXP = WarpPrimitive("exp", (1, 2, 3), ratio=ratio, native=native, top=top, setup=setup)
+
+
+@cache
+def value_range(dtype):
+    """Monotone image with the same padded derivative limit as the JAX provider."""
+    from ...common.types import dtype_to_vec2_map
+
+    interval = dtype_to_vec2_map[dtype]
+    linear_ratio = EXP.ratio(dtype, 1)
+
+    @wp.func
+    def image(region: interval) -> interval:
+        lo = linear_ratio(region[0], region[0])
+        hi = linear_ratio(region[1], region[1])
+        return interval(lo[0], hi[1])
+
+    return image

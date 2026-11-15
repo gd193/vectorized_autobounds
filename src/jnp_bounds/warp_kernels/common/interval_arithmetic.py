@@ -429,3 +429,18 @@ def normal_interval_arithmetic(dtype: type):
         return safe_mul(a, safe_reciprocal(b))
 
     return normal, safe_add, safe_points, safe_point, safe_mul, safe_square, safe_reciprocal, divide
+
+
+@cache
+def value_range_intersection(dtype):
+    """Intersect independently valid scalar ranges, preserving invalid inputs."""
+    interval = dtype_to_vec2_map[dtype]
+
+    @wp.func(module="unique")
+    def intersect(a: interval, b: interval) -> interval:
+        lo, hi = wp.max(a[0], b[0]), wp.min(a[1], b[1])
+        if wp.isnan(a[0]) or wp.isnan(a[1]) or wp.isnan(b[0]) or wp.isnan(b[1]) or lo > hi:
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        return interval(lo, hi)
+
+    return intersect

@@ -1,5 +1,6 @@
 """Bind catalog providers' Warp implementations to device functions, once each."""
 
+from dataclasses import replace
 from functools import cache
 
 import warp as wp
@@ -58,7 +59,8 @@ def _bind_composition(
     result = spec.factory(dtype, dim, degree, enclose, **needed)
     if result.enclose is not enclose:
         raise ValueError(f"{provider.id} composition binds a different enclosure factory")
-    return result
+    image = catalog.warp_implementation(provider).value_range
+    return replace(result, value_range=image(dtype, **dict(params))) if image else result
 
 
 def resolve_composition(

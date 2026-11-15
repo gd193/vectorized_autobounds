@@ -487,7 +487,12 @@ ElementwiseEnclosureGeneratingFunction = Callable[
 
 @register_pytree_node_class
 class IntermediateEnclosure:
-    """An enclosure for some intermediate variable in a Jaxpr expression."""
+    """Polynomial plus an optional independently propagated actual-value range.
+
+    The target belongs to P(z) intersect trust_region (AutoBound Definitions
+    4 and 10). The range need not contain every member of P's coefficient box.
+    It is not an additive error remainder; fixed lower coefficients stay fixed.
+    """
 
     enclosure: TaylorEnclosure
     trust_region: IntervalRep | None = None

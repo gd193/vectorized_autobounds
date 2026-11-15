@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.primitives import _scalar
 from jnp_bounds.jax_enclosures.primitives._numerics import _horner
 from jnp_bounds.primitive_constants.log import _K_LOG, _LOG_T_HIGH, _LOG_T_LOW, _series
@@ -156,3 +157,15 @@ def _enclosure(degree: int, center: jax_NDArray, region: IntervalRep) -> Element
 degree1 = functools.partial(_enclosure, 1)
 degree2 = functools.partial(_enclosure, 2)
 degree3 = functools.partial(_enclosure, 3)
+
+
+def value_range(region):
+    """Monotone image via log(x)=secant(1,x)*(x-1), including x=1."""
+
+    def endpoint(x):
+        one = jnp.ones_like(x)
+        ratio = log_linear_ratio_bounds(one, x)
+        return ia.multiply_finite_normal(ratio, ia.subtract(ia.from_point(x), one))
+
+    lo, hi = ia.endpoints(region)
+    return ia.from_endpoints(endpoint(lo).lower, endpoint(hi).upper)

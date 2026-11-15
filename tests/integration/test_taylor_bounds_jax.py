@@ -457,7 +457,7 @@ def test_fp64_nested_calls_are_handled_by_public_bound_api(native, wrapper) -> N
     assert np.all(np.asarray(truth) <= np.asarray(evaluated.upper))
 
 
-def _softplus_chain_cases():
+def _chain_cases():
     # The generic JAX composition compiles 40k+ StableHLO lines once dim >= 2
     # and depth >= 2 (about 100-425s of XLA compile at dim 3); the softplus_cheap
     # JAX path stays under ~20s and Warp under 2s at depth 8.
@@ -482,14 +482,29 @@ def _softplus_chain_cases():
                         marks.append(pytest.mark.slow)
                     if degree == 3 and dim == 1 and algorithm is None and depth >= 4:
                         marks.append(pytest.mark.slow)
-                    yield pytest.param(degree, dim, algorithm, implementation, depth, marks=marks)
+                    yield pytest.param(
+                        "softplus", degree, dim, algorithm, implementation, depth, marks=marks
+                    )
+
+    for primitive in ("exp", "log"):
+        for dim in (1, 3):
+            for implementation in ("jax", "warp", "warp_fused"):
+                for depth in (2, 8) if primitive == "exp" else (2,):
+                    marks = [] if implementation == "jax" else [pytest.mark.warp]
+                    if depth == 8:
+                        marks.append(pytest.mark.slow)
+                    yield pytest.param(
+                        primitive, 2, dim, "specialized", implementation, depth, marks=marks
+                    )
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("ulp_tolerance", [4.0])
-@pytest.mark.parametrize("degree,dim,algorithm,implementation,depth", list(_softplus_chain_cases()))
-def test_public_softplus_chain_evaluation(
-    dtype, depth, ulp_tolerance, algorithm, implementation, dim, degree
+@pytest.mark.parametrize(
+    "primitive,degree,dim,algorithm,implementation,depth", list(_chain_cases())
+)
+def test_public_primitive_chain_evaluation(
+    dtype, depth, ulp_tolerance, algorithm, implementation, dim, degree, primitive
 ):
     """Compare the public point evaluator to a separately compiled JAX chain."""
 
@@ -498,7 +513,11 @@ def test_public_softplus_chain_evaluation(
 
     def forward(x):
         for _ in range(depth):
-            x = jax.nn.softplus(x)
+            x = PRIMITIVES[primitive].native(x)
+            if primitive == "exp":
+                x = 0.5 - 0.5 * x
+            elif primitive == "log":
+                x = 1 + x
         return x
 
     bound_fn = ab.taylor_bounds(
@@ -521,9 +540,17 @@ def test_public_softplus_chain_evaluation(
     # One compiled batch per depth/dtype; centers and radii are runtime inputs.
     centers, radii = np.meshgrid(
         np.asarray(
-            [-120, -100, -40, -20, -2, -1, -0.37, 0, 0.37, 1, 2, 20, 40, 100, 120], dtype=np_dtype
+            [-120, -100, -40, -20, -2, -1, -0.37, 0, 0.37, 1, 2, 20, 40, 100, 120]
+            if primitive == "softplus"
+            else [1 if primitive == "log" else 0],
+            dtype=np_dtype,
         ),
-        np.asarray([0.005, 0.02, 0.5, 1, 2], dtype=np_dtype),
+        np.asarray(
+            [0.005, 0.02, 0.5, 1, 2]
+            if primitive == "softplus"
+            else [0.25 if primitive == "log" else 1],
+            dtype=np_dtype,
+        ),
         indexing="ij",
     )
     centers, radii = centers.ravel(), radii.ravel()
@@ -562,7 +589,7 @@ def test_public_softplus_chain_evaluation(
                 lower[i],
                 upper[i],
                 truth[i],
-                msg=f"public Softplus degree={degree} dim={dim} depth={depth} center={center} radius={radius}",
+                msg=f"public {primitive} degree={degree} dim={dim} depth={depth} center={center} radius={radius}",
             )
         except AssertionError as exc:
             failures.append(str(exc))

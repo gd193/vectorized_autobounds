@@ -156,9 +156,10 @@ def taylor_bounds(
         Softplus composition: cheap in 1D, secant transfer in higher dimensions,
         and degree-three 1D composition with fixed coefficients below degree
         three. Warp also specializes degree-one transfer in dimensions 1–3.
-        ``"specialized"`` combines these with registered activation transfers
-        and sharp degree-two 1D reciprocal composition. Other cases use the
-        provider's generic composition where supported. Warp never falls back
+        ``"specialized"`` combines these with registered activation transfers,
+        degree-two exp/log secant transfer and sharp degree-two 1D reciprocal
+        composition. Other cases use the provider's generic composition where
+        supported. Warp never falls back
         to JAX for an unsupported provider or layout.
       composition_implementation: backend for the selected algorithm:
         ``"jax"``, ``"warp"``, or ``"warp_fused"``.
@@ -337,7 +338,17 @@ def taylor_bounds(
             graph,
             (
                 *inputs,
-                interpreter.Value(IntermediateEnclosure(identity_enclosure(x0)), mapped=batched),
+                interpreter.Value(
+                    IntermediateEnclosure(
+                        identity_enclosure(x0),
+                        Interval(*interval_arithmetic.endpoints(x_trust_region))
+                        if x_trust_region is not None
+                        else interval_arithmetic.add(
+                            Interval(*interval_arithmetic.endpoints(trust_region)), x0
+                        ),
+                    ),
+                    mapped=batched,
+                ),
             ),
             context,
         )

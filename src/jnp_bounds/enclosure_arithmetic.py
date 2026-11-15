@@ -26,6 +26,8 @@ from jnp_bounds.primitives import catalog, dispatch
 from jnp_bounds.types import (
     DtypePolicy,
     ElementwiseTaylorEnclosure,
+    IntermediateEnclosure,
+    Interval,
     IntervalInput,
     IntervalRep,
     MixedIntervalPolynomial,
@@ -120,7 +122,8 @@ class TaylorEnclosureArithmetic:
             degree-three 1D inputs with fixed constant/linear/quadratic terms.
             Warp also specializes degree-one transfer in dimensions 1–3.
             ``"specialized"`` combines these transfers with the other registered
-            activation specializations and degree-two 1D reciprocal composition.
+            activation specializations, degree-two exp/log secant transfer, and
+            degree-two 1D reciprocal composition.
             Unsupported cases use the provider's generic composition.
             Specialized Warp arithmetic uses native f32/f64 precision.
             Backend fallbacks are described in ``primitives.dispatch``.
@@ -255,30 +258,69 @@ class TaylorEnclosureArithmetic:
     def divide(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
         raise NotImplementedError("Division is not yet implemented.")
 
+    def value_range(self, enclosure, *, query_region=None):
+        """Polynomial-derived value range when no independent interval is available."""
+        if query_region is not None:
+            from jnp_bounds.warp_kernels.api import polynomial_range
+
+            lo, hi = interval_arithmetic.endpoints(query_region)
+            result = polynomial_range(enclosure, lo, hi, batched=True)
+        else:
+            result = ipoly.enclose_in_trust_region(enclosure, self.trust_region, 0).interval_coeffs[
+                0
+            ]
+        return interval_arithmetic.from_endpoints(*interval_arithmetic.endpoints(result))
+
     def get_elementwise_fun(
         self,
         primitive: str,
         *,
         params: catalog.Params = (),
         query_region: IntervalRep | None = None,
-    ) -> Callable[[TaylorEnclosure, IntervalRep | None], TaylorEnclosure]:
+        return_intermediate: bool = False,
+    ) -> Callable:
         """Elementwise catalog primitive on TaylorEnclosures, planned by primitives.dispatch.
 
         params are its static parameters; with query_region, coefficients are
-        [C,B,...] and the region [B,D].
+        [C,B,...] and the region [B,D]. return_intermediate also propagates the
+        provider's value range; Warp returns it from the composition kernel.
         """
 
-        def func(
-            arg_enclosure: TaylorEnclosure, arg_trust_region: IntervalRep | None = None
-        ) -> TaylorEnclosure:
+        provider = catalog.select(primitive, self.selection.providers)
+        jax_image = None if provider.jax is None else provider.jax.value_range
+
+        def finish(enclosure, value_range=None):
+            return (
+                IntermediateEnclosure(enclosure, value_range) if return_intermediate else enclosure
+            )
+
+        def func(arg_enclosure: TaylorEnclosure, arg_trust_region: IntervalRep | None = None):
             self._validate_taylor_enclosure(arg_enclosure)
+            region = self.trust_region if query_region is None else query_region
+            for name, value in (("Region", region), ("Supplied value range", arg_trust_region)):
+                if value is not None:
+                    interval_arithmetic.validate(value)
+                    if value.dtype != arg_enclosure.dtype:
+                        raise TypeError(f"{name} must have the coefficient dtype")
+            if arg_enclosure.interval_coeffs.dtype != arg_enclosure.dtype:
+                raise TypeError("Fixed and interval coefficients must share a dtype")
+            if (
+                arg_trust_region is not None
+                and jnp.broadcast_shapes(arg_trust_region.shape, arg_enclosure.data_shape)
+                != arg_enclosure.data_shape
+            ):
+                raise ValueError("Supplied value range must broadcast to the polynomial data shape")
             selected = dispatch.plan(primitive, arg_enclosure, self.selection, params)
             if isinstance(selected, dispatch.WarpPlan):
                 from jnp_bounds.warp_kernels.api import compose_enclosure
 
-                return compose_enclosure(
+                with_range = (
+                    return_intermediate
+                    and catalog.warp_implementation(provider).value_range is not None
+                )
+                result = compose_enclosure(
                     arg_enclosure,
-                    self.trust_region if query_region is None else query_region,
+                    region,
                     degree=self.max_degree,
                     primitive=primitive,
                     provider=selected.provider,
@@ -287,7 +329,16 @@ class TaylorEnclosureArithmetic:
                     batched=query_region is not None,
                     fused=selected.fused,
                     compute_dtype=_resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype),
+                    supplied_range=arg_trust_region,
+                    return_value_range=with_range,
                 )
+                return finish(*result) if with_range else finish(result)
+            image = None
+            if return_intermediate and jax_image is not None:
+                if arg_trust_region is None:
+                    arg_trust_region = self.value_range(arg_enclosure, query_region=query_region)
+                arg_trust_region = Interval(*interval_arithmetic.endpoints(arg_trust_region))
+                image = jax_image(arg_trust_region)
             if selected.compose is not None:
                 specialized = selected.compose(
                     arg_enclosure,
@@ -297,12 +348,14 @@ class TaylorEnclosureArithmetic:
                 )
                 if specialized is not None:
                     self._validate_taylor_enclosure(specialized)
-                    return specialized
+                    return finish(specialized, image)
             if query_region is not None:
                 raise NotImplementedError(
                     "Batched evaluation requires a supported specialized composition"
                 )
-            return self._compose_generic(selected.elemental, arg_enclosure, arg_trust_region)
+            return finish(
+                self._compose_generic(selected.elemental, arg_enclosure, arg_trust_region), image
+            )
 
         return func
 
@@ -348,17 +401,18 @@ class TaylorEnclosureArithmetic:
                 dim=result.dim,
                 basis=result.basis,
             )
-        if arg_trust_region is None:
-            # TODO: CPU fusion of this range into Softplus can trigger LLVM
-            # onlyFirstLaneUsed compile blowups; static monomials/point products
-            # did not fix it. See scratch_space/static_range_probe.md.
-            degree_0_enclosure = ipoly.enclose_in_trust_region(arg_enclosure, self.trust_region, 0)
-            if (
-                degree_0_enclosure.num_real_coeffs != 0
-                or degree_0_enclosure.num_interval_coeffs != 1
-            ):
-                raise ValueError(degree_0_enclosure)
-            arg_trust_region = degree_0_enclosure.interval_coeffs[0]
+        # Both intervals enclose the actual value; the independent one may
+        # exclude fictitious polynomial-family values (AutoBound Definition 4).
+        natural = ipoly.enclose_in_trust_region(
+            arg_enclosure, self.trust_region, 0
+        ).interval_coeffs[0]
+        arg_trust_region = (
+            natural
+            if arg_trust_region is None
+            else interval_arithmetic.intersect(
+                natural, interval_arithmetic.convert(arg_trust_region, type(natural))
+            )
+        )
         x0 = arg_enclosure[0]
         if interval_arithmetic.is_interval(x0):
             x0 = interval_arithmetic.endpoints(x0)[0]

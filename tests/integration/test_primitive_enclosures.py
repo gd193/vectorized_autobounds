@@ -207,6 +207,66 @@ def test_scalar_contains_native_function(group, subtests):
             check.finish()
 
 
+@pytest.mark.parametrize(
+    "group",
+    group_params(
+        [
+            g
+            for g in GROUPS
+            if g.degree == 1
+            and catalog.get(PRIMITIVES[g.primitive].primitive).jax.value_range is not None
+        ]
+    ),
+)
+def test_actual_value_image_contains_native(group, subtests):
+    """Audit independent range construction using the existing scalar input profiles."""
+    centers, lower, upper = (jnp.asarray(x) for x in group.inputs())
+    region = ia.from_endpoints(lower, upper, like=REPRESENTATIONS[group.representation])
+    image = catalog.get(group.primitive).jax.value_range
+    run = jax.jit(image) if group.backend == "jax_jit" else image
+    if group.backend == "warp":
+        from jnp_bounds.types import Interval, MixedIntervalPolynomial
+        from jnp_bounds.warp_kernels.api import compose_enclosure
+
+        @jax.jit
+        def run(value):
+            zero = jnp.zeros((1, *value.shape), value.dtype)
+            inner = MixedIntervalPolynomial.create(jnp.ones_like(zero), Interval(zero, zero), dim=1)
+            return compose_enclosure(
+                inner,
+                Interval(jnp.array([0], value.dtype), jnp.array([0], value.dtype)),
+                degree=1,
+                primitive=group.primitive,
+                algorithm="generic",
+                fused=True,
+                supplied_range=value,
+                return_value_range=True,
+            )[1]
+
+    points = jnp.stack((ia.lower(region), centers, ia.upper(region)))
+    box = run(region)
+    point_images = run(ia.from_point(points, like=REPRESENTATIONS[group.representation]))
+    reference = np.asarray(jax.jit(PRIMITIVES[group.primitive].native)(points))
+    box_lo, box_hi = (np.asarray(x) for x in ia.endpoints(box))
+    point_lo, point_hi = (np.asarray(x) for x in ia.endpoints(point_images))
+    for i, label in enumerate(group.labels()):
+        with subtests.test(msg=label):
+            check = ContainmentCheck(dtype=group.dtype, ulp_tolerance=4)
+            check.observe(
+                np.full(3, box_lo[i]),
+                np.full(3, box_hi[i]),
+                reference[:, i],
+                msg=f"{group.id} {label}: interval image",
+            )
+            check.observe(
+                point_lo[:, i],
+                point_hi[:, i],
+                reference[:, i],
+                msg=f"{group.id} {label}: point images",
+            )
+            check.finish()
+
+
 def _width_contract(group: ScalarGroup) -> bool:
     return group.degree in settings()["sharpness"]["degrees"].get(group.primitive, [])
 

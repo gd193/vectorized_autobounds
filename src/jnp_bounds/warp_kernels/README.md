@@ -31,10 +31,10 @@ warp_kernels/
     │       ├── linear.py
     │       ├── quadratic.py
     │       └── cubic_1d.py
-    ├── exp/                   # scalar enclosures; generic composition
+    ├── exp/                   # scalar enclosures; quadratic secant + generic
     ├── tanh/, sigmoid/        # scalar enclosures; degree-2 transfer
     ├── swish/                 # on sigmoid's ratios; degree-2 transfer
-    ├── log/                   # positive domain; generic composition
+    ├── log/                   # positive domain; quadratic secant + generic
     ├── gelu/                  # exact GELU; degree-2 transfer
     ├── pow/                   # static parameters; specialized 1D reciprocal + generic
     ├── sin/                   # periodic core shared with cos, degree-2 transfer
@@ -84,11 +84,21 @@ degrees 1 and 3. Stored and fused composition share thread-local stages in
 numerical safeguards and measured costs.
 
 The `specialized` selector combines those transfers with Softplus's cheap
-algorithm and a sharp degree-two 1D reciprocal composer in `pow/composition.py`.
+algorithm, degree-two exp/log secant transfer in dimensions 1–3, and a sharp
+degree-two 1D reciprocal composer in `pow/composition.py`. Exp/log preserve
+native fixed terms even when the top interval is rejected. Log additionally
+requires the auxiliary linear path to be positive. Dynamic `supplied_range`
+endpoints are passed per output column; generic and quadratic secant transfer
+intersect them with the polynomial range. The bound walk propagates these
+actual-value intervals independently of polynomial coefficient storage.
 The reciprocal factory accepts static exponent -1 with `native="pow"` or
 `native="reciprocal"`; other parameters return common generic stages. Other
-degrees/dimensions use dispatch fallback. Fused composition retains one launch;
-unfused composition retains two.
+degrees/dimensions use dispatch fallback. Fused composition updates both polynomial
+coefficients and the independent exp/log value range in one launch; unfused
+composition updates the range in its second launch. The endpoint buffers pass
+directly between nonlinearities without JAX image computation or packing kernels.
+When no independent input range exists, its polynomial range is computed inside
+the same kernel.
 
 `compose_enclosure(..., primitive=..., algorithm=..., fused=...)` selects an
 algorithm directly. Bound propagation (`composition_implementation="warp"` or
@@ -167,12 +177,27 @@ accepts `(dtype, dim, degree, enclose)` and returns `CompositionFunctions`:
 
 `prepare(real, top, offset_lower, offset_upper)` returns a context with absolute
 `domain` endpoints and a NaN-detection `probe`.
+An optional `TransferStages.restrict(context, center, actual_range)` intersects
+the applicable path range with an independently valid actual-value interval.
+Call it after `prepare` and before `enclose`, then pass that context to `compose`.
+Both unchecked and checked recovery paths use their own hook, when present.
+This hook contains register-local math only; the shared value-range reader
+handles endpoint-buffer addressing, outer `vmap`, strides and volatile reloads.
 `compose(real, top, offset_lower, offset_upper, outer, context)` returns fixed
 coefficients, interleaved top endpoints and a probe. An unchecked path must signal
 invalid arithmetic via NaN in its probe, before NaN-dropping operations hide it.
 Orchestration reloads inputs and invokes checked stages on recovery. Unfused
 composition reuses its stored outer enclosure; preparation failures are checked
 in the preceding enclosure launch.
+
+An optional `WarpImplementation.value_range(dtype, **params)` factory supplies
+`image(input_endpoints) -> output_endpoints`. The registry binds it alongside
+`CompositionFunctions`; it is shared by generic and specialized algorithms.
+Exp/log reuse their degree-one padded scalar ratios and shared interval arithmetic.
+`compose_enclosure(..., return_value_range=True)` returns `(polynomial, Interval)`;
+the output range always uses separate endpoint buffers regardless of polynomial
+storage. Shared I/O handles allocation, outer `vmap` and compact feature groups.
+The bound walk requests this output automatically from providers that support it.
 
 These functions can be embedded directly in external Warp kernels. Degree and
 algorithm selection happens in Python, with no device registry or dispatch.

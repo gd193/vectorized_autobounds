@@ -52,7 +52,11 @@ def softplus_cheap_argument_range(
     quadratic = ia.multiply(inner.interval_coeffs[0], ia.power(z, 2))
     full = ia.add(linear, quadratic)
     domain = _hull(_hull(_point(c, like=inner.interval_coeffs), linear), full)
-    return domain if supplied_range is None else _hull(domain, supplied_range)
+    return (
+        domain
+        if supplied_range is None
+        else _hull(domain, ia.convert(supplied_range, type(domain)))
+    )
 
 
 def compose_softplus_cheap(outer, inner, region):
@@ -135,7 +139,7 @@ def compose_softplus_cubic(
     )
     domain = _hull(domain, _point(c, like=a))
     if supplied_range is not None:
-        domain = _hull(domain, supplied_range)
+        domain = _hull(domain, ia.convert(supplied_range, type(domain)))
     outer = _elemental(c, domain, softplus_enclosure, degree=3)
     s, k = outer.real_coeffs[1:3]
     w = ia.add(_point(h, like=a), ia.multiply(a, z))
@@ -152,7 +156,7 @@ def compose_softplus_cubic(
     )
 
 
-def compose_softplus_secant(inner, region, softplus_enclosure):
+def compose_softplus_secant(inner, region, softplus_enclosure, supplied_range=None):
     """Multivariate quadratic transfer; fixed coefficients remain native JAX.
 
     For u=c+l+q, sp(u)=sp(c)+s*l+P*l*l+D*q in exact reals.
@@ -161,6 +165,8 @@ def compose_softplus_secant(inner, region, softplus_enclosure):
     elemental/underflow limitations remain, with no extra ULP padding.
     """
     c, g, a, linear, full, pairs = _quadratic_parts(inner, region)
+    if supplied_range is not None:
+        full = ia.intersect(full, ia.convert(supplied_range, type(full)))
     outer = _elemental(c, _hull(_point(c, like=inner.interval_coeffs), linear), softplus_enclosure)
     p = ia.intersect(
         outer.interval_coeffs[0],
@@ -228,7 +234,7 @@ def compose_softplus(inner, region, *, degree, dim, supplied_range=None, element
             and fixed == dimensions + 1
             and top in (0, dimensions * (dimensions + 1) // 2)
         ):
-            return compose_softplus_secant(inner, region, elemental_provider)
+            return compose_softplus_secant(inner, region, elemental_provider, supplied_range)
         case _:
             return None
 

@@ -188,6 +188,17 @@ so exp(100) is tested as overflow in fp32 and finite enclosure accuracy in fp64.
 The file also configures quadratic composition inputs/dimensions. No generated
 case inventory or result database is required.
 
+Degree-two exp/log participate in the shared composition quotient and native
+fixed-coefficient checks through `[quadratic_composition]`, with finite/positive
+geometry overrides in its `primitives` tables. Their independent actual-value
+images use the same scalar profiles and containment policy. Restricted-witness,
+domain and cancellation regressions stay in the composition suite; direct
+register embedding and outer-`vmap` I/O extend the existing kernel harnesses.
+Per-step chains extend the shared composition tests; public graph calls extend
+the shared chain cases in `test_taylor_bounds_jax.py`.
+The short graph runs by default; the eight-stage full-graph JIT case requires
+`--runslow` because CPU compilation can be very expensive.
+
 `tests/conftest.py` enables a persistent JAX compilation cache in
 `~/.cache/jnp_bounds/jax` and disables GPU preallocation, so xdist workers share
 compiled programs and fit on one device.

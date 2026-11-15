@@ -8,7 +8,7 @@ import jax.numpy as jnp
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.protocols import ANY_DIMENSION, JaxComposition
 from jnp_bounds.polynomial_layout import quadratic_layout
-from jnp_bounds.types import IntervalRep, MixedIntervalPolynomial, ScalarRadius
+from jnp_bounds.types import Interval, IntervalRep, MixedIntervalPolynomial, ScalarRadius
 
 
 def _point(x, *, like=None):
@@ -98,7 +98,8 @@ def compose_quadratic_transfer(
     The derivative callback takes absolute lower/upper endpoints and returns
     an Interval. An optional secant_range(linear, full) callback bounds the
     same D using both path ranges, and is intersected with the derivative
-    bound. supplied_range is unnecessary: both path ranges are computed here.
+    bound. supplied_range independently encloses the actual argument; intersect it
+    with the polynomial range (AutoBound Definitions 4 and 10).
     Unsupported coefficient layouts decline to generic composition.
     """
     _check_dimensions(inner, region, dim)
@@ -110,6 +111,8 @@ def compose_quadratic_transfer(
     ):
         return None
     c, g, a, linear, full, pairs = _quadratic_parts(inner, region)
+    if supplied_range is not None:
+        full = ia.intersect(full, ia.convert(supplied_range, type(full)))
     outer = _elemental(c, _hull(_point(c, like=inner.interval_coeffs), linear), elemental_provider)
     span = _hull(linear, full)
     slope = derivative_range(ia.lower(span), ia.upper(span))
@@ -158,4 +161,113 @@ def quadratic_compositions(
     return tuple(
         JaxComposition(algorithm, ((2, ANY_DIMENSION),), compose)
         for algorithm in ("standard", "softplus_cheap", "specialized")
+    )
+
+
+def compose_monotone_quadratic(
+    inner,
+    region,
+    *,
+    degree,
+    dim,
+    supplied_range=None,
+    elemental_provider,
+    function,
+    coefficient_bounds,
+    secant_bounds,
+    positive_domain=False,
+):
+    """Degree-two exp/log transfer with fixed native constant and gradient.
+
+    Actual u lies in both its polynomial and supplied_range; the latter need
+    not enclose fictitious members of the coefficient box. Bound curvature on
+    c+l and the secant on (c+l,u), then assemble Q*l²+S*q. Log additionally
+    requires the auxiliary linear path to be positive. Finite-normal helpers
+    preserve the prototype's arithmetic restrictions, not a rounding proof.
+    """
+    from jnp_bounds.jax_enclosures.primitives._scalar import native_coefficients
+
+    _check_dimensions(inner, region, dim)
+    if degree != 2 or inner.basis != "monomial" or inner.degree > 2:
+        return None
+    if inner.num_interval_coeffs and inner.num_real_coeffs != dim + 1:
+        return None
+    storage = inner.interval_coeffs
+    inner = MixedIntervalPolynomial.create(
+        inner.real_coeffs, ia.convert(storage, Interval), dim=dim
+    )
+    region = ia.convert(region, Interval)
+    if supplied_range is not None:
+        supplied_range = ia.convert(supplied_range, Interval)
+    fixed = inner.real_coeffs
+    n = dim * (dim + 1) // 2
+    if not inner.num_interval_coeffs:
+        padded = jnp.pad(
+            fixed, ((0, dim + 1 + n - fixed.shape[0]),) + ((0, 0),) * len(inner.data_shape)
+        )
+        inner = MixedIntervalPolynomial.create(
+            padded[: dim + 1], ia.from_point(padded[dim + 1 :], like=inner.interval_coeffs), dim=dim
+        )
+    c, g, a, linear, full, pairs = _quadratic_parts(inner, region)
+    if supplied_range is not None:
+        full = ia.intersect(full, ia.convert(supplied_range, type(full)))
+    full = _hull(full, _point(c, like=full))
+    native = native_coefficients(function, c, 2)
+    fixed = jnp.concatenate((native[:1], native[1] * inner.real_coeffs[1:]))
+    q0 = coefficient_bounds(c, ia.lower(linear), ia.upper(linear), 2)
+    q = ia.from_endpoints(q0.lower, q0.upper, like=a)
+    left = secant_bounds(ia.lower(linear), ia.lower(full))
+    right = secant_bounds(ia.upper(linear), ia.upper(full))
+    slope = ia.from_endpoints(
+        right.lower if positive_domain else left.lower,
+        left.upper if positive_domain else right.upper,
+        like=a,
+    )
+    i, j = (jnp.asarray(x) for x in zip(*pairs, strict=False))
+    mul, add = ia.multiply_finite_normal, ia.add_finite_normal
+    curve = mul(mul(q, _point(g[i], like=a)), _point(g[j], like=a))
+    factor = jnp.where(i == j, 1, 2).astype(c.dtype).reshape((-1,) + (1,) * c.ndim)
+    top = add(mul(curve, _point(factor, like=a)), mul(slope, a))
+    # Zero gradient needs only the center-to-actual secant.
+    center_slope = coefficient_bounds(c, ia.lower(full), ia.upper(full), 1)
+    zero_top = mul(ia.from_endpoints(center_slope.lower, center_slope.upper, like=a), a)
+    top = ia.map_structure(lambda x, y: jnp.where(jnp.all(g == 0, axis=0), y, x), top, zero_top)
+    normal = ia.is_normal_or_zero
+    valid = jnp.all(normal(inner.real_coeffs), axis=0) & jnp.all(normal(fixed), axis=0)
+    valid &= (native[1] > 0) & normal(native[1])
+    valid &= jnp.all((g == 0) | (jnp.abs(native[1] * g) >= jnp.finfo(c.dtype).tiny), axis=0)
+    valid &= jnp.all(
+        normal(ia.lower(a)) & normal(ia.upper(a)) & (ia.lower(a) <= ia.upper(a)), axis=0
+    )
+    zl, zu = ia.endpoints(region)
+    box_valid = jnp.all(normal(zl) & normal(zu) & (zl <= 0) & (zu >= 0), axis=0)
+    box_valid = box_valid.reshape((1,) * (c.ndim - box_valid.ndim) + box_valid.shape)
+    valid &= box_valid & jnp.isfinite(ia.lower(full)) & jnp.isfinite(ia.upper(full))
+    valid &= ia.lower(full) <= ia.upper(full)
+    if positive_domain:
+        valid &= (ia.lower(full) > 0) & (ia.lower(linear) > 0)
+    top = ia.map_structure(lambda x: jnp.where(valid, x, jnp.nan), top)
+    top = ia.convert(top, type(storage))
+    if isinstance(top, ScalarRadius):
+        top = ia.scalar_radius_compact(
+            ia.scalar_radius_expand(top), vector_axis=storage.vector_axis
+        )
+    return MixedIntervalPolynomial.create(fixed, top, dim=dim)
+
+
+def monotone_quadratic_compositions(
+    function, coefficient_bounds, secant_bounds, *, positive_domain=False
+):
+    return (
+        JaxComposition(
+            "specialized",
+            ((2, ANY_DIMENSION),),
+            functools.partial(
+                compose_monotone_quadratic,
+                function=function,
+                coefficient_bounds=coefficient_bounds,
+                secant_bounds=secant_bounds,
+                positive_domain=positive_domain,
+            ),
+        ),
     )

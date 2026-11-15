@@ -21,46 +21,115 @@ SOFTPLUS = {"primitive": "softplus", "algorithm": "softplus_cheap"}
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("fused", [False, True])
-def test_scalar_radius_composition_compact_ffi_and_outer_vmap(dtype, fused):
+@pytest.mark.parametrize(
+    "primitive,algorithm,supplied",
+    [
+        ("softplus", "softplus_cheap", True),
+        ("exp", "specialized", True),
+        ("exp", "specialized", False),
+        ("log", "specialized", True),
+        ("log", "specialized", False),
+        ("exp", "generic", True),
+        ("log", "generic", False),
+    ],
+)
+def test_scalar_radius_composition_compact_ffi_and_outer_vmap(
+    dtype, fused, primitive, algorithm, supplied
+):
     """Coefficient/query groups stay independent across compact FFI launches."""
     from jnp_bounds import interval_arithmetic as ia
     from jnp_bounds.types import ScalarRadius
-    from jnp_bounds.warp_kernels.api import compose_enclosure
 
     queries, features, dim = 2, 32, 2
     real = jnp.linspace(-0.3, 0.4, 3 * queries * features, dtype=dtype).reshape(
         3, queries, features
     )
+    if primitive == "log":
+        real = real.at[0].add(2)
     midpoint = real / 8
     radius = jnp.asarray([0.01, 0.03, 0.02, 0.06, 0.04, 0.09], dtype).reshape(3, queries, 1)
     poly = MixedIntervalPolynomial.create(real, ScalarRadius(midpoint, radius), dim=dim)
     region = ScalarRadius(jnp.zeros((queries, dim), dtype), jnp.asarray([[0.3], [0.4]], dtype))
-    call = lambda p, z: compose_enclosure(p, z, fused=fused, batched=True, **SOFTPLUS)
-    result = jax.jit(call)(poly, region)
+    actual = Interval(real[0] - dtype(0.1), real[0] + dtype(0.1)) if supplied else None
+    with_range = primitive in ("exp", "log")
+
+    def call(p, z, y):
+        from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
+
+        arithmetic = TaylorEnclosureArithmetic(
+            2,
+            Interval(jnp.zeros(dim, dtype), jnp.zeros(dim, dtype)),
+            composition_algorithm="standard" if algorithm == "generic" else algorithm,
+            composition_implementation="warp_fused" if fused else "warp",
+        )
+        value = arithmetic.get_elementwise_fun(primitive, query_region=z, return_intermediate=True)(
+            p, y
+        )
+        return (value.enclosure, value.trust_region) if with_range else value.enclosure
+
+    full_result = jax.jit(call)(poly, region, actual)
+    result = full_result[0] if with_range else full_result
+    assert np.all(np.isfinite(ia.lower(result.interval_coeffs)))
+    assert np.all(np.isfinite(ia.upper(result.interval_coeffs)))
     assert result.interval_coeffs.radius.shape == (3, queries, 1)
     assert result.interval_coeffs.radius.size * features == result.interval_coeffs.midpoint.size
     # Distinct launches and query values catch both outer FFI and inner query
     # indexing. No expanded radius buffers cross the FFI boundary.
     polys = jax.tree.map(lambda x: jnp.stack((x, x * 1.5)), poly)
     regions = jax.tree.map(lambda x: jnp.stack((x, x * 0.5)), region)
-    mapped = jax.jit(jax.vmap(call))(polys, regions)
+    actuals = jax.tree.map(lambda x: jnp.stack((x, x * dtype(1.5))), actual)
+    mapped = jax.jit(jax.vmap(call))(polys, regions, actuals)
     for i in range(2):
         expected = jax.jit(call)(
-            jax.tree.map(lambda x: x[i], polys), jax.tree.map(lambda x: x[i], regions)
+            jax.tree.map(lambda x: x[i], polys),
+            jax.tree.map(lambda x: x[i], regions),
+            jax.tree.map(lambda x: x[i], actuals),
         )
-        for actual, wanted in zip(jax.tree.leaves(mapped), jax.tree.leaves(expected), strict=True):
-            np.testing.assert_array_equal(actual[i], wanted)
-    program = jax.make_jaxpr(call)(poly, region).jaxpr
+        for mapped_leaf, wanted in zip(
+            jax.tree.leaves(mapped), jax.tree.leaves(expected), strict=True
+        ):
+            np.testing.assert_array_equal(mapped_leaf[i], wanted)
+    program = jax.make_jaxpr(call)(poly, region, actual).jaxpr
     calls = [eq for eq in program.eqns if eq.primitive.name == "ffi_call"]
     assert len(calls) == (1 if fused else 2)
+    assert len(calls[-1].outvars) == (5 if with_range else 3)
     # Last coefficient input is the radius, with one column per query.
     assert all(eq.invars[-1].aval.shape == (3, queries) for eq in calls)
     assert all(eq.invars[1].aval.shape == (1, queries) for eq in calls)
+    if fused and with_range:
+
+        def chain(p, z, y):
+            first, image = call(p, z, y)
+            return call(first, z, image)
+
+        # A singleton query makes the input-region transpose a metadata view;
+        # then any loop fusion would expose extra arithmetic around composition.
+        query = (
+            jax.tree.map(lambda x: x[:, :1], poly),
+            jax.tree.map(lambda x: x[:1], region),
+            jax.tree.map(lambda x: x[:1], actual),
+        )
+        program = jax.make_jaxpr(chain)(*query).jaxpr
+        assert sum(eq.primitive.name == "ffi_call" for eq in program.eqns) == 2
+        assert {eq.primitive.name for eq in program.eqns} <= {
+            "ffi_call",
+            "reshape",
+            "broadcast_in_dim",
+            "transpose",
+        }
+        compiled = jax.jit(chain).lower(*query).compile()
+        assert "kind=kLoop" not in compiled.as_text()
+        _, image = compiled(*query)
+        native = jnp.exp if primitive == "exp" else jnp.log
+        truth = jax.jit(lambda x: native(native(x)))(real[0, :1])
+        assert np.all(image.lower <= truth) and np.all(truth <= image.upper)
     if fused:
         dense = MixedIntervalPolynomial.create(
             real, ia.scalar_radius_expand(poly.interval_coeffs), dim=dim
         )
-        reference = jax.jit(call)(dense, region)
+        reference = jax.jit(call)(dense, region, actual)
+        if with_range:
+            reference = reference[0]
         np.testing.assert_array_equal(result.real_coeffs, reference.real_coeffs)
         from tests._helpers import assert_close
 
@@ -178,7 +247,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
         assert len(calls) == (1 if implementation == "warp_fused" else 2)
         # Output-only buffers must not be passed back as initialized inputs.
         assert [len(eq.invars) for eq in calls] == (
-            [4 if affine else 6] if implementation == "warp_fused" else [6, 7 if affine else 9]
+            [9 if affine else 11] if implementation == "warp_fused" else [8, 9 if affine else 11]
         )
         assert all(eq.invars[0].aval.shape == (dim, queries) for eq in calls)
         assert all(
@@ -270,6 +339,9 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
             inputs=[
                 *buffers[:2],
                 wp.empty(0, dtype=wp.dtype_from_jax(dtype), device="cuda:0"),
+                wp.empty((0, features), dtype=wp.dtype_from_jax(dtype), device="cuda:0"),
+                wp.empty((0, features), dtype=wp.dtype_from_jax(dtype), device="cuda:0"),
+                *([wp.empty((0, features), dtype=wp.dtype_from_jax(dtype), device="cuda:0")] * 3),
                 *buffers[2:],
             ],
             device="cuda:0",
@@ -363,6 +435,8 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
         np.moveaxis(x.reshape(len(x), queries, features), 0, 1).reshape(-1, features).copy()
         for x in (lo, hi, r, al, au)
     ]
+    empty_bias = wp.empty(0, dtype=wd, device="cuda:0")
+    empty_range = wp.empty((0, features), dtype=wd, device="cuda:0")
     outputs = []
     for kernel in (
         reference,
@@ -375,7 +449,7 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
         inputs = (
             buffers
             if kernel is reference
-            else [*buffers[:2], wp.empty(0, dtype=wd, device="cuda:0"), *buffers[2:]]
+            else [*buffers[:2], empty_bias, *([empty_range] * 5), *buffers[2:]]
         )
         wp.launch(kernel, dim=size, inputs=inputs, device="cuda:0")
         outputs.append([b.numpy() for b in buffers[2:]])
@@ -388,7 +462,7 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
     wp.launch(
         kernel,
         dim=size,
-        inputs=[*buffers[:2], wp.empty(0, dtype=wd, device="cuda:0"), *buffers[2:]],
+        inputs=[*buffers[:2], empty_bias, *([empty_range] * 5), *buffers[2:]],
         device="cuda:0",
     )
     outputs.append(
@@ -421,7 +495,7 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
             wp.launch(
                 kernel,
                 dim=size,
-                inputs=[*buffers[:2], wp.empty(0, dtype=wd, device="cuda:0"), *buffers[2:]],
+                inputs=[*buffers[:2], empty_bias, *([empty_range] * 5), *buffers[2:]],
                 device="cuda:0",
             )
             prepared_outputs.append([b.numpy() for b in buffers[2:]])
@@ -567,8 +641,8 @@ def test_softplus_affine_graph_fusion(
     bias_shape = (0,) if consumer in ("shared-bias", "no-bias") else (2,)
     assert all(eq.invars[2].aval.shape == bias_shape for eq in ffi[per_layer:])
     if implementation == "warp_fused":
-        assert len(ffi[0].invars) == 4  # zero quadratic block: output-only
-        assert len(ffi[1].invars) == 6
+        assert len(ffi[0].invars) == 9  # empty range/outer buffers; top block is output-only
+        assert len(ffi[1].invars) == 11
     if not batched and consumer == "single":
         hooked = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options)
         jax.tree.map(np.testing.assert_array_equal, jax.jit(hooked)(w, b, x, **kwargs), got)

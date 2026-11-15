@@ -134,6 +134,22 @@ def region_reader(
 
 
 @cache
+def value_range_reader(dtype, batch: int, *, contiguous=False, volatile=False):
+    """Read endpoint buffers [1, columns], including stacked outer-vmap launches."""
+    io = create_real_coeff_io(1, dtype, batch, contiguous=contiguous, volatile=volatile)
+    read_one, one_t = io.reader, io.vec_t
+    interval = dtype_to_vec2_map[dtype]
+    arr = wp.array2d(dtype=dtype)
+
+    @wp.func
+    def read(lower: arr, upper: arr, tid: wp.int32) -> interval:
+        lo, hi = read_one(lower, one_t(), tid), read_one(upper, one_t(), tid)
+        return interval(lo[0], hi[0])
+
+    return read
+
+
+@cache
 def coefficient_writer(
     dtype,
     layout: tuple[int, int],

@@ -34,6 +34,7 @@ from math import factorial
 import jax.numpy as jnp
 import numpy as np
 
+from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.primitives import _scalar
 from jnp_bounds.jax_enclosures.primitives._numerics import _horner
 from jnp_bounds.primitive_constants.exp import _EXP_T_SERIES, _K_EXP, _series
@@ -115,3 +116,11 @@ SPECS = _scalar.specs(
         )
     ),
 )
+
+
+def value_range(region):
+    """Monotone image using the existing padded degree-one derivative limit."""
+    lo, hi = ia.endpoints(region)
+    return ia.from_endpoints(
+        exp_linear_ratio_bounds(lo, lo).lower, exp_linear_ratio_bounds(hi, hi).upper
+    )

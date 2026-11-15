@@ -23,11 +23,15 @@ class TransferStages:
     """Register-local prepare/compose pair, with no launch or storage code.
 
     prepare(real, top, offset_lower, offset_upper) returns domain/probe context.
+    Optional restrict(context, center, actual_value_range) updates that context
+    before enclose; each checked/unchecked path uses its own hook.
     compose(real, top, lower, upper, outer, context) returns real/top/probe.
     """
 
     prepare: wp.Function
     compose: wp.Function
+    # restrict(context, center, actual_value_range) tightens the transfer domain.
+    restrict: wp.Function | None = None
 
 
 @dataclass(frozen=True)
@@ -36,6 +40,8 @@ class CompositionFunctions:
     checked: TransferStages
     # Presence explicitly enables recovery, even when prepare is shared.
     unchecked: TransferStages | None = None
+    # image(input endpoints) -> output endpoints, independent of polynomial degree.
+    value_range: wp.Function | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +115,8 @@ class WarpImplementation:
 
     enclosures: tuple[WarpEnclosureSpec, ...]
     compositions: tuple[CompositionAlgorithm, ...] = ()
+    # Factory(dtype, **static_params) -> register-local interval image.
+    value_range: Callable[..., wp.Function] | None = None
 
     def __post_init__(self) -> None:
         degrees = [spec.degree for spec in self.enclosures]

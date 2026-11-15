@@ -14,6 +14,7 @@ from jnp_bounds.warp_kernels.common.io.enclosures import (
     interval_writer,
     radius_writer,
     region_reader,
+    value_range_reader,
 )
 from jnp_bounds.warp_kernels.common.types import (
     dtype_to_vec2_map,
@@ -96,6 +97,8 @@ def build_kernel(
     region_representation=None,
     region_radius_dim=None,
     region_radius_features=1,
+    supplied_range=False,
+    return_value_range=False,
     *,
     primitive: str,
     algorithm: str,
@@ -107,6 +110,7 @@ def build_kernel(
     primitive/algorithm/provider select registered device functions; params are
     the primitive's static parameters, sorted (name, value) pairs compiled in.
 
+    Fused mode accepts empty outer buffers; their loads are statically removed.
     Arrays are flattened to (coefficients, prod(data_shape)) by the caller.
     Region arrays have the same trailing query shape, including under vmap,
     with each region column shared by region_features consecutive outputs.
@@ -120,7 +124,9 @@ def build_kernel(
     Only fused 3D f32 midpoint/radius is audited for this producer epilogue.
     Native precision only: mixed-precision stores need a separate audit.
     midpoint_radius specializes input/output storage; endpoint formulas stay
-    register-local. Separate enclose/compose rounds its elemental interval once
+    register-local. return_value_range allocates two endpoint outputs and computes
+    the image in the compose/fused kernel, including input range evaluation when
+    no supplied range exists. Separate enclose/compose rounds its elemental interval once
     through storage, unlike fused, so coefficient bits can differ.
     """
     if compute_dtype is not None and jnp.dtype(compute_dtype) != jnp.dtype(jnp_dtype):
@@ -148,9 +154,12 @@ def build_kernel(
     dtype = wp.dtype_from_jax(jnp_dtype)
     functions = resolve_composition(primitive, dtype, dim, degree, algorithm, provider, params)
     prepare, compose = functions.checked.prepare, functions.checked.compose
-    enclose = functions.enclose
+    enclose, image = functions.enclose, functions.value_range
+    if return_value_range and (image is None or mode == "enclose"):
+        raise ValueError("Output value ranges require a composition with an interval-image rule")
     fast = functions.unchecked or functions.checked
     prepare_fast, compose_fast = fast.prepare, fast.compose
+    restrict, restrict_fast = functions.checked.restrict, fast.restrict
     interval = dtype_to_vec2_map[dtype]
     batch = (prod(data_shape),)
     features = vector_features if codec.compact else 1
@@ -213,6 +222,12 @@ def build_kernel(
     # The checked fallback re-reads inputs with volatile loads: nothing from the
     # fast pass (or its inputs) has to stay live for it, keeping registers low.
     load, reload = loader(contiguous=contiguous), loader(volatile=True)
+    store_range = interval_writer(dtype, batch[0], contiguous=contiguous)
+    from .common.degree_reduction import polynomial_range_function
+
+    input_range = polynomial_range_function(dtype, dim, degree)
+    read_range = value_range_reader(dtype, batch[0], contiguous=contiguous)
+    reload_range = value_range_reader(dtype, batch[0], volatile=True)
     store = coefficient_writer(
         dtype,
         layout,
@@ -258,6 +273,8 @@ def build_kernel(
             zl: arr,
             zu: arr,
             bias: bias_arr,
+            actual_l: arr,
+            actual_u: arr,
             r: arr,
             al: arr,
             au: arr,
@@ -271,10 +288,19 @@ def build_kernel(
                 tid = group * wp.int32(wp.static(features)) + feature
                 real, top, lo, hi = load(zl, zu, r, al, au, bias, tid)
                 ctx = prepare_fast(real, top, lo, hi)
+                if wp.static(supplied_range and restrict_fast is not None):
+                    ctx = restrict_fast(ctx, real[0], read_range(actual_l, actual_u, tid))
                 domain = ctx.domain
                 if wp.static(two_pass):  # noqa: SIM102 (static pruning needs its own if)
                     if wp.isnan(ctx.probe):
-                        domain = prepare(real, top, lo, hi).domain
+                        checked_ctx = prepare(real, top, lo, hi)
+                        if wp.static(supplied_range and restrict is not None):
+                            checked_ctx = restrict(
+                                checked_ctx,
+                                real[0],
+                                reload_range(actual_l, actual_u, tid),
+                            )
+                        domain = checked_ctx.domain
                 outer = enclose(real[0], domain[0], domain[1])
                 oreal, otop = outer_vectors(outer)
                 current = store_outer(out_r, out_l, out_u, oreal, otop, tid)
@@ -291,16 +317,28 @@ def build_kernel(
             zl: arr,
             zu: arr,
             bias: bias_arr,
+            actual_l: arr,
+            actual_u: arr,
             outer_r: arr,
             outer_l: arr,
             outer_u: arr,
             r: arr,
             al: arr,
             au: arr,
+            out_y_l: arr,
+            out_y_u: arr,
             tid: wp.int32,
         ):
             real, top, lo, hi = load(zl, zu, r, al, au, bias, tid)
+            if wp.static(return_value_range):
+                if wp.static(supplied_range):
+                    actual = read_range(actual_l, actual_u, tid)
+                else:
+                    actual = input_range(real, top, lo, hi)
+                store_range(out_y_l, out_y_u, image(actual), tid)
             ctx = prepare_fast(real, top, lo, hi)
+            if wp.static(supplied_range and restrict_fast is not None):
+                ctx = restrict_fast(ctx, real[0], read_range(actual_l, actual_u, tid))
             if wp.static(mode == "fused"):
                 outer = enclose(real[0], ctx.domain[0], ctx.domain[1])
             else:
@@ -315,6 +353,8 @@ def build_kernel(
                 if wp.isnan(probe):
                     real2, top2, lo2, hi2 = reload(zl, zu, r, al, au, bias, tid)
                     ctx2 = prepare(real2, top2, lo2, hi2)
+                    if wp.static(supplied_range and restrict is not None):
+                        ctx2 = restrict(ctx2, real2[0], reload_range(actual_l, actual_u, tid))
                     if wp.static(mode == "fused"):
                         outer = enclose(real2[0], ctx2.domain[0], ctx2.domain[1])
                     checked_real, checked_top, _ = compose(real2, top2, lo2, hi2, outer, ctx2)
@@ -327,42 +367,113 @@ def build_kernel(
             zl: arr,
             zu: arr,
             bias: bias_arr,
+            actual_l: arr,
+            actual_u: arr,
             outer_r: arr,
             outer_l: arr,
             outer_u: arr,
             r: arr,
             al: arr,
             au: arr,
+            out_y_l: arr,
+            out_y_u: arr,
             group: wp.int32,
         ):
             radius = radii_t()
             for feature in range(wp.static(features)):
                 tid = group * wp.int32(wp.static(features)) + feature
-                current = compose_thread(zl, zu, bias, outer_r, outer_l, outer_u, r, al, au, tid)
+                current = compose_thread(
+                    zl,
+                    zu,
+                    bias,
+                    actual_l,
+                    actual_u,
+                    outer_r,
+                    outer_l,
+                    outer_u,
+                    r,
+                    al,
+                    au,
+                    out_y_l,
+                    out_y_u,
+                    tid,
+                )
                 radius = max_radius(radius, current)
             if wp.static(codec.compact):
                 store_radius(au, radius, group)
 
-        @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-        def compose_kernel(
-            zl: arr,
-            zu: arr,
-            bias: bias_arr,
-            outer_r: arr,
-            outer_l: arr,
-            outer_u: arr,
-            r: arr,
-            al: arr,
-            au: arr,
-        ):
-            compose_group(zl, zu, bias, outer_r, outer_l, outer_u, r, al, au, wp.tid())
+        if return_value_range:
 
-        @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-        def fused_kernel(zl: arr, zu: arr, bias: bias_arr, r: arr, al: arr, au: arr):
-            compose_group(zl, zu, bias, r, al, au, r, al, au, wp.tid())
+            @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
+            def compose_kernel(
+                zl: arr,
+                zu: arr,
+                bias: bias_arr,
+                actual_l: arr,
+                actual_u: arr,
+                outer_r: arr,
+                outer_l: arr,
+                outer_u: arr,
+                r: arr,
+                al: arr,
+                au: arr,
+                out_y_l: arr,
+                out_y_u: arr,
+            ):
+                compose_group(
+                    zl,
+                    zu,
+                    bias,
+                    actual_l,
+                    actual_u,
+                    outer_r,
+                    outer_l,
+                    outer_u,
+                    r,
+                    al,
+                    au,
+                    out_y_l,
+                    out_y_u,
+                    wp.tid(),
+                )
 
-        kernel = fused_kernel if mode == "fused" else compose_kernel
+        else:
+
+            @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
+            def compose_kernel(
+                zl: arr,
+                zu: arr,
+                bias: bias_arr,
+                actual_l: arr,
+                actual_u: arr,
+                outer_r: arr,
+                outer_l: arr,
+                outer_u: arr,
+                r: arr,
+                al: arr,
+                au: arr,
+            ):
+                compose_group(
+                    zl,
+                    zu,
+                    bias,
+                    actual_l,
+                    actual_u,
+                    outer_r,
+                    outer_l,
+                    outer_u,
+                    r,
+                    al,
+                    au,
+                    actual_l,
+                    actual_u,
+                    wp.tid(),
+                )
+
+        kernel = compose_kernel
         outputs = ["r", "al", "au"]
+        if return_value_range:
+            outputs += ["out_y_l", "out_y_u"]
     if mode == "enclose":
         output_only_shapes = {
             "out_r": (degree, batch[0]),
@@ -373,6 +484,12 @@ def build_kernel(
         output_only_shapes = {"al": (n, batch[0]), "au": (n, groups)}
     else:
         output_only_shapes = None
+    if return_value_range:
+        output_only_shapes = {
+            **(output_only_shapes or {}),
+            "out_y_l": (1, batch[0]),
+            "out_y_u": (1, batch[0]),
+        }
     return wrap_ffi(
         kernel, (groups,), outputs, return_jax_ffi_flag, output_only_shapes=output_only_shapes
     )

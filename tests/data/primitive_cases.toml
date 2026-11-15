@@ -755,7 +755,7 @@ ratio_points = [[1.0, 0.0], [1.0, -1.0], [0.0, 1.0], [0.0, 0.0], [-1.0, -2.0], [
 # is the default path: registered transfers except for generic Softplus.
 # softplus_cheap selects the Softplus optimization and preserves other transfers.
 [quadratic_composition]
-algorithms = { softplus = ["standard", "softplus_cheap"], tanh = ["standard", "softplus_cheap"], sigmoid = ["standard", "softplus_cheap"], sin = ["standard", "softplus_cheap"], cos = ["standard", "softplus_cheap"], swish = ["standard", "softplus_cheap"], gelu = ["standard", "softplus_cheap"] }
+algorithms = { softplus = ["standard", "softplus_cheap"], tanh = ["standard", "softplus_cheap"], sigmoid = ["standard", "softplus_cheap"], sin = ["standard", "softplus_cheap"], cos = ["standard", "softplus_cheap"], swish = ["standard", "softplus_cheap"], gelu = ["standard", "softplus_cheap"], exp = ["standard", "specialized"], log = ["standard", "specialized"] }
 dimensions = [1, 2, 3]
 dtypes = ["float32", "float64"]
 centers = [-120.0, -100.0, -40.0, -2.0, 0.0, 2.0, 40.0, 100.0, 120.0]
@@ -765,6 +765,19 @@ states = [[0.0, 0.0, 0.0], [0.0, -2.0, 4.0], [1.0, 512.0, 1.0], [-2.0, -8.0, 0.5
 # Every box contains zero: the trust region contains the expansion center.
 boxes = [[-1.0, 1.0], [-0.02, 0.5], [0.0, 0.0]]
 samples = 25
+
+# Finite exp and positive log families for the same quotient/native-fixed-term
+# sweep. Boundary rejection and restricted actual-value witnesses are separate
+# small regressions; invalid inputs must not silently disappear from a sweep.
+[quadratic_composition.primitives.exp]
+centers = [-2.0, 0.0, 2.0]
+states = [[0.0, 0.0, 0.0], [0.0, -0.125, 0.25], [0.125, 0.03125, 0.03125]]
+boxes = [[-0.25, 0.25], [0.0, 0.0]]
+
+[quadratic_composition.primitives.log]
+centers = [0.5, 1.0, 2.0]
+states = [[0.0, 0.0, 0.0], [0.0, -0.125, 0.25], [0.125, 0.03125, 0.03125]]
+boxes = [[-0.25, 0.25], [0.0, 0.0]]
 
 # Direct ratio-helper checks; offsets reach far below eps**(1/3) to expose
 # cancellation; neighbors of +/-0.5 and +/-1 straddle the tanh and sin/cos switches.
