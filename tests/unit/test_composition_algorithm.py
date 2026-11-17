@@ -1,6 +1,5 @@
 """Composition strategy and implementation configuration tests."""
 
-import inspect
 from typing import Any
 from unittest.mock import Mock
 
@@ -40,10 +39,9 @@ _RECIPROCAL_BACKENDS = [
     pytest.param("warp", True, marks=pytest.mark.warp),
     pytest.param("warp_fused", True, marks=pytest.mark.warp),
 ]
-# Standard uses registered quadratic activation transfers and generic Softplus.
-# Both algorithms support JAX and the two Warp launch modes.
+# All selectors support JAX and the two Warp launch modes.
 _IMPLEMENTATIONS = {
-    "standard": ("jax", "warp", "warp_fused"),
+    "generic": ("jax", "warp", "warp_fused"),
     "softplus_cheap": ("jax", "warp", "warp_fused"),
     "specialized": ("jax", "warp", "warp_fused"),
 }
@@ -86,16 +84,6 @@ def _reciprocal_composer(implementation, native="reciprocal", *, region=None, co
         else lambda inner, region: for_region(region)(inner)
     )
     return jax.jit(compose) if compiled else compose
-
-
-def _has_standard(primitive: str) -> bool:
-    """Whether the default path has a registered specialization (else generic)."""
-    from jnp_bounds.primitives import catalog
-
-    return any(
-        c.algorithm == "standard"
-        for c in catalog.get(PRIMITIVES[primitive].primitive).jax.compositions
-    )
 
 
 def _reciprocal_optimum(c, g, lower, upper, zl, zh):
@@ -422,7 +410,7 @@ def test_specialized_reciprocal_reports_unsafe_intermediate_products(
                 [pytest.mark.warp]
                 if implementation != "jax"
                 else [pytest.mark.slow]
-                if algorithm == "standard" and dim >= 2 and not _has_standard(primitive)
+                if algorithm == "generic" and dim >= 2
                 else []
             ),
         )
@@ -463,7 +451,7 @@ def test_quadratic_composition_quotient(
         arithmetic = TaylorEnclosureArithmetic(
             2,
             region,
-            composition_algorithm=None if algorithm == "standard" else algorithm,
+            composition_algorithm=algorithm,
             composition_implementation=implementation,
         )
         return arithmetic.get_elementwise_fun(spec.primitive, params=spec.params)(inner, actual)
@@ -709,7 +697,7 @@ def test_softplus_cheap_cap_avoids_square_first_overflow():
 @pytest.mark.parametrize("dim", [1, 2, 3])
 def test_softplus_cheap_dispatch_and_growth(dim):
     region = Interval(-jnp.ones(dim), jnp.ones(dim))
-    standard = TaylorEnclosureArithmetic(2, region)
+    generic = TaylorEnclosureArithmetic(2, region, composition_algorithm="generic")
     cheap = TaylorEnclosureArithmetic(2, region, composition_algorithm="softplus_cheap")
     n = dim * (dim + 1) // 2
     inner = MixedIntervalPolynomial.create(
@@ -718,11 +706,11 @@ def test_softplus_cheap_dispatch_and_growth(dim):
         dim=dim,
     )
     a = cheap.get_elementwise_fun("softplus")(inner, None)
-    b = standard.get_elementwise_fun("softplus")(inner, None)
+    b = generic.get_elementwise_fun("softplus")(inner, None)
     assert float(a.interval_coeffs.upper[0, 0]) < float(b.interval_coeffs.upper[0, 0]) / 10
     np.testing.assert_array_equal(a.real_coeffs, b.real_coeffs)
     # The same selection must not apply Softplus algebra to another primitive.
-    for ar in (standard, cheap):
+    for ar in (generic, cheap):
         ar._compose_generic = Mock(return_value=inner)
         ar.get_elementwise_fun("exp")(inner, None)
         ar._compose_generic.assert_called_once()
@@ -770,7 +758,7 @@ def test_softplus_cheap_evaluates_one_elemental_enclosure(dim, affine, monkeypat
         assert result.num_interval_coeffs == dim * (dim + 1) // 2
 
 
-def test_softplus_cheap_uses_standard_fallback():
+def test_softplus_cheap_uses_generic_fallback():
     implementation = "jax"
     region = Interval(jnp.array([-1.0]), jnp.array([1.0]))
     arithmetic = TaylorEnclosureArithmetic(
@@ -822,12 +810,16 @@ def test_quadratic_transfer_coefficients_are_radius_free(primitive, dim, case):
     bound = np.where(i == j, 1, 2) * np.abs(g[i] * g[j]) * curvature + lipschitz * a_max
     for radius in (1e-2, 1.0, 1e2, 1e4):
         region = Interval(jnp.full((dim,), -radius), jnp.full((dim,), radius))
-        out = TaylorEnclosureArithmetic(2, region).get_elementwise_fun(primitive)(inner)
+        out = TaylorEnclosureArithmetic(
+            2, region, composition_algorithm="specialized"
+        ).get_elementwise_fun(primitive)(inner)
         top = np.maximum(np.abs(out.interval_coeffs.lower), np.abs(out.interval_coeffs.upper))
         assert np.all(top[:, 0] <= bound * (1 + 1e-12) + 1e-300), (radius, top[:, 0], bound)
     if case == "signed" and (primitive in ("sin", "cos") or dim == 1):
         elemental = catalog.jax_elemental(catalog.get(primitive))
-        generic = TaylorEnclosureArithmetic(2, region)._compose_generic(elemental, inner, None)
+        generic = TaylorEnclosureArithmetic(
+            2, region, composition_algorithm="generic"
+        )._compose_generic(elemental, inner, None)
         assert np.max(np.abs(generic.interval_coeffs.upper)) > 1e3 * np.max(bound)
 
 
@@ -836,16 +828,16 @@ def test_quadratic_transfer_coefficients_are_radius_free(primitive, dim, case):
     "sequence,algorithm,dim",
     [
         (("exp",), "specialized", 3),
-        (("tanh",), "standard", 1),
-        (("sigmoid",), "standard", 1),
-        (("swish",), "standard", 1),
-        (("gelu",), "standard", 1),
+        (("tanh",), "specialized", 1),
+        (("sigmoid",), "specialized", 1),
+        (("swish",), "specialized", 1),
+        (("gelu",), "specialized", 1),
         (("softplus",), "softplus_cheap", 1),
         (("softplus", "tanh"), "softplus_cheap", 1),
         (("softplus", "sigmoid"), "softplus_cheap", 1),
         (("softplus", "tanh"), "softplus_cheap", 2),
         (("softplus", "tanh"), "softplus_cheap", 3),
-        (("swish", "gelu"), "standard", 1),
+        (("swish", "gelu"), "specialized", 1),
         (("swish", "gelu"), "softplus_cheap", 3),
     ],
 )
@@ -1063,9 +1055,11 @@ def test_public_api_reaches_softplus_cheap(monkeypatch, dim, dtype, representati
     )
 
 
-def _arithmetic(**kwargs: Any) -> TaylorEnclosureArithmetic:
-    trust_region = Interval(jnp.zeros(1), jnp.ones(1))
-    return TaylorEnclosureArithmetic(max_degree=2, trust_region=trust_region, **kwargs)
+def _arithmetic(*, composition_algorithm="generic", **kwargs: Any) -> TaylorEnclosureArithmetic:
+    region = Interval(jnp.zeros(1), jnp.ones(1))
+    return TaylorEnclosureArithmetic(
+        2, region, composition_algorithm=composition_algorithm, **kwargs
+    )
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
@@ -1362,9 +1356,10 @@ def test_modular_thread_embedding(dtype, primitive, degree, dim):
     )
 
 
-def test_legacy_composition_switches_are_not_public_parameters():
-    assert "use_warp" not in inspect.signature(autobounds.taylor_bounds).parameters
-    assert "use_warp_enclosure" not in inspect.signature(TaylorEnclosureArithmetic).parameters
+@pytest.mark.parametrize("factory", [autobounds.taylor_bounds, TaylorEnclosureArithmetic])
+def test_composition_algorithm_is_required(factory):
+    with pytest.raises(TypeError, match="composition_algorithm"):
+        factory(None, None)
 
 
 def test_default_composition_implementation_is_jax():
@@ -1383,13 +1378,26 @@ def test_unknown_composition_implementation_is_rejected():
         _arithmetic(composition_implementation="unknown")
 
 
-def test_unknown_composition_algorithm_is_rejected():
+@pytest.mark.parametrize("algorithm", ["unknown", "standard", None, ""])
+def test_unknown_composition_algorithm_is_rejected(algorithm):
     with pytest.raises(ValueError, match="composition algorithm"):
-        _arithmetic(composition_algorithm="unknown")
+        _arithmetic(composition_algorithm=algorithm)
+
+
+@pytest.mark.parametrize("primitive", sorted({s.primitive for s in PRIMITIVES.values()}))
+def test_generic_bypasses_jax_composers(primitive):
+    from jnp_bounds.primitives import dispatch
+
+    inner = MixedIntervalPolynomial.create(
+        jnp.ones((2, 1)), Interval(jnp.zeros((1, 1)), jnp.ones((1, 1))), dim=1
+    )
+    params = (("exponent", -1.0), ("native", "reciprocal")) if primitive == "pow" else ()
+    plan = dispatch.plan(primitive, inner, dispatch.Selection(2, 1, "generic"), params)
+    assert plan.compose is None
 
 
 @pytest.mark.parametrize("primitive", ["exp", "log"])
-@pytest.mark.parametrize("algorithm", ["standard", "specialized"])
+@pytest.mark.parametrize("algorithm", ["generic", "specialized"])
 @pytest.mark.parametrize("mismatch", ["region", "range", "top"])
 def test_composition_rejects_mixed_input_dtypes(primitive, algorithm, mismatch, implementation):
     region_dtype = jnp.float64 if mismatch == "region" else jnp.float32

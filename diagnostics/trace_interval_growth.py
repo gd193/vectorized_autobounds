@@ -211,6 +211,7 @@ def run_case(
             trace_hook=make_hook(out, meta),
             optimize=False,
             composition_implementation="jax",
+            composition_algorithm="generic",
         )
         bound_fn(params, x0, trust_region_size=jnp.asarray(radius, jnp.float32))
     return out

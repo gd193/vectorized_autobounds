@@ -444,7 +444,7 @@ def quadratic_transfer_algorithms(slope_factory, *, secant_factory=None):
     return (
         *(
             CompositionAlgorithm(algorithm, factory, (CompositionCapability(2, (1, 2, 3)),))
-            for algorithm in ("standard", "softplus_cheap", "specialized")
+            for algorithm in ("softplus_cheap", "specialized")
         ),
         generic_composition_algorithm(),
     )

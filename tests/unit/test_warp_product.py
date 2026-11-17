@@ -196,7 +196,7 @@ def test_point_operand_scales_without_pairwise_product():
     """The scalar route returns the generic product's bits."""
     dim, dtype = 3, np.float32
     box = region(dim, dtype, Interval)
-    arithmetic = TaylorEnclosureArithmetic(2, box)
+    arithmetic = TaylorEnclosureArithmetic(2, box, composition_algorithm="generic")
     poly = operand(layouts(dim, 2)["top"], dtype, Interval, 0, shape=(4,), dim=dim)
     for point in (
         operand((1, 0), dtype, Interval, 3, shape=(4,), dim=dim),
@@ -219,7 +219,10 @@ def test_unsupported_warp_product_raises(implementation):
     """Warp never falls back to the JAX product; degree 3 has no product kernel."""
     dim, dtype = 3, np.float32
     arithmetic = TaylorEnclosureArithmetic(
-        3, region(dim, dtype, Interval), composition_implementation=implementation
+        3,
+        region(dim, dtype, Interval),
+        composition_algorithm="generic",
+        composition_implementation=implementation,
     )
     poly = operand(layouts(dim, 3)["top"], dtype, Interval, 0, shape=(4,), dim=dim)
     with pytest.raises(NotImplementedError, match=f"No {implementation} product at degree 3"):
@@ -235,7 +238,9 @@ def test_taylor_bounds_routes_products_to_warp():
     x, r = jnp.zeros(3, jnp.float32), jnp.full(3, 0.5, jnp.float32)
     results = {}
     for impl in ("jax", "warp_fused"):
-        tb = jb.taylor_bounds(field, max_degree=2, composition_implementation=impl)
+        tb = jb.taylor_bounds(
+            field, composition_algorithm="generic", max_degree=2, composition_implementation=impl
+        )
         f = jax.jit(
             lambda x, r: tb(x, x_trust_region=None, trust_region_size=r).polynomial_enclosure
         )

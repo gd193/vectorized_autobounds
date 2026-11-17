@@ -30,7 +30,7 @@ from jnp_bounds import (
     tracing,
 )
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.primitives import bindings, catalog
+from jnp_bounds.primitives import bindings, catalog, dispatch
 from jnp_bounds.types import (
     DtypePolicy,
     IntermediateEnclosure,
@@ -105,9 +105,10 @@ tree_util.register_pytree_node_class(TaylorBounds)
 def taylor_bounds(
     f: Callable[..., Any],
     max_degree: int,
+    *,
+    composition_algorithm: dispatch.Algorithm,
     precision_mode: str | None = None,
     trace_hook: Callable[..., None] | None = None,
-    composition_algorithm: Literal["softplus_cheap", "specialized"] | None = None,
     composition_implementation: enclosure_arithmetic.CompositionImplementation | None = None,
     batched: bool = False,
     interval_representation: Literal["endpoints", "midpoint_radius", "scalar_radius"] | None = None,
@@ -151,16 +152,13 @@ def taylor_bounds(
         ``[B,D]``; shared intermediates remain unbatched. Values are tracers
         under JIT.
         ``None`` (default) adds no work to the walk.
-      composition_algorithm: mathematical composition strategy. Defaults to
-        the standard algorithm. ``"softplus_cheap"`` selects quadratic
-        Softplus composition: cheap in 1D, secant transfer in higher dimensions,
-        and degree-three 1D composition with fixed coefficients below degree
-        three. Warp also specializes degree-one transfer in dimensions 1–3.
-        ``"specialized"`` combines these with registered activation transfers,
-        degree-two exp/log secant transfer and sharp degree-two 1D reciprocal
-        composition. Other cases use the provider's generic composition where
-        supported. Warp never falls back
-        to JAX for an unsupported provider or layout.
+      composition_algorithm: required mathematical composition strategy:
+        ``"generic"`` uses generic polynomial composition for every primitive.
+        ``"softplus_cheap"`` selects Softplus and the registered sin/cos,
+        tanh/sigmoid and SiLU/GELU transfers. ``"specialized"`` additionally
+        selects degree-two exp/log and reciprocal composition.
+        Missing specializations use generic composition where supported.
+        Warp never falls back to JAX for an unsupported provider or layout.
       composition_implementation: backend for the selected algorithm:
         ``"jax"``, ``"warp"``, or ``"warp_fused"``.
       batched: interpret independent queries with centers shaped ``[B, D]``.

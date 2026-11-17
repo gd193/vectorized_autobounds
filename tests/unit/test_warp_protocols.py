@@ -78,7 +78,9 @@ def test_registered_identity_kernel(dtype):
 
     jdtype = jnp.float32 if dtype == wp.float32 else jnp.float64
     region = Interval(jnp.array([-0.25], jdtype), jnp.array([0.25], jdtype))
-    arithmetic = TaylorEnclosureArithmetic(1, region, composition_implementation="warp_fused")
+    arithmetic = TaylorEnclosureArithmetic(
+        1, region, composition_algorithm="generic", composition_implementation="warp_fused"
+    )
     inner = MixedIntervalPolynomial.create(
         jnp.array([[0.5]], jdtype),
         Interval(jnp.ones((1, 1), jdtype), jnp.ones((1, 1), jdtype)),
@@ -152,7 +154,7 @@ WARP_COMPOSITIONS = {
 }
 for _primitive in _TRANSFERS:
     WARP_COMPOSITIONS[_primitive].update(
-        {algorithm: {2: _ALL} for algorithm in ("standard", "softplus_cheap", "specialized")}
+        {algorithm: {2: _ALL} for algorithm in ("softplus_cheap", "specialized")}
     )
 for _algorithm in ("softplus_cheap", "specialized"):
     WARP_COMPOSITIONS["softplus"][_algorithm] = {1: _ALL, 2: _ALL, 3: (1,)}
@@ -221,10 +223,7 @@ def test_provider_capabilities(primitive):
             assert stages is get_composition_functions(dtype, dim, **options)
             assert stages.enclose is get_enclosure(primitive, dtype, degree, params=params)
             # Aliases share device functions and their compilation/cache entries.
-            alias = {
-                "softplus_cheap": "standard",
-                "specialized": "softplus_cheap" if primitive == "softplus" else "standard",
-            }.get(algorithm)
+            alias = "softplus_cheap" if algorithm == "specialized" else None
             if alias in compositions:
                 assert stages is get_composition_functions(
                     dtype, dim, degree=degree, primitive=primitive, algorithm=alias, params=params
@@ -282,29 +281,30 @@ def test_storage_codec_uses_interval_backend(representation):
     [
         ("softplus", 2, 1, "softplus_cheap", "softplus_cheap"),
         ("softplus", 3, 3, "softplus_cheap", "generic"),
-        ("softplus", 2, 2, None, "generic"),
+        ("softplus", 2, 2, "generic", "generic"),
         ("exp", 2, 1, "softplus_cheap", "generic"),
-        ("exp", 3, 2, None, "generic"),
+        ("exp", 3, 2, "generic", "generic"),
         ("exp", 2, 3, "specialized", "specialized"),
         ("exp", 1, 2, "specialized", "generic"),
         ("exp", 3, 1, "specialized", "generic"),
         ("log", 2, 2, "specialized", "specialized"),
         ("log", 1, 1, "specialized", "generic"),
         ("log", 3, 3, "specialized", "generic"),
-        ("sin", 2, 3, None, "standard"),
-        ("tanh", 2, 3, None, "standard"),
+        ("sin", 2, 3, "specialized", "specialized"),
+        ("tanh", 2, 3, "specialized", "specialized"),
         ("sigmoid", 2, 2, "softplus_cheap", "softplus_cheap"),
-        ("swish", 2, 3, None, "standard"),
-        ("gelu", 2, 2, None, "standard"),
-        ("cos", 1, 2, None, "generic"),
+        ("swish", 2, 3, "specialized", "specialized"),
+        ("gelu", 2, 2, "specialized", "specialized"),
+        ("cos", 1, 2, "generic", "generic"),
         ("cos", 2, 1, "softplus_cheap", "softplus_cheap"),
-        ("sin", 3, 1, None, "generic"),
+        ("sin", 3, 1, "generic", "generic"),
         ("cos", 3, 3, "softplus_cheap", "generic"),
         ("swish", 2, 1, "softplus_cheap", "softplus_cheap"),
-        ("swish", 3, 3, None, "generic"),
+        ("swish", 3, 3, "generic", "generic"),
         ("gelu", 1, 2, "softplus_cheap", "generic"),
-        ("gelu", 3, 1, None, "generic"),
-        ("log", 3, 3, None, "generic"),
+        ("gelu", 3, 1, "generic", "generic"),
+        ("log", 3, 3, "generic", "generic"),
+        *((primitive, 2, 2, "generic", "generic") for primitive in WARP_COMPOSITIONS),
     ],
 )
 def test_warp_algorithm_follows_provider_capabilities(primitive, degree, dim, algorithm, selected):
@@ -315,13 +315,17 @@ def test_warp_algorithm_follows_provider_capabilities(primitive, degree, dim, al
         composition_implementation="warp",
         composition_algorithm=algorithm,
     )
-    assert dispatch.warp_algorithm(primitive, arithmetic.selection, jnp.float32) == selected
+    params = (("exponent", -1.0), ("native", "reciprocal")) if primitive == "pow" else ()
+    assert dispatch.warp_algorithm(primitive, arithmetic.selection, jnp.float32, params) == selected
 
 
 @pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
 def test_unsupported_warp_composition_raises(implementation):
     arithmetic = TaylorEnclosureArithmetic(
-        4, Interval(-jnp.ones(1), jnp.ones(1)), composition_implementation=implementation
+        4,
+        Interval(-jnp.ones(1), jnp.ones(1)),
+        composition_algorithm="generic",
+        composition_implementation=implementation,
     )
     inner = MixedIntervalPolynomial.create(
         jnp.ones((2, 1)), Interval(jnp.zeros((1, 1)), jnp.zeros((1, 1))), dim=1
@@ -344,7 +348,9 @@ def test_unsupported_warp_composition_raises(implementation):
 @pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
 def test_jax_polynomial_composition_rejects_warp_configuration(implementation):
     region = Interval(-jnp.ones(1), jnp.ones(1))
-    arithmetic = TaylorEnclosureArithmetic(1, region, composition_implementation=implementation)
+    arithmetic = TaylorEnclosureArithmetic(
+        1, region, composition_algorithm="generic", composition_implementation=implementation
+    )
     inner = MixedIntervalPolynomial.create(
         jnp.zeros((1, 1)),
         Interval(jnp.ones((1, 1)), jnp.ones((1, 1))),

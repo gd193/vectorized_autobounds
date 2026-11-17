@@ -76,8 +76,8 @@ Exp, log, tanh, sigmoid, swish, exact GELU and pow support degrees 1–3 with `g
 Pow compiles its `exponent` and `native` parameters in; its fixed coefficients
 copy XLA's simplified GPU chain of the bound function (`common/native_jax.py`).
 Sin, cos, tanh, sigmoid, swish and exact GELU register the shared degree-2
-quadratic transfer (dimensions 1–3) under `standard`, `softplus_cheap` and
-`specialized`, matching JAX. Their `generic` algorithm remains the default at
+quadratic transfer (dimensions 1–3) under `softplus_cheap` and
+`specialized`, matching JAX. Their `generic` algorithm is the fallback at
 degrees 1 and 3. Stored and fused composition share thread-local stages in
 `common/composition.py`, with primitive derivative/secant callbacks. See the
 [chain analysis](../../../docs/nonlinear_chain_composition.md) for formulas,
@@ -103,7 +103,7 @@ the same kernel.
 `compose_enclosure(..., primitive=..., algorithm=..., fused=...)` selects an
 algorithm directly. Bound propagation (`composition_implementation="warp"` or
 `"warp_fused"`) asks each primitive's provider for the selected algorithm
-(`"standard"` by default, `"softplus_cheap"` or `"specialized"`) where it supports the degree,
+(required: `"generic"`, `"softplus_cheap"` or `"specialized"`) where it supports the degree,
 dimension and dtype, else its `generic` algorithm: the same fallback JAX makes
 when a composer declines. A primitive without a Warp provider, or an
 unsupported layout, raises; there is no fallback to JAX inside a Warp graph.

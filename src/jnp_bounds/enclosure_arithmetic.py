@@ -15,7 +15,7 @@
 """Code for performing arithmetic on Taylor enclosures."""
 
 from collections.abc import Callable, Mapping
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -117,9 +117,10 @@ class TaylorEnclosureArithmetic:
         self,
         max_degree: int,
         trust_region: IntervalRep,
+        *,
+        composition_algorithm: dispatch.Algorithm,
         precision_mode: str | None = None,
         policy: DtypePolicy | None = None,
-        composition_algorithm: Literal["softplus_cheap", "specialized"] | None = None,
         composition_implementation: CompositionImplementation | None = None,
         providers: Mapping[str, str] | catalog.Providers | None = None,
     ):
@@ -129,17 +130,12 @@ class TaylorEnclosureArithmetic:
           max_degree: the maximum degree polynomial output by any of the functions
             in this class
           trust_region: an interval that contains x-x0 (not x!).
-          composition_algorithm: mathematical composition strategy. Defaults to
-            the standard algorithm. ``"softplus_cheap"`` specializes degree-two
-            Softplus: cheap in 1D, secant transfer in higher dimensions, plus
-            degree-three 1D inputs with fixed constant/linear/quadratic terms.
-            Warp also specializes degree-one transfer in dimensions 1–3.
-            ``"specialized"`` combines these transfers with the other registered
-            activation specializations, degree-two exp/log secant transfer, and
-            degree-two 1D reciprocal composition.
-            Unsupported cases use the provider's generic composition.
-            Specialized Warp arithmetic uses native f32/f64 precision.
-            Backend fallbacks are described in ``primitives.dispatch``.
+          composition_algorithm: required mathematical composition strategy:
+            ``"generic"`` uses generic polynomial composition throughout.
+            ``"softplus_cheap"`` selects Softplus and the registered activation
+            transfers. ``"specialized"`` additionally selects degree-two
+            exp/log and reciprocal composition. Missing specializations use
+            generic composition where supported. See ``primitives.dispatch``.
           composition_implementation: backend for the selected algorithm:
             ``"jax"``, ``"warp"``, or ``"warp_fused"``. Warp settings also
             route supported products (see ``multiply``).
@@ -160,7 +156,7 @@ class TaylorEnclosureArithmetic:
         self.selection = dispatch.Selection(
             degree=max_degree,
             dim=self.dim,
-            algorithm=composition_algorithm or "standard",
+            algorithm=composition_algorithm,
             backend=self.composition_implementation,
             providers=catalog.providers(providers),
         )
@@ -410,6 +406,7 @@ class TaylorEnclosureArithmetic:
             arithmetic = TaylorEnclosureArithmetic(
                 self.max_degree,
                 expanded(self.trust_region),
+                composition_algorithm="generic",
                 precision_mode=self.precision_mode,
                 policy=self.policy,
             )

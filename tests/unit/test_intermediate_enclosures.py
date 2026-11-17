@@ -35,7 +35,12 @@ def test_repeated_multiplication_preserves_fixed_coefficients(dtype, representat
     from jnp_bounds import interval_arithmetic as ia
     from jnp_bounds.autobounds import taylor_bounds
 
-    build = taylor_bounds(lambda x: x * x * x * x, 3, interval_representation=representation)
+    build = taylor_bounds(
+        lambda x: x * x * x * x,
+        3,
+        composition_algorithm="generic",
+        interval_representation=representation,
+    )
     center = jnp.ones((1,), dtype)
     for run in (build, jax.jit(build)):
         bounds = run(center, trust_region_size=jnp.asarray(0.25, dtype))
@@ -96,7 +101,9 @@ def test_affine_dot_coefficient_blocks(
     hi = lo + dtype(0.5)
     polynomial = MixedIntervalPolynomial.create(real, Interval(lo, hi), dim=1)
     arithmetic = ea.TaylorEnclosureArithmetic(
-        max(1, nr + ni - 1), Interval(jnp.array([-1], dtype), jnp.array([1], dtype))
+        max(1, nr + ni - 1),
+        Interval(jnp.array([-1], dtype), jnp.array([1], dtype)),
+        composition_algorithm="generic",
     )
 
     def forbidden(*args, **kwargs):
@@ -184,7 +191,7 @@ def test_affine_dot_outer_vmap_and_precision(dtype, algorithm):
         w, real[0, 0]
     ).jaxpr.eqns[0]
     arithmetic = ea.TaylorEnclosureArithmetic(
-        2, Interval(jnp.array([-1], dtype), jnp.array([1], dtype))
+        2, Interval(jnp.array([-1], dtype), jnp.array([1], dtype)), composition_algorithm="generic"
     )
     push = ie._dot_general_pushforward_fun(arithmetic)
 
@@ -250,7 +257,9 @@ def test_affine_dot_explicit_sharding(dtype, compiled, reverse, case):
             a, b
         ).jaxpr.eqns[0]
         arithmetic = ea.TaylorEnclosureArithmetic(
-            2, Interval(jnp.array([-1], dtype), jnp.array([1], dtype))
+            2,
+            Interval(jnp.array([-1], dtype), jnp.array([1], dtype)),
+            composition_algorithm="generic",
         )
         push = ie._dot_general_pushforward_fun(arithmetic)  # pyright: ignore[reportPrivateUsage]
         variable, point = (a, b) if reverse else (b, a)
@@ -297,7 +306,7 @@ def test_affine_dot_rejects_unsupported_sharding(dtype):
     a, b = jnp.ones((2, 3), dtype), jnp.ones(3, dtype)
     eqn = jax.make_jaxpr(lambda a, b: a @ b)(a, b).jaxpr.eqns[0]
     arithmetic = ea.TaylorEnclosureArithmetic(
-        2, Interval(jnp.array([-1], dtype), jnp.array([1], dtype))
+        2, Interval(jnp.array([-1], dtype), jnp.array([1], dtype)), composition_algorithm="generic"
     )
     with pytest.raises(NotImplementedError, match=r"NamedSharding or None.*SingleDeviceSharding"):
         ie._dot_general_pushforward_fun(arithmetic)(
@@ -322,7 +331,7 @@ def test_public_sum_squares(dtype, batched, compiled, reduction):
     centers = jnp.asarray([[0.25, -0.5], [1.0, 0.5]], dtype)
     if not batched:
         centers = centers[0]
-    build = taylor_bounds(forward, 2, batched=batched)
+    build = taylor_bounds(forward, 2, composition_algorithm="generic", batched=batched)
     bounds = (jax.jit(build) if compiled else build)(
         centers, trust_region_size=jnp.asarray(0.5, dtype)
     )
@@ -415,7 +424,9 @@ def test_graph_bindings_have_core_primitives():
 def test_pushforward_funs_includes_arithmetic_and_structural_rules():
     """Arithmetic/structural dispatch is independent of elemental bindings."""
     tr = Interval(jnp.zeros((2,), dtype=jnp.float32), jnp.ones((2,), dtype=jnp.float32))
-    arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
+    arithmetic = ea.TaylorEnclosureArithmetic(
+        composition_algorithm="generic", max_degree=2, trust_region=tr
+    )
     funs = ie.pushforward_funs(arithmetic)
 
     expected_arith = [
@@ -513,7 +524,7 @@ def test_only_exact_gelu_has_semantic_binding(dtype):
 
     center, width = jnp.asarray([0.3, -1.2], dtype), jnp.asarray(1.0, dtype)
     approximate_gelu = lambda v: jax.nn.gelu(v)
-    build = ab.taylor_bounds(approximate_gelu, 2)
+    build = ab.taylor_bounds(approximate_gelu, 2, composition_algorithm="generic")
     bound = jax.jit(lambda c: build(c, trust_region_size=width))(center)
     check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
     for t in np.linspace(-0.5, 0.5, 11):
@@ -607,7 +618,12 @@ def test_bounds_rejects_dtype_conversions(dtype, target, compiled, batched):
     from jnp_bounds.autobounds import taylor_bounds
 
     forward = lambda x: x.astype(target)
-    build = taylor_bounds(jax.jit(forward) if compiled else forward, 2, batched=batched)
+    build = taylor_bounds(
+        jax.jit(forward) if compiled else forward,
+        2,
+        composition_algorithm="generic",
+        batched=batched,
+    )
     build = jax.jit(build) if compiled else build
     centers = jnp.full((2, 1) if batched else (1,), 1.25, dtype)
     with pytest.raises(
@@ -652,7 +668,9 @@ def test_pushforward_funs_add_two_constants_numeric(dtype):
     """The dispatch entry for add_p, applied to two constant IntermediateEnclosures,
     must produce the elementwise sum (real-only, exact)."""
     tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
-    arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
+    arithmetic = ea.TaylorEnclosureArithmetic(
+        composition_algorithm="generic", max_degree=2, trust_region=tr
+    )
     funs = ie.pushforward_funs(arithmetic)
     a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, -1.0], dtype=dtype), dim=1)
     b = ie.constant_intermediate_enclosure(jnp.asarray([0.5, 4.0], dtype=dtype), dim=1)
@@ -670,7 +688,9 @@ def test_pushforward_funs_add_two_constants_numeric(dtype):
 def test_pushforward_funs_integer_pow_on_constant_numeric(dtype):
     """integer_pow on a constant intermediate must yield value**y."""
     tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
-    arithmetic = ea.TaylorEnclosureArithmetic(max_degree=3, trust_region=tr)
+    arithmetic = ea.TaylorEnclosureArithmetic(
+        composition_algorithm="generic", max_degree=3, trust_region=tr
+    )
     funs = ie.pushforward_funs(arithmetic)
     a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, 3.0], dtype=dtype), dim=1)
     out_enc = funs[jax.lax.integer_pow_p](a, y=3)[0].enclosure
@@ -686,7 +706,9 @@ def test_pushforward_funs_integer_pow_on_constant_numeric(dtype):
 def test_pushforward_funs_neg_numeric(dtype):
     """Negation must flip sign on each coefficient."""
     tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
-    arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
+    arithmetic = ea.TaylorEnclosureArithmetic(
+        composition_algorithm="generic", max_degree=2, trust_region=tr
+    )
     funs = ie.pushforward_funs(arithmetic)
     a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, -0.5], dtype=dtype), dim=1)
     out_enc = funs[jax.lax.neg_p](a)[0].enclosure
@@ -697,7 +719,9 @@ def test_pushforward_funs_neg_numeric(dtype):
 def test_pow_binding_rejects_runtime_exponent(dtype):
     from jnp_bounds.autobounds import taylor_bounds
 
-    build = taylor_bounds(lambda exponent, x: jax.lax.pow(x, exponent), 2)
+    build = taylor_bounds(
+        lambda exponent, x: jax.lax.pow(x, exponent), 2, composition_algorithm="generic"
+    )
     with pytest.raises(NotImplementedError, match="static exponent"):
         jax.jit(
             lambda exponent: build(exponent, jnp.ones((1,), dtype), trust_region_size=dtype(0.5))
@@ -716,7 +740,9 @@ def test_elementwise_pushforward_fun_exp_bracket_holds_on_trust_region(dtype):
     rng = np.random.default_rng(seed=20260513)
     radius = 0.25
     tr = Interval(jnp.asarray([-radius], dtype=dtype), jnp.asarray([radius], dtype=dtype))
-    arithmetic = ea.TaylorEnclosureArithmetic(max_degree=2, trust_region=tr)
+    arithmetic = ea.TaylorEnclosureArithmetic(
+        composition_algorithm="generic", max_degree=2, trust_region=tr
+    )
     # Build an identity enclosure: P(x) = x, dim=1, degree=1.
     # Real coeffs at degrees [0, ..., N-1] = [const, lin]; here const=0, lin=1.
     # For dim=1 degree=1, num_real_coeffs=1 (degree<1), num_interval_coeffs=1.
@@ -780,7 +806,9 @@ def _interpreter_context(dtype, *, batched=False, trace_hook=None):
 
     shape = (2, 1) if batched else (1,)
     region = Interval(jnp.full(shape, -0.25, dtype), jnp.full(shape, 0.25, dtype))
-    make_arithmetic = lambda region: ea.TaylorEnclosureArithmetic(2, region)
+    make_arithmetic = lambda region: ea.TaylorEnclosureArithmetic(
+        2, region, composition_algorithm="generic"
+    )
     arithmetic = make_arithmetic(region if not batched else jax.tree.map(lambda v: v[0], region))
     return Context(
         arithmetic,
@@ -870,9 +898,9 @@ def test_degree_zero_query_value_stays_mapped_through_nested_call(dtype):
 
     centers = jnp.asarray([[0.1], [0.4]], dtype)
     forward = jax.jit(lambda x: jax.jit(lambda v: (v**0 + x, jnp.asarray(3.0, dtype)))(x))
-    bounds, shared = jax.jit(taylor_bounds(forward, 2, batched=True))(
-        centers, trust_region_size=dtype(0.25)
-    )
+    bounds, shared = jax.jit(
+        taylor_bounds(forward, 2, composition_algorithm="generic", batched=True)
+    )(centers, trust_region_size=dtype(0.25))
     from jnp_bounds import interval_arithmetic as ia
 
     for endpoint in ia.endpoints(bounds(centers)):

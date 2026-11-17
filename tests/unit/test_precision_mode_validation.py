@@ -137,6 +137,7 @@ def test_taylor_enclosure_arithmetic_rejects_unknown_precision_mode():
     at construction time, before any kernel dispatch."""
     with pytest.raises(ValueError, match="unknown precision_mode"):
         TaylorEnclosureArithmetic(
+            composition_algorithm="generic",
             max_degree=2,
             trust_region=_trivial_trust_region(),
             precision_mode="bf16",
@@ -148,6 +149,7 @@ def test_taylor_enclosure_arithmetic_accepts_none_precision_mode():
     on the instance. This is the regression-safety analogue of Pattern D
     at the constructor level."""
     arith = TaylorEnclosureArithmetic(
+        composition_algorithm="generic",
         max_degree=2,
         trust_region=_trivial_trust_region(),
         precision_mode=None,
@@ -162,6 +164,7 @@ def test_taylor_enclosure_arithmetic_accepts_valid_mode_fp32_storage(
     """Both valid fp32-storage modes ('fp32', 'mixed') must construct
     successfully and round-trip on the instance attribute."""
     arith = TaylorEnclosureArithmetic(
+        composition_algorithm="generic",
         max_degree=2,
         trust_region=_trivial_trust_region(jnp.float32),
         precision_mode=mode,
@@ -174,6 +177,7 @@ def test_taylor_enclosure_arithmetic_accepts_fp64_mode_with_fp64_storage():
     the matching combo here to confirm constructor wires policy
     creation correctly (no spurious raise from DtypePolicy.from_x0)."""
     arith = TaylorEnclosureArithmetic(
+        composition_algorithm="generic",
         max_degree=2,
         trust_region=_trivial_trust_region(jnp.float64),
         precision_mode="fp64",
@@ -189,6 +193,7 @@ def test_taylor_enclosure_arithmetic_mixed_mode_sets_fp64_compute_dtype():
     constructor threads precision_mode into DtypePolicy.from_x0
     correctly."""
     arith = TaylorEnclosureArithmetic(
+        composition_algorithm="generic",
         max_degree=2,
         trust_region=_trivial_trust_region(jnp.float32),
         precision_mode="mixed",

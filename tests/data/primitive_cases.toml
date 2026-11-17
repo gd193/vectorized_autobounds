@@ -751,11 +751,10 @@ regions = [[1.0, 0.0, 2.0], [1.0, -0.0, 2.0], [1.0, -1.0, 2.0], [0.0, 0.0, 0.0],
 valid = [[1.0, 0.5, 2.0]]
 ratio_points = [[1.0, 0.0], [1.0, -1.0], [0.0, 1.0], [0.0, 0.0], [-1.0, -2.0], [-1.0, 1.0]]
 
-# Degree-2 composition quotients against the mathematical reference. "standard"
-# is the default path: registered transfers except for generic Softplus.
-# softplus_cheap selects the Softplus optimization and preserves other transfers.
+# Degree-2 composition quotients against the mathematical reference.
+# Compare explicit generic composition with the registered specializations.
 [quadratic_composition]
-algorithms = { softplus = ["standard", "softplus_cheap"], tanh = ["standard", "softplus_cheap"], sigmoid = ["standard", "softplus_cheap"], sin = ["standard", "softplus_cheap"], cos = ["standard", "softplus_cheap"], swish = ["standard", "softplus_cheap"], gelu = ["standard", "softplus_cheap"], exp = ["standard", "specialized"], log = ["standard", "specialized"], reciprocal = ["specialized"], pow_m1 = ["specialized"] }
+algorithms = { softplus = ["generic", "softplus_cheap"], tanh = ["generic", "specialized"], sigmoid = ["generic", "specialized"], sin = ["generic", "specialized"], cos = ["generic", "specialized"], swish = ["generic", "specialized"], gelu = ["generic", "specialized"], exp = ["generic", "specialized"], log = ["generic", "specialized"], reciprocal = ["specialized"], pow_m1 = ["specialized"] }
 dimensions = [1, 2, 3]
 dtypes = ["float32", "float64"]
 centers = [-120.0, -100.0, -40.0, -2.0, 0.0, 2.0, 40.0, 100.0, 120.0]

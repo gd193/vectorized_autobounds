@@ -149,8 +149,7 @@ two-argument interval bound, not endpoint sampling.
   `lax.sin_p`/`lax.cos_p`. Share their small numerical core per backend;
   avoid duplicating full primitive/composition implementations.
 - Use the existing JAX scalar and composition registries. Register the
-  quadratic transfer for the standard path so ordinary `taylor_bounds`
-  receives it. Declare degrees/dimensions explicitly; use the existing
+  quadratic transfer under `specialized` and `softplus_cheap`. Declare degrees/dimensions explicitly; use the existing
   `ANY_DIMENSION` only where implementation supports it.
 - Add Warp providers with static factories and the same transfer. Public Warp
   routing currently depends on `softplus_cheap`, including batched dispatch;

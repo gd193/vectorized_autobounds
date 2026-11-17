@@ -42,7 +42,10 @@ bindings.register_primitive(scale_p, bindings.Binding("test_scale", (("scale", 2
 
 def _compose(params, providers=None):
     arithmetic = TaylorEnclosureArithmetic(
-        1, Interval(-jnp.ones(1, jnp.float32), jnp.ones(1, jnp.float32)), providers=providers
+        1,
+        Interval(-jnp.ones(1, jnp.float32), jnp.ones(1, jnp.float32)),
+        composition_algorithm="generic",
+        providers=providers,
     )
     inner = MixedIntervalPolynomial.create(
         jnp.full((1, 1), 0.5, jnp.float32),
@@ -59,7 +62,7 @@ def test_parameters_and_provider_selection_reach_the_enclosure(provider, sign):
     np.testing.assert_array_equal(result.real_coeffs, [[sign]])
     lower, upper = (np.asarray(x) for x in ia.endpoints(result.interval_coeffs))
     assert lower[0, 0] <= 2.0 * sign <= upper[0, 0]
-    build = taylor_bounds(scale_p.bind, 1, providers=providers)
+    build = taylor_bounds(scale_p.bind, 1, composition_algorithm="generic", providers=providers)
     public = jax.jit(build)(jnp.asarray([0.5], jnp.float32), trust_region_size=jnp.float32(2))
     jax.tree.map(np.testing.assert_array_equal, public.polynomial_enclosure, result)
 
@@ -71,10 +74,12 @@ def test_registered_provider_inherits_nested_call_query_batching(provider):
     forward = jax.jit(jax.jit(scale_p.bind))
     centers = jnp.asarray([[0.5], [-0.25]], jnp.float32)
     width = jnp.float32(0.5)
-    batch = jax.jit(taylor_bounds(forward, 1, batched=True, providers=providers))(
-        centers, trust_region_size=width
-    )
-    single = taylor_bounds(forward, 1, providers=providers)
+    batch = jax.jit(
+        taylor_bounds(
+            forward, 1, composition_algorithm="generic", batched=True, providers=providers
+        )
+    )(centers, trust_region_size=width)
+    single = taylor_bounds(forward, 1, composition_algorithm="generic", providers=providers)
     references = [single(center, trust_region_size=width) for center in centers]
     expected = jax.tree.map(
         lambda *leaves: jnp.stack(leaves, axis=1),
@@ -87,15 +92,17 @@ def test_public_transform_freezes_graph_registrations_before_first_call(monkeypa
     monkeypatch.setattr(bindings, "_primitives", dict(bindings._primitives))
     primitive = jex.core.Primitive("late_test_scale")
     primitive.def_abstract_eval(lambda x: x)
-    earlier = taylor_bounds(primitive.bind, 1)
+    earlier = taylor_bounds(primitive.bind, 1, composition_algorithm="generic")
     bindings.register_primitive(primitive, bindings.Binding("test_scale", (("scale", 2.0),)))
-    later = taylor_bounds(primitive.bind, 1)
+    later = taylor_bounds(primitive.bind, 1, composition_algorithm="generic")
     center = jnp.asarray([0.5], jnp.float32)
     width = jnp.float32(0.5)
     with pytest.raises(NotImplementedError, match="No enclosure transfer rule for late_test_scale"):
         earlier(center, trust_region_size=width)
     actual = jax.jit(later)(center, trust_region_size=width)
-    expected = taylor_bounds(scale_p.bind, 1)(center, trust_region_size=width)
+    expected = taylor_bounds(scale_p.bind, 1, composition_algorithm="generic")(
+        center, trust_region_size=width
+    )
     jax.tree.map(np.testing.assert_array_equal, actual, expected)
 
 
@@ -147,7 +154,7 @@ def test_provider_results_preserve_declared_dimensions(monkeypatch):
                 (JaxEnclosureSpec(1, lambda c, r: scaled(c, r, scale=1)),),
                 (
                     JaxComposition(
-                        "standard",
+                        "specialized",
                         ((1, 1),),
                         lambda inner, region, **kwargs: multivariate(inner.real_coeffs[0], region),
                     ),
@@ -158,7 +165,9 @@ def test_provider_results_preserve_declared_dimensions(monkeypatch):
     )
     empty = jnp.empty((0, 1), jnp.float32)
     inner = MixedIntervalPolynomial(jnp.ones((2, 1), jnp.float32), Interval(empty, empty), dim=1)
-    arithmetic = TaylorEnclosureArithmetic(1, Interval(-center, center))
+    arithmetic = TaylorEnclosureArithmetic(
+        1, Interval(-center, center), composition_algorithm="specialized"
+    )
     with pytest.raises(ValueError, match="dimension"):
         arithmetic.get_elementwise_fun("test_invalid_composer")(inner)
 
@@ -169,6 +178,7 @@ def test_composition_rejects_input_dimension_mismatch(implementation):
     arithmetic = TaylorEnclosureArithmetic(
         2,
         Interval(-jnp.ones(1, jnp.float32), jnp.ones(1, jnp.float32)),
+        composition_algorithm="generic",
         composition_implementation=implementation,
     )
     empty = jnp.empty((0, 1), jnp.float32)
@@ -234,7 +244,10 @@ def test_pow_plan_cache_cannot_turn_boolean_into_integer_exponent(dtype):
 def test_jax_only_provider_has_no_warp_route():
     with pytest.raises(NotImplementedError, match="No warp composition for test_scale"):
         TaylorEnclosureArithmetic(
-            1, Interval(-jnp.ones(1), jnp.ones(1)), composition_implementation="warp"
+            1,
+            Interval(-jnp.ones(1), jnp.ones(1)),
+            composition_algorithm="generic",
+            composition_implementation="warp",
         ).get_elementwise_fun("test_scale", params=(("scale", 2.0),))(
             MixedIntervalPolynomial.create(
                 jnp.zeros((1, 1)), Interval(jnp.ones((1, 1)), jnp.ones((1, 1))), dim=1
@@ -293,7 +306,7 @@ def test_public_composite_matching_preserves_semantic_name(monkeypatch):
         forward = lambda x: primitive.bind(x, name=name)
         value, derivative = jax.jvp(forward, (center,), (jnp.ones_like(center),))
         np.testing.assert_array_equal(jax.jit(forward)(center), value)
-        build = taylor_bounds(forward, 1)
+        build = taylor_bounds(forward, 1, composition_algorithm="generic")
         for run in (build, jax.jit(build)):
             bounds = run(center, trust_region_size=jnp.float32(0.25))
             np.testing.assert_array_equal(bounds.polynomial_enclosure.real_coeffs[0], value)
@@ -371,7 +384,12 @@ def test_registered_captured_composite_uses_selected_provider(registered_quadrat
     register(forward, 1.5)
     center = jnp.asarray([0.25], jnp.float32)
     np.testing.assert_array_equal(jax.jit(wrapper(forward))(center), forward(center))
-    build = taylor_bounds(wrapper(forward), 2, providers={"test_quadratic": "test/wider"})
+    build = taylor_bounds(
+        wrapper(forward),
+        2,
+        composition_algorithm="generic",
+        providers={"test_quadratic": "test/wider"},
+    )
     for run in (build, jax.jit(build)):
         calls.clear()
         bounds = run(center, trust_region_size=jnp.float32(0.25))
@@ -398,7 +416,9 @@ def test_checkpoint_rejects_opaque_derivatives_without_selecting_provider(regist
         np.testing.assert_array_equal(jax.jit(checkpointed)(center), native[0])
         calls.clear()
         with pytest.raises(NotImplementedError, match="custom derivative"):
-            taylor_bounds(checkpointed, 2)(center, trust_region_size=jnp.float32(0.25))
+            taylor_bounds(checkpointed, 2, composition_algorithm="generic")(
+                center, trust_region_size=jnp.float32(0.25)
+            )
         assert not calls
 
 
@@ -420,7 +440,9 @@ def test_captured_composite_does_not_match_other_captures_or_runtime_parameters(
     for forward, args in functions:
         calls.clear()
         with pytest.raises(NotImplementedError, match="custom derivative"):
-            taylor_bounds(wrapper(forward), 2)(*args, trust_region_size=jnp.float32(0.25))
+            taylor_bounds(wrapper(forward), 2, composition_algorithm="generic")(
+                *args, trust_region_size=jnp.float32(0.25)
+            )
         assert not calls
 
 
@@ -437,7 +459,9 @@ def test_composite_capture_provenance_crosses_nested_call_outputs(registered_qua
     for runtime in (False, True):
         function = network if runtime else lambda x: network(captured, x)
         args = (captured, center) if runtime else (center,)
-        build = taylor_bounds(function, 2, providers={"test_quadratic": "test/wider"})
+        build = taylor_bounds(
+            function, 2, composition_algorithm="generic", providers={"test_quadratic": "test/wider"}
+        )
         for run in (build, jax.jit(build)):
             calls.clear()
             bounds = run(*args, trust_region_size=jnp.float32(0.25))
@@ -456,7 +480,7 @@ def test_registered_literal_prefix_composite_uses_whole_provider(registered_quad
     centers = jnp.asarray([[0.25], [-0.5]], jnp.float32)
     centers = centers if batched else centers[0]
     for function in (forward, jax.jit(forward)):
-        build = taylor_bounds(function, 2, batched=batched)
+        build = taylor_bounds(function, 2, composition_algorithm="generic", batched=batched)
         for run in (build, jax.jit(build)):
             calls.clear()
             bounds = run(centers, trust_region_size=jnp.float32(0.25))

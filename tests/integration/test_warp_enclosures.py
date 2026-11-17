@@ -61,7 +61,7 @@ def test_scalar_radius_composition_compact_ffi_and_outer_vmap(
         arithmetic = TaylorEnclosureArithmetic(
             2,
             Interval(jnp.zeros(dim, dtype), jnp.zeros(dim, dtype)),
-            composition_algorithm="standard" if algorithm == "generic" else algorithm,
+            composition_algorithm=algorithm,
             composition_implementation="warp_fused" if fused else "warp",
         )
         params = (("exponent", -1.0), ("native", "reciprocal")) if primitive == "pow" else ()

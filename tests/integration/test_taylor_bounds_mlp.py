@@ -68,9 +68,9 @@ def test_taylor_bounds_mlp_strictly_contains_sampled_truth(
     mlp = _make_mlp(depth, seed, dtype)
     x0 = jnp.asarray([0.2, -0.3], dtype=dtype)
     radius = dtype(0.03)
-    bounds = ab.taylor_bounds(mlp, degree, composition_implementation="jax")(
-        x0, trust_region_size=jnp.asarray(2, dtype=dtype) * radius
-    )
+    bounds = ab.taylor_bounds(
+        mlp, degree, composition_algorithm="generic", composition_implementation="jax"
+    )(x0, trust_region_size=jnp.asarray(2, dtype=dtype) * radius)
 
     np_dtype = np.float64 if dtype == jnp.float64 else np.float32
     fixed = np.asarray(

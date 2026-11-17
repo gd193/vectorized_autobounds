@@ -42,7 +42,11 @@ def _build(primitive, degree, dtype, batched, implementation):
     w, bias = jnp.asarray(W, dtype), jnp.asarray(BIAS + spec.origin, dtype)
     forward = lambda x: native(jnp.dot(x, w, precision="highest") + bias)
     build = ab.taylor_bounds(
-        forward, degree, batched=batched, composition_implementation=implementation
+        forward,
+        degree,
+        composition_algorithm="generic",
+        batched=batched,
+        composition_implementation=implementation,
     )
     return forward, build
 
@@ -107,7 +111,11 @@ def test_warp_bounds_are_nan_outside_the_domain(primitive, dtype, implementation
     sizes = jnp.ones((3, 1), dtype)
     for degree in _warp_degrees(primitive):
         build = ab.taylor_bounds(
-            spec.native, degree, batched=True, composition_implementation=implementation
+            spec.native,
+            degree,
+            composition_algorithm="generic",
+            batched=True,
+            composition_implementation=implementation,
         )
         polynomial = jax.jit(lambda c, r, build=build: build(c, trust_region_size=r))(
             centers, sizes

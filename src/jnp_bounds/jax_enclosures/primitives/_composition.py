@@ -191,7 +191,7 @@ def quadratic_compositions(
     )
     return tuple(
         JaxComposition(algorithm, ((2, ANY_DIMENSION),), compose)
-        for algorithm in ("standard", "softplus_cheap", "specialized")
+        for algorithm in ("softplus_cheap", "specialized")
     )
 
 

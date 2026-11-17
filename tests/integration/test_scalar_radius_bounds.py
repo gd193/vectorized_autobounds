@@ -231,7 +231,7 @@ def test_scalar_radius_explicit_region_preserves_default_representation():
     region = ScalarRadius(centers, radii)
     weights = jnp.asarray([[0.5, -0.25], [-0.5, 0.75]], centers.dtype)
     forward = lambda x: (x @ weights) @ weights
-    build = ab.taylor_bounds(forward, 2, batched=True)
+    build = ab.taylor_bounds(forward, 2, composition_algorithm="generic", batched=True)
     bound = jax.jit(lambda c, r: build(c, x_trust_region=r))(centers, region)
     coefficients = bound.polynomial_enclosure.interval_coeffs
     assert isinstance(coefficients, ScalarRadius)

@@ -107,7 +107,8 @@ are tracers and must not be retained outside the trace.
 ## Composition backends
 
 `composition_implementation` selects `"jax"` (default), `"warp"`, or
-`"warp_fused"`. `composition_algorithm="softplus_cheap"` opts into specialized
+`"warp_fused"`. `composition_algorithm` is required: `"generic"` uses generic
+composition for every primitive. `composition_algorithm="softplus_cheap"` opts into specialized
 Softplus composition: degree 1/2 in dimensions 1–3 and degree 3 in 1D.
 `composition_algorithm="specialized"` also selects registered activation transfers
 and degree-two 1D reciprocal composition. Other supported cases use the provider's

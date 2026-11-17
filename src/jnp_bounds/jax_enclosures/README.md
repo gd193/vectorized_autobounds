@@ -28,12 +28,13 @@ Composers take an inner polynomial and a region of offsets from the original
 input center. Their supplied argument range, when present, is absolute.
 `primitives.dispatch` selects a `JaxComposition` by provider, algorithm, degree,
 dimension and dtype; the primitive package owns coefficient-layout eligibility.
-A missing specialization falls back to existing generic polynomial arithmetic.
+The explicit `"generic"` selector bypasses these composers. A missing
+specialization falls back to existing generic polynomial arithmetic.
 Softplus's quadratic specialization supports every positive dimension; its cubic
 specialization supports dimension one. This is declared as
 `((2, ANY_DIMENSION), (3, 1))`, using the explicit marker from `protocols`.
 Sin, cos, tanh, sigmoid, swish and exact GELU register their quadratic transfer
-under `"standard"`, `"softplus_cheap"` and `"specialized"` for affine or mixed
+under `"softplus_cheap"` and `"specialized"` for affine or mixed
 quadratic inputs in every positive dimension. Shared assembly lives in
 `primitives/_composition.py`; primitives supply derivative ranges and optional
 secant refinements. `"specialized"` also enables the degree-two 1D reciprocal
