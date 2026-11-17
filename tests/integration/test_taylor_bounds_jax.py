@@ -98,14 +98,18 @@ def test_specialized_preserves_mixed_reciprocal_activation_composers(dtype, monk
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("implementation", _BACKENDS)
-def test_specialized_reciprocal_public_query_batches(dtype, implementation):
+@pytest.mark.parametrize("dim", [1, 2, 3])
+@pytest.mark.parametrize("shared_region", [False, True])
+def test_specialized_reciprocal_public_query_batches(dtype, implementation, dim, shared_region):
     """Per-query regions broadcast independently across three output features."""
     if implementation != "jax" and jax.default_backend() != "gpu":
         pytest.skip("Warp JAX FFI requires CUDA")
     shifts = jnp.asarray([0, 0.25, 0.5], dtype)
-    forward = lambda x: 1 / (x + shifts)
+    weights = jnp.arange(1, dim + 1, dtype=dtype) / (dim * (dim + 1) / 2)
+    forward = lambda x: 1 / ((x @ weights)[..., None] + shifts)
     centers = jnp.asarray([[-2], [-1], [1], [2], [3]], dtype)
-    widths = jnp.asarray([[0.1], [0.15], [0.2], [0.25], [0.3]], dtype)
+    centers = jnp.broadcast_to(centers, (5, dim))
+    widths = jnp.asarray(0.2 if shared_region else [[0.1], [0.15], [0.2], [0.25], [0.3]], dtype)
     build = ab.taylor_bounds(
         forward,
         2,
@@ -115,12 +119,16 @@ def test_specialized_reciprocal_public_query_batches(dtype, implementation):
     )
     bound = jax.jit(lambda c, w: build(c, trust_region_size=w))(centers, widths)
     polynomial = bound.polynomial_enclosure
-    assert polynomial.real_coeffs.shape == (2, 5, 3)
-    assert polynomial.interval_coeffs.shape == (1, 5, 3)
+    assert polynomial.real_coeffs.shape == (dim + 1, 5, 3)
+    assert polynomial.interval_coeffs.shape == (dim * (dim + 1) // 2, 5, 3)
     np.testing.assert_array_equal(polynomial.real_coeffs[0], jax.jit(forward)(centers))
-    gradient = jax.jit(jax.vmap(jax.jacfwd(forward)))(centers)[..., 0]
+    gradient = jax.jit(jax.vmap(jax.jacfwd(forward)))(centers)
+    from jnp_bounds.polynomial_layout import quadratic_layout
+
+    axes, _ = quadratic_layout(dim)
+    gradient = jnp.moveaxis(gradient[..., list(axes)], -1, 0)
     np.testing.assert_allclose(
-        polynomial.real_coeffs[1], gradient, rtol=8 * np.finfo(np.dtype(dtype)).eps, atol=0
+        polynomial.real_coeffs[1:], gradient, rtol=8 * np.finfo(np.dtype(dtype)).eps, atol=0
     )
     evaluate = jax.jit(lambda b, x: b(x))
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)

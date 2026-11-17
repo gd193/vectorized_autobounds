@@ -92,7 +92,10 @@ def _has_standard(primitive: str) -> bool:
     """Whether the default path has a registered specialization (else generic)."""
     from jnp_bounds.primitives import catalog
 
-    return any(c.algorithm == "standard" for c in catalog.get(primitive).jax.compositions)
+    return any(
+        c.algorithm == "standard"
+        for c in catalog.get(PRIMITIVES[primitive].primitive).jax.compositions
+    )
 
 
 def _reciprocal_optimum(c, g, lower, upper, zl, zh):
@@ -182,21 +185,23 @@ def test_specialized_reciprocal_optimal_quadratic(dtype, native, implementation,
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_specialized_reciprocal_rejects_quadratic_family_poles(dtype, implementation):
+@pytest.mark.parametrize("dim", [1, 2, 3])
+def test_specialized_reciprocal_rejects_quadratic_family_poles(dtype, implementation, dim):
 
     compose = _reciprocal_composer(implementation)
     for sign in (-1, 1):
         for case in _RECIPROCAL["invalid_cases"]:
             c, g, al, au, zl, zh = case
+            zero = jnp.zeros((dim * (dim + 1) // 2, 1), dtype)
             inner = MixedIntervalPolynomial.create(
-                jnp.asarray([[sign * c], [sign * g]], dtype),
+                jnp.pad(jnp.asarray([[sign * c], [sign * g]], dtype), ((0, dim - 1), (0, 0))),
                 Interval(
-                    jnp.asarray([[min(sign * al, sign * au)]], dtype),
-                    jnp.asarray([[max(sign * al, sign * au)]], dtype),
+                    zero.at[0, 0].set(min(sign * al, sign * au)),
+                    zero.at[0, 0].set(max(sign * al, sign * au)),
                 ),
-                dim=1,
+                dim=dim,
             )
-            out = compose(inner, Interval(jnp.asarray([zl], dtype), jnp.asarray([zh], dtype)))
+            out = compose(inner, Interval(jnp.full(dim, zl, dtype), jnp.full(dim, zh, dtype)))
             assert np.isnan(ia.lower(out.interval_coeffs)).all()
             assert np.isnan(ia.upper(out.interval_coeffs)).all()
 
@@ -240,13 +245,52 @@ def test_specialized_reciprocal_batch_and_storage(dtype, implementation, represe
     check.finish()
 
 
+@pytest.mark.parametrize("dim", [2, 3])
+def test_reciprocal_restricted_actual_range(dim, implementation):
+    """Only actual values must avoid zero; the auxiliary linear family may cross it."""
+    real = (
+        jnp.zeros((dim + 1, 2)).at[0].set(jnp.array([1.0, -1.0])).at[1].set(jnp.array([2.0, -2.0]))
+    )
+    top = jnp.zeros((dim * (dim + 1) // 2, 2)).at[0].set(real[1])
+    inner = MixedIntervalPolynomial.create(real, Interval(top, top), dim=dim)
+    region = Interval(-jnp.ones(dim), jnp.ones(dim))
+    compose = jax.jit(
+        TaylorEnclosureArithmetic(
+            2,
+            region,
+            composition_algorithm="specialized",
+            composition_implementation=implementation,
+        ).get_elementwise_fun("pow", params=PRIMITIVES["reciprocal"].params)
+    )
+    actual = Interval(jnp.array([0.5, -5.0]), jnp.array([5.0, -0.5]))
+    out = compose(inner, actual)
+    assert np.isfinite(ia.lower(out.interval_coeffs)).all()
+    invalid = compose(inner, Interval(jnp.array([6.0, -7.0]), jnp.array([7.0, -6.0])))
+    np.testing.assert_array_equal(invalid.real_coeffs, out.real_coeffs)
+    assert np.isnan(ia.lower(invalid.interval_coeffs)).all()
+
+
+@pytest.mark.parametrize("vector_axis", [None, 0])
+def test_quadratic_storage_preserves_independent_queries(vector_axis):
+    """Compact storage must retain independent widths when queries are not grouped."""
+    real = jnp.array([[2.0, 2.0], [0.0, 0.0], [0.0, 0.0]])
+    radius = jnp.broadcast_to(jnp.array([[0.01, 0.5]]), (3, 2) if vector_axis is None else (1, 2))
+    top = ScalarRadius(jnp.zeros((3, 2)), radius, vector_axis=vector_axis)
+    compose = _reciprocal_composer("jax", region=Interval(-jnp.ones(2) / 8, jnp.ones(2) / 8))
+    compact = compose(MixedIntervalPolynomial.create(real, top, dim=2)).interval_coeffs
+    dense = compose(
+        MixedIntervalPolynomial.create(real, ia.convert(top, Interval), dim=2)
+    ).interval_coeffs
+    expected = ia.scalar_radius_compact(ia.convert(dense, MidpointRadius), vector_axis=vector_axis)
+    assert compact.vector_axis == expected.vector_axis
+    np.testing.assert_array_equal(compact.radius, expected.radius)
+
+
 @pytest.mark.parametrize(
     "degree,dim,exponent,native",
     [
         (1, 1, -1.0, "pow"),
         (3, 1, -1.0, "pow"),
-        (2, 2, -1.0, "pow"),
-        (2, 3, -1.0, "pow"),
         (2, 1, 0.5, "pow"),
         (2, 1, 0.5, "sqrt"),
     ],
@@ -315,19 +359,21 @@ def test_specialized_reciprocal_chain_reaches_local_box_limit(dtype, native, imp
 
 
 @pytest.mark.parametrize(
-    "dtype,c,g,a",
+    "dim,dtype,c,g,a",
     [
-        (jnp.float32, 1e20, 1e20, 0),
-        (jnp.float64, 1e200, 1e200, 0),
-        (jnp.float32, 1e-20, 1e-20, 0),
-        (jnp.float64, 1e-200, 1e-200, 0),
-        (jnp.float32, 1e-15, 0, -1e-30),
-        (jnp.float64, 1e-150, 0, -1e-200),
+        (1, jnp.float32, 1e20, 1e20, 0),
+        (1, jnp.float64, 1e200, 1e200, 0),
+        (1, jnp.float32, 1e-20, 1e-20, 0),
+        (1, jnp.float64, 1e-200, 1e-200, 0),
+        (1, jnp.float32, 1e-15, 0, -1e-30),
+        (1, jnp.float64, 1e-150, 0, -1e-200),
+        (2, jnp.float32, 1, 1e-20, 0),
+        (3, jnp.float32, 1, 1e-20, 0),
     ],
 )
 @pytest.mark.parametrize("native", ["pow", "reciprocal"])
 def test_specialized_reciprocal_reports_unsafe_intermediate_products(
-    dtype, c, g, a, native, implementation
+    dim, dtype, c, g, a, native, implementation
 ):
     """Normal inputs do not ensure normal intermediate products or native AD.
 
@@ -337,7 +383,7 @@ def test_specialized_reciprocal_reports_unsafe_intermediate_products(
     interval coefficients instead of claiming a finite enclosure.
     """
 
-    region = Interval(jnp.asarray([-0.5], dtype), jnp.asarray([0.5], dtype))
+    region = Interval(jnp.full(dim, -0.5, dtype), jnp.full(dim, 0.5, dtype))
     compose = _reciprocal_composer(implementation, native, region=region)
     forward = _RECIPROCAL_NATIVE[native]
     # Match the full composer's compilation context. GPU eager float-pow can
@@ -346,13 +392,15 @@ def test_specialized_reciprocal_reports_unsafe_intermediate_products(
     for sign in (-1, 1):
         center, slope, curvature = (jnp.asarray(sign * v, dtype) for v in (c, g, a))
         inner = MixedIntervalPolynomial.create(
-            jnp.stack((center[None], slope[None])),
-            Interval(curvature.reshape(1, 1), curvature.reshape(1, 1)),
-            dim=1,
+            jnp.concatenate((center[None], jnp.full(dim, slope)))[:, None],
+            ia.from_point(jnp.full((dim * (dim + 1) // 2, 1), curvature)),
+            dim=dim,
         )
         out = compose(inner)
         expected = reference(center, slope)
-        np.testing.assert_array_equal(out.real_coeffs[:, 0], jnp.stack(expected))
+        np.testing.assert_array_equal(
+            out.real_coeffs[:, 0], jnp.concatenate((expected[0][None], jnp.full(dim, expected[1])))
+        )
         assert np.isnan(ia.lower(out.interval_coeffs)).all()
         assert np.isnan(ia.upper(out.interval_coeffs)).all()
 
@@ -399,7 +447,7 @@ def test_quadratic_composition_quotient(
     spec = PRIMITIVES[primitive]
     profile = _COMPOSITION | _COMPOSITION.get("primitives", {}).get(primitive, {})
 
-    if storage is not None:
+    if storage is not None and profile.get("restrict_storage", True):
         profile = profile | {"states": [[0.1, -4.0, 8.0]], "boxes": [[-1.0, 1.0]]}
     if implementation != "jax" and jax.default_backend() != "gpu":
         pytest.skip("Warp JAX FFI requires CUDA")
@@ -418,7 +466,7 @@ def test_quadratic_composition_quotient(
             composition_algorithm=None if algorithm == "standard" else algorithm,
             composition_implementation=implementation,
         )
-        return arithmetic.get_elementwise_fun(primitive)(inner, actual)
+        return arithmetic.get_elementwise_fun(spec.primitive, params=spec.params)(inner, actual)
 
     # Box endpoints are runtime inputs: compile once, not once per box.
     f = jax.jit(compose) if compiled else compose
@@ -948,23 +996,26 @@ def test_bounded_gate_secant_range(primitive, dtype, compiled):
     check.finish()
 
 
-@pytest.mark.parametrize("primitive", ["tanh", "sigmoid", "swish", "gelu"])
+@pytest.mark.parametrize("primitive", ["tanh", "sigmoid", "swish", "gelu", "reciprocal"])
 @pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius", "scalar_radius"])
 @pytest.mark.parametrize("affine", [False, True])
 def test_quadratic_transfer_dimension_four_and_batch_layout(primitive, representation, affine):
     """JAX transfers support arbitrary dimension and trailing batch axes."""
 
+    spec = PRIMITIVES[primitive]
     kind = _STORAGE[representation]
     dim, shape = 4, (2, 3)
     axes, pairs = quadratic_layout(dim)
     region = ia.convert(Interval(-jnp.ones(dim), jnp.ones(dim)), kind)
     g = jnp.asarray([1.0, -0.5, 0.25, -0.125])
-    real = jnp.broadcast_to(jnp.r_[0.3, g[jnp.asarray(axes)]][:, None, None], (5, *shape))
+    real = jnp.broadcast_to(
+        jnp.r_[0.3 + spec.origin, g[jnp.asarray(axes)]][:, None, None], (5, *shape)
+    )
     n = 0 if affine else len(pairs)
     top = ia.convert(Interval(jnp.full((n, *shape), -0.1), jnp.full((n, *shape), 0.1)), kind)
     inner = MixedIntervalPolynomial.create(real, top, dim=dim)
-    arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm="softplus_cheap")
-    compose = jax.jit(arithmetic.get_elementwise_fun(primitive))
+    arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm="specialized")
+    compose = jax.jit(arithmetic.get_elementwise_fun(spec.primitive, params=spec.params))
     out = compose(inner)
     assert isinstance(out.interval_coeffs, kind)
     assert out.real_coeffs.shape == (5, *shape)
@@ -1194,7 +1245,8 @@ def test_softplus_odd_warp_batched_layout(
 @pytest.mark.parametrize(
     "primitive,degree,dim",
     [("softplus", 1, 1), ("softplus", 1, 3), ("softplus", 3, 1)]
-    + [(primitive, 2, dim) for primitive in ("exp", "log") for dim in (1, 3)],
+    + [(primitive, 2, dim) for primitive in ("exp", "log") for dim in (1, 3)]
+    + [("pow", 2, dim) for dim in (2, 3)],
 )
 def test_modular_thread_embedding(dtype, primitive, degree, dim):
     """An external Warp kernel can compose using only the public math stages."""
@@ -1212,10 +1264,12 @@ def test_modular_thread_embedding(dtype, primitive, degree, dim):
         "primitive": primitive,
         "algorithm": "softplus_cheap" if primitive == "softplus" else "specialized",
     }
+    if primitive == "pow":
+        selection["params"] = (("exponent", -1.0), ("native", "reciprocal"))
     stages = get_composition_functions(scalar, dim, degree=degree, **selection)
     prepare, enclose, compose = stages.checked.prepare, stages.enclose, stages.checked.compose
     restrict, image = stages.checked.restrict, stages.value_range
-    assert enclose is get_enclosure(primitive, scalar, degree)
+    assert enclose is get_enclosure(primitive, scalar, degree, params=selection.get("params", ()))
     assert stages.unchecked is None
     num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
     num_top = dim_degree_to_coeff_len_cache[(dim, degree)] - num_real
@@ -1250,7 +1304,7 @@ def test_modular_thread_embedding(dtype, primitive, degree, dim):
             image_result[tid] = image(interval_t(actuals[tid]))
 
     real = np.linspace(0.3, -0.4, num_real).astype(dtype)
-    if primitive == "log":
+    if primitive in ("log", "pow"):
         real[0] += 2
     top = np.tile(np.asarray([-0.2, 0.3], dtype=dtype), num_top)
     lower, upper = np.full(dim, -0.3, dtype=dtype), np.full(dim, 0.7, dtype=dtype)

@@ -115,8 +115,9 @@ class WarpImplementation:
 
     enclosures: tuple[WarpEnclosureSpec, ...]
     compositions: tuple[CompositionAlgorithm, ...] = ()
-    # Factory(dtype, **static_params) -> register-local interval image.
-    value_range: Callable[..., wp.Function] | None = None
+    # Factory(dtype, **static_params) -> register-local interval image or None
+    # when the selected parameters have no image rule.
+    value_range: Callable[..., wp.Function | None] | None = None
 
     def __post_init__(self) -> None:
         degrees = [spec.degree for spec in self.enclosures]

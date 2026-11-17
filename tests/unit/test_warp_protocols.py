@@ -156,7 +156,7 @@ for _primitive in _TRANSFERS:
     )
 for _algorithm in ("softplus_cheap", "specialized"):
     WARP_COMPOSITIONS["softplus"][_algorithm] = {1: _ALL, 2: _ALL, 3: (1,)}
-WARP_COMPOSITIONS["pow"]["specialized"] = {2: (1,)}
+WARP_COMPOSITIONS["pow"]["specialized"] = {2: _ALL}
 for _primitive in ("exp", "log"):
     WARP_COMPOSITIONS[_primitive]["specialized"] = {2: _ALL}
 ALGORITHMS = sorted({a for compositions in WARP_COMPOSITIONS.values() for a in compositions})
@@ -253,12 +253,14 @@ def test_specialized_pow_parameters_and_generic_stage_identity(dtype):
         assert stages.enclose is get_enclosure("pow", dtype, 2, params=params)
         if exponent == -1.0:
             assert stages is not generic
+            assert stages.value_range is not None
         else:
             assert stages is generic
+            assert stages.value_range is None
         for degree, dim, expected in (
             (2, 1, "specialized"),
-            (2, 2, "generic"),
-            (2, 3, "generic"),
+            (2, 2, "specialized"),
+            (2, 3, "specialized"),
             (1, 1, "generic"),
             (3, 1, "generic"),
         ):

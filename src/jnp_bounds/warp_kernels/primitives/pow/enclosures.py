@@ -324,3 +324,12 @@ POW = WarpPrimitive(
     params=("exponent", "native"),
     setup=setup,
 )
+
+
+def value_range(dtype, *, exponent, native):
+    """Outward reciprocal image only for the supported static -1 spellings."""
+    if exponent != -1 or native not in ("pow", "reciprocal"):
+        return None
+    from jnp_bounds.warp_kernels.common.interval_arithmetic import reciprocal_interval_function
+
+    return reciprocal_interval_function(dtype)

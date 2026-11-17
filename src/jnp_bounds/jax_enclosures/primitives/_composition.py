@@ -8,7 +8,13 @@ import jax.numpy as jnp
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.protocols import ANY_DIMENSION, JaxComposition
 from jnp_bounds.polynomial_layout import quadratic_layout
-from jnp_bounds.types import Interval, IntervalRep, MixedIntervalPolynomial, ScalarRadius
+from jnp_bounds.types import (
+    Interval,
+    IntervalRep,
+    MidpointRadius,
+    MixedIntervalPolynomial,
+    ScalarRadius,
+)
 
 
 def _point(x, *, like=None):
@@ -24,6 +30,31 @@ def _hull(a: IntervalRep, b: IntervalRep) -> IntervalRep:
 def _check_dimensions(inner, region, dim):
     if inner.dim != dim or region.ndim < 1 or region.shape[0] != dim:
         raise ValueError("Polynomial, composition and region dimensions must match")
+
+
+def _normalize_quadratic(inner):
+    """Move fixed quadratic terms into point intervals and pad lower degrees."""
+    dim = inner.dim
+    n = dim * (dim + 1) // 2
+    converted = MixedIntervalPolynomial.create(
+        inner.real_coeffs, ia.convert(inner.interval_coeffs, Interval), dim=dim
+    )
+    if converted.num_interval_coeffs:
+        return converted
+    padded = jnp.pad(
+        converted.real_coeffs,
+        ((0, dim + 1 + n - converted.num_real_coeffs),) + ((0, 0),) * len(converted.data_shape),
+    )
+    return MixedIntervalPolynomial.create(padded[: dim + 1], _point(padded[dim + 1 :]), dim=dim)
+
+
+def _restore_quadratic_storage(top, storage):
+    """Restore compact radii using the original vector axis exactly once."""
+    if isinstance(storage, ScalarRadius):
+        return ia.scalar_radius_compact(
+            ia.convert(top, MidpointRadius), vector_axis=storage.vector_axis
+        )
+    return ia.convert(top, type(storage))
 
 
 def _quadratic_parts(inner, region):
@@ -193,21 +224,10 @@ def compose_monotone_quadratic(
     if inner.num_interval_coeffs and inner.num_real_coeffs != dim + 1:
         return None
     storage = inner.interval_coeffs
-    inner = MixedIntervalPolynomial.create(
-        inner.real_coeffs, ia.convert(storage, Interval), dim=dim
-    )
+    inner = _normalize_quadratic(inner)
     region = ia.convert(region, Interval)
     if supplied_range is not None:
         supplied_range = ia.convert(supplied_range, Interval)
-    fixed = inner.real_coeffs
-    n = dim * (dim + 1) // 2
-    if not inner.num_interval_coeffs:
-        padded = jnp.pad(
-            fixed, ((0, dim + 1 + n - fixed.shape[0]),) + ((0, 0),) * len(inner.data_shape)
-        )
-        inner = MixedIntervalPolynomial.create(
-            padded[: dim + 1], ia.from_point(padded[dim + 1 :], like=inner.interval_coeffs), dim=dim
-        )
     c, g, a, linear, full, pairs = _quadratic_parts(inner, region)
     if supplied_range is not None:
         full = ia.intersect(full, ia.convert(supplied_range, type(full)))
@@ -247,11 +267,7 @@ def compose_monotone_quadratic(
     if positive_domain:
         valid &= (ia.lower(full) > 0) & (ia.lower(linear) > 0)
     top = ia.map_structure(lambda x: jnp.where(valid, x, jnp.nan), top)
-    top = ia.convert(top, type(storage))
-    if isinstance(top, ScalarRadius):
-        top = ia.scalar_radius_compact(
-            ia.scalar_radius_expand(top), vector_axis=storage.vector_axis
-        )
+    top = _restore_quadratic_storage(top, storage)
     return MixedIntervalPolynomial.create(fixed, top, dim=dim)
 
 

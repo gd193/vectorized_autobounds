@@ -20,10 +20,17 @@ coefficients; native fixed coefficients are retained.
 import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.jax_enclosures.primitives._composition import _check_dimensions, _hull, _point
+from jnp_bounds.jax_enclosures.primitives._composition import (
+    _check_dimensions,
+    _hull,
+    _normalize_quadratic,
+    _point,
+    _quadratic_parts,
+    _restore_quadratic_storage,
+)
 from jnp_bounds.jax_enclosures.primitives._scalar import native_coefficients
 from jnp_bounds.jax_enclosures.primitives.pow.enclosures import native_function
-from jnp_bounds.jax_enclosures.protocols import JaxComposition
+from jnp_bounds.jax_enclosures.protocols import ANY_DIMENSION, JaxComposition
 from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
 
@@ -167,13 +174,31 @@ def compose_reciprocal(
     _check_dimensions(inner, region, dim)
     if (
         degree != 2
-        or dim != 1
         or exponent != -1
         or native not in ("pow", "reciprocal")
         or inner.basis != "monomial"
-        or inner.num_real_coeffs != 2
-        or inner.num_interval_coeffs not in (0, 1)
+        or inner.degree > 2
+        or (
+            inner.num_interval_coeffs
+            and (
+                inner.num_real_coeffs != dim + 1
+                or inner.num_interval_coeffs != dim * (dim + 1) // 2
+            )
+        )
+        or region.ndim > inner.real_coeffs[0].ndim + 1
     ):
+        return None
+    if dim > 1:
+        return _compose_multivariate(inner, region, supplied_range, native)
+    if not inner.num_interval_coeffs and inner.num_real_coeffs in (1, 3):
+        padded = jnp.pad(
+            inner.real_coeffs,
+            ((0, 3 - inner.num_real_coeffs),) + ((0, 0),) * len(inner.data_shape),
+        )
+        inner = MixedIntervalPolynomial.create(
+            padded[:2], _point(padded[2:3], like=inner.interval_coeffs), dim=1
+        )
+    if inner.num_real_coeffs != 2 or inner.num_interval_coeffs not in (0, 1):
         return None
     c, g = inner.real_coeffs[:2]
     a_lower, a_upper = (
@@ -199,6 +224,59 @@ def compose_reciprocal(
     )
 
 
+def _compose_multivariate(inner, region, supplied_range, native):
+    """Packed B_ij = [gamma*g_i*g_j + (L-c)*A_ij] / (c²*U).
+
+    L encloses the linear perturbation; U encloses admitted actual values.
+    The supplied range may restrict actual values without containing the
+    fictitious full coefficient family. All arithmetic uses finite-normal
+    interval operations, so an unresolved scale or sign yields NaN tops.
+    """
+    storage = inner.interval_coeffs
+    inner = _normalize_quadratic(inner)
+    region = ia.convert(region, Interval)
+    c, g, a, _, full, pairs = _quadratic_parts(inner, region)
+    if supplied_range is not None:
+        full = ia.intersect(full, ia.convert(supplied_range, Interval))
+    # Form L directly: subtracting c from the rounded c+L loses cancellation.
+    shape = (inner.dim,) + (1,) * (c.ndim + 1 - region.ndim) + region.shape[1:]
+    z = Interval(region.lower.reshape(shape), region.upper.reshape(shape))
+    l = ia.sum(ia.multiply_interval_by_point(z, g), axis=0)
+    mul, add = ia.multiply_finite_normal, ia.add_finite_normal
+    cp = _point(c)
+    inverse_c2_u = mul(
+        ia.square_finite_normal(ia.reciprocal_finite_normal(cp)),
+        ia.reciprocal_finite_normal(full),
+    )
+    i, j = (jnp.asarray(x) for x in zip(*pairs, strict=False))
+    gamma = jnp.where(i == j, 1, 2).astype(c.dtype).reshape((-1,) + (1,) * c.ndim)
+    gg = mul(mul(_point(g[i]), _point(g[j])), _point(gamma))
+    numerator = add(gg, mul(_subtract(l, cp), a))
+    top = mul(numerator, inverse_c2_u)
+    zero_top = mul(
+        a,
+        ia.negative(mul(ia.reciprocal_finite_normal(cp), ia.reciprocal_finite_normal(full))),
+    )
+    zero_gradient = jnp.all(g == 0, axis=0)
+    top = _choose(zero_gradient, zero_top, top)
+    native_fixed = native_coefficients(native_function(-1, native), c, 2)
+    fixed = jnp.concatenate((native_fixed[:1], native_fixed[1] * inner.real_coeffs[1:]))
+    normal = ia.is_normal_or_zero
+    zl, zu = ia.endpoints(region)
+    box_valid = jnp.all(normal(zl) & normal(zu) & (zl <= 0) & (zu >= 0), axis=0)
+    box_valid = box_valid.reshape((1,) * (c.ndim - box_valid.ndim) + box_valid.shape)
+    valid = jnp.all(normal(inner.real_coeffs), axis=0)
+    valid &= jnp.all(normal(fixed), axis=0)
+    valid &= jnp.all((inner.real_coeffs[1:] == 0) | (fixed[1:] != 0), axis=0)
+    valid &= jnp.all(normal(a.lower) & normal(a.upper) & (a.lower <= a.upper), axis=0)
+    valid &= box_valid & normal(full.lower) & normal(full.upper) & (full.lower <= full.upper)
+    valid &= ((c > 0) & (full.lower > 0)) | ((c < 0) & (full.upper < 0))
+    valid &= (full.lower <= c) & (c <= full.upper)
+    top = Interval(jnp.where(valid, top.lower, jnp.nan), jnp.where(valid, top.upper, jnp.nan))
+    top = _restore_quadratic_storage(top, storage)
+    return MixedIntervalPolynomial.create(fixed, top, dim=inner.dim)
+
+
 COMPOSITION = JaxComposition(
-    "specialized", ((2, 1),), compose_reciprocal, params=("exponent", "native")
+    "specialized", ((2, ANY_DIMENSION),), compose_reciprocal, params=("exponent", "native")
 )

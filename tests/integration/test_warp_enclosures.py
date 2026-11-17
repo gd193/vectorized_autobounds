@@ -29,6 +29,8 @@ SOFTPLUS = {"primitive": "softplus", "algorithm": "softplus_cheap"}
         ("exp", "specialized", False),
         ("log", "specialized", True),
         ("log", "specialized", False),
+        ("pow", "specialized", True),
+        ("pow", "specialized", False),
         ("exp", "generic", True),
         ("log", "generic", False),
     ],
@@ -44,14 +46,14 @@ def test_scalar_radius_composition_compact_ffi_and_outer_vmap(
     real = jnp.linspace(-0.3, 0.4, 3 * queries * features, dtype=dtype).reshape(
         3, queries, features
     )
-    if primitive == "log":
+    if primitive in ("log", "pow"):
         real = real.at[0].add(2)
     midpoint = real / 8
     radius = jnp.asarray([0.01, 0.03, 0.02, 0.06, 0.04, 0.09], dtype).reshape(3, queries, 1)
     poly = MixedIntervalPolynomial.create(real, ScalarRadius(midpoint, radius), dim=dim)
     region = ScalarRadius(jnp.zeros((queries, dim), dtype), jnp.asarray([[0.3], [0.4]], dtype))
     actual = Interval(real[0] - dtype(0.1), real[0] + dtype(0.1)) if supplied else None
-    with_range = primitive in ("exp", "log")
+    with_range = primitive in ("exp", "log", "pow")
 
     def call(p, z, y):
         from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
@@ -62,9 +64,10 @@ def test_scalar_radius_composition_compact_ffi_and_outer_vmap(
             composition_algorithm="standard" if algorithm == "generic" else algorithm,
             composition_implementation="warp_fused" if fused else "warp",
         )
-        value = arithmetic.get_elementwise_fun(primitive, query_region=z, return_intermediate=True)(
-            p, y
-        )
+        params = (("exponent", -1.0), ("native", "reciprocal")) if primitive == "pow" else ()
+        value = arithmetic.get_elementwise_fun(
+            primitive, params=params, query_region=z, return_intermediate=True
+        )(p, y)
         return (value.enclosure, value.trust_region) if with_range else value.enclosure
 
     full_result = jax.jit(call)(poly, region, actual)
@@ -120,7 +123,7 @@ def test_scalar_radius_composition_compact_ffi_and_outer_vmap(
         compiled = jax.jit(chain).lower(*query).compile()
         assert "kind=kLoop" not in compiled.as_text()
         _, image = compiled(*query)
-        native = jnp.exp if primitive == "exp" else jnp.log
+        native = {"exp": jnp.exp, "log": jnp.log, "pow": jnp.reciprocal}[primitive]
         truth = jax.jit(lambda x: native(native(x)))(real[0, :1])
         assert np.all(image.lower <= truth) and np.all(truth <= image.upper)
     if fused:

@@ -16,14 +16,14 @@ Both f32 and f64 have the same declared coverage.
 | --- | --- | --- |
 | exp, log | Every positive D | D=1–3 |
 | Softplus, tanh, sigmoid, sin, cos, SiLU, exact GELU | Every positive D | D=1–3 |
-| Reciprocal (`pow` exponent -1, native pow or reciprocal) | D=1 | D=1 |
+| Reciprocal (`pow` exponent -1, native pow or reciprocal) | Every positive D | D=1–3 |
 | sqrt, rsqrt, real cbrt, other supported powers | Generic | Generic |
 
-The next missing degree-two formulas are multivariate reciprocal and the other
-power families. Preserve native pow/reciprocal/root spellings and their domain
+The remaining missing degree-two formulas are the other power families.
+Preserve native pow/reciprocal/root spellings and their domain
 rules; keep the sharper existing D=1 reciprocal composer.
 
-Exp/log normalize affine and all-fixed quadratic monomial inputs. Other JAX
+Exp/log and multivariate reciprocal normalize fixed quadratic monomial inputs. Other JAX
 composers have narrower layout contracts: shared activation transfers require
 D+1 fixed terms and zero or a complete interval quadratic block; D=1 Softplus
 requires an interval quadratic term, and reciprocal accepts affine/mixed input.
@@ -82,6 +82,13 @@ Softplus retains its stronger scalar refinement. For scalar reciprocal the
 existing composer bounds the rational residual
 `(g^2-c*a+g*a*z)/(c^2*(c+g*z+a*z^2))` at endpoints/stationary points over a
 sign-consistent full family; it must not be replaced by the weaker shared rule.
+For D>=2 reciprocal uses the same rational identity in packed form:
+`B_ij=(gamma_ij*g_i*g_j+(L-c)*A_ij)/(c^2*U)`, with `L=range(l)`.
+Keep the numerator combined. Only actual U must stay on c's nonzero sign
+branch; auxiliary `c+L` may cross zero. At zero gradient use `B=-A/(c*U)`.
+Fixed native terms are preserved when interval tops are invalid. Intermediate
+underflow can trigger the finite-normal guard even with normal inputs; this
+remains a numerical limitation, not evidence of coefficient-width blowup.
 
 ## Why the independent value range matters
 
@@ -116,7 +123,7 @@ propagated through input, affine, arithmetic and shape rules. Providers without
 an image rule drop that state; a polynomial range is derived when needed.
 Point-matrix range transport uses the existing interval matmul infrastructure.
 
-Warp computes the scalar enclosure, composition and exp/log interval image in
+Warp computes the scalar enclosure, composition and supported interval image in
 one fused launch, including a missing input range. Unfused mode updates the
 range in its composition launch. Separate endpoint buffers avoid an additional
 image/packing launch. Factories and complete cache keys handle setup; integrated
@@ -149,6 +156,8 @@ First-miss depths depend on samples and compilation context.
 - [Full pre-condensation notes](/system/user/publicwork/volkmann/autobounds-composition-degree2/notes-condensation-2026-11-15/full-notes.md): derivations, assignments, reviews, prototypes, cost tables and historical results. Historical “not implemented” statements describe their dated snapshots.
 - [Current cleanup validation](/system/user/publicwork/volkmann/autobounds-composition-degree2/trim-2026-11-15/validation.json): source hashes, before/after patches and adjacent test logs.
 - [Production replay](/system/user/publicwork/volkmann/autobounds-composition-degree2/production-exp-log-2026-11-15): matched-chain measurements and reproduction script.
+- [Multivariate reciprocal derivation](/system/user/publicwork/volkmann/autobounds-composition-degree2/reciprocal-derivation-2026-11-15/report.md): rational transfer proof, prototype chain evidence and arithmetic limitations; prototype measurements are not integrated-kernel benchmarks.
+- [Reciprocal production validation](/system/user/publicwork/volkmann/autobounds-composition-degree2/production-reciprocal-2026-11-15/validation.json): fused-kernel checks, independent review, matched chain replay and outstanding numerical limitations.
 - [Independent repair review](/system/user/publicwork/volkmann/autobounds-composition-degree2/astra-failure-mode-2026-11-15/independent_review/report.md): exact-real assumptions and numerical limitations. The original requested Argon derivation review did not run because of a provider tool-schema error; Astra reviews do not substitute for it.
 
 Replays must set `PYTHONPATH` to this checkout's `src`; the environment's editable

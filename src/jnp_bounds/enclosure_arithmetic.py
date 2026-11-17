@@ -79,6 +79,19 @@ def _resolve_compute_dtype(precision_mode: str | None, storage_dtype: Any) -> An
     )
 
 
+def _jax_query_region(enclosure: TaylorEnclosure, region: IntervalRep) -> Interval:
+    """Change query boxes [B,D] to coordinate-first [D,B,1,...]."""
+    if (
+        region.ndim != 2
+        or not enclosure.data_shape
+        or region.shape != (enclosure.data_shape[0], enclosure.dim)
+    ):
+        raise ValueError("Query regions must be [B,D] for coefficients [C,B,...]")
+    lo, hi = interval_arithmetic.endpoints(region)
+    shape = (enclosure.dim, region.shape[0]) + (1,) * (len(enclosure.data_shape) - 1)
+    return Interval(jnp.moveaxis(lo, 1, 0).reshape(shape), jnp.moveaxis(hi, 1, 0).reshape(shape))
+
+
 class TaylorEnclosureArithmetic:
     """Taylor enclosure arithmetic via jax.numpy backend.
 
@@ -261,10 +274,15 @@ class TaylorEnclosureArithmetic:
     def value_range(self, enclosure, *, query_region=None):
         """Polynomial-derived value range when no independent interval is available."""
         if query_region is not None:
-            from jnp_bounds.warp_kernels.api import polynomial_range
+            if self.composition_implementation == "jax":
+                result = ipoly.enclose_in_trust_region(
+                    enclosure, _jax_query_region(enclosure, query_region), 0
+                ).interval_coeffs[0]
+            else:
+                from jnp_bounds.warp_kernels.api import polynomial_range
 
-            lo, hi = interval_arithmetic.endpoints(query_region)
-            result = polynomial_range(enclosure, lo, hi, batched=True)
+                lo, hi = interval_arithmetic.endpoints(query_region)
+                result = polynomial_range(enclosure, lo, hi, batched=True)
         else:
             result = ipoly.enclose_in_trust_region(enclosure, self.trust_region, 0).interval_coeffs[
                 0
@@ -313,10 +331,19 @@ class TaylorEnclosureArithmetic:
             selected = dispatch.plan(primitive, arg_enclosure, self.selection, params)
             if isinstance(selected, dispatch.WarpPlan):
                 from jnp_bounds.warp_kernels.api import compose_enclosure
+                from jnp_bounds.warp_kernels.protocols import as_warp_dtype
 
+                image_factory = catalog.warp_implementation(provider).value_range
                 with_range = (
                     return_intermediate
-                    and catalog.warp_implementation(provider).value_range is not None
+                    and image_factory is not None
+                    and image_factory(
+                        as_warp_dtype(
+                            _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
+                        ),
+                        **dict(selected.params),
+                    )
+                    is not None
                 )
                 result = compose_enclosure(
                     arg_enclosure,
@@ -338,11 +365,14 @@ class TaylorEnclosureArithmetic:
                 if arg_trust_region is None:
                     arg_trust_region = self.value_range(arg_enclosure, query_region=query_region)
                 arg_trust_region = Interval(*interval_arithmetic.endpoints(arg_trust_region))
-                image = jax_image(arg_trust_region)
+                image = jax_image(arg_trust_region, **dict(params))
             if selected.compose is not None:
+                composing_region = (
+                    _jax_query_region(arg_enclosure, region) if query_region is not None else region
+                )
                 specialized = selected.compose(
                     arg_enclosure,
-                    self.trust_region,
+                    composing_region,
                     supplied_range=arg_trust_region,
                     elemental_provider=selected.elemental,
                 )

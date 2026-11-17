@@ -16,10 +16,14 @@ from functools import cache
 
 import warp as wp
 
+from jnp_bounds.polynomial_layout import quadratic_layout
+
 from ...common.composition import generic_composition_functions
+from ...common.degree_reduction import polynomial_range_function
 from ...common.interval_arithmetic import (
     normal_interval_arithmetic,
     normal_product_function,
+    value_range_intersection,
 )
 from ...common.types import dtype_to_vec2_map, enclosure_type
 from ...protocols import (
@@ -221,9 +225,128 @@ def reciprocal_functions(dtype: type, enclose: wp.Function) -> CompositionFuncti
     return CompositionFunctions(enclose, TransferStages(prepare, compose))
 
 
+@cache
+def multivariate_reciprocal_functions(
+    dtype: type, dim: int, enclose: wp.Function
+) -> CompositionFunctions:
+    """Direct degree-two rational transfer for a packed quadratic in 2D or 3D.
+
+    For u=c+l+q, the top numerator is gamma*g_i*g_j+(l-c)*a_ij.
+    The same coefficient witness supplies u and a_ij; an independently valid
+    actual range may restrict u without certifying the entire coefficient box.
+    """
+    interval = dtype_to_vec2_map[dtype]
+    axes, pairs = quadratic_layout(dim)
+    indices = tuple(1 + axes.index(i) for i in range(dim))
+    count = len(pairs)
+    real = wp.types.vector(length=dim + 1, dtype=dtype)
+    top = wp.types.vector(length=2 * count, dtype=dtype)
+    region = wp.types.vector(length=dim, dtype=dtype)
+    outer_type = enclosure_type(dtype, 2)
+    polynomial_range = polynomial_range_function(dtype, dim, 2)
+    intersect = value_range_intersection(dtype)
+    normal, add, points, point, mul, _, reciprocal, _ = normal_interval_arithmetic(dtype)
+    normal_product = normal_product_function(dtype)
+
+    @wp.struct
+    class Context:
+        linear_offset: interval
+        full: interval
+        domain: interval
+        probe: dtype
+
+    @wp.func(module="unique")
+    def prepare(r: real, a: top, lo: region, hi: region) -> Context:
+        linear_offset = interval(dtype(0), dtype(0))
+        valid = normal(interval(r[0], r[0])) and r[0] != dtype(0)
+        for i in range(wp.static(dim)):
+            g = r[wp.static(indices[i])]
+            linear_offset = add(linear_offset, point(interval(lo[i], hi[i]), g))
+            valid = valid and normal(interval(g, g)) and normal(interval(lo[i], hi[i]))
+            valid = valid and lo[i] <= dtype(0) and hi[i] >= dtype(0)
+        for k in range(wp.static(count)):
+            ak = interval(a[2 * k], a[2 * k + 1])
+            valid = valid and normal(ak) and ak[0] <= ak[1]
+        full = polynomial_range(r, a, lo, hi)
+        domain = interval(wp.min(r[0], full[0]), wp.max(r[0], full[1]))
+        probe = dtype(0)
+        if not valid or not normal(linear_offset) or not normal(full):
+            probe = dtype(wp.nan)
+        return Context(linear_offset, full, domain, probe)
+
+    @wp.func(module="unique")
+    def restrict(ctx: Context, c: dtype, actual: interval) -> Context:
+        ctx.full = intersect(ctx.full, actual)
+        ctx.domain = interval(wp.min(c, ctx.full[0]), wp.max(c, ctx.full[1]))
+        if not normal(ctx.full) or ctx.full[0] > ctx.full[1]:
+            ctx.probe = dtype(wp.nan)
+        return ctx
+
+    @wp.func(module="unique")
+    def compose(r: real, a: top, lo: region, hi: region, outer: outer_type, ctx: Context):
+        result, bounds = real(), top()
+        c = r[0]
+        result[0] = outer.fixed[0]
+        inverse_c = reciprocal(interval(c, c))
+        inverse_u = reciprocal(ctx.full)
+        zero_gradient = True
+        valid = (
+            not wp.isnan(ctx.probe)
+            and normal(ctx.full)
+            and ctx.full[0] <= c
+            and c <= ctx.full[1]
+            and (ctx.full[0] > dtype(0) or ctx.full[1] < dtype(0))
+            and normal(inverse_c)
+            and normal(inverse_u)
+            and wp.isfinite(result[0])
+        )
+        for i in range(wp.static(dim)):
+            g = r[wp.static(indices[i])]
+            result[wp.static(indices[i])] = outer.fixed[1] * g
+            valid = valid and wp.isfinite(result[wp.static(indices[i])])
+            valid = valid and normal_product(outer.fixed[1], g)
+            valid = valid and (g == dtype(0) or result[wp.static(indices[i])] != dtype(0))
+            zero_gradient = zero_gradient and g == dtype(0)
+        factor, denominator, offset_minus_c = interval(), interval(), interval()
+        if zero_gradient:
+            positive = mul(inverse_c, inverse_u)
+            factor = interval(-positive[1], -positive[0])
+            valid = valid and normal(factor)
+        else:
+            invc2 = mul(inverse_c, inverse_c)
+            denominator = mul(invc2, inverse_u)
+            offset_minus_c = add(ctx.linear_offset, interval(-c, -c))
+            valid = valid and normal(invc2) and normal(denominator) and normal(offset_minus_c)
+        probe = ctx.probe
+        for k in range(wp.static(count)):
+            i, j = wp.static(pairs[k][0]), wp.static(pairs[k][1])
+            gi, gj = r[wp.static(indices[i])], r[wp.static(indices[j])]
+            ak = interval(a[2 * k], a[2 * k + 1])
+            value = interval(dtype(wp.nan), dtype(wp.nan))
+            if zero_gradient:
+                value = mul(ak, factor)
+            else:
+                curve = points(gi, gj)
+                if wp.static(i != j):
+                    curve = point(curve, dtype(2))
+                numerator = add(curve, mul(offset_minus_c, ak))
+                value = mul(numerator, denominator)
+                valid = valid and normal(numerator)
+            if not valid or not normal(value):
+                value = interval(dtype(wp.nan), dtype(wp.nan))
+            bounds[2 * k] = value[0]
+            bounds[2 * k + 1] = value[1]
+            probe += value[0] + value[1]
+        return result, bounds, probe
+
+    return CompositionFunctions(enclose, TransferStages(prepare, compose, restrict))
+
+
 def composition_factory(dtype, dim, degree, enclose, *, exponent, native):
     if exponent == -1 and native in ("pow", "reciprocal"):
-        return reciprocal_functions(dtype, enclose)
+        if dim == 1:
+            return reciprocal_functions(dtype, enclose)
+        return multivariate_reciprocal_functions(dtype, dim, enclose)
     return generic_composition_functions(dtype, dim, degree, enclose)
 
 
@@ -231,6 +354,6 @@ def specialized_algorithm() -> CompositionAlgorithm:
     return CompositionAlgorithm(
         "specialized",
         composition_factory,
-        (CompositionCapability(2, (1,)),),
+        (CompositionCapability(2, (1, 2, 3)),),
         params=("exponent", "native"),
     )

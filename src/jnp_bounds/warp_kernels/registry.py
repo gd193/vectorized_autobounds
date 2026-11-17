@@ -60,7 +60,8 @@ def _bind_composition(
     if result.enclose is not enclose:
         raise ValueError(f"{provider.id} composition binds a different enclosure factory")
     image = catalog.warp_implementation(provider).value_range
-    return replace(result, value_range=image(dtype, **dict(params))) if image else result
+    bound_image = image(dtype, **dict(params)) if image else None
+    return replace(result, value_range=bound_image) if bound_image is not None else result
 
 
 def resolve_composition(
