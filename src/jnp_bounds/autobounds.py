@@ -156,7 +156,7 @@ def taylor_bounds(
         ``"generic"`` uses generic polynomial composition for every primitive.
         ``"softplus_cheap"`` selects Softplus and the registered sin/cos,
         tanh/sigmoid and SiLU/GELU transfers. ``"specialized"`` additionally
-        selects degree-two exp/log and reciprocal composition.
+        selects degree-two exp/log and power composition.
         Missing specializations use generic composition where supported.
         Warp never falls back to JAX for an unsupported provider or layout.
       composition_implementation: backend for the selected algorithm:

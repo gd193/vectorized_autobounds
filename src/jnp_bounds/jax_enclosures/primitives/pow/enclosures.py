@@ -24,6 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
+from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.primitives import _scalar
 from jnp_bounds.jax_enclosures.primitives._numerics import _horner
 from jnp_bounds.primitive_constants import pow as source
@@ -83,7 +84,9 @@ def _polynomial_ratio(plan: source.PowPlan, c: jax_NDArray, x: jax_NDArray) -> I
         value, scale = value * z + coefficient, scale * jnp.abs(z) + jnp.abs(coefficient)
     # Each term carries at most count roundings: c**k, Horner steps and z.
     info = jnp.finfo(c.dtype)
-    return _padded(value, source._K_SERIES * count * info.eps * scale + 8 * info.tiny)
+    pad = source._K_SERIES * count * info.eps * scale + 8 * info.tiny
+    # n > degree: every monomial vanishes at (0, 0).
+    return _padded(value, jnp.where((c == 0) & (x == 0), 0, pad))
 
 
 def _general_ratio(plan: source.PowPlan, c: jax_NDArray, x: jax_NDArray) -> Interval:
@@ -224,3 +227,38 @@ def _enclosure(
 degree1 = functools.partial(_enclosure, 1)
 degree2 = functools.partial(_enclosure, 2)
 degree3 = functools.partial(_enclosure, 3)
+
+
+def value_range(region, *, exponent, native):
+    if exponent < 0 and exponent != -1:
+        return None
+    return power_image(region, exponent=exponent, native=native)
+
+
+def power_image(region, *, exponent, native):
+    """Monotone endpoint image, with the interior zero of even integer powers."""
+    if exponent == -1:
+        return ia.reciprocal(region)
+    if float(exponent).is_integer() and exponent >= 0:
+        return ia.power(region, int(exponent))
+    lo, hi = ia.endpoints(region)
+    fun = native_function(exponent, native)
+    x, y = fun(lo), fun(hi)
+    lower, upper = jnp.minimum(x, y), jnp.maximum(x, y)
+    # libdevice approximation allowance on finite normal transcendental outputs.
+    info = jnp.finfo(x.dtype)
+    lower = jnp.where(
+        jnp.isposinf(lower), info.max, lower - (8 * info.eps * jnp.abs(lower) + info.tiny)
+    )
+    upper = jnp.where(
+        jnp.isneginf(upper), -info.max, upper + (8 * info.eps * jnp.abs(upper) + info.tiny)
+    )
+    if native != "cbrt" and not float(exponent).is_integer():
+        lower = jnp.maximum(lower, 0)
+        lower, upper = jnp.where(lo < 0, jnp.nan, lower), jnp.where(lo < 0, jnp.nan, upper)
+    if exponent < 0:
+        pole = (lo <= 0) & (hi >= 0)
+        if not float(exponent).is_integer():
+            pole &= lo >= 0
+        lower, upper = jnp.where(pole, -jnp.inf, lower), jnp.where(pole, jnp.inf, upper)
+    return Interval(lower, upper)

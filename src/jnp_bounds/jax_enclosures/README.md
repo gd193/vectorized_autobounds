@@ -38,7 +38,7 @@ under `"softplus_cheap"` and `"specialized"` for affine or mixed
 quadratic inputs in every positive dimension. Shared assembly lives in
 `primitives/_composition.py`; primitives supply derivative ranges and optional
 secant refinements. `"specialized"` also enables the degree-two 1D reciprocal
-composer in `pow/composition.py`; other pow parameters and layouts decline to
+composer and centered transfers for other powers; unsupported layouts decline to
 generic composition. See the [chain analysis](../../../docs/nonlinear_chain_composition.md)
 for formulas, numerical safeguards and limits on depth stability.
 Capability dimensions reject `None`; actual composition requests require a

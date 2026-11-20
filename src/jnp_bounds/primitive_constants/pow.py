@@ -18,7 +18,7 @@ the native real cube root uses the exact rational exponent 1/3.
 import math
 from dataclasses import dataclass
 from fractions import Fraction
-from functools import lru_cache
+from functools import cache, lru_cache
 
 import numpy as np
 
@@ -197,3 +197,26 @@ def plan(exponent: float, native: str, degree: int, dtype: np.dtype) -> PowPlan:
         negative_increasing=negative_increasing,
         domain=domain,
     )
+
+
+@cache
+def inverse_parameters(exponent: float, native: str, dtype: np.dtype):
+    """Outward adjacent floats for the four constants in the inverse transfer."""
+    p = Fraction(1, 3) if native == "cbrt" else Fraction(exponent)
+    scalar = np.dtype(dtype).type
+
+    def endpoints(value):
+        rounded = scalar(float(value))
+        if not np.isfinite(rounded):
+            raise OverflowError
+        stored = Fraction(float(rounded))
+        low = np.nextafter(rounded, scalar(-np.inf)) if stored > value else rounded
+        high = np.nextafter(rounded, scalar(np.inf)) if stored < value else rounded
+        if not (np.isfinite(low) and np.isfinite(high)):
+            raise OverflowError
+        return float(low), float(high)
+
+    try:
+        return tuple(endpoints(v) for v in (p, (1 - p) / 2, 1 / p - 2, 1 - 1 / p))
+    except OverflowError:
+        return None

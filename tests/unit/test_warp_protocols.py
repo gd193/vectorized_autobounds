@@ -250,12 +250,8 @@ def test_specialized_pow_parameters_and_generic_stage_identity(dtype):
             dtype, 1, degree=2, primitive="pow", algorithm="specialized", params=params
         )
         assert stages.enclose is get_enclosure("pow", dtype, 2, params=params)
-        if exponent == -1.0:
-            assert stages is not generic
-            assert stages.value_range is not None
-        else:
-            assert stages is generic
-            assert stages.value_range is None
+        assert stages.checked is not generic.checked
+        assert (stages.value_range is not None) == (exponent >= 0 or exponent == -1.0)
         for degree, dim, expected in (
             (2, 1, "specialized"),
             (2, 2, "specialized"),

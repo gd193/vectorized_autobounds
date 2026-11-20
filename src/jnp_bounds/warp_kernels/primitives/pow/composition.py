@@ -1,4 +1,6 @@
-"""Sharp one-dimensional quadratic reciprocal composition in local registers.
+"""Degree-two power composition in local registers.
+
+The one-dimensional reciprocal uses fixed-size rational extrema.
 
 For u=c+g*z+a*z² the quotient is (g²-c*a+g*a*z)/(c²*u),
 monotonically decreasing in a. Each output endpoint therefore uses one a
@@ -17,14 +19,18 @@ from functools import cache
 import warp as wp
 
 from jnp_bounds.polynomial_layout import quadratic_layout
+from jnp_bounds.primitive_constants.pow import inverse_parameters
 
-from ...common.composition import generic_composition_functions
+from ...common.composition import composition_domain
 from ...common.degree_reduction import polynomial_range_function
 from ...common.interval_arithmetic import (
+    corrected_interval_arithmetic,
     normal_interval_arithmetic,
     normal_product_function,
+    reciprocal_interval_function,
     value_range_intersection,
 )
+from ...common.scalar_enclosures import numpy_dtype
 from ...common.types import dtype_to_vec2_map, enclosure_type
 from ...protocols import (
     CompositionAlgorithm,
@@ -32,6 +38,7 @@ from ...protocols import (
     CompositionFunctions,
     TransferStages,
 )
+from .enclosures import POW, power_image, power_side_function
 
 
 @cache
@@ -226,27 +233,23 @@ def reciprocal_functions(dtype: type, enclose: wp.Function) -> CompositionFuncti
 
 
 @cache
-def multivariate_reciprocal_functions(
-    dtype: type, dim: int, enclose: wp.Function
-) -> CompositionFunctions:
-    """Direct degree-two rational transfer for a packed quadratic in 2D or 3D.
-
-    For u=c+l+q, the top numerator is gamma*g_i*g_j+(l-c)*a_ij.
-    The same coefficient witness supplies u and a_ij; an independently valid
-    actual range may restrict u without certifying the entire coefficient box.
-    """
-    interval = dtype_to_vec2_map[dtype]
+def _quadratic_types(dtype, dim):
     axes, pairs = quadratic_layout(dim)
     indices = tuple(1 + axes.index(i) for i in range(dim))
-    count = len(pairs)
     real = wp.types.vector(length=dim + 1, dtype=dtype)
-    top = wp.types.vector(length=2 * count, dtype=dtype)
+    top = wp.types.vector(length=2 * len(pairs), dtype=dtype)
     region = wp.types.vector(length=dim, dtype=dtype)
-    outer_type = enclosure_type(dtype, 2)
+    return real, top, region, indices, pairs
+
+
+@cache
+def _normal_domain(dtype, dim):
+    real, top, region, indices, pairs = _quadratic_types(dtype, dim)
+    interval = dtype_to_vec2_map[dtype]
+    count = len(pairs)
     polynomial_range = polynomial_range_function(dtype, dim, 2)
     intersect = value_range_intersection(dtype)
-    normal, add, points, point, mul, _, reciprocal, _ = normal_interval_arithmetic(dtype)
-    normal_product = normal_product_function(dtype)
+    normal, add, _, point, _, _, _, _ = normal_interval_arithmetic(dtype)
 
     @wp.struct
     class Context:
@@ -258,7 +261,7 @@ def multivariate_reciprocal_functions(
     @wp.func(module="unique")
     def prepare(r: real, a: top, lo: region, hi: region) -> Context:
         linear_offset = interval(dtype(0), dtype(0))
-        valid = normal(interval(r[0], r[0])) and r[0] != dtype(0)
+        valid = normal(interval(r[0], r[0]))
         for i in range(wp.static(dim)):
             g = r[wp.static(indices[i])]
             linear_offset = add(linear_offset, point(interval(lo[i], hi[i]), g))
@@ -281,6 +284,19 @@ def multivariate_reciprocal_functions(
         if not normal(ctx.full) or ctx.full[0] > ctx.full[1]:
             ctx.probe = dtype(wp.nan)
         return ctx
+
+    return Context, prepare, restrict
+
+
+@cache
+def _multivariate_reciprocal(dtype, dim, enclose):
+    """For u=c+l+q, propagate numerator gamma*g_i*g_j+(l-c)*a_ij."""
+    real, top, region, indices, pairs = _quadratic_types(dtype, dim)
+    interval, outer_type = dtype_to_vec2_map[dtype], enclosure_type(dtype, 2)
+    Context, prepare, restrict = _normal_domain(dtype, dim)
+    normal, add, points, point, mul, _, reciprocal, _ = normal_interval_arithmetic(dtype)
+    normal_product = normal_product_function(dtype)
+    count = len(pairs)
 
     @wp.func(module="unique")
     def compose(r: real, a: top, lo: region, hi: region, outer: outer_type, ctx: Context):
@@ -342,12 +358,287 @@ def multivariate_reciprocal_functions(
     return CompositionFunctions(enclose, TransferStages(prepare, compose, restrict))
 
 
+@cache
+def power_functions(dtype, dim, enclose, exponent, native):
+    """Centered divided-difference transfer with optional positive-power candidates."""
+    real, top, region, indices, pairs = _quadratic_types(dtype, dim)
+    interval, outer_type = dtype_to_vec2_map[dtype], enclosure_type(dtype, 2)
+    n = len(pairs)
+    positive = exponent > 0 and not float(exponent).is_integer()
+    if positive:
+        context, prepare, restrict = composition_domain(dtype, dim, 2)
+        add, points, point, mul, square, _, _, _ = corrected_interval_arithmetic(dtype)
+    else:
+        context, prepare, restrict = _normal_domain(dtype, dim)
+        normal, add, points, point, mul, square, _, _ = normal_interval_arithmetic(dtype)
+        normal_product = normal_product_function(dtype)
+    try:
+        first = POW.functions(dtype, 1, exponent=exponent, native=native)
+    except NotImplementedError:
+        if not positive:
+            raise
+        first = {}
+    secant, ratio1 = first.get("top"), first.get("ratio")
+    second = POW.functions(dtype, 2, exponent=exponent, native=native)
+    native_terms, ratio2 = second["native"], second["ratio"]
+    odd_integer = exponent >= 3 and int(exponent) == exponent and int(exponent) % 2 == 1
+    image = power_image(dtype, exponent=exponent, native=native) if positive else None
+    inverse = reciprocal_interval_function(dtype) if positive else None
+    constants = inverse_parameters(exponent, native, numpy_dtype(dtype)) if positive else None
+    has_inverse = constants is not None
+    p, kappa, m, n_power = constants or ((0.0, 0.0),) * 4
+
+    weight_lower, weight_upper = (power_side_function(dtype, m, upper) for upper in (False, True))
+    slope_lower, slope_upper = (
+        power_side_function(dtype, n_power, upper) for upper in (False, True)
+    )
+    convex = m[1] <= 0 or m[0] >= 1
+    refine = m != (0.0, 0.0) and (convex or (m[0] >= 0 and m[1] <= 1))
+    p_lo, p_hi = p
+    k_lo, k_hi = kappa
+    # Static signs on x > 0 for noninteger p > 0: f'' has the sign of p(p-1),
+    # f‴ that of p(p-1)(p-2). They orient f[x,y], f[c,c,x] and h‴.
+    power = 1 / 3 if native == "cbrt" else float(exponent)
+    convex_power = power > 1
+    ratio_increasing = (power - 1) * (power - 2) > 0
+
+    @wp.func(module="unique")
+    def join(a: interval, b: interval):
+        if wp.isnan(a[0]) or wp.isnan(a[1]) or wp.isnan(b[0]) or wp.isnan(b[1]):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        return interval(wp.min(a[0], b[0]), wp.max(a[1], b[1]))
+
+    @wp.func(module="unique")
+    def slope_bound(x: dtype, y: dtype):
+        if wp.static(ratio1 is not None):
+            return ratio1(x, y)
+        else:
+            segment = interval(wp.min(x, y), wp.max(x, y))
+            return mul(interval(dtype(p_lo), dtype(p_hi)), mul(image(segment), inverse(segment)))
+
+    @wp.func(module="unique")
+    def spine(c: dtype, k: dtype, L: interval):
+        w = add(interval(dtype(1), dtype(1)), point(L, k))
+        return add(interval(c, c), mul(L, w)), w
+
+    @wp.func(module="unique")
+    def endpoint_argument(c: dtype, k: dtype, L: interval, upper: bool):
+        """Ratio argument and squared weight for one endpoint of B_k over L.
+
+        B_k(L) = f'(c)k + f[c,c,v](1+kL)² with v = c+L+kL². When h‴ has one
+        sign, B_k is monotone and the endpoint comes from one end of L.
+        f[c,c,.] is monotone, so one argument bounds it on the selected range.
+        The spine range for the secant bound is returned as well.
+        """
+        one = interval(dtype(1), dtype(1))
+        v, w = spine(c, k, L)
+        va, wa = spine(c, k, interval(L[0], L[0]))
+        vb, wb = spine(c, k, interval(L[1], L[1]))
+        slope = add(one, point(point(L, k), dtype(2)))
+        if slope[0] >= dtype(0) or slope[1] <= dtype(0):
+            v = join(va, vb)
+        span, weight = v, w
+        pm = add(interval(dtype(p_lo), dtype(p_hi)), interval(dtype(-0.5), dtype(-0.5)))
+        base_term = add(point(points(c, k), dtype(6)), interval(dtype(-1.5), dtype(-1.5)))
+        sign = mul(slope, add(mul(pm, square(slope)), base_term))
+        if sign[0] >= dtype(0) or sign[1] <= dtype(0):
+            # sign(h‴) = sign(p(p-1))·sign; B_k increases where h‴ >= 0.
+            increasing = (sign[0] >= dtype(0)) == wp.static(convex_power)
+            span, weight = vb, wb
+            if increasing != upper:
+                span, weight = va, wa
+        x = span[0]
+        if upper == wp.static(ratio_increasing):
+            x = span[1]
+        return x, square(weight), v
+
+    @wp.func(module="unique")
+    def narrower(candidate: interval, prior: interval):
+        return (
+            wp.isfinite(candidate[0])
+            and wp.isfinite(candidate[1])
+            and candidate[1] - candidate[0] <= prior[1] - prior[0]
+        )
+
+    @wp.func(module="unique")
+    def compose(r: real, a: top, lo: region, hi: region, outer: outer_type, ctx: context):
+        result, bounds = real(), top()
+        c = r[0]
+        has_gradient = False
+        if wp.static(positive):
+            offset = interval(dtype(0), dtype(0))
+            domain = ctx.domain
+            value0, slope0 = outer.fixed[0], outer.fixed[1]
+            valid = not wp.isnan(outer.top[0]) and domain[0] <= c and c <= domain[1]
+        else:
+            offset = ctx.linear_offset
+            domain = ctx.full
+            value0, slope0, _ = native_terms(c)
+            valid = wp.isfinite(ctx.probe) and domain[0] <= c and c <= domain[1]
+            valid = valid and normal(interval(value0, value0)) and normal(interval(slope0, slope0))
+            valid = valid and (
+                slope0 != dtype(0)
+                or wp.static(exponent == 0)
+                or (c == dtype(0) and wp.static(exponent > 1))
+            )
+        result[0] = value0
+        for k in range(wp.static(dim)):
+            result[k + 1] = slope0 * r[k + 1]
+            if wp.static(positive):
+                has_gradient = has_gradient or r[k + 1] != dtype(0)
+                offset = add(offset, point(interval(lo[k], hi[k]), r[wp.static(indices[k])]))
+            else:
+                valid = valid and normal_product(slope0, r[k + 1])
+        if wp.static(secant is None):
+            derivative = mul(point(image(interval(c, c)), dtype(exponent)), inverse(interval(c, c)))
+            slope = add(derivative, mul(outer.top, add(domain, interval(-c, -c))))
+        else:
+            slope = secant(c, domain[0], domain[1])
+        if wp.static(odd_integer):  # noqa: SIM102 - prune the finite-normal fallback
+            if not normal(slope):
+                delta = add(domain, interval(-c, -c))
+                slope = add(secant(c, c, c), mul(outer.top, delta))
+        factor = slope
+        if not wp.static(positive) or offset[0] != dtype(0) or offset[1] != dtype(0):
+            factor = add(slope, mul(outer.top, offset))
+        curve_weight, scale = interval(), interval()
+        alternatives = top()
+        use = False
+        if wp.static(has_inverse):
+            invc = inverse(interval(c, c))
+            s = image(interval(c, c))
+            y = mul(image(domain), inverse(s))
+            w = add(
+                interval(dtype(1), dtype(1)),
+                mul(mul(offset, invc), interval(dtype(p_lo), dtype(p_hi))),
+            )
+            use = has_gradient and w[0] > dtype(0) and y[0] > dtype(0)
+            if use:
+                one = interval(dtype(1), dtype(1))
+                weight = interval()
+                if wp.static(refine):
+                    # Under density 2(1-t), Jensen and the endpoint chord bracket
+                    # the moment; both lie inside the power range on [1, w].
+                    neg = interval(dtype(-1), dtype(-1))
+                    inv3 = inverse(interval(dtype(3), dtype(3)))
+                    center = add(one, mul(add(w, neg), inv3))
+                    if wp.static(convex):
+                        endpoint = weight_upper(w)
+                        ends = add(interval(endpoint, endpoint), neg)
+                        chord = add(one, mul(ends, inv3))
+                        weight = interval(weight_lower(center), chord[1])
+                    else:
+                        endpoint = weight_lower(w)
+                        ends = add(interval(endpoint, endpoint), neg)
+                        chord = add(one, mul(ends, inv3))
+                        weight = interval(chord[0], weight_upper(center))
+                else:
+                    hull = interval(wp.min(dtype(1), w[0]), wp.max(dtype(1), w[1]))
+                    weight = interval(weight_lower(hull), weight_upper(hull))
+                curve_weight = mul(mul(invc, weight), interval(dtype(k_lo), dtype(k_hi)))
+                segment = interval(wp.min(w[0], y[0]), wp.max(w[1], y[1]))
+                sec = interval(slope_lower(segment), slope_upper(segment))
+                scale = mul(mul(mul(s, invc), sec), interval(dtype(p_lo), dtype(p_hi)))
+        probe = ctx.probe
+        for k in range(wp.static(n)):
+            i, j = wp.static(pairs[k][0]), wp.static(pairs[k][1])
+            gi, gj = r[wp.static(indices[i])], r[wp.static(indices[j])]
+            gg = points(gi, gj)
+            if wp.static(i != j):
+                gg = point(gg, dtype(2))
+            ak = interval(a[2 * k], a[2 * k + 1])
+            if wp.static(positive):
+                v = interval(dtype(0), dtype(0))
+                if gg[0] != dtype(0) or gg[1] != dtype(0):
+                    v = mul(outer.top, gg)
+                if ak[0] != dtype(0) or ak[1] != dtype(0):
+                    v = add(v, mul(factor, ak))
+            else:
+                v = add(mul(outer.top, gg), mul(factor, ak))
+                if not normal(v):
+                    v = interval(dtype(wp.nan), dtype(wp.nan))
+            if wp.static(has_inverse):  # noqa: SIM102 - prune the inverse candidate
+                if use:
+                    curve = mul(gg, curve_weight)
+                    alt = mul(scale, add(ak, interval(-curve[1], -curve[0])))
+                    use = valid and narrower(alt, v)
+                    alternatives[2 * k] = alt[0]
+                    alternatives[2 * k + 1] = alt[1]
+            if not valid:
+                v = interval(dtype(wp.nan), dtype(wp.nan))
+            bounds[2 * k] = v[0]
+            bounds[2 * k + 1] = v[1]
+            probe += v[0] + v[1]
+        if wp.static(has_inverse):
+            if use:
+                bounds = alternatives
+            if domain[0] > dtype(0) and domain[0] <= c <= domain[1]:
+                low, high = dtype(wp.inf), dtype(-wp.inf)
+                coupled = True
+                for h in range(wp.static(n)):
+                    i, j = wp.static(pairs[h][0]), wp.static(pairs[h][1])
+                    gi, gj = r[wp.static(indices[i])], r[wp.static(indices[j])]
+                    ak = interval(a[2 * h], a[2 * h + 1])
+                    if gi != dtype(0) and gj != dtype(0):
+                        gg = points(gi, gj)
+                        if wp.static(i != j):
+                            gg = point(gg, dtype(2))
+                        norm = mul(ak, inverse(gg))
+                        low, high = wp.min(low, norm[0]), wp.max(high, norm[1])
+                        coupled = coupled and wp.isfinite(norm[0]) and wp.isfinite(norm[1])
+                    else:
+                        coupled = coupled and ak[0] == dtype(0) and ak[1] == dtype(0)
+                if coupled and low <= high:
+                    xl, wl, vl = endpoint_argument(c, low, offset, False)
+                    xu, wu, vu = endpoint_argument(c, high, offset, True)
+                    derivative = slope_bound(c, c)
+                    ql = add(point(derivative, low), point(wl, ratio2(c, xl)[0]))[0]
+                    qu = add(point(derivative, high), point(wu, ratio2(c, xu)[1]))[1]
+                    # f[x,y] is monotone in both arguments with the sign of f''.
+                    sx, sy = wp.min(vl[0], vu[0]), domain[0]
+                    if wp.static(convex_power):
+                        sx, sy = wp.max(vl[1], vu[1]), domain[1]
+                    transport = slope_bound(sx, sy)[1]
+                    demand = point(add(interval(high, high), interval(-low, -low)), transport)
+                    width = add(interval(qu, qu), interval(-ql, -ql))
+                    pad = wp.max(
+                        dtype(0), point(add(demand, interval(-width[1], -width[0])), dtype(0.5))[1]
+                    )
+                    both = add(interval(ql, qu), interval(-pad, pad))
+                    choose = (
+                        vl[0] > dtype(0)
+                        and vu[0] > dtype(0)
+                        and offset[0] <= dtype(0)
+                        and offset[1] >= dtype(0)
+                        and wp.isfinite(transport)
+                        and wp.isfinite(demand[1])
+                        and wp.isfinite(ql)
+                        and wp.isfinite(qu)
+                        and ql <= qu
+                    )
+                    for k in range(wp.static(n)):
+                        i, j = wp.static(pairs[k][0]), wp.static(pairs[k][1])
+                        gg = points(r[wp.static(indices[i])], r[wp.static(indices[j])])
+                        if wp.static(i != j):
+                            gg = point(gg, dtype(2))
+                        value = mul(gg, both)
+                        prior = interval(bounds[2 * k], bounds[2 * k + 1])
+                        choose = choose and narrower(value, prior)
+                        alternatives[2 * k] = value[0]
+                        alternatives[2 * k + 1] = value[1]
+                    if choose:
+                        bounds = alternatives
+        return result, bounds, probe
+
+    return CompositionFunctions(enclose, TransferStages(prepare, compose, restrict))
+
+
 def composition_factory(dtype, dim, degree, enclose, *, exponent, native):
-    if exponent == -1 and native in ("pow", "reciprocal"):
+    if exponent == -1:
         if dim == 1:
             return reciprocal_functions(dtype, enclose)
-        return multivariate_reciprocal_functions(dtype, dim, enclose)
-    return generic_composition_functions(dtype, dim, degree, enclose)
+        return _multivariate_reciprocal(dtype, dim, enclose)
+    return power_functions(dtype, dim, enclose, exponent, native)
 
 
 def specialized_algorithm() -> CompositionAlgorithm:

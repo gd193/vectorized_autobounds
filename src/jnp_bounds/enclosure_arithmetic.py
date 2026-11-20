@@ -134,7 +134,7 @@ class TaylorEnclosureArithmetic:
             ``"generic"`` uses generic polynomial composition throughout.
             ``"softplus_cheap"`` selects Softplus and the registered activation
             transfers. ``"specialized"`` additionally selects degree-two
-            exp/log and reciprocal composition. Missing specializations use
+            exp/log and power composition. Missing specializations use
             generic composition where supported. See ``primitives.dispatch``.
           composition_implementation: backend for the selected algorithm:
             ``"jax"``, ``"warp"``, or ``"warp_fused"``. Warp settings also

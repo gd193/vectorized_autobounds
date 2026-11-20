@@ -145,6 +145,42 @@ def product_stage(dtype: type, dim: int, degree: int) -> RegisterStage:
 
 
 @cache
+def composition_domain(dtype, dim, degree):
+    """Register-local context and stages for the admitted polynomial range."""
+    fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
+    count = dim_degree_to_coeff_len_cache[(dim, degree)] - fixed
+    real = wp.types.vector(length=fixed, dtype=dtype)
+    top = wp.types.vector(length=2 * count, dtype=dtype)
+    region = wp.types.vector(length=dim, dtype=dtype)
+    interval = dtype_to_vec2_map[dtype]
+    range_function = polynomial_range_function(dtype, dim, degree)
+    intersect = value_range_intersection(dtype)
+
+    @wp.struct
+    class Context:
+        domain: interval
+        probe: dtype
+
+    @wp.func(module="unique")
+    def prepare(r: real, a: top, lo: region, hi: region) -> Context:
+        domain = range_function(r, a, lo, hi)
+        if wp.isnan(domain[0]) or wp.isnan(domain[1]):
+            domain = interval(dtype(wp.nan), dtype(wp.nan))
+        else:
+            domain = interval(wp.min(domain[0], r[0]), wp.max(domain[1], r[0]))
+        return Context(domain, domain[0] + domain[1])
+
+    @wp.func(module="unique")
+    def restrict(ctx: Context, c: dtype, actual: interval) -> Context:
+        domain = intersect(ctx.domain, actual)
+        ctx.domain = domain
+        ctx.probe = domain[0] + domain[1]
+        return ctx
+
+    return Context, prepare, restrict
+
+
+@cache
 def generic_composition_functions(dtype: type, dim: int, degree: int, enclose: wp.Function):
     """Compose an elemental enclosure with a mixed polynomial in registers.
 
@@ -161,23 +197,9 @@ def generic_composition_functions(dtype: type, dim: int, degree: int, enclose: w
     region = wp.types.vector(length=dim, dtype=dtype)
     interval = dtype_to_vec2_map[dtype]
     outer_type = enclosure_type(dtype, degree)
-    range_function = polynomial_range_function(dtype, dim, degree)
+    Context, prepare, restrict = composition_domain(dtype, dim, degree)
     product = reduced_product_function(dtype, dim, degree) if degree > 1 else None
     add, _, _, mul, _, _, _, _ = corrected_interval_arithmetic(dtype)
-
-    @wp.struct
-    class Context:
-        domain: interval
-        probe: dtype
-
-    @wp.func(module="unique")
-    def prepare(r: real, a: top, lo: region, hi: region) -> Context:
-        domain = range_function(r, a, lo, hi)
-        if wp.isnan(domain[0]) or wp.isnan(domain[1]):
-            domain = interval(dtype(wp.nan), dtype(wp.nan))
-        else:
-            domain = interval(wp.min(domain[0], r[0]), wp.max(domain[1], r[0]))
-        return Context(domain, domain[0] + domain[1])
 
     @wp.func(module="unique")
     def compose(r: real, a: top, lo: region, hi: region, outer: outer_type, ctx: Context):
@@ -209,14 +231,6 @@ def generic_composition_functions(dtype: type, dim: int, degree: int, enclose: w
             probe = probe + result_a[i]
         return result_r, result_a, probe
 
-    @wp.func(module="unique")
-    def restrict(ctx: Context, c: dtype, actual: interval) -> Context:
-        domain = intersect(ctx.domain, actual)
-        ctx.domain = domain
-        ctx.probe = domain[0] + domain[1]
-        return ctx
-
-    intersect = value_range_intersection(dtype)
     # TODO: Track 3D cubic f32/f64 registers, local bytes and device calls in GPU regressions.
     return CompositionFunctions(enclose, TransferStages(prepare, compose, restrict))
 

@@ -279,11 +279,11 @@ def test_quadratic_storage_preserves_independent_queries(vector_axis):
     [
         (1, 1, -1.0, "pow"),
         (3, 1, -1.0, "pow"),
-        (2, 1, 0.5, "pow"),
-        (2, 1, 0.5, "sqrt"),
+        (3, 1, 0.5, "pow"),
+        (1, 1, 0.5, "sqrt"),
     ],
 )
-def test_specialized_reciprocal_declines_other_jax_cases(degree, dim, exponent, native):
+def test_specialized_power_declines_other_degrees(degree, dim, exponent, native):
     from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
     region = Interval(-jnp.ones(dim) / 8, jnp.ones(dim) / 8)
@@ -299,6 +299,36 @@ def test_specialized_reciprocal_declines_other_jax_cases(degree, dim, exponent, 
     )(inner)
     assert result is inner
     arithmetic._compose_generic.assert_called_once()
+
+
+@pytest.mark.parametrize("implementation", _BACKENDS)
+@pytest.mark.parametrize(
+    "step,depth,max_width",
+    [
+        (lambda y: jnp.sqrt(y**2), 1, 1e-12),
+        (lambda y: jnp.sqrt(jax.lax.pow(y, 2.0)), 1, 1e-12),
+        (lambda y: jax.lax.pow(y, 1.5), 2, 0.034),
+    ],
+)
+def test_positive_power_chain_width(step, depth, max_width, implementation):
+    def forward(x):
+        y = 1 + x[0] - 0.5 * x[1]
+        for _ in range(depth):
+            y = step(y)
+        return y
+
+    build = autobounds.taylor_bounds(
+        forward, 2, composition_algorithm="specialized", composition_implementation=implementation
+    )
+    center = jnp.zeros(2, jnp.float64)
+    bound = jax.jit(build)(center, trust_region_size=jnp.array(0.5))
+    t = jnp.linspace(-0.25, 0.25, 9)
+    points = jnp.stack(jnp.meshgrid(t, t), axis=-1).reshape(-1, 2)
+    lower, upper = ia.endpoints(jax.jit(jax.vmap(bound))(points))
+    assert jnp.max(upper - lower) < max_width
+    check = ContainmentCheck(dtype=center.dtype, ulp_tolerance=4)
+    check.observe(lower, upper, jax.jit(jax.vmap(forward))(points), msg="positive power chain")
+    check.finish()
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
@@ -420,7 +450,8 @@ def test_specialized_reciprocal_reports_unsafe_intermediate_products(
         for implementation in _IMPLEMENTATIONS[algorithm]
         for storage in (
             (None, *_STORAGE.values())
-            if algorithm == "specialized" and primitive in _COMPOSITION["primitives"]
+            if algorithm == "specialized"
+            and PRIMITIVES[primitive].primitive in _COMPOSITION["primitives"]
             else (None,)
         )
     ],
@@ -433,7 +464,8 @@ def test_quadratic_composition_quotient(
     from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
 
     spec = PRIMITIVES[primitive]
-    profile = _COMPOSITION | _COMPOSITION.get("primitives", {}).get(primitive, {})
+    profiles = _COMPOSITION["primitives"]
+    profile = _COMPOSITION | profiles.get(spec.primitive, {}) | profiles.get(primitive, {})
 
     if storage is not None and profile.get("restrict_storage", True):
         profile = profile | {"states": [[0.1, -4.0, 8.0]], "boxes": [[-1.0, 1.0]]}

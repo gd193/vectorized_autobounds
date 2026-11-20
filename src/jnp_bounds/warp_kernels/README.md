@@ -36,7 +36,7 @@ warp_kernels/
     ├── swish/                 # on sigmoid's ratios; degree-2 transfer
     ├── log/                   # positive domain; quadratic secant + generic
     ├── gelu/                  # exact GELU; degree-2 transfer
-    ├── pow/                   # static parameters; specialized 1D reciprocal + generic
+    ├── pow/                   # static parameters; degree-two power and reciprocal transfers
     ├── sin/                   # periodic core shared with cos, degree-2 transfer
     └── cos/                   # provider only: cos = sin'
 ```
@@ -92,9 +92,9 @@ endpoints are passed per output column; generic and quadratic secant transfer
 intersect them with the polynomial range. The bound walk propagates these
 actual-value intervals independently of polynomial coefficient storage.
 The reciprocal factory accepts static exponent -1 with `native="pow"` or
-`native="reciprocal"`; other parameters return common generic stages. Other
+`native="reciprocal"`; other powers use the centered transfer. Other
 degrees/dimensions use dispatch fallback. Fused composition updates both polynomial
-coefficients and the independent exp/log value range in one launch; unfused
+coefficients and the registered primitive’s output range in one launch; unfused
 composition updates the range in its second launch. The endpoint buffers pass
 directly between nonlinearities without JAX image computation or packing kernels.
 When no independent input range exists, its polynomial range is computed inside

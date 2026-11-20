@@ -18,6 +18,9 @@ class (KIND), domain rule and tables are compile-time names. See
 ``common.primitive`` for ``Real``, ``Interval`` and the bound names.
 """
 
+from functools import cache
+
+import numpy as np
 import warp as wp
 
 from jnp_bounds.primitive_constants import pow as source
@@ -113,6 +116,8 @@ def root_quotient(c: Real, x: Real) -> Real:
 
 def polynomial_ratio(c: Real, x: Real) -> Interval:
     """sum_j binom(n, D + j) c**(n-D-j) z**j for an integer n > D, in z = x - c."""
+    if c == Real(0) and x == Real(0):
+        return Interval(Real(0), Real(0))  # n > D: every monomial vanishes.
     z = x - c
     center_power = Real(1)
     value = Real(wp.static(PLAN.series[-1]))
@@ -327,9 +332,110 @@ POW = WarpPrimitive(
 
 
 def value_range(dtype, *, exponent, native):
-    """Outward reciprocal image only for the supported static -1 spellings."""
-    if exponent != -1 or native not in ("pow", "reciprocal"):
+    if exponent < 0 and exponent != -1:
         return None
-    from jnp_bounds.warp_kernels.common.interval_arithmetic import reciprocal_interval_function
+    return power_image(dtype, exponent=exponent, native=native)
 
-    return reciprocal_interval_function(dtype)
+
+@cache
+def outward_image_function(dtype):
+    """Pad native endpoint values [low, high] of a power image outward."""
+    from ...common.types import dtype_to_vec2_map
+
+    interval = dtype_to_vec2_map[dtype]
+    info = np.finfo(numpy_dtype(dtype))
+    tolerance, tiny = float(8 * info.eps), float(info.tiny)
+    largest = float(info.max)
+
+    @wp.func
+    def outward(low: dtype, high: dtype) -> interval:
+        low = wp.where(
+            low == dtype(wp.inf),
+            dtype(largest),
+            low - (dtype(tolerance) * wp.abs(low) + dtype(tiny)),
+        )
+        high = wp.where(
+            high == -dtype(wp.inf),
+            -dtype(largest),
+            high + (dtype(tolerance) * wp.abs(high) + dtype(tiny)),
+        )
+        return interval(low, high)
+
+    return outward
+
+
+@cache
+def power_side_function(dtype, bounds, upper):
+    """One corner gives the endpoint of x**e for positive x and e in bounds."""
+    from ...common.types import dtype_to_vec2_map
+
+    lo, hi = bounds
+    if lo < 0 < hi:
+        raise ValueError("Exponent bounds must not straddle zero")
+    interval = dtype_to_vec2_map[dtype]
+    endpoint = int(upper)
+    argument = int((lo >= 0) == upper)
+    fixed = power_image(dtype, exponent=lo, native="pow") if lo == hi else None
+    power = native_roots(dtype)[3]
+    outward = outward_image_function(dtype)
+
+    @wp.func(module="unique")
+    def side(x: interval) -> dtype:
+        t = x[wp.static(argument)]
+        if wp.static(fixed is not None):
+            return fixed(interval(t, t))[wp.static(endpoint)]
+        e = dtype(lo)
+        if (t >= dtype(1)) == wp.static(upper):
+            e = dtype(hi)
+        v = power(t, e)
+        bounds = outward(v, v)
+        if wp.static(upper):
+            return bounds[1]
+        return wp.max(dtype(0), bounds[0])
+
+    return side
+
+
+@cache
+def power_image(dtype, *, exponent, native):
+    from ...common.interval_arithmetic import (
+        integer_power_function,
+        reciprocal_interval_function,
+    )
+    from ...common.types import dtype_to_vec2_map
+
+    if exponent == -1:
+        return reciprocal_interval_function(dtype)
+    interval = dtype_to_vec2_map[dtype]
+    simple = integer_power_function(dtype, int(exponent)) if exponent in (0, 1, 2) else None
+    sqrt, rsqrt, cbrt, _ = native_roots(dtype)
+    fun = {"sqrt": sqrt, "rsqrt": rsqrt, "cbrt": cbrt}.get(native)
+    if fun is None:
+        fun = _native_power(dtype, exponent)
+    outward = outward_image_function(dtype)
+    integer = float(exponent).is_integer()
+
+    @wp.func(module="unique")
+    def image(region: interval) -> interval:
+        lo, hi = region[0], region[1]
+        if wp.isnan(lo) or wp.isnan(hi) or lo > hi:
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        if wp.static(simple is not None):
+            return simple(region)
+        if wp.static(not integer and native != "cbrt"):  # noqa: SIM102 - prune unsupported branch
+            if lo < dtype(0):
+                return interval(dtype(wp.nan), dtype(wp.nan))
+        if wp.static(exponent < 0):  # noqa: SIM102 - prune unsupported branch
+            if lo <= dtype(0) and hi >= dtype(0):
+                return interval(-dtype(wp.inf), dtype(wp.inf))
+        x, y = fun(lo), fun(hi)
+        padded = outward(wp.min(x, y), wp.max(x, y))
+        low, high = padded[0], padded[1]
+        if wp.static(integer and exponent > 0 and exponent % 2 == 0):  # noqa: SIM102 - prune unsupported branch
+            if lo <= dtype(0) and hi >= dtype(0):
+                low = dtype(0)
+        if wp.static(not integer and native != "cbrt"):
+            low = wp.max(low, dtype(0))
+        return interval(low, high)
+
+    return image

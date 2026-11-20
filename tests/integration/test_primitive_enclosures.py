@@ -222,7 +222,11 @@ def test_actual_value_image_contains_native(group, subtests):
     """Audit independent range construction using the existing scalar input profiles."""
     centers, lower, upper = (jnp.asarray(x) for x in group.inputs())
     region = ia.from_endpoints(lower, upper, like=REPRESENTATIONS[group.representation])
-    image = catalog.get(group.primitive).jax.value_range
+    spec = PRIMITIVES[group.primitive]
+    params = dict(spec.params)
+    if spec.primitive == "pow" and params["exponent"] < 0 and params["exponent"] != -1:
+        pytest.skip("Independent negative-power images are implemented for reciprocal only")
+    image = functools.partial(catalog.get(spec.primitive).jax.value_range, **params)
     run = jax.jit(image) if group.backend == "jax_jit" else image
     if group.backend == "warp":
         from jnp_bounds.types import Interval, MixedIntervalPolynomial
@@ -236,7 +240,8 @@ def test_actual_value_image_contains_native(group, subtests):
                 inner,
                 Interval(jnp.array([0], value.dtype), jnp.array([0], value.dtype)),
                 degree=1,
-                primitive=group.primitive,
+                primitive=spec.primitive,
+                params=spec.params,
                 algorithm="generic",
                 fused=True,
                 supplied_range=value,

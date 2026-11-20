@@ -111,7 +111,7 @@ are tracers and must not be retained outside the trace.
 composition for every primitive. `composition_algorithm="softplus_cheap"` opts into specialized
 Softplus composition: degree 1/2 in dimensions 1–3 and degree 3 in 1D.
 `composition_algorithm="specialized"` also selects registered activation transfers
-and degree-two 1D reciprocal composition. Other supported cases use the provider's
+and degree-two exp/log and power composition. Other supported cases use the provider's
 generic composition. JAX and Warp resolve the same catalog of primitives;
 unsupported providers, degrees and layouts raise explicitly. See the architecture
 guide below for the lower-level enclosure and composition interfaces.

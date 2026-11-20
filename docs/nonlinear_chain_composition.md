@@ -17,13 +17,21 @@ Both f32 and f64 have the same declared coverage.
 | exp, log | Every positive D | D=1–3 |
 | Softplus, tanh, sigmoid, sin, cos, SiLU, exact GELU | Every positive D | D=1–3 |
 | Reciprocal (`pow` exponent -1, native pow or reciprocal) | Every positive D | D=1–3 |
-| sqrt, rsqrt, real cbrt, other supported powers | Generic | Generic |
+| sqrt, rsqrt, real cbrt, other supported powers | Every positive D | D=1–3 |
 
-The remaining missing degree-two formulas are the other power families.
-Preserve native pow/reciprocal/root spellings and their domain
-rules; keep the sharper existing D=1 reciprocal composer.
+For powers of `u=c+l+q`, let `S` and `Q` be the scalar degree-one and
+degree-two remainder ratios centered at `c`, both bounded on the actual input
+range. Since `S=f′(c)+Q*(u-c)`, the remainder after the fixed linear term
+is `Q*l²+(S+Q*l)*q`. This needs no domain check on the auxiliary value
+`c+l`. Each native spelling retains its scalar domain restrictions.
+Positive noninteger powers also bound the inverse-map residual and the
+remainders at the two endpoint curvatures of the inner quadratic. Each
+candidate replaces the current coefficient box only when all packed intervals
+are at least as narrow. Reciprocal keeps its rational formulas. Nonnegative
+powers and reciprocal propagate their output image to the next operation.
+Fused Warp computes the image and all applicable candidates in the same launch.
 
-Exp/log and multivariate reciprocal normalize fixed quadratic monomial inputs. Other JAX
+Exp/log and powers normalize fixed quadratic monomial inputs. Other JAX
 composers have narrower layout contracts: shared activation transfers require
 D+1 fixed terms and zero or a complete interval quadratic block; D=1 Softplus
 requires an interval quadratic term, and reciprocal accepts affine/mixed input.
@@ -126,9 +134,7 @@ Point-matrix range transport uses the existing interval matmul infrastructure.
 Warp computes the scalar enclosure, composition and supported interval image in
 one fused launch, including a missing input range. Unfused mode updates the
 range in its composition launch. Separate endpoint buffers avoid an additional
-image/packing launch. Factories and complete cache keys handle setup; integrated
-steady-state throughput, instruction counts and register usage remain unmeasured.
-Old prototype timings do not describe the current integrated path.
+image/packing launch. Factories cache setup by dtype, layout and primitive parameters.
 
 The [shared test suite](../tests/README.md) covers mathematical quotient and
 native fixed-term checks, restricted witnesses, domains, representations,
