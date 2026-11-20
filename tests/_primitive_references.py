@@ -185,7 +185,7 @@ def _real_power(p, odd_root: bool):
 
 
 def _pow_reference(name, exponent, native, native_function):
-    """x**p on x > 0, with Taylor coefficients binom(p, k) c**(p - k).
+    """Power references with Taylor coefficients binom(p, k) c**(p - k).
 
     The exponent is exact: mpmath reads the stored binary float, except the
     real cube root, whose function is the exact x**(1/3).
@@ -218,9 +218,11 @@ def _pow_reference(name, exponent, native, native_function):
         difference,
         # f^(d+1) = prod (p - j) * x**(p - d - 1) has no zero on x > 0.
         extrema={1: (), 2: (), 3: ()},
-        primitive="pow",
-        params=(("exponent", exponent), ("native", native)),
-        domain=(0.0, float("inf")),
+        primitive="ipow" if native == "ipow" else "pow",
+        params=(("exponent", exponent),)
+        if native == "ipow"
+        else (("exponent", exponent), ("native", native)),
+        domain=(float("-inf") if native == "ipow" else 0.0, float("inf")),
         origin=5.0,
     )
 
@@ -249,6 +251,14 @@ POWERS = [
         ("pow_3", 3.0),
         ("pow_third", 0.3333333432674408),
     ]
+]
+
+
+INTEGER_POWERS = [
+    _pow_reference(
+        f"ipow_{name}", exponent, "ipow", lambda x, n=exponent: jax.lax.integer_pow(x, n)
+    )
+    for name, exponent in (("0", 0), ("1", 1), ("2", 2), ("4", 4), ("7", 7), ("m2", -2), ("m3", -3))
 ]
 
 
@@ -349,7 +359,20 @@ COS = PrimitiveReference(
 )
 PRIMITIVES = {
     p.name: p
-    for p in (SOFTPLUS, TANH, SIGMOID, EXP, SIN, COS, SWISH, LOG, GELU, *NATIVE_POWERS, *POWERS)
+    for p in (
+        SOFTPLUS,
+        TANH,
+        SIGMOID,
+        EXP,
+        SIN,
+        COS,
+        SWISH,
+        LOG,
+        GELU,
+        *NATIVE_POWERS,
+        *POWERS,
+        *INTEGER_POWERS,
+    )
 }
 
 # Periodic turning points kept per region: consecutive ones alternate between

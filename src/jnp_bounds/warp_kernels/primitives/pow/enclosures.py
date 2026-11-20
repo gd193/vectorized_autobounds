@@ -11,19 +11,25 @@ algebraic simplification (``common.native_jax``):
 * cbrt: f1 = (1/(u*u))*fl(1/3), (u, f1, (f1*((1/(u*(u*u)))*-2))*fl(fl(1/3)/2));
 * reciprocal: (1/c, -1/(c*c), 1/(c*(c*c))) via native divisions/products;
 * pow: (P(c, p), P(c, p1)*p, P(c, p2)*fl(p*p1)/2) with p1 = fl(p - 1), p2 = fl(p1 - 1)
-  and P(x, e) = 1, x, x*x, x*(x*x) or 1/x for e = 0, 1, 2, 3, -1, else pow(x, e).
+  and P(x, e) = 1, x, x*x, x*(x*x) or 1/x for e = 0, 1, 2, 3, -1, else pow(x, e);
+* ipow: integer exponentiation by squaring and JAX's integer-power JVP chain.
 
 Each (exponent, native) pair is its own specialization: the plan's formula
 class (KIND), domain rule and tables are compile-time names. See
 ``common.primitive`` for ``Real``, ``Interval`` and the bound names.
 """
 
-from functools import cache
+from functools import cache, partial
 
 import numpy as np
 import warp as wp
 
 from jnp_bounds.primitive_constants import pow as source
+from jnp_bounds.warp_kernels.common.interval_arithmetic import (
+    corrected_interval_arithmetic,
+    integer_power_function,
+    reciprocal_interval_function,
+)
 from jnp_bounds.warp_kernels.common.native_jax import native_jax, native_roots
 from jnp_bounds.warp_kernels.common.primitive import (
     EPS,
@@ -34,19 +40,19 @@ from jnp_bounds.warp_kernels.common.primitive import (
     WarpPrimitive,
     bound_in_setup,
 )
-from jnp_bounds.warp_kernels.common.scalar_enclosures import numpy_dtype
+from jnp_bounds.warp_kernels.common.scalar_enclosures import numpy_dtype, stored_neighbors
 from jnp_bounds.warp_kernels.common.scalar_math import endpoint_rule, horner_function
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 
-KIND = bound_in_setup("KIND")  # constant, polynomial, general, sqrt, rsqrt, cbrt, reciprocal
-NATIVE = bound_in_setup("NATIVE")  # the bound JAX primitive: sqrt, rsqrt, cbrt, reciprocal or pow
+KIND = bound_in_setup("KIND")  # remainder formula class
+NATIVE = bound_in_setup("NATIVE")  # the bound JAX primitive
 DOMAIN = bound_in_setup("DOMAIN")  # see primitive_constants.pow.PowPlan.domain
 PLAN = bound_in_setup("PLAN")  # primitive_constants.pow.PowPlan
 INCREASING = bound_in_setup("INCREASING")  # f^(D) increasing for x > 0
 FLIPS = bound_in_setup("FLIPS")  # the endpoint order reverses on x < 0
 LOWER_WEIGHTS = bound_in_setup("LOWER_WEIGHTS")  # (2 + 2D + i)*|binom(p, i)|, i < D
 THIRD = bound_in_setup("THIRD")  # fl(1/3) and fl(fl(1/3)/2) for cbrt
-POWER_SCALES = bound_in_setup("POWER_SCALES")  # fl(p) and fl(p*fl(p - 1))/2 for pow
+POWER_SCALES = bound_in_setup("POWER_SCALES")  # fl(p), second multiplier for pow/ipow
 binomial_series = bound_in_setup("binomial_series")  # B_{p,D}(t) near the center
 binomial_weights = bound_in_setup("binomial_weights")  # its rounding weights in |t|
 expm1 = bound_in_setup("expm1")
@@ -60,6 +66,7 @@ native_power2 = bound_in_setup("native_power2")  # P(x, p - 2)
 native_mul = bound_in_setup("native_mul")
 native_add = bound_in_setup("native_add")
 native_div = bound_in_setup("native_div")
+derivative_image = bound_in_setup("derivative_image")
 
 
 def padded(value: Real, pad: Real) -> Interval:
@@ -176,6 +183,8 @@ def ratio(c: Real, x: Real) -> Interval:
         return polynomial_ratio(c, x)
     elif wp.static(KIND == "general"):
         return general_ratio(c, x)
+    elif wp.static(KIND == "derivative"):
+        return derivative_image(Interval(wp.min(c, x), wp.max(c, x)))
     else:
         value = root_quotient(c, x)
         pad = Real(wp.static(source._K_ROOT * EPS)) * wp.abs(value) + Real(wp.static(GUARD))
@@ -189,7 +198,7 @@ def valid(c: Real, lo: Real, hi: Real) -> bool:
     if wp.static(DOMAIN == "all"):
         return True
     if wp.static(DOMAIN == "nonnegative_or_nonpositive"):
-        return lo >= Real(0) or hi <= Real(0)
+        return wp.static(NATIVE == "ipow") or lo >= Real(0) or hi <= Real(0)
     if wp.static(DOMAIN == "sign_consistent"):
         return lo > Real(0) or hi < Real(0)
     if wp.static(DOMAIN == "sqrt"):
@@ -201,8 +210,14 @@ def top(c: Real, lo: Real, hi: Real) -> Interval:
     """Theorem 1 endpoints in the order of f^(D+1)'s sign; NaN for invalid lanes."""
     if not valid(c, lo, hi):
         return Interval(Real(wp.nan), Real(wp.nan))
+    if wp.static(KIND == "derivative"):
+        return derivative_image(Interval(lo, hi))
     at_lo = ratio(c, lo)
     at_hi = ratio(c, hi)
+    if wp.static(NATIVE == "ipow" and DOMAIN == "nonnegative_or_nonpositive"):  # noqa: SIM102
+        # A nonnegative convex quotient has its maximum at one endpoint.
+        if lo < Real(0) and hi > Real(0):
+            return Interval(Real(0), wp.max(at_lo[1], at_hi[1]))
     is_increasing = wp.static(INCREASING)
     # x**(p - D - 1) has an odd power on x < 0: the order reverses there.
     if wp.static(FLIPS) and hi <= Real(0) and lo < Real(0):
@@ -250,6 +265,21 @@ def native(c: Real):
             -native_div(Real(1), square),
             native_div(Real(1), native_mul(c, square)),
         )
+    elif wp.static(NATIVE == "ipow"):
+        value = native_power0(c)
+        if wp.static(PLAN.exponent == 0):
+            return value, Real(0), Real(0)
+        if wp.static(PLAN.exponent == 1):
+            return value, Real(1), Real(0)
+        first = native_mul(Real(wp.static(POWER_SCALES[0])), native_power1(c))
+        if wp.static(PLAN.exponent == 2):
+            return value, first, Real(1)
+        second = native_mul(Real(wp.static(POWER_SCALES[1])), native_power2(c))
+        return (
+            value,
+            first,
+            native_mul(native_mul(Real(wp.static(POWER_SCALES[0])), second), Real(0.5)),
+        )
     else:
         return (
             native_power0(c),
@@ -280,6 +310,69 @@ def _native_power(dtype: type, e: float) -> wp.Function:
     return native_power
 
 
+@cache
+def _native_integer_power(dtype, exponent):
+    """The multiply order of JAX's native integer_pow lowering."""
+    mul, _, div, _ = native_jax(dtype)
+    bits = tuple(int(bit) for bit in reversed(f"{abs(exponent):b}"))
+    first = bits.index(1) if exponent else 0
+    remaining = bits[first + 1 :]
+
+    @wp.func(module="unique")
+    def power(x: dtype) -> dtype:
+        if wp.static(exponent == 0):
+            return dtype(1)
+        base = x
+        for _i in range(wp.static(first)):
+            base = mul(base, base)
+        result = base
+        for i in range(wp.static(len(remaining))):
+            base = mul(base, base)
+            if wp.static(remaining[i] != 0):
+                result = mul(result, base)
+        if wp.static(exponent < 0):
+            return div(dtype(1), result)
+        return result
+
+    return power
+
+
+@cache
+def integer_image(dtype, *, exponent):
+    exponent = source.validate(exponent, "ipow", numpy_dtype(dtype))
+    power = integer_power_function(dtype, abs(exponent))
+    if exponent >= 0:
+        return power
+    from ...common.types import dtype_to_vec2_map
+
+    interval = dtype_to_vec2_map[dtype]
+    reciprocal = reciprocal_interval_function(dtype)
+
+    @wp.func(module="unique")
+    def image(region: interval) -> interval:
+        return reciprocal(power(region))
+
+    return image
+
+
+def _derivative_image(dtype, plan):
+    from ...common.types import dtype_to_vec2_map
+
+    interval = dtype_to_vec2_map[dtype]
+    low, high = stored_neighbors(plan.top, dtype)
+    power = integer_image(dtype, exponent=plan.exponent - plan.degree)
+    mul = corrected_interval_arithmetic(dtype)[3]
+
+    @wp.func(module="unique")
+    def image(region: interval) -> interval:
+        bounds = mul(power(region), interval(dtype(low), dtype(high)))
+        if wp.isnan(bounds[0]) or wp.isnan(bounds[1]):
+            return interval(dtype(-wp.inf), dtype(wp.inf))
+        return bounds
+
+    return image
+
+
 def setup(dtype, degree, *, exponent, native):
     plan = source.plan(exponent, native, degree, numpy_dtype(dtype))
     numpy = numpy_dtype(dtype).type
@@ -289,6 +382,11 @@ def setup(dtype, degree, *, exponent, native):
     p = numpy(plan.exponent)
     p1 = p - numpy(1)
     p2 = p1 - numpy(1)
+    power = (
+        tuple(_native_integer_power(dtype, plan.exponent - i) for i in range(3))
+        if native == "ipow"
+        else tuple(_native_power(dtype, float(q)) for q in (p, p1, p2))
+    )
     return {
         "KIND": plan.kind,
         "NATIVE": plan.native,
@@ -301,7 +399,10 @@ def setup(dtype, degree, *, exponent, native):
             (2 + 2 * degree + i) * abs(coefficient) for i, coefficient in enumerate(plan.lower)
         ),
         "THIRD": (third, float(numpy(third) * numpy(0.5))),
-        "POWER_SCALES": (float(p), float((p * p1) * numpy(0.5))),
+        "POWER_SCALES": (
+            float(p),
+            float(numpy(exponent - 1)) if native == "ipow" else float((p * p1) * numpy(0.5)),
+        ),
         # General powers only; other classes have no series (a constant stand-in).
         "binomial_series": horner_function(dtype, plan.series or (0.0,)),
         "binomial_weights": horner_function(dtype, plan.weights or (0.0,)),
@@ -310,25 +411,31 @@ def setup(dtype, degree, *, exponent, native):
         "native_rsqrt": native_rsqrt,
         "native_cbrt": native_cbrt,
         "native_pow": native_pow,
-        "native_power0": _native_power(dtype, float(p)),
-        "native_power1": _native_power(dtype, float(p1)),
-        "native_power2": _native_power(dtype, float(p2)),
+        "native_power0": power[0],
+        "native_power1": power[1],
+        "native_power2": power[2],
+        "derivative_image": _derivative_image(dtype, plan) if plan.kind == "derivative" else None,
         "native_mul": native_mul,
         "native_add": native_add,
         "native_div": native_div,
     }
 
 
-POW = WarpPrimitive(
-    "pow",
-    (1, 2, 3),
-    ratio=ratio,
-    native=native,
-    top=top,
-    helpers=(padded, root_quotient, polynomial_ratio, general_ratio, valid),
-    params=("exponent", "native"),
-    setup=setup,
-)
+def _primitive(name, params, setup):
+    return WarpPrimitive(
+        name,
+        (1, 2, 3),
+        ratio=ratio,
+        native=native,
+        top=top,
+        helpers=(padded, root_quotient, polynomial_ratio, general_ratio, valid),
+        params=params,
+        setup=setup,
+    )
+
+
+POW = _primitive("pow", ("exponent", "native"), setup)
+INTEGER_POW = _primitive("ipow", ("exponent",), partial(setup, native="ipow"))
 
 
 def value_range(dtype, *, exponent, native):
@@ -398,10 +505,6 @@ def power_side_function(dtype, bounds, upper):
 
 @cache
 def power_image(dtype, *, exponent, native):
-    from ...common.interval_arithmetic import (
-        integer_power_function,
-        reciprocal_interval_function,
-    )
     from ...common.types import dtype_to_vec2_map
 
     if exponent == -1:

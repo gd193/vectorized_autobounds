@@ -8,8 +8,8 @@ integer powers) the factor x**(p - d - 1) adds the sign of its parity.
 
 `native` names the JAX primitive whose forward/JVP chain the fixed coefficients
 follow: "sqrt", "rsqrt", "cbrt" (the real cube root), "reciprocal" (integer
-power -1 / ordinary division), or "pow" (lax.pow with the exponent as a
-literal). The remainder mathematics depends only on p.
+power -1 / ordinary division), "pow" (lax.pow with the exponent as a
+literal), or "ipow" (lax.integer_pow). The remainder mathematics depends only on p.
 
 Binomials are exact rationals of the stored binary exponent, rounded once;
 the native real cube root uses the exact rational exponent 1/3.
@@ -19,12 +19,14 @@ import math
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cache, lru_cache
+from numbers import Integral
 
 import numpy as np
 
 # Native JAX function -> the only exponent it computes (None: any).
 NATIVE_EXPONENTS = {
     "pow": None,
+    "ipow": None,
     "sqrt": 0.5,
     "rsqrt": -0.5,
     "cbrt": 1 / 3,
@@ -63,13 +65,14 @@ def binomial(p: float | Fraction, k: int) -> Fraction:
 class PowPlan:
     """Static formulas and constants for one exponent, native chain, degree and dtype."""
 
-    exponent: float
+    exponent: float | int
     native: str
     degree: int
     # "constant": 0 <= p <= d is an integer, I_d = {binom(p, d)} on every domain.
     # "polynomial": integer d < p <= _MAX_POLYNOMIAL, the finite quotient in z.
     # "sqrt", "rsqrt", "cbrt", "reciprocal": cancellation-free identities.
     # "general": series near the center, expm1(p*log(x/c)) away from it.
+    # "derivative": derivative-image enclosure for large integer exponents.
     kind: str
     top: float  # binom(p, d), the center limit of B_{p,d}
     lower: tuple[float, ...]  # binom(p, i) for 1 <= i < d
@@ -110,12 +113,16 @@ def _series_terms(p: float, degree: int, eps: float, tau: float) -> tuple[int, f
     )
 
 
-def validate(exponent: float, native: str, dtype) -> float:
-    """The exponent as a float, checked against the native function and dtype."""
+def validate(exponent: float | int, native: str, dtype) -> float | int:
+    """Check the exponent against the native function and dtype."""
     if native not in NATIVE_EXPONENTS:
         raise ValueError(f"Unknown native pow function {native!r}")
     if np.dtype(dtype) not in _T_SERIES:
         raise TypeError(f"pow needs float32 or float64, got {np.dtype(dtype)}")
+    if native == "ipow":
+        if isinstance(exponent, bool) or not isinstance(exponent, Integral):
+            raise TypeError(f"ipow exponent must be an integer, got {exponent!r}")
+        return int(exponent)
     if isinstance(exponent, bool) or not isinstance(exponent, (int, float, np.floating)):
         raise TypeError(f"pow exponent must be a real number, got {exponent!r}")
     p = float(exponent)
@@ -131,13 +138,13 @@ def validate(exponent: float, native: str, dtype) -> float:
 
 
 @lru_cache(maxsize=None, typed=True)
-def plan(exponent: float, native: str, degree: int, dtype: np.dtype) -> PowPlan:
+def plan(exponent: float | int, native: str, degree: int, dtype: np.dtype) -> PowPlan:
     dtype = np.dtype(dtype)
     p = validate(exponent, native, dtype)
     if degree not in (1, 2, 3):
         raise NotImplementedError(f"pow supports degrees 1-3, got {degree}")
     eps = float(np.finfo(dtype).eps)
-    is_integer = p.is_integer()
+    is_integer = native == "ipow" or p.is_integer()
     mathematical_exponent = Fraction(1, 3) if native == "cbrt" else Fraction(p)
     derivative_product = math.prod(mathematical_exponent - j for j in range(degree + 1))
     try:
@@ -150,6 +157,11 @@ def plan(exponent: float, native: str, degree: int, dtype: np.dtype) -> PowPlan:
     series, tail = (), 0.0
     if is_integer and 0 <= p <= degree:
         kind, domain = "constant", "all"
+    elif native == "ipow" and (p > _MAX_POLYNOMIAL or p < -4):
+        # The integral Taylor remainder is a positive weighted average of
+        # f^(d)/d!. Use its image when a finite quotient or short series is
+        # unavailable, including large integer exponents.
+        kind, domain = "derivative", "all" if p >= 0 else "sign_consistent"
     elif is_integer and degree < p <= _MAX_POLYNOMIAL:
         kind = "polynomial"
         series = tuple(float(binomial(p, degree + j)) for j in range(int(p) - degree + 1))

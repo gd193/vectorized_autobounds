@@ -27,7 +27,9 @@ composition (sharp rational extrema in 1D, direct rational transfer in higher
 dimensions). Missing specializations fall back to generic composition.
 Reciprocal is implemented by `pow` with static exponent -1: `native="pow"`
 preserves floating-power coefficients, while `native="reciprocal"` preserves
-ordinary `1/x`, `x**-1` and `jnp.reciprocal` forward/JVP semantics. Other powers use centered degree-two transfer. Unsupported degrees/dimensions use generic composition where available.
+ordinary `1/x`, `x**-1` and `jnp.reciprocal` forward/JVP semantics. Other `pow`
+variants use centered degree-two transfer where supported. `ipow` binds integer
+exponents other than the reciprocal spelling and uses generic composition.
 Warp factories make the parameter-value choice during setup; capability
 metadata describe parameter names, not value-specific acceleration.
 See the [chain analysis](../../../docs/nonlinear_chain_composition.md) for

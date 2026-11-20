@@ -150,7 +150,7 @@ _ALL = (1, 2, 3)
 _TRANSFERS = ("sin", "cos", "tanh", "sigmoid", "swish", "gelu")
 WARP_COMPOSITIONS = {
     primitive: {"generic": dict.fromkeys((1, 2, 3), _ALL)}
-    for primitive in ("softplus", "exp", *_TRANSFERS, "pow", "log")
+    for primitive in ("softplus", "exp", *_TRANSFERS, "pow", "ipow", "log")
 }
 for _primitive in _TRANSFERS:
     WARP_COMPOSITIONS[_primitive].update(
@@ -311,7 +311,7 @@ def test_warp_algorithm_follows_provider_capabilities(primitive, degree, dim, al
         composition_implementation="warp",
         composition_algorithm=algorithm,
     )
-    params = (("exponent", -1.0), ("native", "reciprocal")) if primitive == "pow" else ()
+    params = next(spec.params for spec in PRIMITIVES.values() if spec.primitive == primitive)
     assert dispatch.warp_algorithm(primitive, arithmetic.selection, jnp.float32, params) == selected
 
 

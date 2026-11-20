@@ -46,6 +46,8 @@ _primitives: dict[jex.core.Primitive, Binding | Resolver] = {
     jax.lax.logistic_p: Binding("sigmoid"),
     jax.lax.sin_p: Binding("sin"),
     jax.lax.tanh_p: Binding("tanh"),
+    # The floating square primitive has the same multiply and JVP as y=2.
+    jax.lax.square_p: Binding("ipow", (("exponent", 2),)),
     jax.lax.sqrt_p: Binding("pow", (("exponent", 0.5), ("native", "sqrt"))),
     jax.lax.rsqrt_p: Binding("pow", (("exponent", -0.5), ("native", "rsqrt"))),
     jax.lax.cbrt_p: Binding("pow", (("exponent", 1 / 3), ("native", "cbrt"))),
@@ -144,6 +146,14 @@ def reciprocal_integer_power(x):
     return jax.lax.integer_pow(x, -1)
 
 
+def _integer_pow_binding(eqn, _operands):
+    exponent = eqn.params["y"]
+    if exponent == -1:
+        return Binding("pow", (("exponent", -1.0), ("native", "reciprocal")))
+    return Binding("ipow", (("exponent", exponent),))
+
+
+register_primitive(jax.lax.integer_pow_p, _integer_pow_binding)
 register_primitive(jax.lax.pow_p, lambda eqn, operands: pow_binding(operands[1]))
 register_composite(jax.nn.silu, Binding("swish"))
 register_composite(jax.nn.sigmoid, Binding("sigmoid"))

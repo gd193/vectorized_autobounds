@@ -1423,7 +1423,7 @@ def test_generic_bypasses_jax_composers(primitive):
     inner = MixedIntervalPolynomial.create(
         jnp.ones((2, 1)), Interval(jnp.zeros((1, 1)), jnp.ones((1, 1))), dim=1
     )
-    params = (("exponent", -1.0), ("native", "reciprocal")) if primitive == "pow" else ()
+    params = next(spec.params for spec in PRIMITIVES.values() if spec.primitive == primitive)
     plan = dispatch.plan(primitive, inner, dispatch.Selection(2, 1, "generic"), params)
     assert plan.compose is None
 

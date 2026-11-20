@@ -1,8 +1,8 @@
 """Pow Warp implementation: static-exponent scalar enclosures with common generic composition."""
 
-from .enclosures import POW, value_range
+from .enclosures import INTEGER_POW, POW, integer_image, value_range
 
-__all__ = ["implementation"]
+__all__ = ["implementation", "integer_implementation"]
 
 
 def implementation():
@@ -14,3 +14,7 @@ def implementation():
         compositions=(specialized_algorithm(), generic_composition_algorithm()),
         value_range=value_range,
     )
+
+
+def integer_implementation():
+    return INTEGER_POW.implementation(value_range=integer_image)

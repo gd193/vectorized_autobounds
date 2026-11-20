@@ -503,15 +503,6 @@ class TaylorEnclosureArithmetic:
             basis=a.basis,
         )
 
-    def power(self, a: TaylorEnclosure, p: float) -> TaylorEnclosure:
-        """Returns a TaylorEnclosure for a**p, of degree <= self.max_degree."""
-        self._validate_taylor_enclosure(a)
-        if p >= 0 and p.is_integer():
-            result = ipoly.integer_power(a, round(p))
-            return self._truncate_if_necessary(result)
-        else:
-            raise NotImplementedError("Non-integer powers are not yet implemented.")
-
     def subtract(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
         self._validate_taylor_enclosure(a)
         self._validate_taylor_enclosure(b)

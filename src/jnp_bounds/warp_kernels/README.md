@@ -72,7 +72,7 @@ launch; fused composition retains its per-feature intervals in registers until
 the final store. Consequently the unfused result can be wider, beyond the
 rounding difference already present with independent midpoint/radius storage.
 
-Exp, log, tanh, sigmoid, swish, exact GELU and pow support degrees 1–3 with `generic` composition.
+Exp, log, tanh, sigmoid, swish, exact GELU, pow and ipow support degrees 1–3 with `generic` composition.
 Pow compiles its `exponent` and `native` parameters in; its fixed coefficients
 copy XLA's simplified GPU chain of the bound function (`common/native_jax.py`).
 Sin, cos, tanh, sigmoid, swish and exact GELU register the shared degree-2

@@ -157,8 +157,8 @@ def warp_implementation(provider: Provider):
     return provider.warp()
 
 
-def _warp(module: str) -> Callable[[], Any]:
-    return lambda: import_module(f"jnp_bounds.warp_kernels.primitives.{module}").implementation()
+def _warp(module: str, factory: str = "implementation") -> Callable[[], Any]:
+    return lambda: getattr(import_module(f"jnp_bounds.warp_kernels.primitives.{module}"), factory)()
 
 
 register(Provider("softplus", "softplus", softplus.IMPLEMENTATION, _warp("softplus")), default=True)
@@ -169,5 +169,9 @@ register(Provider("sin", "sin", sin.IMPLEMENTATION, _warp("sin")), default=True)
 register(Provider("cos", "cos", cos.IMPLEMENTATION, _warp("cos")), default=True)
 register(Provider("swish", "swish", swish.IMPLEMENTATION, _warp("swish")), default=True)
 register(Provider("pow", "pow", power.IMPLEMENTATION, _warp("pow")), default=True)
+register(
+    Provider("ipow", "ipow", power.INTEGER_IMPLEMENTATION, _warp("pow", "integer_implementation")),
+    default=True,
+)
 register(Provider("log", "log", log.IMPLEMENTATION, _warp("log")), default=True)
 register(Provider("gelu", "gelu", gelu.IMPLEMENTATION, _warp("gelu")), default=True)

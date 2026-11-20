@@ -261,6 +261,7 @@ def integer_power_function(dtype: type, exponent: int):
         raise ValueError("Interval integer powers require nonnegative exponents")
     interval = dtype_to_vec2_map[dtype]
     _, _, _, mul, square, _, _, _ = corrected_interval_arithmetic(dtype)
+    bits = tuple(int(bit) for bit in bin(exponent)[3:])
 
     @wp.func(module="unique")
     def power(a: interval) -> interval:
@@ -273,11 +274,12 @@ def integer_power_function(dtype: type, exponent: int):
         else:
             if wp.isnan(a[0]) or wp.isnan(a[1]):
                 return interval(dtype(wp.nan), dtype(wp.nan))
-            left = interval(dtype(1), dtype(1))
-            right = interval(dtype(1), dtype(1))
-            for _i in range(wp.static(exponent)):
-                left = mul(left, interval(a[0], a[0]))
-                right = mul(right, interval(a[1], a[1]))
+            lo, hi = interval(a[0], a[0]), interval(a[1], a[1])
+            left, right = lo, hi
+            for i in range(wp.static(len(bits))):
+                left, right = square(left), square(right)
+                if wp.static(bits[i] != 0):
+                    left, right = mul(left, lo), mul(right, hi)
             if wp.static(exponent % 2 == 1):
                 return interval(left[0], right[1])
             lower = wp.min(left[0], right[0])

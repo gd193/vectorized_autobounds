@@ -208,14 +208,6 @@ def pushforward_funs(
 ) -> dict[jex.core.Primitive, Callable[..., tuple[IntermediateEnclosure, ...]]]:
     """Structural and arithmetic rules returning ordered enclosure tuples."""
 
-    def pushforward_integer_pow(intermediate, y: int, **params):
-        return (
-            IntermediateEnclosure(
-                arithmetic.power(intermediate.enclosure, y),
-                interval_arithmetic.power(_value_range(intermediate, arithmetic), y),
-            ),
-        )
-
     def wrap(f, interval_fun):
         def g(*args, **params):
             return (
@@ -237,7 +229,6 @@ def pushforward_funs(
             arithmetic.divide,
             lambda a, b: interval_arithmetic.multiply(a, interval_arithmetic.reciprocal(b)),
         ),
-        jax.lax.integer_pow_p: pushforward_integer_pow,
         jax.lax.mul_p: wrap(arithmetic.multiply, interval_arithmetic.multiply),
         jax.lax.neg_p: wrap(arithmetic.negative, interval_arithmetic.negative),
         jax.lax.sub_p: wrap(arithmetic.subtract, interval_arithmetic.subtract),
@@ -279,6 +270,18 @@ def apply(
     operand; those parameters have already been resolved by the registry.
     """
     inputs = tuple(value.intermediate for value in values)
+    if (
+        binding is not None
+        and binding.primitive == "ipow"
+        and arithmetic.max_degree > 3
+        and arithmetic.composition_implementation == "jax"
+        and (exponent := dict(binding.params)["exponent"]) >= 0
+    ):
+        # Higher-degree JAX powers use polynomial multiplication and degree reduction.
+        inner = inputs[0]
+        result = ipoly.integer_power(inner.enclosure, exponent)
+        image = interval_arithmetic.power(_value_range(inner, arithmetic), exponent)
+        return (IntermediateEnclosure(arithmetic._truncate_if_necessary(result), image),)
     if binding is not None:
         return _elementwise_pushforward_fun(arithmetic, binding, query_region=query_region)(
             inputs[0]

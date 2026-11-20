@@ -10,6 +10,26 @@ jax_jit = ["endpoints", "midpoint_radius"]
 warp = ["endpoints"]
 
 [[scalar]]
+name = "ipow_polynomials"
+primitives = ["ipow_0", "ipow_1", "ipow_2", "ipow_4", "ipow_7"]
+dtypes = ["float32", "float64"]
+degrees = [1, 2, 3]
+backends = ["jax_jit", "warp"]
+midpoints = [-1.25, 0.0, 1.25]
+widths = [0.0, 0.5]
+center_fractions = [0.5]
+
+[[scalar]]
+name = "ipow_inverse"
+primitives = ["ipow_m2", "ipow_m3"]
+dtypes = ["float32", "float64"]
+degrees = [1, 2, 3]
+backends = ["jax_jit", "warp"]
+midpoints = [-1.25, 1.25]
+widths = [0.0, 0.5]
+center_fractions = [0.5]
+
+[[scalar]]
 name = "softplus"
 primitive = "softplus"
 dtypes = ["float32", "float64"]
@@ -675,6 +695,14 @@ expectation = "positive_infinity"
 
 # Regions outside the domain contract: [center, lower, upper] triples whose
 # top coefficient must be NaN in every backend, never plausible bounds.
+[[invalid]]
+primitive = "ipow_m2"
+dtypes = ["float32", "float64"]
+backends = ["jax_jit", "warp"]
+degrees = [1, 2, 3]
+regions = [[0.5, -1.0, 1.0], [0.5, 0.0, 1.0], [-0.5, -1.0, 0.0]]
+valid = [[-0.75, -1.0, -0.5], [0.75, 0.5, 1.0]]
+
 [[invalid]]
 primitive = "sqrt"
 dtypes = ["float32", "float64"]

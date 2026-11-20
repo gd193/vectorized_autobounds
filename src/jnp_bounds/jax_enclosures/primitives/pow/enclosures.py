@@ -140,6 +140,8 @@ def _ratio_bounds(x0: jax_NDArray, x: jax_NDArray, degree: int, *, exponent, nat
         return _polynomial_ratio(plan, x0, x)
     if plan.kind == "general":
         return _general_ratio(plan, x0, x)
+    if plan.kind == "derivative":
+        return _derivative_image(plan, jnp.minimum(x0, x), jnp.maximum(x0, x))
     value = _root_ratio(plan, x0, x)
     info = jnp.finfo(x0.dtype)
     return _padded(value, source._K_ROOT * info.eps * jnp.abs(value) + 8 * info.tiny)
@@ -169,7 +171,7 @@ def valid_region(
         case "all":
             return finite
         case "nonnegative_or_nonpositive":
-            return finite & ((lower >= 0) | (upper <= 0))
+            return finite if plan.native == "ipow" else finite & ((lower >= 0) | (upper <= 0))
         case "sign_consistent":
             return finite & ((lower > 0) | (upper < 0))
         case "sqrt":
@@ -183,20 +185,29 @@ def pow_coefficient_bounds(
 ) -> Interval:
     """Theorem 1 endpoint rule in the order of f^(d+1)'s sign; NaN for invalid lanes."""
     plan = source.plan(exponent, native, degree, np.dtype(x0.dtype))
-    at_lower = _ratio_bounds(x0, lower, degree, exponent=exponent, native=native)
-    at_upper = _ratio_bounds(x0, upper, degree, exponent=exponent, native=native)
-    increasing = jnp.full(jnp.broadcast_shapes(x0.shape, lower.shape), plan.increasing)
-    if plan.negative_increasing is not None and plan.negative_increasing != plan.increasing:
-        # x**(p - d - 1) has an odd power on x < 0: the order reverses there.
-        increasing = jnp.where((upper <= 0) & (lower < 0), not plan.increasing, plan.increasing)
-    low = jnp.where(increasing, at_lower.lower, at_upper.lower)
-    high = jnp.where(increasing, at_upper.upper, at_lower.upper)
+    if plan.kind == "derivative":
+        low, high = ia.endpoints(_derivative_image(plan, lower, upper))
+    else:
+        at_lower = _ratio_bounds(x0, lower, degree, exponent=exponent, native=native)
+        at_upper = _ratio_bounds(x0, upper, degree, exponent=exponent, native=native)
+        increasing = jnp.full(jnp.broadcast_shapes(x0.shape, lower.shape), plan.increasing)
+        if plan.negative_increasing is not None and plan.negative_increasing != plan.increasing:
+            # x**(p - d - 1) has an odd power on x < 0: the order reverses there.
+            increasing = jnp.where((upper <= 0) & (lower < 0), not plan.increasing, plan.increasing)
+        low = jnp.where(increasing, at_lower.lower, at_upper.lower)
+        high = jnp.where(increasing, at_upper.upper, at_lower.upper)
+        if native == "ipow" and plan.domain == "nonnegative_or_nonpositive":
+            # Here n-d is even. The integral remainder ratio is a nonnegative
+            # convex function of x, so its maximum is at one of the endpoints.
+            crosses = (lower < 0) & (upper > 0)
+            low = jnp.where(crosses, 0, low)
+            high = jnp.where(crosses, jnp.maximum(at_lower.upper, at_upper.upper), high)
     valid = valid_region(plan, x0, lower, upper)
     nan = jnp.full_like(low, jnp.nan)
     return Interval(jnp.where(valid, low, nan), jnp.where(valid, high, nan))
 
 
-def native_function(exponent: float, native: str):
+def native_function(exponent: float | int, native: str):
     """The JAX function the fixed coefficients follow, as the graph binds it."""
     match native:
         case "sqrt":
@@ -207,6 +218,8 @@ def native_function(exponent: float, native: str):
             return lax.cbrt
         case "reciprocal":
             return lambda x: lax.integer_pow(x, -1)
+        case "ipow":
+            return lambda x: lax.integer_pow(x, exponent)
         case _:
             # A literal exponent of the input's dtype, as pow_p(x, p) in a jaxpr.
             return lambda x: lax.pow(x, np.asarray(exponent, x.dtype))
@@ -262,3 +275,23 @@ def power_image(region, *, exponent, native):
             pole &= lo >= 0
         lower, upper = jnp.where(pole, -jnp.inf, lower), jnp.where(pole, jnp.inf, upper)
     return Interval(lower, upper)
+
+
+def integer_image(region, *, exponent):
+    exponent = source.validate(exponent, "ipow", region.dtype)
+    if exponent < 0:
+        return ia.reciprocal(ia.power(Interval(*ia.endpoints(region)), -exponent))
+    return ia.power(region, exponent)
+
+
+def _derivative_image(plan, lower, upper):
+    image = integer_image(Interval(lower, upper), exponent=plan.exponent - plan.degree)
+    coefficient = jnp.asarray(plan.top, lower.dtype)
+    # Enclose the once-rounded binomial coefficient as well as the products.
+    bounds = ia.multiply(
+        image, Interval(jnp.nextafter(coefficient, -jnp.inf), jnp.nextafter(coefficient, jnp.inf))
+    )
+    return Interval(
+        jnp.where(jnp.isnan(bounds.lower), -jnp.inf, bounds.lower),
+        jnp.where(jnp.isnan(bounds.upper), jnp.inf, bounds.upper),
+    )

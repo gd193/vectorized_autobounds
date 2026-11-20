@@ -432,7 +432,6 @@ def test_pushforward_funs_includes_arithmetic_and_structural_rules():
     expected_arith = [
         jax.lax.add_p,
         jax.lax.div_p,
-        jax.lax.integer_pow_p,
         jax.lax.mul_p,
         jax.lax.neg_p,
         jax.lax.sub_p,
@@ -680,24 +679,6 @@ def test_pushforward_funs_add_two_constants_numeric(dtype):
     assert np.allclose(
         np.asarray(out_enc.real_coeffs[0]),
         np.asarray([2.5, 3.0]),
-        atol=4 * np.finfo(np.asarray(out_enc.real_coeffs).dtype).eps,
-    )
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-def test_pushforward_funs_integer_pow_on_constant_numeric(dtype):
-    """integer_pow on a constant intermediate must yield value**y."""
-    tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
-    arithmetic = ea.TaylorEnclosureArithmetic(
-        composition_algorithm="generic", max_degree=3, trust_region=tr
-    )
-    funs = ie.pushforward_funs(arithmetic)
-    a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, 3.0], dtype=dtype), dim=1)
-    out_enc = funs[jax.lax.integer_pow_p](a, y=3)[0].enclosure
-    assert out_enc.real_coeffs.shape[0] == 1
-    assert np.allclose(
-        np.asarray(out_enc.real_coeffs[0]),
-        np.asarray([8.0, 27.0]),
         atol=4 * np.finfo(np.asarray(out_enc.real_coeffs).dtype).eps,
     )
 

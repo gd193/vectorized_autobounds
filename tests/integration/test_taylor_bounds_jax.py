@@ -237,7 +237,7 @@ JAX_DEGREES = {
     "swish": (1, 2, 3),
     "log": (1, 2, 3),
     "gelu": (1, 2, 3),
-    **{spec.name: (1, 2, 3) for spec in PRIMITIVES.values() if spec.primitive == "pow"},
+    **{spec.name: (1, 2, 3) for spec in PRIMITIVES.values() if spec.primitive in ("pow", "ipow")},
 }
 
 
@@ -349,6 +349,56 @@ def test_pow_bindings_fix_exponent_and_native_chain():
     for rejected in (None, np.asarray([0.5, 2.0]), np.asarray(2)):
         with pytest.raises(NotImplementedError, match="exponent"):
             bindings.pow_binding(rejected)
+
+
+@pytest.mark.parametrize(
+    "implementation", [pytest.param("warp_fused", marks=pytest.mark.warp), "jax"]
+)
+@pytest.mark.parametrize(
+    "forward,centers",
+    [
+        (jnp.square, (-1.25, 0.0)),
+        (lambda x: x**-3, (-1.25, 1.25)),
+        (lambda x: x**31, (-1.0, 0.0)),
+        (lambda x: x**-7, (-1.25, 1.25)),
+    ],
+    ids=["square", "negative", "large_positive", "large_negative"],
+)
+def test_ipow_nested_query_batch_dispatch(implementation, forward, centers):
+    dtype = jnp.float32
+    points = jnp.asarray(centers, dtype)[:, None]
+    width = jnp.asarray([[0.25], [0.5]], dtype)
+    wrapped = jax.jit(forward)
+    build = ab.taylor_bounds(
+        wrapped,
+        2,
+        batched=True,
+        composition_algorithm="specialized",
+        composition_implementation=implementation,
+    )
+    bound = jax.jit(lambda x, size: build(x, trust_region_size=size))(points, width)
+    value, derivative = jax.jvp(wrapped, (points,), (jnp.ones_like(points),))
+    fixed = bound.polynomial_enclosure.real_coeffs
+    np.testing.assert_array_equal(fixed[0], value)
+    np.testing.assert_array_equal(fixed[1], derivative)
+    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+    for t in (-0.5, 0.0, 0.5):
+        x = points + dtype(t) * width
+        check.observe(*ia.endpoints(bound(x)), wrapped(x), msg=f"{implementation} t={t}")
+    check.finish()
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_ipow_higher_degree_jax(dtype):
+    x0 = jnp.array([1.0], dtype=dtype)
+    build = ab.taylor_bounds(
+        lambda x: x**5, 4, composition_algorithm="generic", composition_implementation="jax"
+    )
+    bound = build(x0, trust_region_size=jnp.array(0.5, dtype=x0.dtype))
+    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+    for x in (x0 - 0.25, x0, x0 + 0.25):
+        check.observe(*ia.endpoints(bound(x)), x**5, msg="degree-four ipow")
+    check.finish()
 
 
 @pytest.mark.parametrize("compiled", [False, True])
