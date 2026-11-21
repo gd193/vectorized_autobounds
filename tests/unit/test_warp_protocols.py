@@ -2,6 +2,7 @@
 
 from functools import cache
 from itertools import product
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -12,7 +13,7 @@ import warp as wp
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
 from jnp_bounds.primitives import catalog, dispatch
-from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
+from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial, ScalarRadius
 from jnp_bounds.warp_kernels import (
     CompositionAlgorithm,
     CompositionCapability,
@@ -574,3 +575,174 @@ def test_composition_only_optimization_retries(dtype, fused):
     )(inner)
     np.testing.assert_array_equal(actual.real_coeffs, [[7.0, 1.0]])
     jax.tree.map(np.testing.assert_array_equal, actual.interval_coeffs, top)
+
+
+def test_builder_cache_keys_are_canonical():
+    from math import prod
+
+    from jnp_bounds.warp_kernels.common.degree_reduction import range_stage
+    from jnp_bounds.warp_kernels.orchestration import (
+        build_cubic_bound_kernel,
+        build_kernel,
+        build_quadratic_distance_kernel,
+        build_ray_roots_kernel,
+        build_stage_kernel,
+    )
+
+    batch = prod((64, 1024))
+    layout = (2, 1)
+    for dtype, native in [(jnp.float32, wp.float32), (jnp.float64, wp.float64)]:
+        options: dict[str, Any] = {
+            "primitive": "softplus",
+            "algorithm": "softplus_cheap",
+            "return_jax_ffi_flag": False,
+        }
+        kernel = build_kernel(batch, dtype, 1, interval_representation="endpoints", **options)
+        assert kernel is build_kernel(
+            prod((1024, 64)),
+            native,
+            1,
+            compute_dtype=dtype,
+            interval_representation=Interval,
+            region_representation="endpoints",
+            **options,
+        )
+        assert kernel is not build_kernel(batch + 1, dtype, 1, **options)
+        assert kernel is not build_kernel(
+            batch, dtype, 1, region_representation=MidpointRadius, **options
+        )
+
+        stage_args = (1, batch, (layout,), (("shared", 1),))
+        stage = range_stage(native, 1, 2)
+        assert build_stage_kernel(
+            stage,
+            dtype,
+            *stage_args,
+            interval_representation="midpoint_radius",
+            region_representation="endpoints",
+            return_jax_ffi_flag=False,
+        ) is build_stage_kernel(
+            stage,
+            native,
+            *stage_args,
+            interval_representation=MidpointRadius,
+            region_representation=Interval,
+            return_jax_ffi_flag=False,
+        )
+        assert build_ray_roots_kernel(
+            dtype, 1, 2, batch, layout, 1, "endpoints", False, return_jax_ffi_flag=False
+        ) is build_ray_roots_kernel(
+            native, 1, 2, batch, layout, 1, Interval, False, return_jax_ffi_flag=False
+        )
+        assert build_cubic_bound_kernel(
+            dtype, batch, 6, return_jax_ffi_flag=False
+        ) is build_cubic_bound_kernel(native, batch, 6, return_jax_ffi_flag=False)
+        assert build_quadratic_distance_kernel(
+            dtype, 1, batch, 24, return_jax_ffi_flag=False
+        ) is build_quadratic_distance_kernel(native, 1, batch, 24, return_jax_ffi_flag=False)
+
+
+def test_enclosure_io_cache_keys_are_canonical():
+    from jnp_bounds.warp_kernels.common.io.enclosures import (
+        coefficient_reader,
+        coefficient_writer,
+        interval_writer,
+        region_reader,
+        value_range_reader,
+    )
+
+    cases: list[tuple[Any, tuple[Any, ...]]] = [
+        (coefficient_reader, ((2, 1), (2, 1), 6)),
+        (region_reader, (1, 6)),
+        (coefficient_writer, ((2, 1), 6)),
+        (interval_writer, (6,)),
+    ]
+    for factory, args in cases:
+        read_or_write = factory(jnp.float32, *args, interval_representation="midpoint_radius")
+        assert read_or_write is factory(wp.float32, *args, interval_representation=MidpointRadius)
+        assert read_or_write is not factory(wp.float32, *args, interval_representation=Interval)
+    assert value_range_reader(jnp.float32, 6) is value_range_reader(wp.float32, 6)
+
+
+@pytest.mark.parametrize("contiguous", [False, True])
+@pytest.mark.parametrize("volatile", [False, True])
+def test_array_io_caches_each_direction_and_handles_stacked_launches(contiguous, volatile):
+    from jnp_bounds.warp_kernels.common.io.arrays import array_reader, array_writer
+
+    dtype: Any = wp.float64
+    batch, rows = 3, 2
+    options: dict[str, Any] = {"stride": 2, "offset": 1, "contiguous": contiguous}
+    writer_cache = array_writer.cache_info()
+    read = array_reader(rows, dtype, batch, volatile=volatile, **options)
+    assert read is array_reader(rows, dtype, batch, volatile=volatile, **options)
+    assert array_writer.cache_info() == writer_cache
+    reader_cache = array_reader.cache_info()
+    write = array_writer(rows, dtype, batch, **options)
+    assert write is array_writer(rows, dtype, batch, **options)
+    assert array_reader.cache_info() == reader_cache
+
+    arr = wp.array2d(dtype=dtype)
+    local_t = wp.types.vector(length=4, dtype=dtype)
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def copy(src: arr, dst: arr):
+        tid = wp.tid()
+        local = read(src, local_t(), tid)
+        write(dst, local, tid)
+
+    values = np.arange(4 * batch, dtype=np.float64).reshape(4, batch)
+    if contiguous:
+        src = wp.array(values, device="cpu")
+        dst = wp.empty(values.shape, dtype=dtype, device="cpu")
+    else:
+        src = wp.array(values.T.copy(), device="cpu").transpose()
+        dst = wp.empty(values.T.shape, dtype=dtype, device="cpu").transpose()
+    wp.launch(copy, 2 * batch, inputs=[src], outputs=[dst], device="cpu")
+    np.testing.assert_array_equal(dst.numpy(), values)
+
+
+class CompactEndpoints:
+    """Test representation with shared upper components and identity conversion."""
+
+
+@pytest.mark.parametrize(
+    "representation", [Interval, MidpointRadius, ScalarRadius, CompactEndpoints]
+)
+def test_coefficient_writer_returns_compact_components_only(representation, monkeypatch):
+    from dataclasses import replace
+
+    from jnp_bounds.warp_kernels.common.io import enclosures
+    from jnp_bounds.warp_kernels.common.io.arrays import array_writer
+
+    if representation is CompactEndpoints:
+        codec = replace(interval_codec(Interval), representation=CompactEndpoints, compact=True)
+        monkeypatch.setattr(enclosures, "interval_codec", lambda rep: codec)
+    else:
+        codec = interval_codec(representation)
+    dtype: Any = wp.float32
+    write = enclosures.coefficient_writer(dtype, (1, 2), 1, interval_representation=representation)
+    write_radii = array_writer(2, dtype, 1)
+    compact = codec.compact
+    arr = wp.array2d(dtype=dtype)
+    real_t = wp.types.vector(length=1, dtype=dtype)
+    top_t = wp.types.vector(length=4, dtype=dtype)
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def store(real: arr, lower: arr, upper: arr, radii: arr):
+        tid = wp.tid()
+        current = write(real, lower, upper, real_t(7.0), top_t(-2.0, 4.0, -4.0, 2.0), tid)
+        if wp.static(compact):
+            write_radii(radii, current, tid)
+
+    real = wp.empty((1, 1), dtype=dtype, device="cpu")
+    lower = wp.empty((2, 1), dtype=dtype, device="cpu")
+    upper = wp.full((2, 1), -99.0, dtype=dtype, device="cpu")
+    radii = wp.full((2, 1), -99.0, dtype=dtype, device="cpu")
+    wp.launch(store, 1, outputs=[real, lower, upper, radii], device="cpu")
+    np.testing.assert_array_equal(real.numpy(), [[7.0]])
+    first, second = (
+        ([1.0, -1.0], [3.0, 3.0]) if codec.requires_conversion else ([-2.0, -4.0], [4.0, 2.0])
+    )
+    np.testing.assert_array_equal(lower.numpy()[:, 0], first)
+    np.testing.assert_array_equal(upper.numpy()[:, 0], [-99.0, -99.0] if compact else second)
+    np.testing.assert_array_equal(radii.numpy()[:, 0], second if compact else [-99.0, -99.0])

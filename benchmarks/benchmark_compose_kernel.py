@@ -66,7 +66,7 @@ def _bench_softplus(args):
         originals = [wp.clone(x) for x in buffers[8:]]
         start = time.perf_counter()
         kernel = build_kernel(
-            (batch,),
+            batch,
             np.dtype(dtype),
             dim,
             region_features=features if shared else 1,

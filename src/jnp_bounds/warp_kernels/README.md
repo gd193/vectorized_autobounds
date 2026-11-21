@@ -230,7 +230,7 @@ external kernels. The `build_ray_roots_kernel`, `build_cubic_bound_kernel` and
 `return_jax_ffi_flag=True` uses packed shared I/O and `common.ffi.wrap_ffi`, with
 FFI-allocated outputs; `False` returns a raw Warp kernel using stride-aware I/O.
 Ray polynomial inputs use `coefficient_reader` and the registered interval codec;
-scalar, vector and result buffers use `create_real_coeff_io`.
+scalar, vector and result buffers use `array_reader` and `array_writer`.
 For scalar-radius ray inputs, `vector_features=H` reads coefficient midpoints
 with `B*H` columns and independent compact radius rows with `B` columns. This
 applies to both FFI and raw strided launches, including cubic polynomials.

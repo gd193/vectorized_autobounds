@@ -1,26 +1,51 @@
 """Register-local enclosure readers and writers over [coefficients, columns] buffers."""
 
 from functools import cache
+from typing import Any
 
 import warp as wp
 
+from ...protocols import as_warp_dtype
 from ..types import dtype_to_vec2_map
-from .coefficients import create_mixed_coeff_io, create_real_coeff_io
+from .arrays import array_reader, array_writer
 from .intervals import interval_codec
 
 
-@cache
 def coefficient_reader(
-    dtype,
+    dtype: Any,
     stored: tuple[int, int],
     target: tuple[int, int],
     batch: int,
     *,
-    interval_representation="endpoints",
-    contiguous=False,
-    volatile=False,
-    vector_features=1,
-):
+    interval_representation: str | type = "endpoints",
+    contiguous: bool = False,
+    volatile: bool = False,
+    vector_features: int = 1,
+) -> Any:
+    """Read stored fixed and interval coefficients into the target register layout."""
+    return _coefficient_reader(
+        as_warp_dtype(dtype),
+        stored,
+        target,
+        batch,
+        interval_codec(interval_representation).representation,
+        contiguous,
+        volatile,
+        vector_features,
+    )
+
+
+@cache
+def _coefficient_reader(
+    dtype: Any,
+    stored: tuple[int, int],
+    target: tuple[int, int],
+    batch: int,
+    interval_representation: str | type = "endpoints",
+    contiguous: bool = False,
+    volatile: bool = False,
+    vector_features: int = 1,
+) -> Any:
     """read(r, al, au, tid) -> (fixed, top endpoints) in the target layout.
 
     Stored intervals must fill the target top block exactly, or be absent:
@@ -35,21 +60,24 @@ def coefficient_reader(
         raise ValueError("Stored fixed coefficients must be nonempty and fit the target layout")
     codec = interval_codec(interval_representation)
     converted = codec.requires_conversion
-    _, unpack = codec.device_functions(dtype)
+    unpack: Any = codec.device_functions(dtype)[1] if converted else None
     interval = dtype_to_vec2_map[dtype]
     real_t = wp.types.vector(length=fixed, dtype=dtype)
     top_t = wp.types.vector(length=2 * count, dtype=dtype)
     stored_t = wp.types.vector(length=num_real, dtype=dtype)
     options = {"contiguous": contiguous, "volatile": volatile}
-    rr = create_real_coeff_io(num_real, dtype, batch, **options).reader
+    rr = array_reader(num_real, dtype, batch, **options)
+    ra: Any = None
+    rb: Any = None
+    read_radius: Any = None
+    radius_t: Any = None
     if num_intv:
-        io = create_mixed_coeff_io(num_real, num_intv, dtype, batch, **options)
-        ra, rb = io.read_intv_l, io.read_intv_u
+        ra = array_reader(num_intv, dtype, batch, stride=2, **options)
         if codec.compact:
-            radius_io = create_real_coeff_io(num_intv, dtype, batch // vector_features, **options)
-            read_radius, radius_t = radius_io.reader, radius_io.vec_t
-    else:
-        ra = rb = None
+            read_radius = array_reader(num_intv, dtype, batch // vector_features, **options)
+            radius_t = wp.types.vector(length=num_intv, dtype=dtype)
+        else:
+            rb = array_reader(num_intv, dtype, batch, stride=2, offset=1, **options)
     arr = wp.array2d(dtype=dtype)
 
     @wp.func
@@ -83,31 +111,56 @@ def coefficient_reader(
     return read
 
 
-@cache
 def region_reader(
-    dtype,
+    dtype: Any,
     dim: int,
     batch: int,
     *,
-    interval_representation="endpoints",
-    contiguous=False,
-    volatile=False,
-    radius_dim=None,
-    radius_features=1,
-):
+    interval_representation: str | type = "endpoints",
+    contiguous: bool = False,
+    volatile: bool = False,
+    radius_dim: int | None = None,
+    radius_features: int = 1,
+) -> Any:
+    """Read the endpoints of one query region into registers."""
+    return _region_reader(
+        as_warp_dtype(dtype),
+        dim,
+        batch,
+        interval_codec(interval_representation).representation,
+        contiguous,
+        volatile,
+        radius_dim,
+        radius_features,
+    )
+
+
+@cache
+def _region_reader(
+    dtype: Any,
+    dim: int,
+    batch: int,
+    interval_representation: str | type = "endpoints",
+    contiguous: bool = False,
+    volatile: bool = False,
+    radius_dim: int | None = None,
+    radius_features: int = 1,
+) -> Any:
     """read(zl, zu, tid) -> (lo, hi) endpoint vectors of one query region."""
     codec = interval_codec(interval_representation)
     converted = codec.requires_conversion
-    _, unpack = codec.device_functions(dtype)
+    unpack: Any = codec.device_functions(dtype)[1] if converted else None
     interval = dtype_to_vec2_map[dtype]
-    io = create_real_coeff_io(dim, dtype, batch, contiguous=contiguous, volatile=volatile)
-    rz, z_t = io.reader, io.vec_t
+    rz = array_reader(dim, dtype, batch, contiguous=contiguous, volatile=volatile)
+    z_t = wp.types.vector(length=dim, dtype=dtype)
     stored_dim = dim if radius_dim is None else radius_dim
+    read_radius: Any = None
+    radius_t: Any = None
     if codec.compact:
-        radius_io = create_real_coeff_io(
+        read_radius = array_reader(
             stored_dim, dtype, batch // radius_features, contiguous=contiguous, volatile=volatile
         )
-        read_radius, radius_t = radius_io.reader, radius_io.vec_t
+        radius_t = wp.types.vector(length=stored_dim, dtype=dtype)
     arr = wp.array2d(dtype=dtype)
 
     @wp.func
@@ -133,11 +186,17 @@ def region_reader(
     return read
 
 
-@cache
-def value_range_reader(dtype, batch: int, *, contiguous=False, volatile=False):
+def value_range_reader(
+    dtype: Any, batch: int, *, contiguous: bool = False, volatile: bool = False
+) -> Any:
     """Read endpoint buffers [1, columns], including stacked outer-vmap launches."""
-    io = create_real_coeff_io(1, dtype, batch, contiguous=contiguous, volatile=volatile)
-    read_one, one_t = io.reader, io.vec_t
+    return _value_range_reader(as_warp_dtype(dtype), batch, contiguous, volatile)
+
+
+@cache
+def _value_range_reader(dtype: Any, batch: int, contiguous: bool, volatile: bool) -> Any:
+    read_one = array_reader(1, dtype, batch, contiguous=contiguous, volatile=volatile)
+    one_t = wp.types.vector(length=1, dtype=dtype)
     interval = dtype_to_vec2_map[dtype]
     arr = wp.array2d(dtype=dtype)
 
@@ -149,16 +208,35 @@ def value_range_reader(dtype, batch: int, *, contiguous=False, volatile=False):
     return read
 
 
-@cache
 def coefficient_writer(
-    dtype,
+    dtype: Any,
     layout: tuple[int, int],
     batch: int,
     *,
-    interval_representation="endpoints",
-    contiguous=False,
+    interval_representation: str | type = "endpoints",
+    contiguous: bool = False,
     prepared_matmul: tuple[float, float] | None = None,
-):
+) -> Any:
+    """Write register-local coefficients and return radii for compact storage."""
+    return _coefficient_writer(
+        as_warp_dtype(dtype),
+        layout,
+        batch,
+        interval_codec(interval_representation).representation,
+        contiguous,
+        prepared_matmul,
+    )
+
+
+@cache
+def _coefficient_writer(
+    dtype: Any,
+    layout: tuple[int, int],
+    batch: int,
+    interval_representation: str | type = "endpoints",
+    contiguous: bool = False,
+    prepared_matmul: tuple[float, float] | None = None,
+) -> Any:
     """write(r, al, au, real, top, tid) through the storage codec.
 
     prepared_matmul=(alpha, beta) stores Q=alpha*abs(midpoint)+beta*radius as
@@ -167,53 +245,80 @@ def coefficient_writer(
     num_real, count = layout
     codec = interval_codec(interval_representation)
     converted = codec.requires_conversion
-    pack, _ = codec.device_functions(dtype)
+    pack: Any = codec.device_functions(dtype)[0] if converted else None
     interval = dtype_to_vec2_map[dtype]
     alpha, beta = prepared_matmul or (0.0, 1.0)
-    io = create_mixed_coeff_io(num_real, count, dtype, batch, contiguous=contiguous)
-    wr, wa, wb = io.write_real, io.write_intv_l, io.write_intv_u
-    real_t, top_t = io.real_t, io.intv_t
-    radii_t = wp.types.vector(length=count, dtype=dtype)
+    wr = array_writer(num_real, dtype, batch, contiguous=contiguous)
+    wa = array_writer(count, dtype, batch, stride=2, contiguous=contiguous)
+    radii_t: Any = None
+    wb: Any = None
+    if codec.compact:
+        radii_t = wp.types.vector(length=count, dtype=dtype)
+    else:
+        wb = array_writer(count, dtype, batch, stride=2, offset=1, contiguous=contiguous)
+    real_t = wp.types.vector(length=num_real, dtype=dtype)
+    top_t = wp.types.vector(length=2 * count, dtype=dtype)
     arr = wp.array2d(dtype=dtype)
 
     @wp.func
     def write(r: arr, al: arr, au: arr, real: real_t, top: top_t, tid: wp.int32):
         wr(r, real, tid)
-        radii = radii_t()
-        if wp.static(converted):
+        if wp.static(codec.compact):
+            radii = radii_t()
+        if wp.static(converted or codec.compact or prepared_matmul is not None):
             for k in range(wp.static(count)):
-                value = pack(interval(top[2 * k], top[2 * k + 1]))
-                top[2 * k] = value[0]
-                top[2 * k + 1] = value[1]
-                radii[k] = value[1]
+                if wp.static(converted):
+                    value = pack(interval(top[2 * k], top[2 * k + 1]))
+                    top[2 * k] = value[0]
+                    top[2 * k + 1] = value[1]
+                if wp.static(codec.compact):
+                    radii[k] = top[2 * k + 1]
                 if wp.static(prepared_matmul is not None):
                     top[2 * k + 1] = (
-                        dtype(wp.static(alpha)) * wp.abs(value[0])
-                        + dtype(wp.static(beta)) * value[1]
+                        dtype(wp.static(alpha)) * wp.abs(top[2 * k])
+                        + dtype(wp.static(beta)) * top[2 * k + 1]
                     )
         wa(al, top, tid)
-        if wp.static(not codec.compact):
+        if wp.static(codec.compact):
+            return radii
+        else:
             wb(au, top, tid)
-        return radii
+            # Warp requires a value at shared call sites that bind the result.
+            return 0
 
     return write
 
 
-@cache
-def radius_writer(dtype, count, batch, *, contiguous=False):
-    """Write one compact radius vector after all features have been reduced."""
-    return create_real_coeff_io(count, dtype, batch, contiguous=contiguous).writer
+def interval_writer(
+    dtype: Any,
+    batch: int,
+    *,
+    interval_representation: str | type = "endpoints",
+    contiguous: bool = False,
+) -> Any:
+    """Write one register-local interval per column through the storage codec."""
+    return _interval_writer(
+        as_warp_dtype(dtype),
+        batch,
+        interval_codec(interval_representation).representation,
+        contiguous,
+    )
 
 
 @cache
-def interval_writer(dtype, batch: int, *, interval_representation="endpoints", contiguous=False):
+def _interval_writer(
+    dtype: Any,
+    batch: int,
+    interval_representation: str | type = "endpoints",
+    contiguous: bool = False,
+) -> Any:
     """write(lower, upper, value, tid): one interval per column through the codec."""
     codec = interval_codec(interval_representation)
     converted = codec.requires_conversion
-    pack, _ = codec.device_functions(dtype)
+    pack: Any = codec.device_functions(dtype)[0] if converted else None
     interval = dtype_to_vec2_map[dtype]
-    io = create_real_coeff_io(1, dtype, batch, contiguous=contiguous)
-    write_one, one_t = io.writer, io.vec_t
+    write_one = array_writer(1, dtype, batch, contiguous=contiguous)
+    one_t = wp.types.vector(length=1, dtype=dtype)
     arr = wp.array2d(dtype=dtype)
 
     @wp.func
@@ -221,8 +326,10 @@ def interval_writer(dtype, batch: int, *, interval_representation="endpoints", c
         if wp.static(converted):
             value = pack(value)
         write_one(lower, one_t(value[0]), tid)
-        if wp.static(not codec.compact):
+        if wp.static(codec.compact):
+            return one_t(value[1])
+        else:
             write_one(upper, one_t(value[1]), tid)
-        return one_t(value[1])
+            return 0
 
     return write

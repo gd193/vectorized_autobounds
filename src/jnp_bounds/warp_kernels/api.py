@@ -110,9 +110,9 @@ def _region_components(codec, region):
 
 def _region_storage(codec, region, shape, *, batched=False):
     """Region buffers and their radius indexing, without expanding compact axes."""
-    from jnp_bounds.types import ScalarRadius
+    from jnp_bounds.types import Interval, ScalarRadius
 
-    options = {"region_representation": "endpoints" if codec.compact else codec.representation}
+    options = {"region_representation": Interval if codec.compact else codec.representation}
     if not codec.compact or not isinstance(region, ScalarRadius):
         lo, hi = _region_components(codec, region)
         if batched:
@@ -264,7 +264,7 @@ def polynomial_range(poly, lower, upper, *, batched=False):
         region,
         interval_representation=codec.representation,
         vector_features=_vector_features(poly.interval_coeffs, shape) if codec.compact else 1,
-        region_representation="endpoints" if codec.compact else codec.representation,
+        region_representation=Interval if codec.compact else codec.representation,
     )
     lo, hi = kernel(zl, zu, *arrays)
     out_shape = (lower.shape[0], *shape) if batched else shape
@@ -399,8 +399,6 @@ def compose_enclosure(
         for i, x in enumerate(components)
     )
     coeff_inputs = (real,) if affine else (real, lower, upper)
-    if batched and (not shape or region.shape != (shape[0], dim)):
-        raise ValueError("Query regions must be [B,D] for coefficients [C,B,...]")
     region_features, zl, zu, region_options = _region_storage(codec, region, shape, batched=batched)
     build = partial(
         build_kernel,
@@ -431,11 +429,11 @@ def compose_enclosure(
     build = partial(build, supplied_range=supplied_range is not None)
     outer = (jnp.empty((0, batch), dtype=dtype),) * 3
     if not fused:
-        outer = build(shape, dtype, dim, "enclose")(
+        outer = build(batch, dtype, dim, "enclose")(
             zl, zu, bias, actual_l, actual_u, real, lower, upper
         )
     result = build(
-        shape, dtype, dim, "fused" if fused else "compose", return_value_range=return_value_range
+        batch, dtype, dim, "fused" if fused else "compose", return_value_range=return_value_range
     )(zl, zu, bias, actual_l, actual_u, *outer, *coeff_inputs)
     r, lo, hi = result[:3]
     image = Interval(*(x.reshape(shape) for x in result[3:])) if return_value_range else None
@@ -482,7 +480,7 @@ def ray_envelope_roots(poly, direction, *, side, domain, lower_open, level):
         [jnp.broadcast_to(jnp.asarray(x, poly.dtype), shape) for x in (side, *domain, level)]
     ).reshape(4, batch)
     kernel = build_ray_roots_kernel(
-        wp.dtype_from_jax(poly.dtype),
+        poly.dtype,
         dim,
         degree,
         batch,
@@ -501,7 +499,7 @@ def solve_3rd_order_bound(k0, k1, k2, k3, *, steps):
     """Launch the register-local cubic radius solver on broadcast scalar inputs."""
     shape, batch = k0.shape, prod(k0.shape)
     coefficients = jnp.stack([k0, k1, k2, k3]).reshape(4, batch)
-    kernel = build_cubic_bound_kernel(wp.dtype_from_jax(coefficients.dtype), batch, steps)
+    kernel = build_cubic_bound_kernel(coefficients.dtype, batch, steps)
     (radius,) = kernel(coefficients)
     return radius.reshape(shape)
 
@@ -512,7 +510,7 @@ def quadratic_distance_root(constant, gradient, eigenvalues, error_radius, *, st
     if dim not in (1, 2, 3):
         raise NotImplementedError("Warp quadratic distance supports dimensions 1, 2, 3")
     batch = prod(shape)
-    kernel = build_quadratic_distance_kernel(wp.dtype_from_jax(gradient.dtype), dim, batch, steps)
+    kernel = build_quadratic_distance_kernel(gradient.dtype, dim, batch, steps)
     parameters = jnp.stack([constant, error_radius]).reshape(2, batch)
     (radius,) = kernel(gradient.reshape(dim, batch), eigenvalues.reshape(dim, batch), parameters)
     return radius.reshape(shape)

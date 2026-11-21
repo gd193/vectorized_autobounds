@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import partial
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -10,13 +11,13 @@ import numpy as np
 import pytest
 import warp as wp
 
-from jnp_bounds.types import Interval, MixedIntervalPolynomial
+from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 
 jax.config.update("jax_enable_x64", True)
 pytestmark = pytest.mark.warp
 
 # Explicit Warp composition selection for the optimized Softplus kernels.
-SOFTPLUS = {"primitive": "softplus", "algorithm": "softplus_cheap"}
+SOFTPLUS: dict[str, Any] = {"primitive": "softplus", "algorithm": "softplus_cheap"}
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
@@ -329,7 +330,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
             for x in host
         ]
         native = build_kernel(
-            (features,),
+            features,
             dtype,
             dim,
             return_jax_ffi_flag=False,
@@ -375,9 +376,9 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
     latter documents known one-ULP f64 differences from contraction choices;
     this is implementation agreement, not a containment test.
     """
-    from jnp_bounds.warp_kernels.api import (
-        build_kernel,
-        get_composition_functions,
+    from jnp_bounds.warp_kernels.api import get_composition_functions
+    from jnp_bounds.warp_kernels.orchestration import (
+        _build_kernel,  # pyright: ignore[reportPrivateUsage]
     )
 
     if not wp.is_cuda_available():
@@ -415,7 +416,7 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
     options = {"fuse_fp": fuse_fp}
     reference = wp.kernel(enable_backward=False, module="unique", module_options=options)(reference)
     # Fresh kernels keep per-test compiler options isolated from cached ones.
-    build = partial(build_kernel.__wrapped__, **SOFTPLUS)
+    build = partial(_build_kernel.__wrapped__, **SOFTPLUS)
 
     dt = np.dtype(dtype)
     info = np.finfo(dt)
@@ -443,8 +444,8 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
     outputs = []
     for kernel in (
         reference,
-        build((features,), dtype, dim, return_jax_ffi_flag=False),
-        build((features,), dtype, dim).kernel,
+        build(features, wd, dim, return_jax_ffi_flag=False),
+        build(features, wd, dim).kernel,
     ):
         kernel.module.options.update(options)
         kernel.module.mark_modified()
@@ -458,7 +459,7 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
         outputs.append([b.numpy() for b in buffers[2:]])
     # Same pathological inputs in coefficient-major buffers exercise volatile
     # reloads as well as the ordinary fast-path addressing.
-    kernel = build((size,), dtype, dim).kernel
+    kernel = build(size, wd, dim).kernel
     kernel.module.options.update(options)
     kernel.module.mark_modified()
     buffers = [wp.array(np.ascontiguousarray(x), device="cuda:0") for x in (lo, hi, r, al, au)]
@@ -485,10 +486,10 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
         prepared_outputs = []
         for prepare in (0, 32):
             kernel = build(
-                (size,),
-                dtype,
+                size,
+                wd,
                 dim,
-                interval_representation="midpoint_radius",
+                interval_representation=MidpointRadius,
                 prepare_matmul=prepare,
             ).kernel
             kernel.module.options.update(options)
@@ -524,13 +525,13 @@ def test_softplus_opt_in_rejects_mixed_precision(dtype):
 
     other = jnp.float64 if dtype == jnp.float32 else jnp.float32
     with pytest.raises(ValueError, match="mixed precision"):
-        build_kernel((1,), dtype, 2, compute_dtype=other, **SOFTPLUS)
+        build_kernel(1, dtype, 2, compute_dtype=other, **SOFTPLUS)
 
     with pytest.raises(ValueError, match="Prepared matmul output"):
-        build_kernel((1,), dtype, 3, prepare_matmul=4, **SOFTPLUS)
+        build_kernel(1, dtype, 3, prepare_matmul=4, **SOFTPLUS)
     with pytest.raises(ValueError, match="Prepared matmul output"):
         build_kernel(
-            (1,),
+            1,
             dtype,
             3,
             mode="compose",
@@ -541,7 +542,7 @@ def test_softplus_opt_in_rejects_mixed_precision(dtype):
     if dtype == jnp.float64:
         with pytest.raises(ValueError, match="Prepared matmul output"):
             build_kernel(
-                (1,),
+                1,
                 dtype,
                 3,
                 interval_representation="midpoint_radius",
@@ -742,7 +743,7 @@ def test_composition_and_roots_share_register_functions(dtype, degree, dim, repr
         real_root_function,
         restriction_function,
     )
-    from jnp_bounds.warp_kernels.common.io.coefficients import create_real_coeff_io
+    from jnp_bounds.warp_kernels.common.io.arrays import array_reader, array_writer
     from jnp_bounds.warp_kernels.common.io.enclosures import coefficient_reader, region_reader
     from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
 
@@ -783,16 +784,15 @@ def test_composition_and_roots_share_register_functions(dtype, degree, dim, repr
         wd, (fixed, count), (fixed, count), batch, interval_representation=representation
     )
     read_region = region_reader(wd, dim, 1, interval_representation=representation)
-    direction_io = create_real_coeff_io(dim, wd, batch)
-    query_io = create_real_coeff_io(4, wd, batch)
-    root_io = create_real_coeff_io(3, wd, batch)
-    status_io = create_real_coeff_io(1, wp.int32, batch)
-    radius_io = create_real_coeff_io(1, wd, batch)
-    read_direction, direction_t = direction_io.reader, direction_io.vec_t
-    read_query, query_t = query_io.reader, query_io.vec_t
-    write_roots = root_io.writer
-    write_status, status_t = status_io.writer, status_io.vec_t
-    write_radius, radius_t = radius_io.writer, radius_io.vec_t
+    read_direction = array_reader(dim, wd, batch)
+    read_query = array_reader(4, wd, batch)
+    write_roots = array_writer(3, wd, batch)
+    write_status = array_writer(1, wp.int32, batch)
+    write_radius = array_writer(1, wd, batch)
+    direction_t = wp.types.vector(length=dim, dtype=wd)
+    query_t = wp.types.vector(length=4, dtype=wd)
+    status_t = wp.types.vector(length=1, dtype=wp.int32)
+    radius_t = wp.types.vector(length=1, dtype=wd)
 
     @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
     def embedded(

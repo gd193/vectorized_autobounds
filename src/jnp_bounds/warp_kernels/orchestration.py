@@ -1,18 +1,19 @@
 """Construct array kernels from selected register-local mathematical functions."""
 
 from functools import cache
-from math import prod
+from typing import Any
 
 import jax.numpy as jnp
 import warp as wp
 
+from jnp_bounds.types import Interval
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 from jnp_bounds.warp_kernels.common.ffi import wrap_ffi
+from jnp_bounds.warp_kernels.common.io.arrays import array_reader, array_writer
 from jnp_bounds.warp_kernels.common.io.enclosures import (
     coefficient_reader,
     coefficient_writer,
     interval_writer,
-    radius_writer,
     region_reader,
     value_range_reader,
 )
@@ -22,7 +23,7 @@ from jnp_bounds.warp_kernels.common.types import (
 )
 
 from .common.io.intervals import interval_codec
-from .protocols import RegisterStage
+from .protocols import RegisterStage, as_warp_dtype
 from .registry import resolve_composition
 
 
@@ -79,39 +80,98 @@ def allocated_kernel(kernel, batch: int, shapes: dict, return_jax_ffi_flag: bool
     return wrap_ffi(kernel, (batch,), list(shapes), return_jax_ffi_flag, output_only_shapes=shapes)
 
 
-@cache
 def build_kernel(
-    data_shape,
-    jnp_dtype,
-    dim,
-    mode="fused",
-    return_jax_ffi_flag=True,
-    compute_dtype=None,
+    batch: int,
+    dtype: Any,
+    dim: int,
+    mode: str = "fused",
+    return_jax_ffi_flag: bool = True,
+    compute_dtype: Any = None,
     region_features: int = 1,
     affine: bool = False,
-    interval_representation: str = "endpoints",
+    interval_representation: str | type = Interval,
     bias_size: int = 0,
     prepare_matmul: int = 0,
     degree: int = 2,
     vector_features: int = 1,
-    region_representation=None,
-    region_radius_dim=None,
-    region_radius_features=1,
-    supplied_range=False,
-    return_value_range=False,
+    region_representation: str | type | None = None,
+    region_radius_dim: int | None = None,
+    region_radius_features: int = 1,
+    supplied_range: bool = False,
+    return_value_range: bool = False,
     *,
     primitive: str,
     algorithm: str,
     provider: str | None = None,
-    params: tuple = (),
-):
+    params: tuple[tuple[str, Any], ...] = (),
+) -> Any:
+    """Build the requested composition kernel for a flattened batch."""
+    dtype = as_warp_dtype(dtype)
+    if compute_dtype is not None and as_warp_dtype(compute_dtype) != dtype:
+        raise ValueError("Warp composition has not been audited for mixed precision")
+    interval_representation = interval_codec(interval_representation).representation
+    region_representation = (
+        interval_representation
+        if region_representation is None
+        else interval_codec(region_representation).representation
+    )
+    return _build_kernel(
+        batch,
+        dtype,
+        dim,
+        mode,
+        return_jax_ffi_flag,
+        region_features,
+        affine,
+        interval_representation,
+        bias_size,
+        prepare_matmul,
+        degree,
+        vector_features,
+        region_representation,
+        region_radius_dim,
+        region_radius_features,
+        supplied_range,
+        return_value_range,
+        primitive=primitive,
+        algorithm=algorithm,
+        provider=provider,
+        params=params,
+    )
+
+
+@cache
+def _build_kernel(
+    batch: int,
+    dtype: type,
+    dim: int,
+    mode: str = "fused",
+    return_jax_ffi_flag: bool = True,
+    region_features: int = 1,
+    affine: bool = False,
+    interval_representation: str | type = Interval,
+    bias_size: int = 0,
+    prepare_matmul: int = 0,
+    degree: int = 2,
+    vector_features: int = 1,
+    region_representation: str | type | None = None,
+    region_radius_dim: int | None = None,
+    region_radius_features: int = 1,
+    supplied_range: bool = False,
+    return_value_range: bool = False,
+    *,
+    primitive: str,
+    algorithm: str,
+    provider: str | None = None,
+    params: tuple[tuple[str, Any], ...] = (),
+) -> Any:
     """Coefficient-axis-first wrappers: enclose, compose, or fused.
 
     primitive/algorithm/provider select registered device functions; params are
     the primitive's static parameters, sorted (name, value) pairs compiled in.
 
     Fused mode accepts empty outer buffers; their loads are statically removed.
-    Arrays are flattened to (coefficients, prod(data_shape)) by the caller.
+    Arrays are flattened to (coefficients, batch) by the caller.
     Region arrays have the same trailing query shape, including under vmap,
     with each region column shared by region_features consecutive outputs.
     affine=True constructs an empty top block as zeros in registers (degrees
@@ -129,8 +189,6 @@ def build_kernel(
     no supplied range exists. Separate enclose/compose rounds its elemental interval once
     through storage, unlike fused, so coefficient bits can differ.
     """
-    if compute_dtype is not None and jnp.dtype(compute_dtype) != jnp.dtype(jnp_dtype):
-        raise ValueError("Warp composition has not been audited for mixed precision")
     if mode not in ("enclose", "compose", "fused"):
         raise ValueError(f"Unknown composition kernel mode {mode!r}")
     codec = interval_codec(interval_representation)
@@ -139,19 +197,11 @@ def build_kernel(
         and mode == "fused"
         and codec.prepared_matmul
         and dim == 3
-        and jnp.dtype(jnp_dtype) == jnp.dtype(jnp.float32)
+        and dtype == wp.float32
     ):
         raise ValueError("Prepared matmul output requires fused 3D f32 midpoint/radius")
-    if bias_size < 0 or (bias_size and prod(data_shape) % bias_size):
+    if bias_size < 0 or (bias_size and batch % bias_size):
         raise ValueError("bias_size must divide the flattened output count")
-    from jnp_bounds.interval_arithmetic import midpoint_radius_matmul_factors
-
-    alpha, beta = (
-        tuple(float(v) for v in midpoint_radius_matmul_factors(prepare_matmul, jnp_dtype))
-        if prepare_matmul
-        else (0.0, 1.0)
-    )
-    dtype = wp.dtype_from_jax(jnp_dtype)
     functions = resolve_composition(primitive, dtype, dim, degree, algorithm, provider, params)
     prepare, compose = functions.checked.prepare, functions.checked.compose
     enclose, image = functions.enclose, functions.value_range
@@ -160,11 +210,9 @@ def build_kernel(
     fast = functions.unchecked or functions.checked
     prepare_fast, compose_fast = fast.prepare, fast.compose
     restrict, restrict_fast = functions.checked.restrict, fast.restrict
-    interval = dtype_to_vec2_map[dtype]
-    batch = (prod(data_shape),)
     features = vector_features if codec.compact else 1
-    groups = shared_columns(batch[0], "vector_features", features)
-    region_batch = shared_columns(batch[0], "region_features", region_features)
+    groups = shared_columns(batch, "vector_features", features)
+    region_batch = shared_columns(batch, "region_features", region_features)
     num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
     n = dim_degree_to_coeff_len_cache[(dim, degree)] - num_real
     # JAX FFI guarantees packed row-major arrays (any dtype/dim): compile-time
@@ -173,10 +221,7 @@ def build_kernel(
     contiguous = return_jax_ffi_flag
     # The selected stage factory decides whether a checked retry exists.
     two_pass = functions.unchecked is not None
-    or_t = wp.types.vector(length=degree, dtype=dtype)
-    oa_t = wp.types.vector(length=2, dtype=dtype)
     layout = (num_real, n)
-    storage = {"interval_representation": interval_representation}
 
     # Features of the same query share region addresses; no (dim, outputs)
     # broadcast buffer is needed.
@@ -186,15 +231,16 @@ def build_kernel(
     bias_arr = wp.array(dtype=dtype)
     outer_t = enclosure_type(dtype, degree)
 
-    def loader(**access):
+    def loader(*, volatile: bool = False) -> Any:
         read_coefficients = coefficient_reader(
             dtype,
             (num_real, 0 if affine else n),
             layout,
-            batch[0],
+            batch,
             vector_features=features,
-            **storage,
-            **access,
+            interval_representation=interval_representation,
+            contiguous=contiguous,
+            volatile=volatile,
         )
         read_region = region_reader(
             dtype,
@@ -203,7 +249,8 @@ def build_kernel(
             interval_representation=region_representation or interval_representation,
             radius_dim=region_radius_dim,
             radius_features=region_radius_features,
-            **access,
+            contiguous=contiguous,
+            volatile=volatile,
         )
 
         @wp.func
@@ -212,61 +259,57 @@ def build_kernel(
             lo, hi = read_region(zl, zu, region_tid(tid))
             if wp.static(bias_size > 0):
                 # FFI outer vmap stacks complete launches, including bias buffers.
-                group = tid / wp.int32(wp.static(batch[0]))
+                group = tid / wp.int32(wp.static(batch))
                 feature = tid % wp.int32(wp.static(bias_size))
                 real[0] = real[0] + bias[group * wp.int32(wp.static(bias_size)) + feature]
             return real, top, lo, hi
 
         return load
 
-    # The checked fallback re-reads inputs with volatile loads: nothing from the
-    # fast pass (or its inputs) has to stay live for it, keeping registers low.
-    load, reload = loader(contiguous=contiguous), loader(volatile=True)
-    store_range = interval_writer(dtype, batch[0], contiguous=contiguous)
-    from .common.degree_reduction import polynomial_range_function
+    load = loader()
+    reload: Any = None
+    read_range: Any = None
+    reload_range: Any = None
+    store_range: Any = None
+    input_range: Any = None
+    if two_pass:
+        # Volatile re-reads keep the fast path's inputs out of the retry's live registers.
+        reload = loader(volatile=True)
+    if supplied_range and (restrict_fast is not None or return_value_range):
+        read_range = value_range_reader(dtype, batch, contiguous=contiguous)
+    if two_pass and supplied_range and restrict is not None:
+        reload_range = value_range_reader(dtype, batch, contiguous=contiguous, volatile=True)
+    if return_value_range:
+        store_range = interval_writer(dtype, batch, contiguous=contiguous)
+        if not supplied_range:
+            from .common.degree_reduction import polynomial_range_function
 
-    input_range = polynomial_range_function(dtype, dim, degree)
-    read_range = value_range_reader(dtype, batch[0], contiguous=contiguous)
-    reload_range = value_range_reader(dtype, batch[0], volatile=True)
-    store = coefficient_writer(
-        dtype,
-        layout,
-        batch[0],
-        **storage,
-        contiguous=contiguous,
-        prepared_matmul=(alpha, beta) if prepare_matmul else None,
-    )
-    store_radius = radius_writer(dtype, n, groups, contiguous=contiguous)
-    radii_t = wp.types.vector(length=n, dtype=dtype)
-    outer_radii_t = wp.types.vector(length=1, dtype=dtype)
-    max_radius = radius_maximum(dtype, n)
-    max_outer_radius = radius_maximum(dtype, 1)
-    store_outer_radius = radius_writer(dtype, 1, groups, contiguous=contiguous)
-    store_outer = coefficient_writer(dtype, (degree, 1), batch[0], **storage, contiguous=contiguous)
-    read_outer = coefficient_reader(
-        dtype,
-        (degree, 1),
-        (degree, 1),
-        batch[0],
-        vector_features=features,
-        **storage,
-        contiguous=contiguous,
-    )
-
-    @wp.func
-    def outer_vectors(outer: outer_t):
-        real, bounds = outer.fixed, outer.top
-        top = oa_t()
-        top[0] = bounds[0]
-        top[1] = bounds[1]
-        return real, top
-
-    @wp.func
-    def outer_struct(real: or_t, top: oa_t) -> outer_t:
-        bounds = interval(top[0], top[1])
-        return outer_t(real, bounds)
+            input_range = polynomial_range_function(dtype, dim, degree)
 
     if mode == "enclose":
+        store_outer = coefficient_writer(
+            dtype,
+            (degree, 1),
+            batch,
+            interval_representation=interval_representation,
+            contiguous=contiguous,
+        )
+        outer_radii_t: Any = None
+        max_outer_radius: Any = None
+        store_outer_radius: Any = None
+        if codec.compact:
+            outer_radii_t = wp.types.vector(length=1, dtype=dtype)
+            max_outer_radius = radius_maximum(dtype, 1)
+            store_outer_radius = array_writer(1, dtype, groups, contiguous=contiguous)
+        oa_t = wp.types.vector(length=2, dtype=dtype)
+
+        @wp.func
+        def outer_vectors(outer: outer_t):
+            real, bounds = outer.fixed, outer.top
+            top = oa_t()
+            top[0] = bounds[0]
+            top[1] = bounds[1]
+            return real, top
 
         @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
         def enclose_kernel(
@@ -283,34 +326,80 @@ def build_kernel(
             out_u: arr,
         ):
             group = wp.tid()
-            radius = outer_radii_t()
+            if wp.static(codec.compact):
+                radius = outer_radii_t()
             for feature in range(wp.static(features)):
                 tid = group * wp.int32(wp.static(features)) + feature
                 real, top, lo, hi = load(zl, zu, r, al, au, bias, tid)
+                center = real[0]
                 ctx = prepare_fast(real, top, lo, hi)
                 if wp.static(supplied_range and restrict_fast is not None):
-                    ctx = restrict_fast(ctx, real[0], read_range(actual_l, actual_u, tid))
+                    ctx = restrict_fast(ctx, center, read_range(actual_l, actual_u, tid))
                 domain = ctx.domain
                 if wp.static(two_pass):  # noqa: SIM102 (static pruning needs its own if)
                     if wp.isnan(ctx.probe):
-                        checked_ctx = prepare(real, top, lo, hi)
+                        real2, top2, lo2, hi2 = reload(zl, zu, r, al, au, bias, tid)
+                        center = real2[0]
+                        checked_ctx = prepare(real2, top2, lo2, hi2)
                         if wp.static(supplied_range and restrict is not None):
                             checked_ctx = restrict(
                                 checked_ctx,
-                                real[0],
+                                center,
                                 reload_range(actual_l, actual_u, tid),
                             )
                         domain = checked_ctx.domain
-                outer = enclose(real[0], domain[0], domain[1])
+                outer = enclose(center, domain[0], domain[1])
                 oreal, otop = outer_vectors(outer)
                 current = store_outer(out_r, out_l, out_u, oreal, otop, tid)
-                radius = max_outer_radius(radius, current)
+                if wp.static(codec.compact):
+                    radius = max_outer_radius(radius, current)
             if wp.static(codec.compact):
                 store_outer_radius(out_u, radius, group)
 
         kernel = enclose_kernel
         outputs = ["out_r", "out_l", "out_u"]
     else:
+        prepared_factors = None
+        if prepare_matmul:
+            from jnp_bounds.interval_arithmetic import midpoint_radius_matmul_factors
+
+            prepared_factors = midpoint_radius_matmul_factors(prepare_matmul, jnp.float32)
+        store = coefficient_writer(
+            dtype,
+            layout,
+            batch,
+            interval_representation=interval_representation,
+            contiguous=contiguous,
+            prepared_matmul=prepared_factors,
+        )
+        radii_t: Any = None
+        max_radius: Any = None
+        store_radius: Any = None
+        read_outer: Any = None
+        outer_struct: Any = None
+        if codec.compact:
+            radii_t = wp.types.vector(length=n, dtype=dtype)
+            max_radius = radius_maximum(dtype, n)
+            store_radius = array_writer(n, dtype, groups, contiguous=contiguous)
+        if mode == "compose":
+            read_outer = coefficient_reader(
+                dtype,
+                (degree, 1),
+                (degree, 1),
+                batch,
+                vector_features=features,
+                interval_representation=interval_representation,
+                contiguous=contiguous,
+            )
+            interval = dtype_to_vec2_map[dtype]
+            or_t = wp.types.vector(length=degree, dtype=dtype)
+            oa_t = wp.types.vector(length=2, dtype=dtype)
+
+            @wp.func
+            def _outer_struct(real: or_t, top: oa_t) -> outer_t:
+                return outer_t(real, interval(top[0], top[1]))
+
+            outer_struct = _outer_struct
 
         @wp.func
         def compose_thread(
@@ -379,7 +468,8 @@ def build_kernel(
             out_y_u: arr,
             group: wp.int32,
         ):
-            radius = radii_t()
+            if wp.static(codec.compact):
+                radius = radii_t()
             for feature in range(wp.static(features)):
                 tid = group * wp.int32(wp.static(features)) + feature
                 current = compose_thread(
@@ -398,7 +488,8 @@ def build_kernel(
                     out_y_u,
                     tid,
                 )
-                radius = max_radius(radius, current)
+                if wp.static(codec.compact):
+                    radius = max_radius(radius, current)
             if wp.static(codec.compact):
                 store_radius(au, radius, group)
 
@@ -476,19 +567,19 @@ def build_kernel(
             outputs += ["out_y_l", "out_y_u"]
     if mode == "enclose":
         output_only_shapes = {
-            "out_r": (degree, batch[0]),
-            "out_l": (1, batch[0]),
+            "out_r": (degree, batch),
+            "out_l": (1, batch),
             "out_u": (1, groups),
         }
     elif affine:
-        output_only_shapes = {"al": (n, batch[0]), "au": (n, groups)}
+        output_only_shapes = {"al": (n, batch), "au": (n, groups)}
     else:
         output_only_shapes = None
     if return_value_range:
         output_only_shapes = {
             **(output_only_shapes or {}),
-            "out_y_l": (1, batch[0]),
-            "out_y_u": (1, batch[0]),
+            "out_y_l": (1, batch),
+            "out_y_u": (1, batch),
         }
     return wrap_ffi(
         kernel, (groups,), outputs, return_jax_ffi_flag, output_only_shapes=output_only_shapes
@@ -511,24 +602,66 @@ def input_columns(batch: int, columns: tuple[str, int]):
     raise ValueError(f"unknown column mapping {kind!r}")
 
 
-@cache
 def build_stage_kernel(
     stage: RegisterStage,
-    jnp_dtype,
+    dtype: Any,
     dim: int,
     batch: int,
     stored: tuple[tuple[int, int], ...],
     columns: tuple[tuple[str, int], ...],
     region_columns: tuple[str, int] = ("shared", 1),
     *,
-    interval_representation="endpoints",
-    return_jax_ffi_flag=True,
-    vector_features=1,
-    operand_features=(),
-    region_representation=None,
-    region_radius_dim=None,
-    region_radius_features=1,
-):
+    interval_representation: str | type = "endpoints",
+    return_jax_ffi_flag: bool = True,
+    vector_features: int = 1,
+    operand_features: tuple[int, ...] = (),
+    region_representation: str | type | None = None,
+    region_radius_dim: int | None = None,
+    region_radius_features: int = 1,
+) -> Any:
+    """Build an array kernel for one register stage."""
+    interval_representation = interval_codec(interval_representation).representation
+    region_representation = (
+        interval_representation
+        if region_representation is None
+        else interval_codec(region_representation).representation
+    )
+    return _build_stage_kernel(
+        stage,
+        as_warp_dtype(dtype),
+        dim,
+        batch,
+        stored,
+        columns,
+        region_columns,
+        interval_representation=interval_representation,
+        return_jax_ffi_flag=return_jax_ffi_flag,
+        vector_features=vector_features,
+        operand_features=operand_features,
+        region_representation=region_representation,
+        region_radius_dim=region_radius_dim,
+        region_radius_features=region_radius_features,
+    )
+
+
+@cache
+def _build_stage_kernel(
+    stage: RegisterStage,
+    dtype: type,
+    dim: int,
+    batch: int,
+    stored: tuple[tuple[int, int], ...],
+    columns: tuple[tuple[str, int], ...],
+    region_columns: tuple[str, int] = ("shared", 1),
+    *,
+    interval_representation: str | type = "endpoints",
+    return_jax_ffi_flag: bool = True,
+    vector_features: int = 1,
+    operand_features: tuple[int, ...] = (),
+    region_representation: str | type | None = None,
+    region_radius_dim: int | None = None,
+    region_radius_features: int = 1,
+) -> Any:
     """Array kernel for one register stage: read operands and box, apply, write.
 
     Operands are [coefficients, columns] buffers in their stored layouts,
@@ -539,11 +672,10 @@ def build_stage_kernel(
         raise NotImplementedError("Stage kernels exist for binary enclosure and unary range stages")
     if not len(stored) == len(columns) == len(stage.operands):
         raise ValueError("Each stage operand needs a stored layout and a column mapping")
-    dtype = wp.dtype_from_jax(jnp_dtype)
     codec = interval_codec(interval_representation)
     features = vector_features if codec.compact else 1
     groups = shared_columns(batch, "vector_features", features)
-    storage = {
+    storage: dict[str, Any] = {
         "interval_representation": interval_representation,
         "contiguous": return_jax_ffi_flag,
     }
@@ -581,22 +713,28 @@ def build_stage_kernel(
     if stage.output is None:
         write = interval_writer(dtype, batch, **storage)
         shapes = {"lower": (1, batch), "upper": (1, groups)}
-        radii_t = wp.types.vector(length=1, dtype=dtype)
-        max_radius = radius_maximum(dtype, 1)
-        write_radius = radius_writer(dtype, 1, groups, contiguous=return_jax_ffi_flag)
+        radii_t: Any = None
+        max_radius: Any = None
+        write_radius: Any = None
+        if codec.compact:
+            radii_t = wp.types.vector(length=1, dtype=dtype)
+            max_radius = radius_maximum(dtype, 1)
+            write_radius = array_writer(1, dtype, groups, contiguous=return_jax_ffi_flag)
 
         @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
         def unary_interval_stage(
             zl: arr, zu: arr, ar: arr, al: arr, au: arr, lower: arr, upper: arr
         ):
             group = wp.tid()
-            radius = radii_t()
+            if wp.static(codec.compact):
+                radius = radii_t()
             for feature in range(wp.static(features)):
                 tid = group * wp.int32(wp.static(features)) + feature
                 r1, a1 = read_a(ar, al, au, column_a(tid))
                 lo, hi = read_region(zl, zu, region_column(tid))
                 current = write(lower, upper, apply(r1, a1, lo, hi), tid)
-                radius = max_radius(radius, current)
+                if wp.static(codec.compact):
+                    radius = max_radius(radius, current)
             if wp.static(codec.compact):
                 write_radius(upper, radius, group)
 
@@ -606,9 +744,13 @@ def build_stage_kernel(
         write = coefficient_writer(dtype, stage.output, batch, **storage)
         fixed, count = stage.output
         shapes = {"out_r": (fixed, batch), "out_l": (count, batch), "out_u": (count, groups)}
-        radii_t = wp.types.vector(length=count, dtype=dtype)
-        max_radius = radius_maximum(dtype, count)
-        write_radius = radius_writer(dtype, count, groups, contiguous=return_jax_ffi_flag)
+        radii_t = None
+        max_radius = None
+        write_radius = None
+        if codec.compact:
+            radii_t = wp.types.vector(length=count, dtype=dtype)
+            max_radius = radius_maximum(dtype, count)
+            write_radius = array_writer(count, dtype, groups, contiguous=return_jax_ffi_flag)
 
         @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
         def binary_enclosure_stage(
@@ -625,7 +767,8 @@ def build_stage_kernel(
             out_u: arr,
         ):
             group = wp.tid()
-            radius = radii_t()
+            if wp.static(codec.compact):
+                radius = radii_t()
             for feature in range(wp.static(features)):
                 tid = group * wp.int32(wp.static(features)) + feature
                 r1, a1 = read_a(ar, al, au, column_a(tid))
@@ -633,7 +776,8 @@ def build_stage_kernel(
                 lo, hi = read_region(zl, zu, region_column(tid))
                 real, top = apply(r1, a1, r2, a2, lo, hi)
                 current = write(out_r, out_l, out_u, real, top, tid)
-                radius = max_radius(radius, current)
+                if wp.static(codec.compact):
+                    radius = max_radius(radius, current)
             if wp.static(codec.compact):
                 write_radius(out_u, radius, group)
 
@@ -713,27 +857,55 @@ def build_enclosure_kernel(
     return enclosure_kernel
 
 
-@cache
 def build_ray_roots_kernel(
-    dtype,
-    dim,
-    degree,
-    batch,
-    stored,
-    direction_features,
-    interval_representation,
-    lower_open,
+    dtype: Any,
+    dim: int,
+    degree: int,
+    batch: int,
+    stored: tuple[int, int],
+    direction_features: int,
+    interval_representation: str | type,
+    lower_open: bool,
     *,
-    vector_features=1,
-    return_jax_ffi_flag=True,
-):
+    vector_features: int = 1,
+    return_jax_ffi_flag: bool = True,
+) -> Any:
+    """Build a ray restriction and root solver for the selected storage and layout."""
+    interval_representation = interval_codec(interval_representation).representation
+    return _build_ray_roots_kernel(
+        as_warp_dtype(dtype),
+        dim,
+        degree,
+        batch,
+        stored,
+        direction_features,
+        interval_representation,
+        lower_open,
+        vector_features=vector_features,
+        return_jax_ffi_flag=return_jax_ffi_flag,
+    )
+
+
+@cache
+def _build_ray_roots_kernel(
+    dtype: type,
+    dim: int,
+    degree: int,
+    batch: int,
+    stored: tuple[int, int],
+    direction_features: int,
+    interval_representation: str | type,
+    lower_open: bool,
+    *,
+    vector_features: int = 1,
+    return_jax_ffi_flag: bool = True,
+) -> Any:
     """Load once, restrict and solve in registers, store only root results.
 
     FFI uses contiguous shared I/O; raw Warp launches also support strided views.
     """
     from jnp_bounds.polynomial_roots import RootStatus
 
-    from .common.io.coefficients import create_real_coeff_io
     from .common.polynomial_roots import real_root_function, restriction_function
 
     fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
@@ -749,15 +921,14 @@ def build_ray_roots_kernel(
     )
     direction_columns = shared_columns(batch, "direction_features", direction_features)
     direction_column = shared_column(direction_features)
-    direction_io = create_real_coeff_io(
-        dim, dtype, direction_columns, contiguous=return_jax_ffi_flag
-    )
-    query_io = create_real_coeff_io(4, dtype, batch, contiguous=return_jax_ffi_flag)
-    root_io = create_real_coeff_io(3, dtype, batch, contiguous=return_jax_ffi_flag)
-    status_io = create_real_coeff_io(1, wp.int32, batch, contiguous=return_jax_ffi_flag)
-    read_direction, direction_t = direction_io.reader, direction_io.vec_t
-    read_query, query_t = query_io.reader, query_io.vec_t
-    write_roots, write_status, status_t = root_io.writer, status_io.writer, status_io.vec_t
+    read_direction = array_reader(dim, dtype, direction_columns, contiguous=return_jax_ffi_flag)
+    read_query = array_reader(4, dtype, batch, contiguous=return_jax_ffi_flag)
+    write_roots = array_writer(3, dtype, batch, contiguous=return_jax_ffi_flag)
+    write_status = array_writer(1, wp.int32, batch, contiguous=return_jax_ffi_flag)
+    direction_t = wp.types.vector(length=dim, dtype=dtype)
+    query_t = wp.types.vector(length=4, dtype=dtype)
+    root_t = wp.types.vector(length=3, dtype=dtype)
+    status_t = wp.types.vector(length=1, dtype=wp.int32)
     restrict = restriction_function(dtype, dim, degree, stored[1] > 0)
     solve = real_root_function(dtype, degree, lower_open)
     arr = wp.array2d(dtype=dtype)
@@ -788,7 +959,7 @@ def build_ray_roots_kernel(
             e, b, a = line[1], line[2], selected
         result, code = solve(d, e, b, a, query[1], query[2])
         if not (query[1] >= dtype(0) and (query[0] == dtype(1) or query[0] == dtype(-1))):
-            result = root_io.vec_t(dtype(wp.nan))
+            result = root_t(dtype(wp.nan))
             code = wp.int32(wp.static(invalid_status))
         write_roots(roots, result, tid)
         write_status(status, status_t(code), tid)
@@ -798,16 +969,29 @@ def build_ray_roots_kernel(
     )
 
 
+def build_cubic_bound_kernel(
+    dtype: Any, batch: int, steps: int, *, return_jax_ffi_flag: bool = True
+) -> Any:
+    """Build the register-local cubic bound solver for a flattened batch."""
+    return _build_cubic_bound_kernel(
+        as_warp_dtype(dtype),
+        batch,
+        steps,
+        return_jax_ffi_flag=return_jax_ffi_flag,
+    )
+
+
 @cache
-def build_cubic_bound_kernel(dtype, batch, steps, *, return_jax_ffi_flag=True):
+def _build_cubic_bound_kernel(
+    dtype: type, batch: int, steps: int, *, return_jax_ffi_flag: bool = True
+) -> Any:
     """Shared scalar I/O and FFI/raw launch for the register-local cubic bound."""
-    from .common.io.coefficients import create_real_coeff_io
     from .common.polynomial_roots import cubic_bound_function
 
-    inputs = create_real_coeff_io(4, dtype, batch, contiguous=return_jax_ffi_flag)
-    output = create_real_coeff_io(1, dtype, batch, contiguous=return_jax_ffi_flag)
-    read, input_t = inputs.reader, inputs.vec_t
-    write, output_t = output.writer, output.vec_t
+    read = array_reader(4, dtype, batch, contiguous=return_jax_ffi_flag)
+    write = array_writer(1, dtype, batch, contiguous=return_jax_ffi_flag)
+    input_t = wp.types.vector(length=4, dtype=dtype)
+    output_t = wp.types.vector(length=1, dtype=dtype)
     solve = cubic_bound_function(dtype, steps)
     arr = wp.array2d(dtype=dtype)
 
@@ -820,18 +1004,32 @@ def build_cubic_bound_kernel(dtype, batch, steps, *, return_jax_ffi_flag=True):
     return allocated_kernel(bound, batch, {"radius": (1, batch)}, return_jax_ffi_flag)
 
 
+def build_quadratic_distance_kernel(
+    dtype: Any, dim: int, batch: int, steps: int, *, return_jax_ffi_flag: bool = True
+) -> Any:
+    """Build the register-local quadratic distance solver."""
+    return _build_quadratic_distance_kernel(
+        as_warp_dtype(dtype),
+        dim,
+        batch,
+        steps,
+        return_jax_ffi_flag=return_jax_ffi_flag,
+    )
+
+
 @cache
-def build_quadratic_distance_kernel(dtype, dim, batch, steps, *, return_jax_ffi_flag=True):
+def _build_quadratic_distance_kernel(
+    dtype: type, dim: int, batch: int, steps: int, *, return_jax_ffi_flag: bool = True
+) -> Any:
     """Shared vector/scalar I/O and FFI/raw launch for quadratic distance."""
-    from .common.io.coefficients import create_real_coeff_io
     from .common.polynomial_roots import quadratic_distance_function
 
-    vectors = create_real_coeff_io(dim, dtype, batch, contiguous=return_jax_ffi_flag)
-    scalars = create_real_coeff_io(2, dtype, batch, contiguous=return_jax_ffi_flag)
-    output = create_real_coeff_io(1, dtype, batch, contiguous=return_jax_ffi_flag)
-    read_vector, vector_t = vectors.reader, vectors.vec_t
-    read_scalar, scalar_t = scalars.reader, scalars.vec_t
-    write, output_t = output.writer, output.vec_t
+    read_vector = array_reader(dim, dtype, batch, contiguous=return_jax_ffi_flag)
+    read_scalar = array_reader(2, dtype, batch, contiguous=return_jax_ffi_flag)
+    write = array_writer(1, dtype, batch, contiguous=return_jax_ffi_flag)
+    vector_t = wp.types.vector(length=dim, dtype=dtype)
+    scalar_t = wp.types.vector(length=2, dtype=dtype)
+    output_t = wp.types.vector(length=1, dtype=dtype)
     solve = quadratic_distance_function(dtype, dim, steps)
     arr = wp.array2d(dtype=dtype)
 

@@ -1,43 +1,39 @@
-from collections.abc import Callable
+"""Direction-specific I/O for coefficient-major buffers and local vectors."""
+
 from functools import cache
 from typing import Any
 
 import warp as wp
 
-from jnp_bounds.warp_kernels.common.types import wp_dtype
-
 
 @cache
-def _contiguous_2d_io(dtype):
-    """Unchecked scalar I/O for the contiguous buffers required by JAX FFI.
-
-    Compile-time coefficient strides let CUDA use base+constant addressing
-    instead of retaining one 64-bit address per coefficient through the math.
-    Factor the 64-bit query base separately from the constant coefficient offset.
-    """
-
+def _contiguous_2d_load(dtype: type) -> Any:
     @wp.func_native("return a.data[index];")
     def load(a: wp.array2d(dtype=dtype), index: wp.int64) -> dtype: ...
 
-    @wp.func_native("a.data[index] = value;")
-    def store(a: wp.array2d(dtype=dtype), index: wp.int64, value: dtype): ...
-
-    return load, store
+    return load
 
 
 @cache
-def _volatile_2d_load(dtype):
-    """Ordered re-read of a 2D element, for inputs needed again on a rare path.
+def _contiguous_2d_store(dtype: type) -> Any:
+    @wp.func_native("a.data[index] = value;")
+    def store(a: wp.array2d(dtype=dtype), index: wp.int64, value: dtype): ...
 
-    The compiler may neither reuse an earlier load of the same element nor move
-    this across stores, so no input has to stay live in registers for the path.
-    """
+    return store
+
+
+@cache
+def _volatile_2d_load(dtype: type, contiguous: bool) -> Any:
+    """Order retry loads across stores and prevent reuse of fast-path loads."""
     ctype, ptx, reg = ("float", "f32", "f") if dtype == wp.float32 else ("double", "f64", "d")
-
-    @wp.func_native(
-        f"""
-        {ctype}* p = ({ctype}*)((char*)a.data + (long long)row * a.strides[0]
-                                + (long long)col * a.strides[1]);
+    address = (
+        "a.data + index"
+        if contiguous
+        else f"({ctype}*)((char*)a.data + (long long)row * a.strides[0]"
+        " + (long long)col * a.strides[1])"
+    )
+    snippet = f"""
+        {ctype}* p = {address};
         #ifdef __CUDA_ARCH__
         {ctype} v;
         asm volatile("ld.global.{ptx} %0, [%1];" : "={reg}"(v) : "l"(p) : "memory");
@@ -46,93 +42,96 @@ def _volatile_2d_load(dtype):
         return *(volatile {ctype}*)p;
         #endif
         """
-    )
-    def load(a: wp.array2d(dtype=dtype), row: wp.int32, col: wp.int32) -> dtype: ...
+    if contiguous:
 
-    return load
+        @wp.func_native(snippet)
+        def load_packed(a: wp.array2d(dtype=dtype), index: wp.int64) -> dtype: ...
+
+        return load_packed
+
+    @wp.func_native(snippet)
+    def load_strided(a: wp.array2d(dtype=dtype), row: wp.int32, col: wp.int32) -> dtype: ...
+
+    return load_strided
 
 
-class ArrayAccessor:
-    """I/O between coefficient-major 2D arrays and thread-local vectors.
+@cache
+def array_reader(
+    io_len: int,
+    dtype: type,
+    batch: int,
+    *,
+    stride: int = 1,
+    offset: int = 0,
+    contiguous: bool = False,
+    volatile: bool = False,
+) -> Any:
+    """Read [coefficients, columns] into a local vector with the given stride.
 
-    The JAX adapter flattens query/feature axes: [C,B,H] becomes [C,B*H].
-    An outer FFI vmap stacks launches along the coefficient axis, so each
-    thread decomposes its ID into a launch index and a flattened column.
-    Storage and register buffers share one dtype.
+    An outer FFI vmap stacks launches on the coefficient axis. Packed buffers
+    use compile-time coefficient offsets from the 64-bit query base. Raw Warp
+    arrays can be strided. Volatile loads re-read inputs on a checked retry.
     """
+    if volatile and dtype not in (wp.float32, wp.float64):
+        raise ValueError("Volatile coefficient reads require float buffers")
+    load: Any = None
+    if volatile:
+        load = _volatile_2d_load(dtype, contiguous)
+    elif contiguous:
+        load = _contiguous_2d_load(dtype)
 
-    def __init__(
-        self,
-        io_len: int,
-        dtype: wp_dtype,
-        batch: int,
-        *,
-        contiguous: bool = False,
-        volatile: bool = False,
-    ):
-        if volatile and dtype not in (wp.float32, wp.float64):
-            raise ValueError("Volatile coefficient reads require float buffers")
-        self.contiguous = contiguous
-        self.volatile = volatile
-        self.io_len = io_len
-        self.dtype = dtype
-        self.batch = batch
-
-    def reader(self, buffer_stride: int, buffer_offset: int) -> Callable:
-        LENGTH = self.io_len
-        FEATURES = self.batch
-        CONTIGUOUS = self.contiguous
-        VOLATILE = self.volatile
-        load, _ = _contiguous_2d_io(self.dtype)
-        reload = _volatile_2d_load(self.dtype) if VOLATILE else None
-
-        @wp.func
-        def read_fn(input: wp.array2d(dtype=self.dtype), local_buffer: Any, tid: wp.int32) -> Any:
-            vmap_batch = tid / wp.int32(wp.static(FEATURES))
-            feature_idx = tid % wp.int32(wp.static(FEATURES))
-            row_offset = vmap_batch * wp.int32(wp.static(LENGTH))
-            for i in range(wp.static(LENGTH)):
-                coeff_idx = wp.int32(wp.static(i))
-                buffer_index = wp.static(i * buffer_stride + buffer_offset)
-                if wp.static(VOLATILE):
-                    local_buffer[buffer_index] = reload(input, row_offset + coeff_idx, feature_idx)
-                elif wp.static(CONTIGUOUS):
-                    index = (
-                        wp.int64(vmap_batch) * wp.int64(wp.static(LENGTH * FEATURES))
-                        + wp.int64(feature_idx)
-                        + wp.int64(wp.static(i * FEATURES))
-                    )
-                    local_buffer[buffer_index] = load(input, index)
+    @wp.func
+    def read(input: wp.array2d(dtype=dtype), local_buffer: Any, tid: wp.int32) -> Any:
+        vmap_batch = tid / wp.int32(wp.static(batch))
+        feature_idx = tid % wp.int32(wp.static(batch))
+        for i in range(wp.static(io_len)):
+            buffer_index = wp.static(i * stride + offset)
+            if wp.static(contiguous):
+                index = (
+                    wp.int64(vmap_batch) * wp.int64(wp.static(io_len * batch))
+                    + wp.int64(feature_idx)
+                    + wp.int64(wp.static(i * batch))
+                )
+                local_buffer[buffer_index] = load(input, index)
+            else:
+                row = vmap_batch * wp.int32(wp.static(io_len)) + wp.int32(wp.static(i))
+                if wp.static(volatile):
+                    local_buffer[buffer_index] = load(input, row, feature_idx)
                 else:
-                    local_buffer[buffer_index] = input[row_offset + coeff_idx, feature_idx]
-            return local_buffer
+                    local_buffer[buffer_index] = input[row, feature_idx]
+        return local_buffer
 
-        return read_fn
+    return read
 
-    def writer(self, buffer_stride: int, buffer_offset: int) -> Callable:
-        LENGTH = self.io_len
-        FEATURES = self.batch
-        CONTIGUOUS = self.contiguous
-        _, store = _contiguous_2d_io(self.dtype)
 
-        @wp.func
-        def write_fn(
-            output: wp.array2d(dtype=self.dtype), local_buffer: Any, tid: wp.int32
-        ) -> None:
-            vmap_batch = tid / wp.int32(wp.static(FEATURES))
-            feature_idx = tid % wp.int32(wp.static(FEATURES))
-            row_offset = vmap_batch * wp.int32(wp.static(LENGTH))
-            for i in range(wp.static(LENGTH)):
-                coeff_idx = wp.int32(wp.static(i))
-                buffer_index = wp.static(i * buffer_stride + buffer_offset)
-                if wp.static(CONTIGUOUS):
-                    index = (
-                        wp.int64(vmap_batch) * wp.int64(wp.static(LENGTH * FEATURES))
-                        + wp.int64(feature_idx)
-                        + wp.int64(wp.static(i * FEATURES))
-                    )
-                    store(output, index, local_buffer[buffer_index])
-                else:
-                    output[row_offset + coeff_idx, feature_idx] = local_buffer[buffer_index]
+@cache
+def array_writer(
+    io_len: int,
+    dtype: type,
+    batch: int,
+    *,
+    stride: int = 1,
+    offset: int = 0,
+    contiguous: bool = False,
+) -> Any:
+    """Write a possibly interleaved local vector to [coefficients, columns]."""
+    store = _contiguous_2d_store(dtype) if contiguous else None
 
-        return write_fn
+    @wp.func
+    def write(output: wp.array2d(dtype=dtype), local_buffer: Any, tid: wp.int32) -> None:
+        vmap_batch = tid / wp.int32(wp.static(batch))
+        feature_idx = tid % wp.int32(wp.static(batch))
+        for i in range(wp.static(io_len)):
+            buffer_index = wp.static(i * stride + offset)
+            if wp.static(contiguous):
+                index = (
+                    wp.int64(vmap_batch) * wp.int64(wp.static(io_len * batch))
+                    + wp.int64(feature_idx)
+                    + wp.int64(wp.static(i * batch))
+                )
+                store(output, index, local_buffer[buffer_index])
+            else:
+                row = vmap_batch * wp.int32(wp.static(io_len)) + wp.int32(wp.static(i))
+                output[row, feature_idx] = local_buffer[buffer_index]
+
+    return write
