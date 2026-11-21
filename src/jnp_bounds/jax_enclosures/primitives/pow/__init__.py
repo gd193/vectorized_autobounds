@@ -1,5 +1,6 @@
 """Static-exponent pow enclosures for JAX: x**p, sqrt, rsqrt and the real cube root."""
 
+from dataclasses import replace
 from functools import partial
 
 from jnp_bounds.jax_enclosures.primitives.pow.composition import COMPOSITION
@@ -41,6 +42,11 @@ INTEGER_IMPLEMENTATION = JaxImplementation(
             (2, degree2, pow_ratio_bounds),
             (3, degree3, pow_cubic_ratio_bounds),
         )
+    ),
+    compositions=(
+        replace(
+            COMPOSITION, compose=partial(COMPOSITION.compose, native="ipow"), params=("exponent",)
+        ),
     ),
     value_range=integer_image,
 )

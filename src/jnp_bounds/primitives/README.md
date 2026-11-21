@@ -29,7 +29,8 @@ Reciprocal is implemented by `pow` with static exponent -1: `native="pow"`
 preserves floating-power coefficients, while `native="reciprocal"` preserves
 ordinary `1/x`, `x**-1` and `jnp.reciprocal` forward/JVP semantics. Other `pow`
 variants use centered degree-two transfer where supported. `ipow` binds integer
-exponents other than the reciprocal spelling and uses generic composition.
+exponents other than the reciprocal spelling and shares the centered degree-two
+transfer.
 Warp factories make the parameter-value choice during setup; capability
 metadata describe parameter names, not value-specific acceleration.
 See the [chain analysis](../../../docs/nonlinear_chain_composition.md) for

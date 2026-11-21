@@ -92,7 +92,7 @@ endpoints are passed per output column; generic and quadratic secant transfer
 intersect them with the polynomial range. The bound walk propagates these
 actual-value intervals independently of polynomial coefficient storage.
 The reciprocal factory accepts static exponent -1 with `native="pow"` or
-`native="reciprocal"`; other powers use the centered transfer. Other
+`native="reciprocal"`; other powers, including native integer powers, use the centered transfer. Other
 degrees/dimensions use dispatch fallback. Fused composition updates both polynomial
 coefficients and the registered primitive’s output range in one launch; unfused
 composition updates the range in its second launch. The endpoint buffers pass

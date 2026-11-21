@@ -17,4 +17,10 @@ def implementation():
 
 
 def integer_implementation():
-    return INTEGER_POW.implementation(value_range=integer_image)
+    from ...common.composition import generic_composition_algorithm
+    from .composition import specialized_algorithm
+
+    return INTEGER_POW.implementation(
+        compositions=(specialized_algorithm(integer=True), generic_composition_algorithm()),
+        value_range=integer_image,
+    )

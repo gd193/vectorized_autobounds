@@ -272,6 +272,9 @@ def _compose_centered(inner, region, supplied_range, exponent, native):
         top = mul(numerator, mul(ia.square_finite_normal(invc), invu))
         top = _choose(zero_gradient, mul(a, ia.negative(mul(invc, invu))), top)
         valid &= ((c > 0) & (full.lower > 0)) | ((c < 0) & (full.upper < 0))
+    elif native == "ipow" and exponent == 2:
+        # u² - c² - 2cL = L² + (u + c + L)Q; the affine range encloses c+L.
+        top = add(gg, mul(add(full, linear), a))
     else:
         # u=c+l+q: the residual is R*l² + (S+R*l)*q.
         curve = pow_coefficient_bounds(c, full.lower, full.upper, 2, **params)
@@ -289,7 +292,7 @@ def _compose_centered(inner, region, supplied_range, exponent, native):
                 ia.reciprocal(cp),
             )
             secant = add(derivative, mul(curve, ia.subtract(full, c)))
-        if exponent >= 3 and int(exponent) == exponent and int(exponent) % 2:
+        if native != "ipow" and exponent >= 3 and int(exponent) == exponent and int(exponent) % 2:
             # The degree-one rule may require a single sign across the box.
             derivative = pow_coefficient_bounds(c, c, c, 1, **params)
             secant = _choose(

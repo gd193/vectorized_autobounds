@@ -782,7 +782,7 @@ ratio_points = [[1.0, 0.0], [1.0, -1.0], [0.0, 1.0], [0.0, 0.0], [-1.0, -2.0], [
 # Degree-2 composition quotients against the mathematical reference.
 # Compare explicit generic composition with the registered specializations.
 [quadratic_composition]
-algorithms = { softplus = ["generic", "softplus_cheap"], tanh = ["generic", "specialized"], sigmoid = ["generic", "specialized"], sin = ["generic", "specialized"], cos = ["generic", "specialized"], swish = ["generic", "specialized"], gelu = ["generic", "specialized"], exp = ["generic", "specialized"], log = ["generic", "specialized"], reciprocal = ["specialized"], pow_m1 = ["specialized"], sqrt = ["specialized"], rsqrt = ["specialized"], cbrt = ["specialized"], pow_half = ["specialized"], pow_5_2 = ["specialized"], pow_m5_2 = ["specialized"], pow_third = ["specialized"], pow_2 = ["specialized"], pow_3 = ["specialized"] }
+algorithms = { softplus = ["generic", "softplus_cheap"], tanh = ["generic", "specialized"], sigmoid = ["generic", "specialized"], sin = ["generic", "specialized"], cos = ["generic", "specialized"], swish = ["generic", "specialized"], gelu = ["generic", "specialized"], exp = ["generic", "specialized"], log = ["generic", "specialized"], reciprocal = ["specialized"], pow_m1 = ["specialized"], sqrt = ["specialized"], rsqrt = ["specialized"], cbrt = ["specialized"], pow_half = ["specialized"], pow_5_2 = ["specialized"], pow_m5_2 = ["specialized"], pow_third = ["specialized"], pow_2 = ["specialized"], pow_3 = ["specialized"], ipow_2 = ["specialized"], ipow_7 = ["specialized"], ipow_m2 = ["specialized"] }
 dimensions = [1, 2, 3]
 dtypes = ["float32", "float64"]
 centers = [-120.0, -100.0, -40.0, -2.0, 0.0, 2.0, 40.0, 100.0, 120.0]
@@ -824,6 +824,12 @@ restrict_storage = false
 centers = [0.5, 1.0, 2.0]
 states = [[0.0, -0.125, 0.25], [0.125, -0.03125, 0.0625]]
 boxes = [[-0.25, 0.25], [0.0, 0.0]]
+restrict_storage = false
+
+[quadratic_composition.primitives.ipow]
+centers = [-1.0, 1.0]
+states = [[0.0, -0.125, 0.25], [0.125, -0.03125, 0.0625]]
+boxes = [[-0.25, 0.25]]
 restrict_storage = false
 
 [quadratic_composition.primitives.cbrt]

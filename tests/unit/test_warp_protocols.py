@@ -158,7 +158,8 @@ for _primitive in _TRANSFERS:
     )
 for _algorithm in ("softplus_cheap", "specialized"):
     WARP_COMPOSITIONS["softplus"][_algorithm] = {1: _ALL, 2: _ALL, 3: (1,)}
-WARP_COMPOSITIONS["pow"]["specialized"] = {2: _ALL}
+for _primitive in ("pow", "ipow"):
+    WARP_COMPOSITIONS[_primitive]["specialized"] = {2: _ALL}
 for _primitive in ("exp", "log"):
     WARP_COMPOSITIONS[_primitive]["specialized"] = {2: _ALL}
 ALGORITHMS = sorted({a for compositions in WARP_COMPOSITIONS.values() for a in compositions})

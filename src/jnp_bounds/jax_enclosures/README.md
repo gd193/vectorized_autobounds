@@ -77,8 +77,9 @@ traced exponent raises. Domains: `x > 0` for fractional powers (`sqrt` also
 integer powers, and every region where `f^(d+1)` keeps one sign (e.g. `x**2`).
 Invalid lanes return NaN top coefficients. `1/x`, `x**-1` and `jnp.reciprocal`
 bind to the native reciprocal variant. Other `integer_pow_p` operations and
-`square_p` bind `ipow` with a static integer exponent. It uses generic composition and native
-integer-power fixed coefficients on JAX and Warp at degrees 1–3. Nonnegative
+`square_p` bind `ipow` with a static integer exponent. It uses native integer-power fixed
+coefficients on JAX and Warp, with generic composition at degrees 1–3 and
+the centered divided-difference transfer at degree 2. Nonnegative
 powers allow zero-crossing regions. Negative powers require a region strictly
 on one side of zero. Large exponents use the image of the normalized
 degree-d derivative for the remainder interval.

@@ -308,6 +308,7 @@ def test_specialized_power_declines_other_degrees(degree, dim, exponent, native)
         (lambda y: jnp.sqrt(y**2), 1, 1e-12),
         (lambda y: jnp.sqrt(jax.lax.pow(y, 2.0)), 1, 1e-12),
         (lambda y: jax.lax.pow(y, 1.5), 2, 0.034),
+        (lambda y: 2 - (y - 1) ** 2, 4, 0.16),
     ],
 )
 def test_positive_power_chain_width(step, depth, max_width, implementation):
