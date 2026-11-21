@@ -30,6 +30,7 @@ from jnp_bounds.warp_kernels import (
 )
 from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, enclosure_type
+from tests._helpers import assert_close
 from tests._primitive_references import PRIMITIVES
 
 pytestmark = pytest.mark.warp
@@ -48,14 +49,16 @@ def identity_factory(dtype):
     return enclose
 
 
-def register_warp_only(primitive, provider, *compositions):
+def register_warp_only(primitive, provider, *compositions, value_range=None):
     """Default Warp-only test provider with the identity scalar enclosure."""
     catalog.register(
         catalog.Provider(
             primitive,
             provider,
             warp=lambda: WarpImplementation(
-                enclosures=(WarpEnclosureSpec(1, identity_factory),), compositions=compositions
+                enclosures=(WarpEnclosureSpec(1, identity_factory),),
+                compositions=compositions,
+                value_range=value_range,
             ),
         ),
         default=True,
@@ -547,12 +550,24 @@ def composition_only_retry_factory(dtype, dim, degree, enclose):
     )
 
 
+@cache
+def identity_image_factory(dtype):
+    interval = dtype_to_vec2_map[dtype]
+
+    @wp.func
+    def image(value: interval) -> interval:
+        return value
+
+    return image
+
+
 register_warp_only(
     "test_retry",
     "test/retry",
     CompositionAlgorithm(
         "retry", composition_only_retry_factory, (CompositionCapability(1, (1,)),)
     ),
+    value_range=identity_image_factory,
 )
 
 
@@ -577,13 +592,26 @@ def test_composition_only_optimization_retries(dtype, fused, fixed_only):
     else:
         inner = MixedIntervalPolynomial.create(real, top, dim=1)
     region = Interval(jnp.array([-0.5], dtype=dtype), jnp.array([0.5], dtype=dtype))
-    actual = jax.jit(
+    actual, image = jax.jit(
         lambda p: compose_enclosure(
-            p, region, fused=fused, degree=1, primitive="test_retry", algorithm="retry"
+            p,
+            region,
+            fused=fused,
+            degree=1,
+            primitive="test_retry",
+            algorithm="retry",
+            return_value_range=True,
         )
     )(inner)
     np.testing.assert_array_equal(actual.real_coeffs, [[7.0, 1.0]])
     jax.tree.map(np.testing.assert_array_equal, actual.interval_coeffs, top)
+    # This provider's prepare context has no full range. The fallback encloses
+    # the original input polynomial on [-0.5, 0.5], even on the checked retry.
+    radius = 0.25 if fixed_only else 0.5
+    lower, upper = real[0] - radius, real[0] + radius
+    assert np.all(image.lower <= lower) and np.all(image.upper >= upper)
+    assert_close(image.lower, lower, n_ulp=1)
+    assert_close(image.upper, upper, n_ulp=1)
 
 
 @pytest.mark.parametrize("representation", [Interval, MidpointRadius, ScalarRadius])
@@ -640,8 +668,7 @@ def test_fixed_only_composition_normalizes_in_registers(
     jax.tree.map(np.testing.assert_array_equal, compiled(inner, region), compiled(dense, region))
 
     program = jax.make_jaxpr(call)(inner, region).jaxpr
-    # Dummy empty buffers may use broadcast_in_dim. Coefficient inputs must
-    # reach the calls directly or through a reshape of the original leaves.
+    # Coefficient inputs reach the calls directly or through a reshape.
     coefficient_vars = set(program.invars[:3])
     calls = []
     for eq in program.eqns:
@@ -651,11 +678,112 @@ def test_fixed_only_composition_normalizes_in_registers(
             assert eq.primitive.name == "reshape"
             coefficient_vars.update(eq.outvars)
     assert len(calls) == (1 if fused else 2)
-    for eq, index in zip(calls, [-1] if fused else [-3, -1], strict=True):
-        operand = eq.invars[index]
+    assert [len(eq.invars) for eq in calls] == ([3] if fused else [3, 6])
+    for eq in calls:
+        assert all(0 not in v.aval.shape for v in eq.invars)
+        operand = eq.invars[-1]
         assert operand in coefficient_vars
         assert operand.aval.shape == (stored, batch)
-    assert dict(calls[-1].params["input_output_aliases"]) == ({8: 0} if stored == fixed else {})
+    assert dict(calls[-1].params["input_output_aliases"]) == (
+        {(2 if fused else 5): 0} if stored == fixed else {}
+    )
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("fixed_only", [False, True])
+@pytest.mark.parametrize("with_bias,with_supplied", list(product((False, True), repeat=2)))
+def test_composition_ffi_active_inputs(fused, fixed_only, with_bias, with_supplied):
+    from jnp_bounds.warp_kernels import compose_enclosure
+
+    batch = 7
+    real = jnp.ones((3, batch), jnp.float32)
+    top = jnp.ones((0 if fixed_only else 3, batch), real.dtype)
+    inner = MixedIntervalPolynomial.create(real, Interval(top, top), dim=2)
+    region = Interval(-jnp.ones(2, real.dtype), jnp.ones(2, real.dtype))
+    bias = jnp.zeros(batch, real.dtype) if with_bias else None
+    actual = Interval(real[0], real[0]) if with_supplied else None
+
+    def call(p, z, b, y):
+        return compose_enclosure(
+            p,
+            z,
+            fused=fused,
+            primitive="exp",
+            algorithm="specialized",
+            bias=b,
+            supplied_range=y,
+            return_value_range=True,
+        )
+
+    program = jax.make_jaxpr(call)(inner, region, bias, actual).jaxpr
+    shared = [(2, 1)] * 2 + [(batch,)] * with_bias + [(1, batch)] * (2 * with_supplied)
+    coefficients = [(3, batch)] * (1 if fixed_only else 3)
+    expected = (
+        [shared + coefficients]
+        if fused
+        else [shared + coefficients, [*shared, (2, batch), (1, batch), (1, batch), *coefficients]]
+    )
+    calls = [eq for eq in program.eqns if eq.primitive.name == "ffi_call"]
+    assert [[v.aval.shape for v in eq.invars] for eq in calls] == expected
+    r_index = len(expected[-1]) - len(coefficients)
+    assert dict(calls[-1].params["input_output_aliases"]) == {
+        r_index + i: i for i in range(len(coefficients))
+    }
+    assert len(calls[-1].outvars) == 5
+
+
+@pytest.mark.parametrize(
+    "primitive,algorithm,params",
+    [
+        ("exp", "generic", ()),
+        ("exp", "specialized", ()),
+        ("log", "specialized", ()),
+        ("pow", "specialized", (("exponent", 0.5), ("native", "sqrt"))),
+        ("pow", "specialized", (("exponent", -1.0), ("native", "reciprocal"))),
+    ],
+)
+def test_composition_value_range_reuses_context(monkeypatch, primitive, algorithm, params):
+    from jnp_bounds.warp_kernels import compose_enclosure
+    from jnp_bounds.warp_kernels.common import degree_reduction
+
+    selection = {"primitive": primitive, "algorithm": algorithm, "params": params}
+    # Resolve the provider first. Building the wrapper must use its prepared
+    # context and must not request another polynomial range function.
+    get_composition_functions(wp.float32, 1, **selection)
+
+    def unexpected_range(*args):
+        pytest.fail("The wrapper requested a second polynomial range function")
+
+    monkeypatch.setattr(degree_reduction, "polynomial_range_function", unexpected_range)
+    reciprocal = ("native", "reciprocal") in params
+    # On [-1, 1], 4 + z has range [3, 5]. The reciprocal case uses
+    # 2 + 2*z + z**2, with exact range [1, 5] although the box reaches zero.
+    real = jnp.asarray([[2.0], [2.0]] if reciprocal else [[4.0], [1.0]], jnp.float32)
+    top = jnp.ones_like(real[:1]) if reciprocal else jnp.zeros_like(real[:1])
+    inner = MixedIntervalPolynomial.create(real, Interval(top, top), dim=1)
+    region = Interval(jnp.array([-1.0], real.dtype), jnp.array([1.0], real.dtype))
+    actual = Interval(
+        jnp.array([1.0 if reciprocal else 3.0], real.dtype), jnp.array([5.0], real.dtype)
+    )
+
+    def call(p, y):
+        return compose_enclosure(
+            p, region, fused=True, supplied_range=y, return_value_range=True, **selection
+        )
+
+    compiled = jax.jit(call)
+    _, prepared_image = compiled(inner, None)
+    _, supplied_image = compiled(inner, actual)
+    assert np.all(np.isfinite(ia.endpoints(supplied_image)))
+    if reciprocal:
+        # The specialized range includes outward rounding at the stationary
+        # point. Both images must enclose the mathematical range [1/5, 1].
+        for image in (prepared_image, supplied_image):
+            assert np.all(np.asarray(image.lower, dtype=np.float64) <= 1 / 5)
+            assert np.all(image.upper >= 1)
+        jax.tree.map(assert_close, prepared_image, supplied_image)
+    else:
+        jax.tree.map(np.testing.assert_array_equal, prepared_image, supplied_image)
 
 
 @pytest.mark.parametrize("stored_degree,has_intervals", [(2, True), (4, False)])

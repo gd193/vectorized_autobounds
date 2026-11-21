@@ -197,6 +197,9 @@ Exp/log reuse their degree-one padded scalar ratios and shared interval arithmet
 `compose_enclosure(..., return_value_range=True)` returns `(polynomial, Interval)`;
 the output range always uses separate endpoint buffers regardless of polynomial
 storage. Shared I/O handles allocation, outer `vmap` and compact feature groups.
+The image uses the supplied range when present. Otherwise the wrapper reuses
+the polynomial range in the declared `prepare` context's `full` field, or
+evaluates the polynomial range for providers that omit that field.
 The bound walk requests this output automatically from providers that support it.
 
 These functions can be embedded directly in external Warp kernels. Degree and

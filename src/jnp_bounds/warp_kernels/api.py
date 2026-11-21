@@ -361,24 +361,36 @@ def compose_enclosure(
             )
         raise ValueError("Stored fixed coefficients must be nonempty and fit the selected degree")
     batch = prod(shape)
-    # Feature-only bias repeats across queries; never materialize a [B,H] buffer.
-    feature_shape = shape[1:] if batched else shape
+    codec = interval_codec(type(inner.interval_coeffs))
+    region_features, zl, zu, region_options = _region_storage(codec, region, shape, batched=batched)
+    shared_inputs = (zl, zu)
+    bias_size = 0
+    # Feature-only bias repeats across queries.
     if bias is not None:
+        feature_shape = shape[1:] if batched else shape
         if bias.dtype != dtype:
             raise TypeError("Bias must have the coefficient dtype")
         bias = (bias if bias.ndim == 0 else jnp.broadcast_to(bias, feature_shape)).reshape(-1)
-    else:
-        bias = jnp.empty((0,), dtype=dtype)
+        bias_size = bias.size
+        if bias_size:
+            shared_inputs += (bias,)
+    if supplied_range is not None:
+        ia.validate(supplied_range)
+        if supplied_range.dtype != dtype:
+            raise TypeError("Supplied value range must have the coefficient dtype")
+        shared_inputs += tuple(
+            jnp.broadcast_to(endpoint, shape).reshape(1, batch)
+            for endpoint in ia.endpoints(supplied_range)
+        )
     real = inner.real_coeffs.reshape(stored[0], batch)
-    codec = interval_codec(type(inner.interval_coeffs))
-    components = codec.components(inner.interval_coeffs)
     vector_features = _vector_features(inner.interval_coeffs, shape) if codec.compact else 1
-    lower, upper = (
-        x.reshape(stored[1], batch // (vector_features if i and stored[1] else 1))
-        for i, x in enumerate(components)
-    )
-    coeff_inputs = (real,) if stored[1] == 0 else (real, lower, upper)
-    region_features, zl, zu, region_options = _region_storage(codec, region, shape, batched=batched)
+    coeff_inputs = (real,)
+    if stored[1]:
+        lower, upper = codec.components(inner.interval_coeffs)
+        coeff_inputs += (
+            lower.reshape(stored[1], batch),
+            upper.reshape(stored[1], batch // vector_features),
+        )
     build = partial(
         build_kernel,
         primitive=primitive,
@@ -388,32 +400,20 @@ def compose_enclosure(
         compute_dtype=compute_dtype,
         region_features=region_features,
         stored=stored,
-        bias_size=bias.size,
+        bias_size=bias_size,
+        supplied_range=supplied_range is not None,
         prepare_matmul=prepare_matmul,
         degree=degree,
         interval_representation=codec.representation,
         vector_features=vector_features,
         **region_options,
     )
-    if supplied_range is None:
-        actual_l = actual_u = jnp.empty((0, batch), dtype=dtype)
-    else:
-        ia.validate(supplied_range)
-        if supplied_range.dtype != dtype:
-            raise TypeError("Supplied value range must have the coefficient dtype")
-        actual_l, actual_u = (
-            jnp.broadcast_to(endpoint, shape).reshape(1, batch)
-            for endpoint in ia.endpoints(supplied_range)
-        )
-    build = partial(build, supplied_range=supplied_range is not None)
-    outer = (jnp.empty((0, batch), dtype=dtype),) * 3
     if not fused:
-        outer = build(batch, dtype, dim, "enclose")(
-            zl, zu, bias, actual_l, actual_u, real, lower, upper
-        )
+        outer = build(batch, dtype, dim, "enclose")(*shared_inputs, *coeff_inputs)
+        shared_inputs += tuple(outer)
     result = build(
         batch, dtype, dim, "fused" if fused else "compose", return_value_range=return_value_range
-    )(zl, zu, bias, actual_l, actual_u, *outer, *coeff_inputs)
+    )(*shared_inputs, *coeff_inputs)
     r, lo, hi = result[:3]
     image = Interval(*(x.reshape(shape) for x in result[3:])) if return_value_range else None
     if prepare_matmul:

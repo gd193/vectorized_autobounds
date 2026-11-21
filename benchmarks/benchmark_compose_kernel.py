@@ -54,16 +54,7 @@ def _bench_softplus(args):
             )
         ]
         buffers = [wp.array(x, device=device) for x in arrays]
-        buffers.insert(
-            2, wp.empty(0, dtype=wp.float64 if dtype == np.float64 else wp.float32, device=device)
-        )
-        buffers[3:3] = [
-            wp.empty(
-                (0, batch), dtype=wp.float64 if dtype == np.float64 else wp.float32, device=device
-            )
-            for _ in range(5)
-        ]
-        originals = [wp.clone(x) for x in buffers[8:]]
+        originals = [wp.clone(x) for x in buffers[2:]]
         start = time.perf_counter()
         kernel = build_kernel(
             batch,
@@ -79,7 +70,7 @@ def _bench_softplus(args):
         with wp.ScopedDevice(device):
             begin, end = wp.Event(enable_timing=True), wp.Event(enable_timing=True)
             for i in range(args.warmup + args.iters):
-                for dest, source in zip(buffers[8:], originals):
+                for dest, source in zip(buffers[2:], originals):
                     wp.copy(dest, source)
                 wp.record_event(begin)
                 wp.launch(kernel, dim=batch, inputs=buffers, block_dim=args.block_dim)

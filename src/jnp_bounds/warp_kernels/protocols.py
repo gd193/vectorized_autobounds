@@ -23,6 +23,8 @@ class TransferStages:
     """Register-local prepare/compose pair, with no launch or storage code.
 
     prepare(real, top, offset_lower, offset_upper) returns domain/probe context.
+    A declared context return type may expose full, the polynomial range before
+    restriction, for reuse by the interval-image rule.
     Optional restrict(context, center, actual_value_range) updates that context
     before enclose; each checked/unchecked path uses its own hook.
     compose(real, top, lower, upper, outer, context) returns real/top/probe.

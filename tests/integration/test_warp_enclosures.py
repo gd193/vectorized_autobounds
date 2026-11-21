@@ -239,7 +239,6 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
         program = jax.make_jaxpr(direct_call)(inner_batch, iv(zl, zu)).jaxpr
         # Adapter performs layout plumbing only, never endpoint arithmetic.
         assert {eq.primitive.name for eq in program.eqns} <= {
-            "empty",  # Zero-length absent-bias buffer; no device computation.
             "reshape",
             "transpose",
             "ffi_call",
@@ -250,8 +249,9 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
         calls = [eq for eq in program.eqns if eq.primitive.name == "ffi_call"]
         assert len(calls) == (1 if implementation == "warp_fused" else 2)
         # Output-only buffers must not be passed back as initialized inputs.
+        count = 3 if affine else 5
         assert [len(eq.invars) for eq in calls] == (
-            [9 if affine else 11] if implementation == "warp_fused" else [8, 9 if affine else 11]
+            [count] if implementation == "warp_fused" else [count, count + 3]
         )
         assert all(eq.invars[0].aval.shape == (dim, queries) for eq in calls)
         assert all(
@@ -340,14 +340,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
         wp.launch(
             native,
             dim=queries * features,
-            inputs=[
-                *buffers[:2],
-                wp.empty(0, dtype=wp.dtype_from_jax(dtype), device="cuda:0"),
-                wp.empty((0, features), dtype=wp.dtype_from_jax(dtype), device="cuda:0"),
-                wp.empty((0, features), dtype=wp.dtype_from_jax(dtype), device="cuda:0"),
-                *([wp.empty((0, features), dtype=wp.dtype_from_jax(dtype), device="cuda:0")] * 3),
-                *buffers[2:],
-            ],
+            inputs=buffers,
             device="cuda:0",
         )
         expected = (results[1].real_coeffs, *jax.tree.leaves(results[1].interval_coeffs))
@@ -416,7 +409,7 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
     options = {"fuse_fp": fuse_fp}
     reference = wp.kernel(enable_backward=False, module="unique", module_options=options)(reference)
     # Fresh kernels keep per-test compiler options isolated from cached ones.
-    build = partial(_build_kernel.__wrapped__, **SOFTPLUS)
+    build = partial(_build_kernel.__wrapped__, stored=(dim + 1, n), **SOFTPLUS)
 
     dt = np.dtype(dtype)
     info = np.finfo(dt)
@@ -439,8 +432,6 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
         np.moveaxis(x.reshape(len(x), queries, features), 0, 1).reshape(-1, features).copy()
         for x in (lo, hi, r, al, au)
     ]
-    empty_bias = wp.empty(0, dtype=wd, device="cuda:0")
-    empty_range = wp.empty((0, features), dtype=wd, device="cuda:0")
     outputs = []
     for kernel in (
         reference,
@@ -450,12 +441,7 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
         kernel.module.options.update(options)
         kernel.module.mark_modified()
         buffers = [wp.array(x, device="cuda:0") for x in host]
-        inputs = (
-            buffers
-            if kernel is reference
-            else [*buffers[:2], empty_bias, *([empty_range] * 5), *buffers[2:]]
-        )
-        wp.launch(kernel, dim=size, inputs=inputs, device="cuda:0")
+        wp.launch(kernel, dim=size, inputs=buffers, device="cuda:0")
         outputs.append([b.numpy() for b in buffers[2:]])
     # Same pathological inputs in coefficient-major buffers exercise volatile
     # reloads as well as the ordinary fast-path addressing.
@@ -466,7 +452,7 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
     wp.launch(
         kernel,
         dim=size,
-        inputs=[*buffers[:2], empty_bias, *([empty_range] * 5), *buffers[2:]],
+        inputs=buffers,
         device="cuda:0",
     )
     outputs.append(
@@ -499,7 +485,7 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
             wp.launch(
                 kernel,
                 dim=size,
-                inputs=[*buffers[:2], empty_bias, *([empty_range] * 5), *buffers[2:]],
+                inputs=buffers,
                 device="cuda:0",
             )
             prepared_outputs.append([b.numpy() for b in buffers[2:]])
@@ -640,13 +626,25 @@ def test_softplus_affine_graph_fusion(
     ffi = list(calls(program.jaxpr))
     per_layer = 1 if implementation == "warp_fused" else 2
     assert len(ffi) == 2 * per_layer
-    first_bias_shape = (0,) if consumer == "producer-no-bias" else (2,)
-    assert all(eq.invars[2].aval.shape == first_bias_shape for eq in ffi[:per_layer])
-    bias_shape = (0,) if consumer in ("shared-bias", "no-bias") else (2,)
-    assert all(eq.invars[2].aval.shape == bias_shape for eq in ffi[per_layer:])
-    if implementation == "warp_fused":
-        assert len(ffi[0].invars) == 9  # empty range/outer buffers; top block is output-only
-        assert len(ffi[1].invars) == 11
+    eligible = (
+        dtype == jnp.float32
+        and representation == "midpoint_radius"
+        and implementation == "warp_fused"
+        and consumer not in ("shared-activation", "late-point")
+    )
+    first_has_bias = consumer != "producer-no-bias"
+    second_has_bias = consumer not in ("shared-bias", "no-bias")
+    # The ordinary path receives the full coefficient layout when a biasless
+    # producer has no eligible prepared consumer.
+    first_count = 3 if first_has_bias or eligible else 5
+    for layer, has_bias, count in ((0, first_has_bias, first_count), (1, second_has_bias, 5)):
+        calls_for_layer = ffi[layer * per_layer : (layer + 1) * per_layer]
+        assert [len(eq.invars) for eq in calls_for_layer] == (
+            [count + has_bias] if per_layer == 1 else [count + has_bias, count + has_bias + 3]
+        )
+        assert all(0 not in v.aval.shape for eq in calls_for_layer for v in eq.invars)
+        if has_bias:
+            assert all(eq.invars[2].aval.shape == (2,) for eq in calls_for_layer)
     if not batched and consumer == "single":
         hooked = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options)
         jax.tree.map(np.testing.assert_array_equal, jax.jit(hooked)(w, b, x, **kwargs), got)
@@ -669,12 +667,6 @@ def test_softplus_affine_graph_fusion(
     monkeypatch.setattr(softplus, "build_kernel", record)
     fresh = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options)
     jax.make_jaxpr(fresh)(w, b, x, **kwargs)
-    eligible = (
-        dtype == jnp.float32
-        and representation == "midpoint_radius"
-        and implementation == "warp_fused"
-        and consumer not in ("shared-activation", "late-point")
-    )
     assert (2 in sizes) == eligible
 
 

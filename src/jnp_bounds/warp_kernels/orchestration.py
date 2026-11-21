@@ -1,5 +1,6 @@
 """Construct array kernels from selected register-local mathematical functions."""
 
+import linecache
 from functools import cache
 from typing import Any
 
@@ -79,6 +80,30 @@ def tiled_column(columns: int, batch: int):
 def allocated_kernel(kernel, batch: int, shapes: dict, return_jax_ffi_flag: bool):
     """FFI wrapper with FFI-allocated outputs, never aliased to inputs."""
     return wrap_ffi(kernel, (batch,), list(shapes), return_jax_ffi_flag, output_only_shapes=shapes)
+
+
+def _group_kernel(name: str, argnames: list[str], group: Any, arr: Any, bias_arr: Any) -> wp.Kernel:
+    """Expose only the buffers used by this specialization at launch."""
+    parameters = ", ".join(f"{arg}: {'bias_arr' if arg == 'bias' else 'arr'}" for arg in argnames)
+    *buffers, _ = group.input_types
+    # Compose uses distinct names for the fixed input and output even when
+    # they alias. Statically pruned array arguments can reuse the region array.
+    aliases = {"in_r": "r", "out_r": "r"} if "r" in argnames else {}
+    operands = [arg if arg in argnames else aliases.get(arg, "zl") for arg in buffers]
+    source = f"def {name}({parameters}):\n    group({', '.join(operands)}, wp.tid())\n"
+    # Warp reads the Python source for codegen and hashing. The name depends
+    # on the signature only, so specializations share linecache entries.
+    filename = f"<{__name__}.{name}({','.join(argnames)})>"
+    linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
+    namespace: dict[str, Any] = {
+        "__name__": __name__,
+        "wp": wp,
+        "group": group,
+        "arr": arr,
+        "bias_arr": bias_arr,
+    }
+    exec(compile(source, filename, "exec", dont_inherit=True), namespace)
+    return wp.kernel(enable_backward=False, module="unique", grid_stride=False)(namespace[name])
 
 
 def build_kernel(
@@ -180,14 +205,16 @@ def _build_kernel(
     primitive/algorithm/provider select registered device functions; params are
     the primitive's static parameters, sorted (name, value) pairs compiled in.
 
-    Fused mode accepts empty outer buffers; their loads are statically removed.
+    The signature orders region, optional bias and supplied range, outer
+    coefficients (compose only), coefficient inputs and outputs, then optional
+    image outputs.
     Arrays are flattened to (coefficients, batch) by the caller.
     Region arrays have the same trailing query shape, including under vmap,
     with each region column shared by region_features consecutive outputs.
     The loader fills missing terms with zeros and promotes fixed top-degree
     terms to point intervals in registers. Composition aliases buffers whose
     shapes match the output layout and allocates the other outputs through FFI.
-    Bias is a flattened feature buffer (empty when absent), added only to c0
+    Bias is an optional flattened feature buffer, added only to c0
     by the shared loader, including checked reloads. It is not stored separately.
     prepare_matmul is the next contraction length: store Q=alpha*abs(M)+beta*R
     instead of R. These outputs are prepared operands, NOT interval coefficients.
@@ -238,8 +265,15 @@ def _build_kernel(
     region_tid = shared_column(region_features)
 
     arr = wp.array2d(dtype=dtype)
-    bias_arr = wp.array(dtype=dtype)
+    bias_arr = wp.array(dtype=dtype) if bias_size else arr
     outer_t = enclosure_type(dtype, degree)
+    argnames = ["zl", "zu"]
+    if bias_size:
+        argnames.append("bias")
+    if supplied_range:
+        argnames += ["actual_l", "actual_u"]
+    if mode == "compose":
+        argnames += ["outer_r", "outer_l", "outer_u"]
 
     def loader(*, volatile: bool = False) -> Any:
         read_coefficients = coefficient_reader(
@@ -282,6 +316,7 @@ def _build_kernel(
     reload_range: Any = None
     store_range: Any = None
     input_range: Any = None
+    has_full = False
     if two_pass:
         # Volatile re-reads keep the fast path's inputs out of the retry's live registers.
         reload = loader(volatile=True)
@@ -292,9 +327,12 @@ def _build_kernel(
     if return_value_range:
         store_range = interval_writer(dtype, batch, contiguous=contiguous)
         if not supplied_range:
-            from .common.degree_reduction import polynomial_range_function
+            context_type = prepare_fast.adj.arg_types.get("return")
+            has_full = "full" in getattr(context_type, "vars", {})
+            if not has_full:
+                from .common.degree_reduction import polynomial_range_function
 
-            input_range = polynomial_range_function(dtype, dim, degree)
+                input_range = polynomial_range_function(dtype, dim, degree)
 
     if mode == "enclose":
         store_outer = coefficient_writer(
@@ -320,8 +358,8 @@ def _build_kernel(
             top[1] = bounds[1]
             return real, top
 
-        @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-        def enclose_kernel(
+        @wp.func
+        def enclose_group(
             zl: arr,
             zu: arr,
             bias: bias_arr,
@@ -333,8 +371,8 @@ def _build_kernel(
             out_r: arr,
             out_l: arr,
             out_u: arr,
+            group: wp.int32,
         ):
-            group = wp.tid()
             radius = outer_radii_t()
             for feature in range(wp.static(features)):
                 tid = group * wp.int32(wp.static(features)) + feature
@@ -364,13 +402,16 @@ def _build_kernel(
             if wp.static(codec.compact):
                 store_outer_radius(out_u, radius, group)
 
-        kernel = enclose_kernel
         output_only_shapes = {
             "out_r": (degree, batch),
             "out_l": (1, batch),
             "out_u": (1, groups),
         }
         outputs = list(output_only_shapes)
+        argnames.append("r")
+        if stored[1]:
+            argnames += ["al", "au"]
+        kernel = _group_kernel("enclose_kernel", argnames + outputs, enclose_group, arr, bias_arr)
     else:
         prepared_factors = None
         if prepare_matmul:
@@ -432,15 +473,19 @@ def _build_kernel(
             tid: wp.int32,
         ):
             real, top, lo, hi = load(zl, zu, in_r, al, au, bias, tid)
-            if wp.static(return_value_range):
-                if wp.static(supplied_range):
-                    actual = read_range(actual_l, actual_u, tid)
+            ctx = prepare_fast(real, top, lo, hi)
+            if wp.static(supplied_range and (return_value_range or restrict_fast is not None)):
+                actual = read_range(actual_l, actual_u, tid)
+                if wp.static(return_value_range):
+                    store_range(out_y_l, out_y_u, image(actual), tid)
+                if wp.static(restrict_fast is not None):
+                    ctx = restrict_fast(ctx, real[0], actual)
+            elif wp.static(return_value_range):
+                if wp.static(has_full):
+                    actual = ctx.full
                 else:
                     actual = input_range(real, top, lo, hi)
                 store_range(out_y_l, out_y_u, image(actual), tid)
-            ctx = prepare_fast(real, top, lo, hi)
-            if wp.static(supplied_range and restrict_fast is not None):
-                ctx = restrict_fast(ctx, real[0], read_range(actual_l, actual_u, tid))
             if wp.static(mode == "fused"):
                 outer = enclose(real[0], ctx.domain[0], ctx.domain[1])
             else:
@@ -508,149 +553,8 @@ def _build_kernel(
                 store_radius(au, radius, group)
 
         separate_real = stored[0] != num_real
-        if separate_real and return_value_range:
-
-            @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-            def compose_kernel(
-                zl: arr,
-                zu: arr,
-                bias: bias_arr,
-                actual_l: arr,
-                actual_u: arr,
-                outer_r: arr,
-                outer_l: arr,
-                outer_u: arr,
-                in_r: arr,
-                out_r: arr,
-                al: arr,
-                au: arr,
-                out_y_l: arr,
-                out_y_u: arr,
-            ):
-                compose_group(
-                    zl,
-                    zu,
-                    bias,
-                    actual_l,
-                    actual_u,
-                    outer_r,
-                    outer_l,
-                    outer_u,
-                    in_r,
-                    out_r,
-                    al,
-                    au,
-                    out_y_l,
-                    out_y_u,
-                    wp.tid(),
-                )
-
-        elif separate_real:
-
-            @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-            def compose_kernel(
-                zl: arr,
-                zu: arr,
-                bias: bias_arr,
-                actual_l: arr,
-                actual_u: arr,
-                outer_r: arr,
-                outer_l: arr,
-                outer_u: arr,
-                in_r: arr,
-                out_r: arr,
-                al: arr,
-                au: arr,
-            ):
-                compose_group(
-                    zl,
-                    zu,
-                    bias,
-                    actual_l,
-                    actual_u,
-                    outer_r,
-                    outer_l,
-                    outer_u,
-                    in_r,
-                    out_r,
-                    al,
-                    au,
-                    actual_l,
-                    actual_u,
-                    wp.tid(),
-                )
-
-        elif return_value_range:
-
-            @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-            def compose_kernel(
-                zl: arr,
-                zu: arr,
-                bias: bias_arr,
-                actual_l: arr,
-                actual_u: arr,
-                outer_r: arr,
-                outer_l: arr,
-                outer_u: arr,
-                r: arr,
-                al: arr,
-                au: arr,
-                out_y_l: arr,
-                out_y_u: arr,
-            ):
-                compose_group(
-                    zl,
-                    zu,
-                    bias,
-                    actual_l,
-                    actual_u,
-                    outer_r,
-                    outer_l,
-                    outer_u,
-                    r,
-                    r,
-                    al,
-                    au,
-                    out_y_l,
-                    out_y_u,
-                    wp.tid(),
-                )
-
-        else:
-
-            @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-            def compose_kernel(
-                zl: arr,
-                zu: arr,
-                bias: bias_arr,
-                actual_l: arr,
-                actual_u: arr,
-                outer_r: arr,
-                outer_l: arr,
-                outer_u: arr,
-                r: arr,
-                al: arr,
-                au: arr,
-            ):
-                compose_group(
-                    zl,
-                    zu,
-                    bias,
-                    actual_l,
-                    actual_u,
-                    outer_r,
-                    outer_l,
-                    outer_u,
-                    r,
-                    r,
-                    al,
-                    au,
-                    actual_l,
-                    actual_u,
-                    wp.tid(),
-                )
-
-        kernel = compose_kernel
+        argnames += ["in_r", "out_r"] if separate_real else ["r"]
+        argnames += ["al", "au"]
         outputs = ["out_r" if separate_real else "r", "al", "au"]
         output_only_shapes = {}
         if separate_real:
@@ -659,7 +563,9 @@ def _build_kernel(
             output_only_shapes.update(al=(n, batch), au=(n, groups))
         if return_value_range:
             outputs += ["out_y_l", "out_y_u"]
+            argnames += ["out_y_l", "out_y_u"]
             output_only_shapes.update(out_y_l=(1, batch), out_y_u=(1, batch))
+        kernel = _group_kernel("compose_kernel", argnames, compose_group, arr, bias_arr)
     return wrap_ffi(
         kernel,
         (groups,),

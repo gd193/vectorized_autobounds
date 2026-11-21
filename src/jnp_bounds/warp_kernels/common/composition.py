@@ -158,17 +158,18 @@ def composition_domain(dtype, dim, degree):
 
     @wp.struct
     class Context:
+        full: interval
         domain: interval
         probe: dtype
 
     @wp.func(module="unique")
     def prepare(r: real, a: top, lo: region, hi: region) -> Context:
-        domain = range_function(r, a, lo, hi)
-        if wp.isnan(domain[0]) or wp.isnan(domain[1]):
+        full = range_function(r, a, lo, hi)
+        if wp.isnan(full[0]) or wp.isnan(full[1]):
             domain = interval(dtype(wp.nan), dtype(wp.nan))
         else:
-            domain = interval(wp.min(domain[0], r[0]), wp.max(domain[1], r[0]))
-        return Context(domain, domain[0] + domain[1])
+            domain = interval(wp.min(full[0], r[0]), wp.max(full[1], r[0]))
+        return Context(full, domain, domain[0] + domain[1])
 
     @wp.func(module="unique")
     def restrict(ctx: Context, c: dtype, actual: interval) -> Context:
