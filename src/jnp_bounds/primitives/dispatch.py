@@ -86,15 +86,6 @@ def warp_algorithm(
     return None
 
 
-def _warp_layouts(dim: int, degree: int) -> frozenset[tuple[int, int]]:
-    """(fixed, interval) coefficient counts the Warp composition loaders accept."""
-    fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
-    top = dim_degree_to_coeff_len_cache[(dim, degree)] - fixed
-    # compose_enclosure moves fixed top-degree terms into point intervals
-    # before launch, just as it pads lower-degree fixed polynomials.
-    return frozenset(((fixed, top), (fixed, 0), (fixed + top, 0), (dim + 1, 0)))
-
-
 def plan(
     primitive: str,
     inner: MixedIntervalPolynomial,
@@ -112,19 +103,24 @@ def plan(
     provider = catalog.select(primitive, selection.providers)
     names = catalog.param_names(params)
     if selection.backend != "jax":
+        from jnp_bounds.warp_kernels.common.io.enclosures import supports_coefficient_layout
+
         layout = (inner.num_real_coeffs, inner.num_interval_coeffs)
         algorithm = (
             warp_algorithm(primitive, selection, inner.dtype, params)
             if inner.basis == "monomial"
             else None
         )
-        if algorithm is None or layout not in _warp_layouts(selection.dim, selection.degree):
-            raise NotImplementedError(
-                f"No {selection.backend} composition for {primitive} at degree "
-                f"{selection.degree}, dimension {selection.dim}, coefficient layout {layout} "
-                f"and parameters {sorted(names)}"
-            )
-        return WarpPlan(provider.id, algorithm, selection.backend == "warp_fused", params)
+        if algorithm is not None and inner.degree <= selection.degree:
+            fixed = dim_degree_to_coeff_len_cache[(selection.dim, selection.degree - 1)]
+            top = dim_degree_to_coeff_len_cache[(selection.dim, selection.degree)] - fixed
+            if supports_coefficient_layout(layout, (fixed, top)):
+                return WarpPlan(provider.id, algorithm, selection.backend == "warp_fused", params)
+        raise NotImplementedError(
+            f"No {selection.backend} composition for {primitive} at degree "
+            f"{selection.degree}, dimension {selection.dim}, coefficient layout {layout} "
+            f"and parameters {sorted(names)}"
+        )
     catalog.jax_enclosure(provider, selection.degree, inner.dtype, params)  # Fail before tracing.
     composition = provider.jax.composition(
         selection.algorithm, selection.degree, selection.dim, inner.dtype, names

@@ -9,11 +9,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import warp as wp
+from jax.extend.core import Var
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
 from jnp_bounds.primitives import catalog, dispatch
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial, ScalarRadius
+from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 from jnp_bounds.warp_kernels import (
     CompositionAlgorithm,
     CompositionCapability,
@@ -556,7 +558,8 @@ register_warp_only(
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("fused", [False, True])
-def test_composition_only_optimization_retries(dtype, fused):
+@pytest.mark.parametrize("fixed_only", [False, True])
+def test_composition_only_optimization_retries(dtype, fused, fixed_only):
     from jnp_bounds.warp_kernels import compose_enclosure
 
     functions = get_composition_functions(
@@ -565,8 +568,14 @@ def test_composition_only_optimization_retries(dtype, fused):
     assert functions.unchecked is not None
     assert functions.checked.prepare is functions.unchecked.prepare
     real = jnp.array([[-1.0, 1.0]], dtype=dtype)
-    top = Interval(jnp.array([[0.5, 0.5]], dtype=dtype), jnp.array([[1.0, 1.0]], dtype=dtype))
-    inner = MixedIntervalPolynomial.create(real, top, dim=1)
+    points = jnp.array([[0.5, 0.5]], dtype=dtype)
+    top = Interval(points, points if fixed_only else jnp.ones_like(points))
+    if fixed_only:
+        inner = MixedIntervalPolynomial.create(
+            jnp.concatenate((real, points)), Interval(points[:0], points[:0]), dim=1
+        )
+    else:
+        inner = MixedIntervalPolynomial.create(real, top, dim=1)
     region = Interval(jnp.array([-0.5], dtype=dtype), jnp.array([0.5], dtype=dtype))
     actual = jax.jit(
         lambda p: compose_enclosure(
@@ -575,6 +584,102 @@ def test_composition_only_optimization_retries(dtype, fused):
     )(inner)
     np.testing.assert_array_equal(actual.real_coeffs, [[7.0, 1.0]])
     jax.tree.map(np.testing.assert_array_equal, actual.interval_coeffs, top)
+
+
+@pytest.mark.parametrize("representation", [Interval, MidpointRadius, ScalarRadius])
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize(
+    "degree,stored_degree,with_range",
+    [
+        (2, 0, False),
+        (3, 0, False),
+        (2, 1, False),
+        (3, 1, False),
+        (1, 1, False),
+        (2, 2, True),
+        (3, 3, False),
+    ],
+)
+def test_fixed_only_composition_normalizes_in_registers(
+    representation, fused, degree, stored_degree, with_range
+):
+    from jnp_bounds.warp_kernels import compose_enclosure
+
+    dim, shape = 2, (2, 3)
+    batch = 6
+    fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
+    total = dim_degree_to_coeff_len_cache[dim, degree]
+    stored = dim_degree_to_coeff_len_cache[dim, stored_degree]
+    real = (jnp.arange(stored * batch, dtype=jnp.float32) + 1).reshape(stored, *shape) / 64
+    empty = ia.from_point(real[:0], like=representation)
+    inner = MixedIntervalPolynomial.create(real, empty, dim=dim)
+    padded = jnp.pad(real, ((0, total - stored), (0, 0), (0, 0)))
+    dense = MixedIntervalPolynomial.create(
+        padded[:fixed], ia.from_point(padded[fixed:], like=representation), dim=dim
+    )
+    if representation is MidpointRadius:
+        region = MidpointRadius(jnp.full(dim, 0.125, real.dtype), jnp.full(dim, 0.375, real.dtype))
+    else:
+        region = Interval(jnp.full(dim, -0.25, real.dtype), jnp.full(dim, 0.5, real.dtype))
+    backend = "warp_fused" if fused else "warp"
+    plan = dispatch.plan("exp", inner, dispatch.Selection(degree, dim, "generic", backend))
+    assert isinstance(plan, dispatch.WarpPlan) and plan.fused == fused
+
+    def call(poly, region):
+        return compose_enclosure(
+            poly,
+            region,
+            fused=fused,
+            degree=degree,
+            primitive="exp",
+            algorithm="generic",
+            return_value_range=with_range,
+        )
+
+    compiled = jax.jit(call)
+    jax.tree.map(np.testing.assert_array_equal, compiled(inner, region), compiled(dense, region))
+
+    program = jax.make_jaxpr(call)(inner, region).jaxpr
+    # Dummy empty buffers may use broadcast_in_dim. Coefficient inputs must
+    # reach the calls directly or through a reshape of the original leaves.
+    coefficient_vars = set(program.invars[:3])
+    calls = []
+    for eq in program.eqns:
+        if eq.primitive.name == "ffi_call":
+            calls.append(eq)
+        elif any(v in coefficient_vars for v in eq.invars if isinstance(v, Var)):
+            assert eq.primitive.name == "reshape"
+            coefficient_vars.update(eq.outvars)
+    assert len(calls) == (1 if fused else 2)
+    for eq, index in zip(calls, [-1] if fused else [-3, -1], strict=True):
+        operand = eq.invars[index]
+        assert operand in coefficient_vars
+        assert operand.aval.shape == (stored, batch)
+    assert dict(calls[-1].params["input_output_aliases"]) == ({8: 0} if stored == fixed else {})
+
+
+@pytest.mark.parametrize("stored_degree,has_intervals", [(2, True), (4, False)])
+@pytest.mark.parametrize("backend", ["warp", "warp_fused"])
+def test_dispatch_rejects_unsupported_composition_layout(stored_degree, has_intervals, backend):
+    from jnp_bounds.warp_kernels import compose_enclosure
+
+    dim, degree = 2, 3
+    total = dim_degree_to_coeff_len_cache[dim, stored_degree]
+    split = dim_degree_to_coeff_len_cache[dim, stored_degree - 1] if has_intervals else total
+    coeffs = jnp.ones((total,), dtype=jnp.float32)
+    inner = MixedIntervalPolynomial.create(coeffs[:split], ia.from_point(coeffs[split:]), dim=dim)
+    with pytest.raises(NotImplementedError, match="coefficient layout"):
+        dispatch.plan("exp", inner, dispatch.Selection(degree, dim, "generic", backend))
+    message = "selected top degree" if has_intervals else "Input degree exceeds"
+    with pytest.raises(ValueError, match=message):
+        compose_enclosure(
+            inner,
+            Interval(-jnp.ones(dim, coeffs.dtype), jnp.ones(dim, coeffs.dtype)),
+            fused=backend == "warp_fused",
+            degree=degree,
+            primitive="exp",
+            algorithm="generic",
+        )
 
 
 def test_builder_cache_keys_are_canonical():
@@ -605,6 +710,7 @@ def test_builder_cache_keys_are_canonical():
             compute_dtype=dtype,
             interval_representation=Interval,
             region_representation="endpoints",
+            stored=layout,
             **options,
         )
         assert kernel is not build_kernel(batch + 1, dtype, 1, **options)

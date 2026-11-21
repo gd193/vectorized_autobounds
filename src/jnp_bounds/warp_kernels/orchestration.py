@@ -15,6 +15,7 @@ from jnp_bounds.warp_kernels.common.io.enclosures import (
     coefficient_writer,
     interval_writer,
     region_reader,
+    supports_coefficient_layout,
     value_range_reader,
 )
 from jnp_bounds.warp_kernels.common.types import (
@@ -88,7 +89,7 @@ def build_kernel(
     return_jax_ffi_flag: bool = True,
     compute_dtype: Any = None,
     region_features: int = 1,
-    affine: bool = False,
+    stored: tuple[int, int] | None = None,
     interval_representation: str | type = Interval,
     bias_size: int = 0,
     prepare_matmul: int = 0,
@@ -105,7 +106,11 @@ def build_kernel(
     provider: str | None = None,
     params: tuple[tuple[str, Any], ...] = (),
 ) -> Any:
-    """Build the requested composition kernel for a flattened batch."""
+    """Build a composition kernel that reads stored coefficients into registers.
+
+    The default storage has fixed lower-degree terms and an interval top block.
+    Fixed-only storage is normalized to this layout by the kernel loader.
+    """
     dtype = as_warp_dtype(dtype)
     if compute_dtype is not None and as_warp_dtype(compute_dtype) != dtype:
         raise ValueError("Warp composition has not been audited for mixed precision")
@@ -115,6 +120,11 @@ def build_kernel(
         if region_representation is None
         else interval_codec(region_representation).representation
     )
+    num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
+    layout = (num_real, dim_degree_to_coeff_len_cache[(dim, degree)] - num_real)
+    stored = layout if stored is None else stored
+    if not supports_coefficient_layout(stored, layout):
+        raise ValueError(f"Stored coefficient layout {stored} does not fit target layout {layout}")
     return _build_kernel(
         batch,
         dtype,
@@ -122,7 +132,6 @@ def build_kernel(
         mode,
         return_jax_ffi_flag,
         region_features,
-        affine,
         interval_representation,
         bias_size,
         prepare_matmul,
@@ -133,6 +142,7 @@ def build_kernel(
         region_radius_features,
         supplied_range,
         return_value_range,
+        stored=stored,
         primitive=primitive,
         algorithm=algorithm,
         provider=provider,
@@ -148,7 +158,6 @@ def _build_kernel(
     mode: str = "fused",
     return_jax_ffi_flag: bool = True,
     region_features: int = 1,
-    affine: bool = False,
     interval_representation: str | type = Interval,
     bias_size: int = 0,
     prepare_matmul: int = 0,
@@ -160,6 +169,7 @@ def _build_kernel(
     supplied_range: bool = False,
     return_value_range: bool = False,
     *,
+    stored: tuple[int, int],
     primitive: str,
     algorithm: str,
     provider: str | None = None,
@@ -174,9 +184,9 @@ def _build_kernel(
     Arrays are flattened to (coefficients, batch) by the caller.
     Region arrays have the same trailing query shape, including under vmap,
     with each region column shared by region_features consecutive outputs.
-    affine=True constructs an empty top block as zeros in registers (degrees
-    2/3). For degree 1, normalize affine slopes into interval inputs first.
-    Top-degree outputs are allocated by FFI when affine=True.
+    The loader fills missing terms with zeros and promotes fixed top-degree
+    terms to point intervals in registers. Composition aliases buffers whose
+    shapes match the output layout and allocates the other outputs through FFI.
     Bias is a flattened feature buffer (empty when absent), added only to c0
     by the shared loader, including checked reloads. It is not stored separately.
     prepare_matmul is the next contraction length: store Q=alpha*abs(M)+beta*R
@@ -234,7 +244,7 @@ def _build_kernel(
     def loader(*, volatile: bool = False) -> Any:
         read_coefficients = coefficient_reader(
             dtype,
-            (num_real, 0 if affine else n),
+            stored,
             layout,
             batch,
             vector_features=features,
@@ -294,11 +304,10 @@ def _build_kernel(
             interval_representation=interval_representation,
             contiguous=contiguous,
         )
-        outer_radii_t: Any = None
+        outer_radii_t = wp.types.vector(length=1, dtype=dtype)
         max_outer_radius: Any = None
         store_outer_radius: Any = None
         if codec.compact:
-            outer_radii_t = wp.types.vector(length=1, dtype=dtype)
             max_outer_radius = radius_maximum(dtype, 1)
             store_outer_radius = array_writer(1, dtype, groups, contiguous=contiguous)
         oa_t = wp.types.vector(length=2, dtype=dtype)
@@ -326,8 +335,7 @@ def _build_kernel(
             out_u: arr,
         ):
             group = wp.tid()
-            if wp.static(codec.compact):
-                radius = outer_radii_t()
+            radius = outer_radii_t()
             for feature in range(wp.static(features)):
                 tid = group * wp.int32(wp.static(features)) + feature
                 real, top, lo, hi = load(zl, zu, r, al, au, bias, tid)
@@ -357,7 +365,12 @@ def _build_kernel(
                 store_outer_radius(out_u, radius, group)
 
         kernel = enclose_kernel
-        outputs = ["out_r", "out_l", "out_u"]
+        output_only_shapes = {
+            "out_r": (degree, batch),
+            "out_l": (1, batch),
+            "out_u": (1, groups),
+        }
+        outputs = list(output_only_shapes)
     else:
         prepared_factors = None
         if prepare_matmul:
@@ -372,13 +385,12 @@ def _build_kernel(
             contiguous=contiguous,
             prepared_matmul=prepared_factors,
         )
-        radii_t: Any = None
+        radii_t = wp.types.vector(length=n, dtype=dtype)
         max_radius: Any = None
         store_radius: Any = None
         read_outer: Any = None
         outer_struct: Any = None
         if codec.compact:
-            radii_t = wp.types.vector(length=n, dtype=dtype)
             max_radius = radius_maximum(dtype, n)
             store_radius = array_writer(n, dtype, groups, contiguous=contiguous)
         if mode == "compose":
@@ -411,14 +423,15 @@ def _build_kernel(
             outer_r: arr,
             outer_l: arr,
             outer_u: arr,
-            r: arr,
+            in_r: arr,
+            out_r: arr,
             al: arr,
             au: arr,
             out_y_l: arr,
             out_y_u: arr,
             tid: wp.int32,
         ):
-            real, top, lo, hi = load(zl, zu, r, al, au, bias, tid)
+            real, top, lo, hi = load(zl, zu, in_r, al, au, bias, tid)
             if wp.static(return_value_range):
                 if wp.static(supplied_range):
                     actual = read_range(actual_l, actual_u, tid)
@@ -435,21 +448,21 @@ def _build_kernel(
                 outer = outer_struct(oreal, otop)
             fast_real, fast_top, probe = compose_fast(real, top, lo, hi, outer, ctx)
             if wp.static(not two_pass):
-                return store(r, al, au, fast_real, fast_top, tid)
+                return store(out_r, al, au, fast_real, fast_top, tid)
             else:
                 # Checked retry re-reads only the current feature. Compact input
                 # radii are not overwritten until the entire vector is done.
                 if wp.isnan(probe):
-                    real2, top2, lo2, hi2 = reload(zl, zu, r, al, au, bias, tid)
+                    real2, top2, lo2, hi2 = reload(zl, zu, in_r, al, au, bias, tid)
                     ctx2 = prepare(real2, top2, lo2, hi2)
                     if wp.static(supplied_range and restrict is not None):
                         ctx2 = restrict(ctx2, real2[0], reload_range(actual_l, actual_u, tid))
                     if wp.static(mode == "fused"):
                         outer = enclose(real2[0], ctx2.domain[0], ctx2.domain[1])
                     checked_real, checked_top, _ = compose(real2, top2, lo2, hi2, outer, ctx2)
-                    return store(r, al, au, checked_real, checked_top, tid)
+                    return store(out_r, al, au, checked_real, checked_top, tid)
                 else:
-                    return store(r, al, au, fast_real, fast_top, tid)
+                    return store(out_r, al, au, fast_real, fast_top, tid)
 
         @wp.func
         def compose_group(
@@ -461,15 +474,15 @@ def _build_kernel(
             outer_r: arr,
             outer_l: arr,
             outer_u: arr,
-            r: arr,
+            in_r: arr,
+            out_r: arr,
             al: arr,
             au: arr,
             out_y_l: arr,
             out_y_u: arr,
             group: wp.int32,
         ):
-            if wp.static(codec.compact):
-                radius = radii_t()
+            radius = radii_t()
             for feature in range(wp.static(features)):
                 tid = group * wp.int32(wp.static(features)) + feature
                 current = compose_thread(
@@ -481,7 +494,8 @@ def _build_kernel(
                     outer_r,
                     outer_l,
                     outer_u,
-                    r,
+                    in_r,
+                    out_r,
                     al,
                     au,
                     out_y_l,
@@ -493,7 +507,80 @@ def _build_kernel(
             if wp.static(codec.compact):
                 store_radius(au, radius, group)
 
-        if return_value_range:
+        separate_real = stored[0] != num_real
+        if separate_real and return_value_range:
+
+            @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
+            def compose_kernel(
+                zl: arr,
+                zu: arr,
+                bias: bias_arr,
+                actual_l: arr,
+                actual_u: arr,
+                outer_r: arr,
+                outer_l: arr,
+                outer_u: arr,
+                in_r: arr,
+                out_r: arr,
+                al: arr,
+                au: arr,
+                out_y_l: arr,
+                out_y_u: arr,
+            ):
+                compose_group(
+                    zl,
+                    zu,
+                    bias,
+                    actual_l,
+                    actual_u,
+                    outer_r,
+                    outer_l,
+                    outer_u,
+                    in_r,
+                    out_r,
+                    al,
+                    au,
+                    out_y_l,
+                    out_y_u,
+                    wp.tid(),
+                )
+
+        elif separate_real:
+
+            @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
+            def compose_kernel(
+                zl: arr,
+                zu: arr,
+                bias: bias_arr,
+                actual_l: arr,
+                actual_u: arr,
+                outer_r: arr,
+                outer_l: arr,
+                outer_u: arr,
+                in_r: arr,
+                out_r: arr,
+                al: arr,
+                au: arr,
+            ):
+                compose_group(
+                    zl,
+                    zu,
+                    bias,
+                    actual_l,
+                    actual_u,
+                    outer_r,
+                    outer_l,
+                    outer_u,
+                    in_r,
+                    out_r,
+                    al,
+                    au,
+                    actual_l,
+                    actual_u,
+                    wp.tid(),
+                )
+
+        elif return_value_range:
 
             @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
             def compose_kernel(
@@ -520,6 +607,7 @@ def _build_kernel(
                     outer_r,
                     outer_l,
                     outer_u,
+                    r,
                     r,
                     al,
                     au,
@@ -554,6 +642,7 @@ def _build_kernel(
                     outer_l,
                     outer_u,
                     r,
+                    r,
                     al,
                     au,
                     actual_l,
@@ -562,27 +651,21 @@ def _build_kernel(
                 )
 
         kernel = compose_kernel
-        outputs = ["r", "al", "au"]
+        outputs = ["out_r" if separate_real else "r", "al", "au"]
+        output_only_shapes = {}
+        if separate_real:
+            output_only_shapes["out_r"] = (num_real, batch)
+        if stored[1] == 0:
+            output_only_shapes.update(al=(n, batch), au=(n, groups))
         if return_value_range:
             outputs += ["out_y_l", "out_y_u"]
-    if mode == "enclose":
-        output_only_shapes = {
-            "out_r": (degree, batch),
-            "out_l": (1, batch),
-            "out_u": (1, groups),
-        }
-    elif affine:
-        output_only_shapes = {"al": (n, batch), "au": (n, groups)}
-    else:
-        output_only_shapes = None
-    if return_value_range:
-        output_only_shapes = {
-            **(output_only_shapes or {}),
-            "out_y_l": (1, batch),
-            "out_y_u": (1, batch),
-        }
+            output_only_shapes.update(out_y_l=(1, batch), out_y_u=(1, batch))
     return wrap_ffi(
-        kernel, (groups,), outputs, return_jax_ffi_flag, output_only_shapes=output_only_shapes
+        kernel,
+        (groups,),
+        outputs,
+        return_jax_ffi_flag,
+        output_only_shapes=output_only_shapes or None,
     )
 
 

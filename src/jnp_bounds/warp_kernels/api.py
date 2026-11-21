@@ -9,6 +9,7 @@ import warp as wp
 
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
+from .common.io.enclosures import supports_coefficient_layout
 from .common.io.intervals import interval_codec
 from .orchestration import build_cubic_bound_kernel as build_cubic_bound_kernel
 from .orchestration import build_enclosure_kernel as build_enclosure_kernel
@@ -61,10 +62,7 @@ def _readable(poly, degree: int) -> bool:
         and poly.dtype in (jnp.dtype("float32"), jnp.dtype("float64"))
         and own is not None
         and 0 < own <= degree
-        and (
-            not poly.num_interval_coeffs
-            or (poly.num_real_coeffs, poly.num_interval_coeffs) == layout
-        )
+        and supports_coefficient_layout((poly.num_real_coeffs, poly.num_interval_coeffs), layout)
     )
 
 
@@ -308,10 +306,8 @@ def compose_enclosure(
     return_value_range also returns the primitive's interval image, computed in
     the composition launch. Without supplied_range its input range is computed
     from the polynomial in that launch. Separate endpoint buffers need no pack.
-    Affine inputs carry an empty quadratic block;
-    its exact-zero coefficients are constructed inside the kernel. Cubics
-    similarly pad affine inputs with a zero fixed quadratic coefficient;
-    linear inputs move fixed slopes into point intervals before launch.
+    Fixed-only coefficients are read as stored. The kernel fills missing terms
+    with zeros and promotes fixed top-degree terms to point intervals in registers.
     With batched=True, coefficients are [C,B,...] and regions [B,D]; only
     the small region buffer is transposed, never the coefficient arrays.
     """
@@ -356,31 +352,15 @@ def compose_enclosure(
         raise ValueError("Input degree exceeds the selected composition degree; reduce explicitly")
     num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
     n = dim_degree_to_coeff_len_cache[(dim, degree)] - num_real
-    if inner.num_interval_coeffs and (
-        inner.num_real_coeffs != num_real or inner.num_interval_coeffs != n
-    ):
-        raise ValueError(
-            "Interval coefficients must occupy exactly the selected top degree; "
-            "lower-degree interval terms cannot be promoted by padding"
-        )
-    batch = prod(shape)
-    # Normalize lower-degree fixed polynomials before crossing FFI. The kernel
-    # sees one layout for each degree; coefficients remain axis first.
-    if inner.num_real_coeffs > num_real:
-        if inner.num_interval_coeffs:
+    stored = (inner.num_real_coeffs, inner.num_interval_coeffs)
+    if not supports_coefficient_layout(stored, (num_real, n)):
+        if stored[1]:
             raise ValueError(
-                "Fixed coefficients above the selected split require explicit reduction"
+                "Interval coefficients must occupy exactly the selected top degree; "
+                "lower-degree interval terms cannot be promoted by padding"
             )
-        inner = MixedIntervalPolynomial.create(
-            inner.real_coeffs[:num_real],
-            ia.from_point(inner.real_coeffs[num_real:], like=inner.interval_coeffs),
-            dim=dim,
-        )
-    elif inner.num_real_coeffs < num_real:
-        padding = jnp.zeros((num_real - inner.num_real_coeffs, *shape), dtype=dtype)
-        inner = MixedIntervalPolynomial.create(
-            jnp.concatenate((inner.real_coeffs, padding)), inner.interval_coeffs, dim=dim
-        )
+        raise ValueError("Stored fixed coefficients must be nonempty and fit the selected degree")
+    batch = prod(shape)
     # Feature-only bias repeats across queries; never materialize a [B,H] buffer.
     feature_shape = shape[1:] if batched else shape
     if bias is not None:
@@ -389,16 +369,15 @@ def compose_enclosure(
         bias = (bias if bias.ndim == 0 else jnp.broadcast_to(bias, feature_shape)).reshape(-1)
     else:
         bias = jnp.empty((0,), dtype=dtype)
-    real = inner.real_coeffs.reshape(num_real, batch)
-    affine = inner.num_interval_coeffs == 0
+    real = inner.real_coeffs.reshape(stored[0], batch)
     codec = interval_codec(type(inner.interval_coeffs))
     components = codec.components(inner.interval_coeffs)
     vector_features = _vector_features(inner.interval_coeffs, shape) if codec.compact else 1
     lower, upper = (
-        x.reshape(0 if affine else n, batch // (vector_features if i else 1))
+        x.reshape(stored[1], batch // (vector_features if i and stored[1] else 1))
         for i, x in enumerate(components)
     )
-    coeff_inputs = (real,) if affine else (real, lower, upper)
+    coeff_inputs = (real,) if stored[1] == 0 else (real, lower, upper)
     region_features, zl, zu, region_options = _region_storage(codec, region, shape, batched=batched)
     build = partial(
         build_kernel,
@@ -408,7 +387,7 @@ def compose_enclosure(
         params=params,
         compute_dtype=compute_dtype,
         region_features=region_features,
-        affine=affine,
+        stored=stored,
         bias_size=bias.size,
         prepare_matmul=prepare_matmul,
         degree=degree,

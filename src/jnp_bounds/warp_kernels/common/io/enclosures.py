@@ -11,6 +11,12 @@ from .arrays import array_reader, array_writer
 from .intervals import interval_codec
 
 
+def supports_coefficient_layout(stored: tuple[int, int], target: tuple[int, int]) -> bool:
+    """Whether stored coefficients can be read into the target register layout."""
+    num_real, num_intv = stored
+    return stored == target or (num_intv == 0 and 0 < num_real <= sum(target))
+
+
 def coefficient_reader(
     dtype: Any,
     stored: tuple[int, int],
@@ -52,12 +58,10 @@ def _coefficient_reader(
     then missing coefficients are zero and fixed ones past the split become
     point intervals.
     """
+    if not supports_coefficient_layout(stored, target):
+        raise ValueError(f"Stored coefficient layout {stored} does not fit target layout {target}")
     num_real, num_intv = stored
     fixed, count = target
-    if num_intv and (num_real, num_intv) != target:
-        raise ValueError("Stored intervals must occupy exactly the target top block")
-    if not 0 < num_real <= fixed + count:
-        raise ValueError("Stored fixed coefficients must be nonempty and fit the target layout")
     codec = interval_codec(interval_representation)
     converted = codec.requires_conversion
     unpack: Any = codec.device_functions(dtype)[1] if converted else None
