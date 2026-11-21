@@ -14,13 +14,16 @@ warp_kernels/
 │   ├── composition.py        # reusable multiply/reduce and composition
 │   ├── degree_reduction.py   # monomial factoring, polynomial box range
 │   ├── polynomial_roots.py   # ray restriction, real roots and radius solvers
+│   ├── primitive.py          # specialize scalar functions by dtype and degree
 │   ├── scalar_enclosures.py  # scalar assembly, constant guards, turning-point rules
+│   ├── scalar_math.py        # shared scalar device math
+│   ├── transcendentals.py    # shared transcendental implementations
+│   ├── native_jax.py         # device math matching native JAX evaluation
 │   ├── interval_arithmetic.py # endpoint math, integer powers, conversion
 │   ├── types.py              # enclosure structs/coefficient adapters
 │   ├── ffi.py                # JAX FFI binding
 │   └── io/
 │       ├── arrays.py         # packed, strided and volatile access
-│       ├── coefficients.py   # coefficient buffer codecs
 │       ├── enclosures.py     # layout-normalizing readers, region reader, writer
 │       └── intervals.py      # native interval storage codecs
 └── primitives/
@@ -54,6 +57,20 @@ Composition reshapes coefficient buffers from `[C,B,H]` (coefficients, queries,
 neurons) to `[C,B*H]` at the Warp boundary and restores the original shape on
 return. Shared coefficient I/O uses these 2D buffers, including outer `vmap`
 launch offsets; polynomial dimension and degree are independent of array rank.
+Composition, stage and root builders take the flattened output count as `batch`.
+Builders canonicalize JAX and Warp dtype spellings to Warp types and codec names
+to their registered representation classes before caching. Feature counts affect
+interval indexing for compact storage, and its radius layout is keyed
+independently for regions.
+
+The `stored=(num_fixed, num_interval)` layout tells the loaders how many
+coefficient rows are present. Fixed-only inputs are padded with zeros and fixed
+terms in the target top block become point intervals, all in registers. The
+composition launch exposes the buffers used by its specialization. Its FFI
+signature omits absent inputs such as interval buffers for fixed-only inputs,
+bias and supplied ranges. The FFI aliases compatible fixed coefficient
+buffers or allocates outputs for the selected layout.
+
 For `ScalarRadius`, midpoint coefficients stay `[C,...,H]`, while radii stay
 `[C,...,1]`: each coefficient and query has its own equal-radius box. Scalar
 outputs use `vector_axis=None` and aligned radius storage. The FFI reads these
@@ -76,10 +93,11 @@ Exp, log, tanh, sigmoid, swish, exact GELU, pow and ipow support degrees 1–3 w
 Pow compiles its `exponent` and `native` parameters in; its fixed coefficients
 copy XLA's simplified GPU chain of the bound function (`common/native_jax.py`).
 Sin, cos, tanh, sigmoid, swish and exact GELU register the shared degree-2
-quadratic transfer (dimensions 1–3) under `softplus_cheap` and
+derivative-based quadratic transfer (dimensions 1–3) under `softplus_cheap` and
 `specialized`, matching JAX. Their `generic` algorithm is the fallback at
-degrees 1 and 3. Stored and fused composition share thread-local stages in
-`common/composition.py`, with primitive derivative/secant callbacks. See the
+degrees 1 and 3. Exp and log use a separate monotone quadratic transfer that
+uses scalar secant enclosures. Stored and fused composition share the
+thread-local stages in `common/composition.py`. See the
 [chain analysis](../../../docs/nonlinear_chain_composition.md) for formulas,
 numerical safeguards and measured costs.
 
@@ -88,9 +106,10 @@ algorithm, degree-two exp/log secant transfer in dimensions 1–3, and a sharp
 degree-two 1D reciprocal composer in `pow/composition.py`. Exp/log preserve
 native fixed terms even when the top interval is rejected. Log additionally
 requires the auxiliary linear path to be positive. Dynamic `supplied_range`
-endpoints are passed per output column. Generic transfer, quadratic secant
-transfers, specialized Softplus and reciprocal intersect them with their
-polynomial ranges. The bound walk propagates these actual-value intervals
+endpoints are passed per output column. The `restrict` hook intersects the
+applicable path with that interval in generic and quadratic transfers,
+specialized Softplus, and the sharp 1D reciprocal composer.
+The bound walk propagates these actual-value intervals
 independently of polynomial coefficient storage.
 The reciprocal factory accepts static exponent -1 with `native="pow"` or
 `native="reciprocal"`; other powers, including native integer powers, use the centered transfer. Other
@@ -98,8 +117,6 @@ degrees/dimensions use dispatch fallback. Fused composition updates both polynom
 coefficients and the registered primitive’s output range in one launch; unfused
 composition updates the range in its second launch. The endpoint buffers pass
 directly between nonlinearities without JAX image computation or packing kernels.
-When no independent input range exists, its polynomial range is computed inside
-the same kernel.
 
 `compose_enclosure(..., primitive=..., algorithm=..., fused=...)` selects an
 algorithm directly. Bound propagation (`composition_implementation="warp"` or
@@ -109,11 +126,13 @@ dimension and dtype, else its `generic` algorithm: the same fallback JAX makes
 when a composer declines. A primitive without a Warp provider, or an
 unsupported layout, raises; there is no fallback to JAX inside a Warp graph.
 
-Graph optimization can fuse a point bias into any eligible Warp elementwise
-transfer. For degree 2 in dimension 3, `warp_fused` can also prepare f32
-midpoint/radius coefficients for an adjacent dot with a point matrix. The
-grouped transfer forwards the input range through the bias and propagates any
-activation range through the dot.
+Graph optimization recognizes eligible registered elementwise transfers,
+including parameterized bindings. It can fold a point bias into a transfer
+with a single-use bias result. For degree 2 in dimension 3, `warp_fused` can also
+prepare f32 midpoint/radius coefficients for an adjacent dot with a point matrix
+on either side. This path requires a midpoint/radius region and a single-use
+transfer result. The grouped transfer forwards the input range through the bias
+and propagates any activation range through the dot.
 
 ## Register stages: products and box ranges
 
@@ -139,7 +158,7 @@ for many boxes).
 
 1. Add a primitive directory and cached `factory(dtype) -> wp.Function` returning
    `enclose(center, absolute_lower, absolute_upper)`. The result uses the degree's
-   struct from `common.types.get_enclosure_types(dtype)`. The current adapter
+   struct from `common.types.enclosure_type(dtype, degree)`. The current adapter
    family supports degrees 1–3; extending it is explicit.
 2. Describe it in an `implementation()` returning a `WarpImplementation` of
    `WarpEnclosureSpec` entries, and register it in `jnp_bounds.primitives.catalog`
@@ -205,8 +224,8 @@ Exp/log reuse their degree-one padded scalar ratios and shared interval arithmet
 the output range always uses separate endpoint buffers regardless of polynomial
 storage. Shared I/O handles allocation, outer `vmap` and compact feature groups.
 The image uses the supplied range when present. Otherwise the wrapper reuses
-the polynomial range in the declared `prepare` context's `full` field, or
-evaluates the polynomial range for providers that omit that field.
+the polynomial range in `ctx.full`, the `prepare` context's `full` field.
+Providers without that field evaluate the polynomial range in the same kernel.
 The bound walk requests this output automatically from providers that support it.
 
 These functions can be embedded directly in external Warp kernels. Degree and

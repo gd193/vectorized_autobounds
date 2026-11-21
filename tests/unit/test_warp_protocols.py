@@ -838,6 +838,9 @@ def test_builder_cache_keys_are_canonical():
             compute_dtype=dtype,
             interval_representation=Interval,
             region_representation="endpoints",
+            vector_features=4,
+            region_radius_dim=1,
+            region_radius_features=4,
             stored=layout,
             **options,
         )
@@ -861,13 +864,45 @@ def test_builder_cache_keys_are_canonical():
             *stage_args,
             interval_representation=MidpointRadius,
             region_representation=Interval,
+            vector_features=4,
+            operand_features=(4,),
+            region_radius_dim=1,
+            region_radius_features=4,
             return_jax_ffi_flag=False,
         )
         assert build_ray_roots_kernel(
             dtype, 1, 2, batch, layout, 1, "endpoints", False, return_jax_ffi_flag=False
         ) is build_ray_roots_kernel(
-            native, 1, 2, batch, layout, 1, Interval, False, return_jax_ffi_flag=False
+            native,
+            1,
+            2,
+            batch,
+            layout,
+            1,
+            Interval,
+            False,
+            vector_features=4,
+            return_jax_ffi_flag=False,
         )
+        for alias, representation in (("endpoints", Interval), ("midpoint_radius", MidpointRadius)):
+            assert build_enclosure_kernel(
+                "softplus", dtype, 2, interval_representation=alias
+            ) is build_enclosure_kernel(
+                "softplus", native, 2, interval_representation=representation, vector_features=4
+            )
+        compact = build_enclosure_kernel(
+            "softplus", dtype, 2, interval_representation="scalar_radius", vector_features=4
+        )
+        assert compact is build_enclosure_kernel(
+            "softplus", native, 2, interval_representation=ScalarRadius, vector_features=4
+        )
+        assert compact is not build_enclosure_kernel(
+            "softplus", native, 2, interval_representation=ScalarRadius
+        )
+        with pytest.raises(ValueError, match="vector_features must be positive"):
+            build_enclosure_kernel(
+                "softplus", native, 2, interval_representation=ScalarRadius, vector_features=0
+            )
         assert build_cubic_bound_kernel(
             dtype, batch, 6, return_jax_ffi_flag=False
         ) is build_cubic_bound_kernel(native, batch, 6, return_jax_ffi_flag=False)

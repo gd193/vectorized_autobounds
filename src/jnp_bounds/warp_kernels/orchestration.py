@@ -2,7 +2,7 @@
 
 import linecache
 from functools import cache
-from typing import Any
+from typing import Any, cast
 
 import jax.numpy as jnp
 import warp as wp
@@ -139,12 +139,8 @@ def build_kernel(
     dtype = as_warp_dtype(dtype)
     if compute_dtype is not None and as_warp_dtype(compute_dtype) != dtype:
         raise ValueError("Warp composition has not been audited for mixed precision")
-    interval_representation = interval_codec(interval_representation).representation
-    region_representation = (
-        interval_representation
-        if region_representation is None
-        else interval_codec(region_representation).representation
-    )
+    codec = interval_codec(interval_representation)
+    region_codec = codec if region_representation is None else interval_codec(region_representation)
     num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
     layout = (num_real, dim_degree_to_coeff_len_cache[(dim, degree)] - num_real)
     stored = layout if stored is None else stored
@@ -157,14 +153,14 @@ def build_kernel(
         mode,
         return_jax_ffi_flag,
         region_features,
-        interval_representation,
+        codec.representation,
         bias_size,
         prepare_matmul,
         degree,
-        vector_features,
-        region_representation,
-        region_radius_dim,
-        region_radius_features,
+        vector_features if codec.compact else 1,
+        region_codec.representation,
+        region_radius_dim if region_codec.compact and region_radius_dim != dim else None,
+        region_radius_features if region_codec.compact else 1,
         supplied_range,
         return_value_range,
         stored=stored,
@@ -187,8 +183,8 @@ def _build_kernel(
     bias_size: int = 0,
     prepare_matmul: int = 0,
     degree: int = 2,
-    vector_features: int = 1,
-    region_representation: str | type | None = None,
+    features: int = 1,
+    region_representation: type = Interval,
     region_radius_dim: int | None = None,
     region_radius_features: int = 1,
     supplied_range: bool = False,
@@ -247,7 +243,6 @@ def _build_kernel(
     fast = functions.unchecked or functions.checked
     prepare_fast, compose_fast = fast.prepare, fast.compose
     restrict, restrict_fast = functions.checked.restrict, fast.restrict
-    features = vector_features if codec.compact else 1
     groups = shared_columns(batch, "vector_features", features)
     region_batch = shared_columns(batch, "region_features", region_features)
     num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
@@ -290,7 +285,7 @@ def _build_kernel(
             dtype,
             dim,
             region_batch,
-            interval_representation=region_representation or interval_representation,
+            interval_representation=region_representation,
             radius_dim=region_radius_dim,
             radius_features=region_radius_features,
             contiguous=contiguous,
@@ -609,12 +604,9 @@ def build_stage_kernel(
     region_radius_features: int = 1,
 ) -> Any:
     """Build an array kernel for one register stage."""
-    interval_representation = interval_codec(interval_representation).representation
-    region_representation = (
-        interval_representation
-        if region_representation is None
-        else interval_codec(region_representation).representation
-    )
+    codec = interval_codec(interval_representation)
+    region_codec = codec if region_representation is None else interval_codec(region_representation)
+    radius_dim = region_radius_dim if region_codec.compact and region_radius_dim != dim else None
     return _build_stage_kernel(
         stage,
         as_warp_dtype(dtype),
@@ -623,13 +615,13 @@ def build_stage_kernel(
         stored,
         columns,
         region_columns,
-        interval_representation=interval_representation,
+        interval_representation=codec.representation,
         return_jax_ffi_flag=return_jax_ffi_flag,
-        vector_features=vector_features,
-        operand_features=operand_features,
-        region_representation=region_representation,
-        region_radius_dim=region_radius_dim,
-        region_radius_features=region_radius_features,
+        features=vector_features if codec.compact else 1,
+        operand_features=operand_features if codec.compact else (),
+        region_representation=region_codec.representation,
+        region_radius_dim=radius_dim,
+        region_radius_features=region_radius_features if region_codec.compact else 1,
     )
 
 
@@ -645,9 +637,9 @@ def _build_stage_kernel(
     *,
     interval_representation: str | type = "endpoints",
     return_jax_ffi_flag: bool = True,
-    vector_features: int = 1,
+    features: int = 1,
     operand_features: tuple[int, ...] = (),
-    region_representation: str | type | None = None,
+    region_representation: type = Interval,
     region_radius_dim: int | None = None,
     region_radius_features: int = 1,
 ) -> Any:
@@ -662,7 +654,6 @@ def _build_stage_kernel(
     if not len(stored) == len(columns) == len(stage.operands):
         raise ValueError("Each stage operand needs a stored layout and a column mapping")
     codec = interval_codec(interval_representation)
-    features = vector_features if codec.compact else 1
     groups = shared_columns(batch, "vector_features", features)
     storage: dict[str, Any] = {
         "interval_representation": interval_representation,
@@ -689,7 +680,7 @@ def _build_stage_kernel(
         dtype,
         dim,
         count,
-        interval_representation=region_representation or interval_representation,
+        interval_representation=region_representation,
         radius_dim=region_radius_dim,
         radius_features=region_radius_features,
         contiguous=return_jax_ffi_flag,
@@ -774,33 +765,53 @@ def _build_stage_kernel(
     return allocated_kernel(kernel, groups, shapes, return_jax_ffi_flag)
 
 
-@cache
 def build_enclosure_kernel(
-    primitive,
-    dtype,
-    degree,
-    provider=None,
-    params=(),
+    primitive: str,
+    dtype: Any,
+    degree: int,
+    provider: str | None = None,
+    params: tuple[tuple[str, Any], ...] = (),
     *,
-    interval_representation="endpoints",
-    vector_features=1,
-):
+    interval_representation: str | type = "endpoints",
+    vector_features: int = 1,
+) -> wp.Kernel:
     """Standalone array wrapper for any registered scalar enclosure factory.
 
     Raw Warp arrays: center/lower/upper [N], fixed coefficients [degree,N],
-    and top endpoints [1,N]. Scalar-radius input/output radius buffers have
+    and top coefficient buffers [1,N]. Scalar-radius input/output radius buffers have
     N/vector_features columns; launch N/vector_features threads. A thread
     computes a vector and reduces its radii without an expanded scratch buffer.
     The same mathematical factory can be embedded without arrays.
     """
-    from .registry import get_enclosure
-
-    enclose = get_enclosure(primitive, dtype, degree, provider, params)
     codec = interval_codec(interval_representation)
     features = vector_features if codec.compact else 1
     if features < 1:
         raise ValueError("vector_features must be positive")
-    pack, unpack = codec.device_functions(dtype)
+    return _build_enclosure_kernel(
+        primitive, as_warp_dtype(dtype), degree, provider, params, codec.representation, features
+    )
+
+
+@cache
+def _build_enclosure_kernel(
+    primitive: str,
+    dtype: type,
+    degree: int,
+    provider: str | None,
+    params: tuple[tuple[str, Any], ...],
+    interval_representation: type,
+    features: int,
+) -> wp.Kernel:
+    from .registry import get_enclosure
+
+    enclose = get_enclosure(primitive, dtype, degree, provider, params)
+    codec = interval_codec(interval_representation)
+    converted = codec.requires_conversion
+    pack: Any
+    unpack: Any
+    pack, unpack = codec.device_functions(dtype) if converted else (None, None)
+    radii_t = wp.types.vector(length=1, dtype=dtype)
+    max_radius: Any = radius_maximum(dtype, 1) if codec.compact else None
     interval = dtype_to_vec2_map[dtype]
     arr = wp.array(dtype=dtype)
     matrix = wp.array2d(dtype=dtype)
@@ -815,35 +826,32 @@ def build_enclosure_kernel(
         top_upper: matrix,
     ):
         group = wp.tid()
-        radius = dtype(0)
+        radius = radii_t()
         for feature in range(wp.static(features)):
             tid = group * wp.int32(wp.static(features)) + feature
             radius_column = tid
             if wp.static(codec.compact):
                 radius_column = group
             bounds = interval(lower[tid], upper[radius_column])
-            if wp.static(codec.requires_conversion):
+            if wp.static(converted):
                 bounds = unpack(bounds)
             outer = enclose(center[tid], bounds[0], bounds[1])
             # Struct fields are references; take top by value, since it is rebound
             # below and each feature of the loop binds a new enclosure.
             top = interval(outer.top[0], outer.top[1])
-            if wp.static(codec.requires_conversion):
+            if wp.static(converted):
                 top = pack(top)
             for i in range(wp.static(degree)):
                 real[i, tid] = outer.fixed[i]
             top_lower[0, tid] = top[0]
             if wp.static(codec.compact):
-                if wp.isnan(radius) or wp.isnan(top[1]):
-                    radius = dtype(wp.nan)
-                else:
-                    radius = wp.max(radius, top[1])
+                radius = max_radius(radius, radii_t(top[1]))
             else:
                 top_upper[0, tid] = top[1]
         if wp.static(codec.compact):
-            top_upper[0, group] = radius
+            top_upper[0, group] = radius[0]
 
-    return enclosure_kernel
+    return cast(wp.Kernel, enclosure_kernel)
 
 
 def build_ray_roots_kernel(
@@ -860,7 +868,7 @@ def build_ray_roots_kernel(
     return_jax_ffi_flag: bool = True,
 ) -> Any:
     """Build a ray restriction and root solver for the selected storage and layout."""
-    interval_representation = interval_codec(interval_representation).representation
+    codec = interval_codec(interval_representation)
     return _build_ray_roots_kernel(
         as_warp_dtype(dtype),
         dim,
@@ -868,9 +876,9 @@ def build_ray_roots_kernel(
         batch,
         stored,
         direction_features,
-        interval_representation,
+        codec.representation,
         lower_open,
-        vector_features=vector_features,
+        vector_features=vector_features if codec.compact and stored[1] else 1,
         return_jax_ffi_flag=return_jax_ffi_flag,
     )
 
