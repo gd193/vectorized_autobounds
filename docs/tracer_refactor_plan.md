@@ -35,7 +35,7 @@ API are removed from the current tree.
 | interpreter.py | Environment reads/writes, literals/constants, planned rule execution, recursive calls, query batching, result validation. No primitive-specific branches or Warp imports. |
 | intermediate_enclosures.py | Uniform transfer-rule table and adapters to existing arithmetic. Optional native batch rule; generic vmap adapter otherwise. Remove dead convolution implementation. |
 | primitives/bindings.py | Registration and resolution of direct primitives, operand-dependent bindings, and semantic composites. |
-| graph_optimizations.py | Existing bias/Softplus/matmul grouping, use-def checks, backend capability/shape eligibility, fused lowering. |
+| graph_optimizations.py | Bias, elementwise transfer and matmul grouping, use-def checks, backend eligibility, and fused lowering. |
 | Existing catalog.py, dispatch.py, enclosure_arithmetic.py | Mathematical provider identity, backend/algorithm selection, and polynomial operations respectively. |
 
 Use functions and small immutable records. Avoid an inheritance hierarchy or a generic pass-manager framework. Replace the old path and remove its unused graph-editor infrastructure once its behavioral tests have migrated; do not retain two tracers or compatibility shims.

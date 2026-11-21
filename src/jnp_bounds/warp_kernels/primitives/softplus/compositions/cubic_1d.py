@@ -1,31 +1,29 @@
 """Specialized degree-3 Softplus transfer in thread-local registers."""
 
-from functools import cache
-
 import warp as wp
 
 from jnp_bounds.warp_kernels.common.interval_arithmetic import (
     corrected_interval_arithmetic,
     interval_power_functions,
+    value_range_intersection,
 )
 from jnp_bounds.warp_kernels.common.types import (
     dtype_to_vec2_map,
     enclosure_type,
 )
-from jnp_bounds.warp_kernels.primitives.softplus import softplus_functions
+from jnp_bounds.warp_kernels.protocols import CompositionFunctions, TransferStages
 
 
-@cache
-def softplus_cubic_composition_functions(dtype: type, dim: int, unchecked: bool = False) -> tuple:
+def softplus_cubic_composition_functions(
+    dtype: type, dim: int, enclose: wp.Function
+) -> CompositionFunctions:
     """Signed 1D cubic quotient, reusable inside standalone or fused kernels."""
     if dim != 1:
         raise ValueError("Specialized cubic Softplus composition requires dimension 1")
-    if unchecked:
-        return softplus_cubic_composition_functions(dtype, dim, False)
     interval = dtype_to_vec2_map[dtype]
     add, _, point, mul, square, _, _, _ = corrected_interval_arithmetic(dtype)
     (cube,) = interval_power_functions(dtype)
-    enclose, _ = softplus_functions(dtype, 3)
+    intersect = value_range_intersection(dtype)
     outer_t = enclosure_type(dtype, 3)
     real_t = wp.types.vector(length=3, dtype=dtype)
     top_t = wp.types.vector(length=2, dtype=dtype)
@@ -36,7 +34,7 @@ def softplus_cubic_composition_functions(dtype: type, dim: int, unchecked: bool 
         domain: interval
         probe: dtype
 
-    @wp.func
+    @wp.func(module="unique")
     def prepare(r: real_t, a: top_t, lo: region_t, hi: region_t) -> Context:
         z = interval(lo[0], hi[0])
         delta = add(point(z, r[1]), add(point(square(z), r[2]), mul(interval(a[0], a[1]), cube(z))))
@@ -44,7 +42,13 @@ def softplus_cubic_composition_functions(dtype: type, dim: int, unchecked: bool 
         domain = interval(wp.min(r[0], full[0]), wp.max(r[0], full[1]))
         return Context(domain, domain[0] + domain[1])
 
-    @wp.func
+    @wp.func(module="unique")
+    def restrict(ctx: Context, c: dtype, actual: interval) -> Context:
+        ctx.domain = intersect(ctx.domain, actual)
+        ctx.probe = ctx.domain[0] + ctx.domain[1]
+        return ctx
+
+    @wp.func(module="unique")
     def compose(r: real_t, a: top_t, lo: region_t, hi: region_t, outer: outer_t, ctx: Context):
         result, top = real_t(), top_t()
         z, aa = interval(lo[0], hi[0]), interval(a[0], a[1])
@@ -62,4 +66,4 @@ def softplus_cubic_composition_functions(dtype: type, dim: int, unchecked: bool 
         top[1] = value[1]
         return result, top, ctx.probe
 
-    return prepare, enclose, compose
+    return CompositionFunctions(enclose, TransferStages(prepare, compose, restrict))

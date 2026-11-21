@@ -1,16 +1,6 @@
 """Softplus Warp implementation: scalar enclosures, the cheap transfer and generic composition."""
 
 from .enclosures import SOFTPLUS
-from .numerics import softplus_secant_function
-
-
-def softplus_functions(dtype: type, degree: int = 2) -> tuple:
-    """(enclose, secant) for embedding in arbitrary kernels.
-
-    enclose is the registered enclosure of this degree; secant is the native
-    secant slope the compositions share.
-    """
-    return SOFTPLUS.enclosure(dtype, degree), softplus_secant_function(dtype)
 
 
 def implementation():

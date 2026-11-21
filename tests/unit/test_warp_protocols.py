@@ -980,3 +980,58 @@ def test_coefficient_writer_returns_compact_components_only(representation, monk
     np.testing.assert_array_equal(lower.numpy()[:, 0], first)
     np.testing.assert_array_equal(upper.numpy()[:, 0], [-99.0, -99.0] if compact else second)
     np.testing.assert_array_equal(radii.numpy()[:, 0], second if compact else [-99.0, -99.0])
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize(
+    "primitive,degree,dim,real,top,actual",
+    [
+        ("softplus", 1, 1, [1.0], (-3.0, 3.0), (0.9, 1.1)),
+        ("softplus", 2, 1, [2.0, 1.0], (-8.0, 0.0), (1.0, 3.0)),
+        ("softplus", 2, 3, [2.0, 0.0, 0.0, 0.0], (0.0, 8.0), (2.0, 2.0)),
+        ("softplus", 3, 1, [2.0, 1.0, 0.0], (0.0, 8.0), (1.0, 3.0)),
+        ("pow", 2, 1, [1.0, 0.0], (-0.875, 1.0), (0.9, 2.0)),
+    ],
+)
+def test_specialized_transfer_uses_supplied_range(fused, primitive, degree, dim, real, top, actual):
+    from jnp_bounds.warp_kernels import compose_enclosure
+    from jnp_bounds.warp_kernels.common.composition import generic_composition_functions
+
+    params = (("exponent", -1.0), ("native", "reciprocal")) if primitive == "pow" else ()
+    if degree == 1:
+        stages = get_composition_functions(
+            wp.float32, dim, primitive=primitive, degree=degree, algorithm="specialized"
+        )
+        assert (
+            stages.checked
+            is generic_composition_functions(wp.float32, dim, degree, stages.enclose).checked
+        )
+
+    fixed = jnp.asarray(real, jnp.float32)
+    count = dim_degree_to_coeff_len_cache[dim, degree] - len(real)
+    coeffs = Interval(
+        jnp.zeros(count, fixed.dtype).at[0].set(top[0]),
+        jnp.zeros(count, fixed.dtype).at[0].set(top[1]),
+    )
+    inner = MixedIntervalPolynomial.create(fixed, coeffs, dim=dim)
+    region = Interval(-jnp.ones(dim, fixed.dtype), jnp.ones(dim, fixed.dtype))
+    tight_range = Interval(*(jnp.asarray(endpoint, fixed.dtype) for endpoint in actual))
+
+    def compose(supplied_range):
+        return compose_enclosure(
+            inner,
+            region,
+            fused=fused,
+            degree=degree,
+            primitive=primitive,
+            algorithm="specialized",
+            params=params,
+            supplied_range=supplied_range,
+        )
+
+    compiled = jax.jit(compose)
+    wide, narrow = compiled(None), compiled(tight_range)
+    np.testing.assert_array_equal(wide.real_coeffs, narrow.real_coeffs)
+    lo, hi = ia.endpoints(narrow.interval_coeffs)
+    assert np.all(np.isfinite((lo, hi))) and np.all(lo <= hi)
+    assert hi[0] - lo[0] < wide.interval_coeffs.upper[0] - wide.interval_coeffs.lower[0]

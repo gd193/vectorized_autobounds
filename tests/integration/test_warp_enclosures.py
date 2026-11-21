@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -11,7 +11,13 @@ import numpy as np
 import pytest
 import warp as wp
 
-from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
+from jnp_bounds.types import (
+    IntermediateEnclosure,
+    Interval,
+    IntervalRep,
+    MidpointRadius,
+    MixedIntervalPolynomial,
+)
 
 jax.config.update("jax_enable_x64", True)
 pytestmark = pytest.mark.warp
@@ -634,13 +640,13 @@ def test_softplus_affine_graph_fusion(
     )
     first_has_bias = consumer != "producer-no-bias"
     second_has_bias = consumer not in ("shared-bias", "no-bias")
-    # The ordinary path receives the full coefficient layout when a biasless
-    # producer has no eligible prepared consumer.
-    first_count = 3 if first_has_bias or eligible else 5
-    for layer, has_bias, count in ((0, first_has_bias, first_count), (1, second_has_bias, 5)):
+    # The first layer uses fixed-only coefficients and two independent range
+    # endpoints. The second receives interval coefficients and no supplied range.
+    for layer, has_bias in ((0, first_has_bias), (1, second_has_bias)):
         calls_for_layer = ffi[layer * per_layer : (layer + 1) * per_layer]
+        count = 5 + has_bias
         assert [len(eq.invars) for eq in calls_for_layer] == (
-            [count + has_bias] if per_layer == 1 else [count + has_bias, count + has_bias + 3]
+            [count] if per_layer == 1 else [count, count + 3]
         )
         assert all(0 not in v.aval.shape for eq in calls_for_layer for v in eq.invars)
         if has_bias:
@@ -872,3 +878,109 @@ def test_composition_and_roots_share_register_functions(dtype, degree, dim, repr
             eq for eq in jax.make_jaxpr(query)(inner).jaxpr.eqns if eq.primitive.name == "ffi_call"
         ]
         assert len(calls) == (3 if fused else 4)
+
+
+@pytest.mark.parametrize(
+    "activation,degree,dim,algorithm,backend,with_bias,with_dot,batched",
+    [
+        (jax.lax.tanh, 1, 3, "specialized", "warp", True, False, False),
+        (jax.lax.tanh, 2, 3, "specialized", "warp_fused", True, True, False),
+        (jax.lax.tanh, 3, 1, "specialized", "warp_fused", True, False, False),
+        (jax.nn.softplus, 2, 3, "specialized", "warp_fused", True, True, False),
+        (jax.lax.exp, 2, 3, "specialized", "warp_fused", True, True, True),
+        (jax.lax.log, 2, 3, "generic", "warp_fused", False, True, True),
+        (jax.lax.sqrt, 2, 3, "specialized", "warp_fused", True, True, False),
+        (
+            lambda x: jax.lax.pow(x, jnp.float32(1.5)),
+            2,
+            3,
+            "specialized",
+            "warp_fused",
+            True,
+            True,
+            True,
+        ),
+    ],
+    ids=["linear", "quadratic", "cubic", "softplus", "exp", "log", "sqrt", "pow"],
+)
+def test_generalized_activation_graph_fusion(
+    activation, degree, dim, algorithm, backend, with_bias, with_dot, batched
+):
+    from dataclasses import replace
+
+    from jnp_bounds import interval_arithmetic as ia
+    from jnp_bounds import tracing
+    from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
+    from jnp_bounds.intermediate_enclosures import constant_intermediate_enclosure
+    from jnp_bounds.interpreter import Context, Value, evaluate
+    from jnp_bounds.primitives import bindings
+    from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
+
+    dtype = jnp.float32
+    center = jnp.asarray([2.0, 3.0], dtype)
+    bias = jnp.asarray([0.2, -0.3], dtype)
+    weight = jnp.asarray([[0.3, -0.2], [0.1, 0.4]], dtype)
+    features = (3, 2) if batched else (2,)
+    box = cast(IntervalRep, MidpointRadius(jnp.zeros(dim, dtype), jnp.full(dim, 0.25, dtype)))
+    region = jax.tree.map(lambda v: jnp.broadcast_to(v, (3, dim)), box) if batched else box
+    fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
+    top = dim_degree_to_coeff_len_cache[dim, degree] - fixed
+    real = jnp.full((fixed, *features), 0.125, dtype).at[0].set(center)
+    interval = cast(
+        IntervalRep,
+        MidpointRadius(
+            jnp.full((top, *features), 0.25, dtype), jnp.full((top, *features), 0.125, dtype)
+        ),
+    )
+    polynomial = MixedIntervalPolynomial.create(real, interval, dim=dim)
+    center = jnp.broadcast_to(center, features)
+    # Independent range information survives the bias and reaches composition.
+    supplied = Interval(center - dtype(0.11), center + dtype(0.11))
+
+    def network(w, b, x):
+        activated = activation(b + x if with_bias else x)
+        if with_dot:
+            return w @ activated if with_bias else activated @ w
+        return activated
+
+    def make_arithmetic(local_region):
+        return TaylorEnclosureArithmetic(
+            degree,
+            local_region,
+            composition_algorithm=algorithm,
+            composition_implementation=backend,
+        )
+
+    registry = bindings.snapshot()
+    graph = tracing.plan(jax.make_jaxpr(network)(weight, bias, center.reshape(-1, 2)[0]), registry)
+    fused_operations = []
+    context = Context(
+        make_arithmetic(box),
+        make_arithmetic,
+        region,
+        registry,
+        batched=batched,
+        trace_hook=lambda op, *_: fused_operations.append(op),
+    )
+
+    def execute(poly, actual, w, b, *, optimize):
+        values = (
+            Value(constant_intermediate_enclosure(w, dim=dim, like=box), magnitude=jnp.abs(w)),
+            Value(constant_intermediate_enclosure(b, dim=dim, like=box)),
+            Value(IntermediateEnclosure(poly, actual), mapped=batched),
+        )
+        local = context if optimize else replace(context, optimize=False, trace_hook=None)
+        return evaluate(graph, values, local)[0].intermediate
+
+    got = jax.jit(partial(execute, optimize=True))(polynomial, supplied, weight, bias)
+    want = jax.jit(partial(execute, optimize=False))(polynomial, supplied, weight, bias)
+    assert len(fused_operations) == 1
+    operation = fused_operations[0]
+    with_static_exponent = any(eqn.primitive is jax.lax.pow_p for eqn in operation.eqns)
+    assert len(operation.invars) == 1 + with_bias + with_dot + with_static_exponent
+    assert np.all(np.isfinite(ia.endpoints(got.enclosure.interval_coeffs)))
+    jax.tree.map(np.testing.assert_array_equal, got.enclosure, want.enclosure)
+    if with_dot and activation not in (jax.lax.tanh, jax.nn.softplus):
+        assert got.trust_region is not None and want.trust_region is not None
+        assert np.all(np.isfinite(ia.endpoints(got.trust_region)))
+    jax.tree.map(np.testing.assert_array_equal, got.trust_region, want.trust_region)

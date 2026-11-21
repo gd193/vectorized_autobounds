@@ -49,10 +49,9 @@ def test_scalar_radius_standalone_compact_buffers(dtype, degree, strided):
     assert compact[2].nbytes * features == compact[1].nbytes
 
 
-def _build_launcher(wp_dtype, degree, enc_fn):
-    from jnp_bounds.warp_kernels import build_enclosure_kernel, get_enclosure
+def _build_launcher(wp_dtype, degree):
+    from jnp_bounds.warp_kernels import build_enclosure_kernel
 
-    assert enc_fn is get_enclosure("softplus", wp_dtype, degree)
     kernel = build_enclosure_kernel("softplus", wp_dtype, degree)
 
     def launch(n, center, lower, upper):
@@ -78,10 +77,7 @@ def test_softplus_peak_upper(dtype):
     """
     from mpmath import mp
 
-    from jnp_bounds.warp_kernels.primitives.softplus import softplus_functions
-
     wd = wp.float32 if dtype == np.float32 else wp.float64
-    enclose, _ = softplus_functions(wd)
     threshold = dtype(2.0 ** (-12 if dtype == np.float32 else -26))
     info = np.finfo(dtype)
     positive = np.concatenate(
@@ -101,7 +97,7 @@ def test_softplus_peak_upper(dtype):
     )
     peak_centers = np.concatenate([-positive, np.array([0], dtype=dtype), positive])
     extent = np.maximum(dtype(1), dtype(2) * np.abs(peak_centers))
-    peaks = _build_launcher(wd, 2, enclose)(len(peak_centers), peak_centers, -extent, extent)[:, 3]
+    peaks = _build_launcher(wd, 2)(len(peak_centers), peak_centers, -extent, extent)[:, 3]
     with mp.workdps(140):
         for c, upper in zip(peak_centers, peaks):
             a = mp.mpf(float(c))

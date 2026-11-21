@@ -1,6 +1,6 @@
 """Reusable polynomial composition, independent of primitive scalar formulas."""
 
-from functools import cache
+from functools import cache, partial
 
 import warp as wp
 
@@ -17,7 +17,13 @@ from ..protocols import (
     TransferStages,
 )
 from .degree_reduction import monomial_function, polynomial_range_function, reduction_layout
-from .interval_arithmetic import corrected_interval_arithmetic, value_range_intersection
+from .interval_arithmetic import (
+    corrected_interval_arithmetic,
+    normal_interval_arithmetic,
+    normal_product_function,
+    value_range_intersection,
+)
+from .primitive import WarpPrimitive
 from .types import dtype_to_vec2_map, enclosure_type
 
 
@@ -247,6 +253,18 @@ def generic_composition_algorithm(*, degrees=(1, 2, 3), dimensions=(1, 2, 3), dt
     )
 
 
+def _quadratic_layout_types(dtype: type, dim: int, degree: int):
+    if degree != 2 or dim not in (1, 2, 3):
+        raise ValueError("Quadratic transfer supports degree 2 in dimensions 1, 2, 3")
+    axes, pairs = quadratic_layout(dim)
+    indices = tuple(1 + axes.index(i) for i in range(dim))
+    n = len(pairs)
+    real_t = wp.types.vector(length=dim + 1, dtype=dtype)
+    top_t = wp.types.vector(length=2 * n, dtype=dtype)
+    region_t = wp.types.vector(length=dim, dtype=dtype)
+    return indices, pairs, real_t, top_t, region_t
+
+
 @cache
 def quadratic_transfer_functions(
     dtype: type,
@@ -255,10 +273,7 @@ def quadratic_transfer_functions(
     enclose: wp.Function,
     slope_range: wp.Function,
     secant_range: wp.Function | None = None,
-    *,
-    primitive=None,
-    positive_domain=False,
-):
+) -> CompositionFunctions:
     """Degree-2 transfer for u = c + l + q, in thread-local registers.
 
     B_ij = gamma_ij*Q*g_i*g_j + D*A_ij. Q encloses the outer quadratic
@@ -269,29 +284,11 @@ def quadratic_transfer_functions(
     Optional ``secant_range(linear, full)`` bounds the same divided difference;
     intersecting the bounds preserves their shared scalar interpretation.
     """
-    # Exp/log use their scalar secants, native fixed terms and finite-normal
-    # arithmetic. Other activations retain the derivative/optional secant cap.
-    monotone = primitive is not None
-    if monotone:
-        from .interval_arithmetic import normal_interval_arithmetic, normal_product_function
-
-        native = primitive.functions(dtype, 2)["native"]
-        ratio, top1 = primitive.ratio(dtype, 1), primitive.functions(dtype, 1)["top"]
-        normal, normal_add, _, normal_point, normal_mul, _, _, _ = normal_interval_arithmetic(dtype)
-        normal_product = normal_product_function(dtype)
-        range_fn = polynomial_range_function(dtype, dim, 2)
-    if degree != 2 or dim not in (1, 2, 3):
-        raise ValueError("Quadratic transfer supports degree 2 in dimensions 1, 2, 3")
-    add, _, point, mul, square, mul_nonneg, _, _ = corrected_interval_arithmetic(dtype)
-    if monotone:
-        add, point, mul = normal_add, normal_point, normal_mul
-    interval = dtype_to_vec2_map[dtype]
-    axes, pairs = quadratic_layout(dim)
-    indices = tuple(1 + axes.index(i) for i in range(dim))
+    indices, pairs, real_t, top_t, region_t = _quadratic_layout_types(dtype, dim, degree)
     n = len(pairs)
-    real_t = wp.types.vector(length=dim + 1, dtype=dtype)
-    top_t = wp.types.vector(length=2 * n, dtype=dtype)
-    region_t = wp.types.vector(length=dim, dtype=dtype)
+    interval = dtype_to_vec2_map[dtype]
+    intersect = value_range_intersection(dtype)
+    add, _, point, mul, square, mul_nonneg, _, _ = corrected_interval_arithmetic(dtype)
     outer_t = enclosure_type(dtype, 2)
 
     @wp.struct
@@ -308,91 +305,144 @@ def quadratic_transfer_functions(
         for i in range(wp.static(dim)):
             linear = add(linear, point(interval(lo[i], hi[i]), r[wp.static(indices[i])]))
         linear = add(interval(r[0], r[0]), linear)
-        if wp.static(monotone):
-            full = range_fn(r, a, lo, hi)
-            valid = True
-            for k in range(wp.static(dim)):
-                valid = (
-                    valid
-                    and normal(interval(lo[k], hi[k]))
-                    and lo[k] <= dtype(0)
-                    and hi[k] >= dtype(0)
+        for k in range(wp.static(n)):
+            i, j = wp.static(pairs[k][0]), wp.static(pairs[k][1])
+            ak = interval(a[2 * k], a[2 * k + 1])
+            if wp.static(i == j):
+                # square() returns 0 <= lower <= upper.
+                quadratic = add(quadratic, mul_nonneg(ak, square(interval(lo[i], hi[i]))))
+            else:
+                quadratic = add(
+                    quadratic, mul(ak, mul(interval(lo[i], hi[i]), interval(lo[j], hi[j])))
                 )
-            for k in range(wp.static(dim + 1)):
-                valid = valid and normal(interval(r[k], r[k]))
-            for k in range(wp.static(n)):
-                valid = (
-                    valid and normal(interval(a[2 * k], a[2 * k + 1])) and a[2 * k] <= a[2 * k + 1]
-                )
-            probe = dtype(0)
-            if not valid:
-                probe = dtype(wp.nan)
-        else:
-            for k in range(wp.static(n)):
-                i, j = wp.static(pairs[k][0]), wp.static(pairs[k][1])
-                ak = interval(a[2 * k], a[2 * k + 1])
-                if wp.static(i == j):
-                    # square() returns 0 <= lower <= upper.
-                    quadratic = add(quadratic, mul_nonneg(ak, square(interval(lo[i], hi[i]))))
-                else:
-                    quadratic = add(
-                        quadratic, mul(ak, mul(interval(lo[i], hi[i]), interval(lo[j], hi[j])))
-                    )
-            full = add(linear, quadratic)
-            probe = linear[0] + linear[1] + full[0] + full[1]
+        full = add(linear, quadratic)
+        probe = linear[0] + linear[1] + full[0] + full[1]
         domain = interval(wp.min(r[0], linear[0]), wp.max(r[0], linear[1]))
         return Context(linear, full, domain, probe)
 
     @wp.func(module="unique")
     def compose(r: real_t, a: top_t, lo: region_t, hi: region_t, outer: outer_t, ctx: Context):
         result = real_t()
-        zero_gradient, valid = False, True
-        if wp.static(monotone):
-            native_value, native_slope, _ = native(r[0])
-            result[0] = native_value
-            zero_gradient = True
-            valid = wp.isfinite(ctx.probe) and normal(ctx.full) and ctx.full[0] <= ctx.full[1]
-            valid = valid and normal(interval(native_value, native_value))
-            valid = (
-                valid and normal(interval(native_slope, native_slope)) and native_slope > dtype(0)
-            )
-            if wp.static(positive_domain):
-                valid = valid and ctx.full[0] > dtype(0) and ctx.linear[0] > dtype(0)
-            for k in range(wp.static(dim)):
-                result[k + 1] = native_slope * r[k + 1]
-                valid = valid and normal_product(native_slope, r[k + 1])
-                zero_gradient = zero_gradient and r[k + 1] == dtype(0)
-            d = interval(dtype(0), dtype(0))
-            if zero_gradient:
-                d = top1(r[0], ctx.full[0], ctx.full[1])
+        result[0] = outer.fixed[0]
+        for i in range(wp.static(dim)):
+            result[i + 1] = outer.fixed[1] * r[i + 1]
+        span_lo = wp.min(ctx.linear[0], ctx.full[0])
+        span_hi = wp.max(ctx.linear[1], ctx.full[1])
+        d = slope_range(span_lo, span_hi)
+        if wp.static(secant_range is not None):
+            cap = secant_range(ctx.linear, ctx.full)
+            lower = wp.max(d[0], cap[0])
+            upper = wp.min(d[1], cap[1])
+            if (
+                wp.isnan(d[0])
+                or wp.isnan(d[1])
+                or wp.isnan(cap[0])
+                or wp.isnan(cap[1])
+                or lower > upper
+            ):
+                d = interval(dtype(wp.nan), dtype(wp.nan))
             else:
-                left = ratio(ctx.linear[0], ctx.full[0])
-                right = ratio(ctx.linear[1], ctx.full[1])
-                if wp.static(positive_domain):
-                    d = interval(right[0], left[1])
-                else:
-                    d = interval(left[0], right[1])
+                d = interval(lower, upper)
+        top = top_t()
+        # NaN reaches this sum before any min/max could drop it.
+        probe = ctx.probe
+        for k in range(wp.static(n)):
+            i, j = wp.static(pairs[k][0]), wp.static(pairs[k][1])
+            value = mul(d, interval(a[2 * k], a[2 * k + 1]))
+            curve = point(point(outer.top, r[wp.static(indices[i])]), r[wp.static(indices[j])])
+            if wp.static(i != j):
+                curve = point(curve, dtype(2))
+            value = add(curve, value)
+            probe += value[0] + value[1]
+            top[2 * k] = value[0]
+            top[2 * k + 1] = value[1]
+        return result, top, probe
+
+    @wp.func(module="unique")
+    def restrict(ctx: Context, c: dtype, actual: interval) -> Context:
+        ctx.full = intersect(ctx.full, actual)
+        ctx.probe = ctx.linear[0] + ctx.linear[1] + ctx.full[0] + ctx.full[1]
+        return ctx
+
+    return CompositionFunctions(enclose, TransferStages(prepare, compose, restrict))
+
+
+@cache
+def monotone_quadratic_transfer_functions(
+    dtype: type,
+    dim: int,
+    degree: int,
+    enclose: wp.Function,
+    *,
+    primitive: WarpPrimitive,
+    positive_domain: bool = False,
+) -> CompositionFunctions:
+    """Degree-2 transfer with scalar secants and finite-normal arithmetic."""
+    indices, pairs, real_t, top_t, region_t = _quadratic_layout_types(dtype, dim, degree)
+    n = len(pairs)
+    interval = dtype_to_vec2_map[dtype]
+    intersect = value_range_intersection(dtype)
+    native = primitive.functions(dtype, 2)["native"]
+    ratio, top1 = primitive.ratio(dtype, 1), primitive.functions(dtype, 1)["top"]
+    normal, add, _, point, mul, _, _, _ = normal_interval_arithmetic(dtype)
+    normal_product = normal_product_function(dtype)
+    range_fn = polynomial_range_function(dtype, dim, degree)
+    outer_t = enclosure_type(dtype, 2)
+
+    @wp.struct
+    class Context:
+        linear: interval
+        full: interval
+        domain: interval
+        probe: dtype
+
+    @wp.func(module="unique")
+    def prepare(r: real_t, a: top_t, lo: region_t, hi: region_t) -> Context:
+        linear = interval(dtype(0), dtype(0))
+        for i in range(wp.static(dim)):
+            linear = add(linear, point(interval(lo[i], hi[i]), r[wp.static(indices[i])]))
+        linear = add(interval(r[0], r[0]), linear)
+        full = range_fn(r, a, lo, hi)
+        valid = True
+        for k in range(wp.static(dim)):
+            valid = (
+                valid and normal(interval(lo[k], hi[k])) and lo[k] <= dtype(0) and hi[k] >= dtype(0)
+            )
+        for k in range(wp.static(dim + 1)):
+            valid = valid and normal(interval(r[k], r[k]))
+        for k in range(wp.static(n)):
+            valid = valid and normal(interval(a[2 * k], a[2 * k + 1])) and a[2 * k] <= a[2 * k + 1]
+        probe = dtype(0)
+        if not valid:
+            probe = dtype(wp.nan)
+        domain = interval(wp.min(r[0], linear[0]), wp.max(r[0], linear[1]))
+        return Context(linear, full, domain, probe)
+
+    @wp.func(module="unique")
+    def compose(r: real_t, a: top_t, lo: region_t, hi: region_t, outer: outer_t, ctx: Context):
+        result = real_t()
+        native_value, native_slope, _ = native(r[0])
+        result[0] = native_value
+        zero_gradient = True
+        valid = wp.isfinite(ctx.probe) and normal(ctx.full) and ctx.full[0] <= ctx.full[1]
+        valid = valid and normal(interval(native_value, native_value))
+        valid = valid and normal(interval(native_slope, native_slope)) and native_slope > dtype(0)
+        if wp.static(positive_domain):
+            valid = valid and ctx.full[0] > dtype(0) and ctx.linear[0] > dtype(0)
+        for k in range(wp.static(dim)):
+            result[k + 1] = native_slope * r[k + 1]
+            valid = valid and normal_product(native_slope, r[k + 1])
+            zero_gradient = zero_gradient and r[k + 1] == dtype(0)
+        d = interval(dtype(0), dtype(0))
+        if zero_gradient:
+            d = top1(r[0], ctx.full[0], ctx.full[1])
         else:
-            result[0] = outer.fixed[0]
-            for i in range(wp.static(dim)):
-                result[i + 1] = outer.fixed[1] * r[i + 1]
-            span_lo = wp.min(ctx.linear[0], ctx.full[0])
-            span_hi = wp.max(ctx.linear[1], ctx.full[1])
-            d = slope_range(span_lo, span_hi)
-            if wp.static(secant_range is not None):
-                cap = secant_range(ctx.linear, ctx.full)
-                lower = wp.max(d[0], cap[0])
-                upper = wp.min(d[1], cap[1])
-                if (
-                    wp.isnan(d[0])
-                    or wp.isnan(d[1])
-                    or wp.isnan(cap[0])
-                    or wp.isnan(cap[1])
-                    or lower > upper
-                ):
-                    d = interval(dtype(wp.nan), dtype(wp.nan))
-                else:
-                    d = interval(lower, upper)
+            left = ratio(ctx.linear[0], ctx.full[0])
+            right = ratio(ctx.linear[1], ctx.full[1])
+            if wp.static(positive_domain):
+                d = interval(right[0], left[1])
+            else:
+                d = interval(left[0], right[1])
         top = top_t()
         # NaN reaches this sum before any min/max could drop it.
         probe = ctx.probe
@@ -411,13 +461,9 @@ def quadratic_transfer_functions(
             top[2 * k + 1] = value[1]
         return result, top, probe
 
-    intersect = value_range_intersection(dtype)
-
     @wp.func(module="unique")
     def restrict(ctx: Context, c: dtype, actual: interval) -> Context:
         ctx.full = intersect(ctx.full, actual)
-        if wp.static(not monotone):
-            ctx.probe = ctx.linear[0] + ctx.linear[1] + ctx.full[0] + ctx.full[1]
         return ctx
 
     return CompositionFunctions(enclose, TransferStages(prepare, compose, restrict))
@@ -466,15 +512,12 @@ def quadratic_transfer_algorithms(slope_factory, *, secant_factory=None):
 
 
 def monotone_quadratic_algorithms(primitive, *, positive_domain=False):
-    from functools import partial
-
     return (
         generic_composition_algorithm(),
         CompositionAlgorithm(
             "specialized",
             partial(
-                quadratic_transfer_functions,
-                slope_range=None,
+                monotone_quadratic_transfer_functions,
                 primitive=primitive,
                 positive_domain=positive_domain,
             ),

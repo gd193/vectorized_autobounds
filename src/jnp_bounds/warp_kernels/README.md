@@ -28,7 +28,6 @@ warp_kernels/
     │   ├── enclosures.py      # degree 1–3 scalar formulas
     │   ├── numerics.py        # shared transcendental/secant helpers
     │   └── compositions/
-    │       ├── linear.py
     │       ├── quadratic.py
     │       └── cubic_1d.py
     ├── exp/                   # scalar enclosures; quadratic secant + generic
@@ -45,7 +44,8 @@ warp_kernels/
 
 Softplus scalar enclosures support degrees 1–3 in f32/f64. Its `softplus_cheap`
 algorithm supports degrees 1/2 in dimensions 1–3 and degree 3 in dimension 1.
-Its explicit `generic` algorithm supports all three degrees in dimensions 1–3.
+Degree 1 uses the common generic transfer. The explicit `generic` algorithm
+supports all three degrees in dimensions 1–3.
 Algorithms independently declare degree/dimension/dtype support; scalar support
 alone implies no composition capability. Both launch modes use the same math.
 Storage and compute precision must match. Endpoint, midpoint/radius and
@@ -88,9 +88,10 @@ algorithm, degree-two exp/log secant transfer in dimensions 1–3, and a sharp
 degree-two 1D reciprocal composer in `pow/composition.py`. Exp/log preserve
 native fixed terms even when the top interval is rejected. Log additionally
 requires the auxiliary linear path to be positive. Dynamic `supplied_range`
-endpoints are passed per output column; generic and quadratic secant transfer
-intersect them with the polynomial range. The bound walk propagates these
-actual-value intervals independently of polynomial coefficient storage.
+endpoints are passed per output column. Generic transfer, quadratic secant
+transfers, specialized Softplus and reciprocal intersect them with their
+polynomial ranges. The bound walk propagates these actual-value intervals
+independently of polynomial coefficient storage.
 The reciprocal factory accepts static exponent -1 with `native="pow"` or
 `native="reciprocal"`; other powers, including native integer powers, use the centered transfer. Other
 degrees/dimensions use dispatch fallback. Fused composition updates both polynomial
@@ -107,6 +108,12 @@ algorithm directly. Bound propagation (`composition_implementation="warp"` or
 dimension and dtype, else its `generic` algorithm: the same fallback JAX makes
 when a composer declines. A primitive without a Warp provider, or an
 unsupported layout, raises; there is no fallback to JAX inside a Warp graph.
+
+Graph optimization can fuse a point bias into any eligible Warp elementwise
+transfer. For degree 2 in dimension 3, `warp_fused` can also prepare f32
+midpoint/radius coefficients for an adjacent dot with a point matrix. The
+grouped transfer forwards the input range through the bias and propagates any
+activation range through the dot.
 
 ## Register stages: products and box ranges
 

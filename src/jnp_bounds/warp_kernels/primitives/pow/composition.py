@@ -49,6 +49,7 @@ def reciprocal_functions(dtype: type, enclose: wp.Function) -> CompositionFuncti
     region = wp.types.vector(length=1, dtype=dtype)
     outer_type = enclosure_type(dtype, 2)
     normal_product = normal_product_function(dtype)
+    intersect = value_range_intersection(dtype)
 
     normal, add, safe_points, safe_point, safe_mul, square, reciprocal, divide = (
         normal_interval_arithmetic(dtype)
@@ -99,6 +100,7 @@ def reciprocal_functions(dtype: type, enclose: wp.Function) -> CompositionFuncti
         full: interval
         domain: interval
         probe: dtype
+        polynomial: interval
 
     @wp.func(module="unique")
     def prepare(r: real, a: top, lo: region, hi: region) -> Context:
@@ -128,11 +130,27 @@ def reciprocal_functions(dtype: type, enclose: wp.Function) -> CompositionFuncti
         probe = dtype(0)
         if not valid:
             probe = dtype(wp.nan)
-        return Context(full, domain, probe)
+        return Context(full, domain, probe, full)
+
+    @wp.func(module="unique")
+    def restrict(ctx: Context, c: dtype, actual: interval) -> Context:
+        full = intersect(ctx.full, actual)
+        ctx.full = full
+        ctx.domain = interval(wp.min(c, full[0]), wp.max(c, full[1]))
+        if not normal(full) or (ctx.domain[0] <= dtype(0) and ctx.domain[1] >= dtype(0)):
+            ctx.probe = dtype(wp.nan)
+        return ctx
 
     @wp.func(module="unique")
     def finite(value: interval) -> bool:
         return wp.isfinite(value[0]) and wp.isfinite(value[1])
+
+    @wp.func(module="unique")
+    def scale_quotient(numerator: interval, full: interval, invc2: interval) -> interval:
+        result = safe_mul(safe_mul(numerator, invc2), reciprocal(full))
+        if not normal(numerator) or not normal(result):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        return result
 
     @wp.func(module="unique")
     def quotient(
@@ -141,10 +159,7 @@ def reciprocal_functions(dtype: type, enclose: wp.Function) -> CompositionFuncti
         numerator = add(
             square(interval(g, g)), safe_point(add(safe_point(z, g), interval(-c, -c)), a)
         )
-        result = safe_mul(safe_mul(numerator, invc2), reciprocal(full))
-        if not normal(numerator) or not normal(result):
-            return interval(dtype(wp.nan), dtype(wp.nan))
-        return result
+        return scale_quotient(numerator, full, invc2)
 
     @wp.func(module="unique")
     def endpoint_quotient(c: dtype, g: dtype, a: dtype, z: dtype, invc2: interval) -> interval:
@@ -219,17 +234,31 @@ def reciprocal_functions(dtype: type, enclose: wp.Function) -> CompositionFuncti
         if not valid:
             bounds = top(dtype(wp.nan))
         else:
-            lower = bound(r[0], r[1], a[1], lo[0], hi[0], ctx.full, invc2, True)
-            upper = bound(r[0], r[1], a[0], lo[0], hi[0], ctx.full, invc2, False)
+            lower = bound(r[0], r[1], a[1], lo[0], hi[0], ctx.polynomial, invc2, True)
+            upper = bound(r[0], r[1], a[0], lo[0], hi[0], ctx.polynomial, invc2, False)
             if not normal(lower) or not normal(upper) or lower[0] > upper[1]:
                 bounds = top(dtype(wp.nan))
             else:
                 bounds[0] = lower[0]
                 bounds[1] = upper[1]
+                if ctx.full[0] > ctx.polynomial[0] or ctx.full[1] < ctx.polynomial[1]:
+                    # The unrestricted extrema use point denominators. Also bound
+                    # the quotient over all coefficients with the independent range
+                    # as denominator, then intersect the two enclosures.
+                    c, g = r[0], r[1]
+                    linear_minus_c = add(safe_point(interval(lo[0], hi[0]), g), interval(-c, -c))
+                    numerator = add(
+                        square(interval(g, g)), safe_mul(linear_minus_c, interval(a[0], a[1]))
+                    )
+                    limited = scale_quotient(numerator, ctx.full, invc2)
+                    if normal(limited):
+                        clipped = intersect(interval(bounds[0], bounds[1]), limited)
+                        bounds[0] = clipped[0]
+                        bounds[1] = clipped[1]
             probe = bounds[0] + bounds[1]
         return result, bounds, probe
 
-    return CompositionFunctions(enclose, TransferStages(prepare, compose))
+    return CompositionFunctions(enclose, TransferStages(prepare, compose, restrict))
 
 
 @cache

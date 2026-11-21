@@ -79,6 +79,15 @@ def _resolve_compute_dtype(precision_mode: str | None, storage_dtype: Any) -> An
     )
 
 
+def _warp_returns_value_range(
+    provider: catalog.Provider, compute_dtype: Any, params: catalog.Params
+) -> bool:
+    from jnp_bounds.warp_kernels.protocols import as_warp_dtype
+
+    image = catalog.warp_implementation(provider).value_range
+    return image is not None and image(as_warp_dtype(compute_dtype), **dict(params)) is not None
+
+
 def _jax_query_region(enclosure: TaylorEnclosure, region: IntervalRep) -> Interval:
     """Change query boxes [B,D] to coordinate-first [D,B,1,...]."""
     if (
@@ -327,19 +336,10 @@ class TaylorEnclosureArithmetic:
             selected = dispatch.plan(primitive, arg_enclosure, self.selection, params)
             if isinstance(selected, dispatch.WarpPlan):
                 from jnp_bounds.warp_kernels.api import compose_enclosure
-                from jnp_bounds.warp_kernels.protocols import as_warp_dtype
 
-                image_factory = catalog.warp_implementation(provider).value_range
-                with_range = (
-                    return_intermediate
-                    and image_factory is not None
-                    and image_factory(
-                        as_warp_dtype(
-                            _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
-                        ),
-                        **dict(selected.params),
-                    )
-                    is not None
+                compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
+                with_range = return_intermediate and _warp_returns_value_range(
+                    provider, compute_dtype, selected.params
                 )
                 result = compose_enclosure(
                     arg_enclosure,
@@ -351,7 +351,7 @@ class TaylorEnclosureArithmetic:
                     params=selected.params,
                     batched=query_region is not None,
                     fused=selected.fused,
-                    compute_dtype=_resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype),
+                    compute_dtype=compute_dtype,
                     supplied_range=arg_trust_region,
                     return_value_range=with_range,
                 )

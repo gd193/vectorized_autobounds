@@ -1,24 +1,23 @@
-"""Static selection of specialized Softplus transfer stages."""
+"""Static selection of Softplus transfer stages."""
 
 from functools import cache
 
-from ....protocols import CompositionFunctions, TransferStages
+import warp as wp
+
+from ....common.composition import generic_composition_functions
+from ....protocols import CompositionFunctions
 from .cubic_1d import softplus_cubic_composition_functions
-from .linear import softplus_linear_composition_functions
 from .quadratic import softplus_quadratic_composition_functions
 
 
 @cache
-def composition_factory(dtype: type, dim: int, degree: int, enclose) -> CompositionFunctions:
-    factories = {
-        1: softplus_linear_composition_functions,
-        2: softplus_quadratic_composition_functions,
-        3: softplus_cubic_composition_functions,
-    }
-    prepare, scalar, compose = factories[degree](dtype, dim, False)
-    assert scalar is enclose
-    unchecked = None
-    if degree == 2 and dim > 1:
-        prepare_fast, _, compose_fast = factories[degree](dtype, dim, True)
-        unchecked = TransferStages(prepare_fast, compose_fast)
-    return CompositionFunctions(enclose, TransferStages(prepare, compose), unchecked)
+def composition_factory(
+    dtype: type, dim: int, degree: int, enclose: wp.Function
+) -> CompositionFunctions:
+    if degree == 1:
+        return generic_composition_functions(dtype, dim, degree, enclose)
+    if degree == 2:
+        return softplus_quadratic_composition_functions(dtype, dim, enclose)
+    if degree == 3:
+        return softplus_cubic_composition_functions(dtype, dim, enclose)
+    raise ValueError("Softplus composition supports degrees 1, 2, 3")

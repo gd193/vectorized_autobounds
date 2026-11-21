@@ -1,30 +1,37 @@
 """Specialized degree-2 Softplus transfer in thread-local registers."""
 
-from functools import cache
-
 import warp as wp
 
 from jnp_bounds.polynomial_layout import quadratic_layout
 from jnp_bounds.warp_kernels.common.interval_arithmetic import (
     corrected_interval_arithmetic,
+    value_range_intersection,
 )
 from jnp_bounds.warp_kernels.common.types import (
     dtype_to_vec2_map,
     enclosure_type,
 )
-from jnp_bounds.warp_kernels.primitives.softplus import softplus_functions
+from jnp_bounds.warp_kernels.protocols import CompositionFunctions, TransferStages
+
+from ..numerics import softplus_secant_function
 
 
-@cache
 def softplus_quadratic_composition_functions(
-    dtype: type, dim: int, unchecked: bool = False
-) -> tuple:
+    dtype: type, dim: int, enclose: wp.Function
+) -> CompositionFunctions:
     """Existing quadratic transfer; its fast path has a checked retry."""
     if dim not in (1, 2, 3):
         raise ValueError("Softplus composition supports dimensions 1, 2, 3")
-    if unchecked and dim == 1:
-        return softplus_quadratic_composition_functions(dtype, dim, False)
-    enclose, secant = softplus_functions(dtype)
+    return CompositionFunctions(
+        enclose,
+        _quadratic_stages(dtype, dim, unchecked=False),
+        _quadratic_stages(dtype, dim, unchecked=True) if dim > 1 else None,
+    )
+
+
+def _quadratic_stages(dtype: type, dim: int, *, unchecked: bool) -> TransferStages:
+    secant = softplus_secant_function(dtype)
+    intersect = value_range_intersection(dtype)
     add, points, point, mul, square, mul_nonneg, nonneg_mul, point_nonneg = (
         corrected_interval_arithmetic(dtype, unchecked=unchecked)
     )
@@ -44,7 +51,7 @@ def softplus_quadratic_composition_functions(
         domain: interval
         probe: dtype
 
-    @wp.func
+    @wp.func(module="unique")
     def prepare(r: real_t, a: top_t, lo: region_t, hi: region_t) -> Context:
         linear = interval(dtype(0), dtype(0))
         quadratic = interval(dtype(0), dtype(0))
@@ -70,7 +77,18 @@ def softplus_quadratic_composition_functions(
             domain = interval(wp.min(domain[0], full[0]), wp.max(domain[1], full[1]))
         return Context(linear, full, domain, linear[0] + linear[1] + full[0] + full[1])
 
-    @wp.func
+    @wp.func(module="unique")
+    def restrict(ctx: Context, c: dtype, actual: interval) -> Context:
+        ctx.full = intersect(ctx.full, actual)
+        if wp.static(dim == 1):
+            ctx.domain = ctx.full
+            if not wp.isnan(ctx.full[0]):
+                ctx.domain = interval(wp.min(c, ctx.full[0]), wp.max(c, ctx.full[1]))
+        # Preserve an empty intersection in the probe used for the checked retry.
+        ctx.probe = ctx.linear[0] + ctx.linear[1] + ctx.full[0] + ctx.full[1]
+        return ctx
+
+    @wp.func(module="unique")
     def compose(r: real_t, a: top_t, lo: region_t, hi: region_t, outer: outer_t, ctx: Context):
         result = real_t()
         result[0] = outer.fixed[0]
@@ -136,4 +154,4 @@ def softplus_quadratic_composition_functions(
                 top = alternative
         return result, top, probe
 
-    return prepare, enclose, compose
+    return TransferStages(prepare, compose, restrict)
