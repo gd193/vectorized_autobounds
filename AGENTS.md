@@ -23,6 +23,48 @@
 - Keep exploratory diagnostics temporary and retain small bug regressions in
   existing suites. Preserve user files and useful research results.
 
+## Warp kernel architecture
+
+- Preserve the layer split (see `src/jnp_bounds/warp_kernels/README.md`):
+  `WarpPrimitive` and `TransferStages` contain register-local endpoint math
+  only and never inspect storage codecs, buffer shapes, or launches. Storage
+  packing (`IntervalCodec`), layout normalization (`supports_coefficient_layout`
+  + `coefficient_reader`), and addressing (`array_reader`/`array_writer`) live
+  in `common/io/`. JAX adapters (`warp_kernels/api.py`) only validate metadata
+  and reshape/transpose regions; never eagerly pad, slice, or broadcast
+  coefficients in JAX before FFI.
+- Canonicalize all builder and I/O cache keys *before* `@cache`: flattened
+  `batch: int`, `as_warp_dtype`, `interval_codec(...).representation`,
+  `stored` layout, and drop compact-only arguments when non-compact. Build
+  optional device helpers lazily and expose only active buffers across FFI
+  (via `_group_kernel`); never pass zero-row dummy arrays or duplicate kernel
+  templates for optional flags.
+- Keep `TransferStages` orthogonal and composable: split distinct mathematical
+  algorithms into separate factories rather than `wp.static` behavioral forks,
+  implement `restrict` wherever an independent value range can tighten bounds,
+  and expose `Context.full` so `return_value_range` reuses the prepared range
+  instead of recomputing `polynomial_range_function`.
+- Generalize graph optimizations (`graph_optimizations.py`) through
+  `bindings.Registry`, `dispatch.plan`, and codec/dtype/layout predicates—never
+  primitive-name or algorithm-name allowlists. Fused graph lowerings must
+  forward `supplied_range`, `return_value_range`, and `compute_dtype` cleanly.
+- **Anti-bolt-on rule (stop and push back):** Do not silently code around an
+  awkward seam just to keep a diff small. You have explicit permission to stop
+  and flag architectural degradation whenever a task would force:
+  (a) primitive/algorithm hardcoding in orchestration or graph fusion,
+  (b) zero-row dummy FFI buffers or copy-pasted kernel templates,
+  (c) duplicated JAX/Warp layout, codec, or range logic,
+  (d) multi-way `wp.static` behavioral forks in one stage factory, or
+  (e) cache-key divergence or PTX register/local-memory regressions.
+  Surface the mismatch to the user and propose extending or refactoring the
+  shared abstraction (updating all callers with no shims) before proceeding.
+- **Structural contract tests:** Back every architectural invariant with a
+  failing-fast test in `tests/unit/test_warp_protocols.py` (canonical cache
+  keys, zero JAX coefficient preprocessing ops, active-only FFI signatures,
+  single polynomial-range evaluation, capability contracts) plus offline
+  PTX/register checks when kernels change. New Warp capabilities or invariants
+  must add or extend a contract test so future drift fails tests directly.
+
 ## Core research issue: width growth through matmuls
 
 - Target loss of cross-neuron dependence and signed cancellation when interval
