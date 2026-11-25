@@ -25,22 +25,25 @@
 
 ## Uniform composition interface (non-negotiable, permanent)
 
-- Every primitive composition kernel has the same inputs and outputs, in JAX
-  and in Warp: generic or specialized, every transfer, every candidate, every
-  primitive. Different inputs for different kernels are forbidden. This
+- Every primitive composition has the same inputs and outputs, in JAX and
+  Warp, generic or specialized, every flavour, every primitive: input is the
+  Taylor enclosure (fixed coefficients below degree d, interval coefficients
+  at degree d), the box X it is composed over, and the optional supplied
+  range Y; output is the composed Taylor enclosure in the same form.
+  Different inputs or outputs for different compositions are forbidden. This
   library is built on that uniformity.
-- The graph (planner, executors, Warp builder, graph fusion) treats a
-  composition as opaque. It must not know or branch on whether a composition
-  is generic or specialized, which specialized flavour it is, or what a kernel
-  computes internally. No per-algorithm signatures, extra arguments, side
-  channels, or flags threaded through the graph for one kind of kernel.
-- A kernel never receives another kernel's output (e.g. a base box or the
-  current selection) as input. If an algorithm seems to need that, it is one
-  kernel, not two.
+- The graph (interpreter, `taylor_bounds`, planner, Warp builder, graph
+  fusion) only calls "compose f with this enclosure over X and Y". It treats
+  a composition as opaque: it must not know or branch on whether a
+  composition is generic or specialized, which specialized flavour it is, or
+  how it computes its result. Transfers, candidates, boxes and selection are
+  private to each composition implementation (they may share helpers) and
+  never appear in the graph's interface. No per-algorithm signatures, extra
+  arguments, side channels, or flags threaded through the graph.
 - Any deviation found in code, review, or a delegated diff must be flagged to
   the user and purged immediately, never accepted as a documented exception or
   deferred. Reviewers check this first. Back it with a contract test in
-  `tests/unit/test_warp_protocols.py` that fails on any signature mismatch.
+  `tests/unit/test_warp_protocols.py` that fails on any interface mismatch.
 
 ## Warp kernel architecture
 
