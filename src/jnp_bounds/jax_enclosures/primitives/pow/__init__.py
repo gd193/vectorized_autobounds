@@ -73,8 +73,8 @@ INTEGER_IMPLEMENTATION = JaxImplementation(
     hooks=CompositionHooks(
         partial(_fixed, native="ipow"),
         centered=partial(power_centered, native="ipow"),
-        reciprocal_valid=partial(reciprocal_valid, native="ipow"),
-        candidates=(("reciprocal_extrema", partial(reciprocal_extrema, native="ipow")),),
+        reciprocal_valid=reciprocal_valid,
+        candidates=(("reciprocal_extrema", reciprocal_extrema),),
     ),
     value_range=integer_image,
 )

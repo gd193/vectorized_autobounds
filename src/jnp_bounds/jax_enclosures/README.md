@@ -24,30 +24,20 @@ Scalar results carry static `dim=1`; composition preserves the inner polynomial'
 input dimension, independently of its output shape. Dispatch rejects mismatched
 polynomial, selection and region dimensions before device execution.
 
-Composition uses an offset box `X` and an optional absolute argument range
-`Y`. `dispatch.plan` binds the same static transfer and candidate rows as Warp
-for supported working layouts.
+Every JAX composition exposes `compose(P, X, Y) -> (enclosure, range)` for
+the input Taylor enclosure, offset box and optional supplied argument range.
+Both backends select compositions using the same capability rules. JAX
+accepts coefficient-major arrays with query and feature axes.
 
-`composition/parts.py` normalizes the layout and prepares `c = P(0)`, the
-linear part `l`, the remainder `q = P - c - l`, and the ranges
-`V = range_X(c + l)` and `U = range_X(P) ∩ Y` when needed by the working
-layout. Without `Y`, `U` is the full polynomial range. Only parts applies
-`Y`. The transfers and optional image reuse `U`. Range evaluation follows
-the shared layout rule, including endpoint and vertex evaluation in the
-univariate quadratic case.
+`composition/parts.py` normalizes the working layout and intersects the
+polynomial's range over `X` with `Y`. A composition returns the primitive
+image of this admitted range when the provider implements a range rule.
+Otherwise it evaluates the composed enclosure over `X`.
 
-`composition/nodes.py` assembles the fixed block from the compiled native
-value/JVP helper and runs the planned generic, path, centered or reciprocal
-transfer. The univariate Softplus cubic rule lives with its provider. The
-shared selector compares whole top boxes using their extent-weighted widths.
-Storage is restored from the input representation at output, including
-compact scalar radii. JAX uses its interval operations directly. The
-plan's fast-pass retry mode is implemented in Warp.
-
-Use the compiled native JAX rule as the fixed-coefficient reference. For
-matched specialized plans, compare ranges, candidates and selected top boxes
-within floating-point limitations. Generic top coefficients are a parity
-exception because JAX composes before reducing and Warp reduces stepwise.
+Compositions use the mathematical helpers in `composition/nodes.py` and
+primitive-specific helpers. They restore the input interval representation,
+including compact scalar radii. Use the compiled native JAX value and JVP
+rule as the fixed-coefficient reference.
 
 Primitive packages keep scalar numerics and degree declarations in
 `enclosures.py`. Cos shares sin's module.

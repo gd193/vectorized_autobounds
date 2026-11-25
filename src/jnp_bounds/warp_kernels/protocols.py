@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Protocol
 
 import warp as wp
 
@@ -45,18 +45,6 @@ class WarpEnclosureSpec:
 
 
 @dataclass(frozen=True)
-class Candidate:
-    """Register-local candidate factory and its required auxiliary interval."""
-
-    name: str
-    factory: Callable[..., wp.Function]
-    input: Literal["base", "centered", "inverse_center_square"] = "base"
-    coefficientwise: bool = False
-    unchecked_safe: bool = False
-    ranges: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
 class CompositionHooks:
     """Primitive-level register math. No storage or launch metadata."""
 
@@ -64,7 +52,7 @@ class CompositionHooks:
     path: Callable | None = None
     centered: Callable | None = None
     reciprocal_valid: Callable[..., wp.Function] | None = None
-    candidates: tuple[Candidate, ...] = ()
+    candidates: tuple[tuple[str, Callable], ...] = ()
 
 
 @dataclass(frozen=True)

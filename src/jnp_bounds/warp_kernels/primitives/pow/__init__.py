@@ -2,7 +2,6 @@
 
 from functools import partial
 
-from ...protocols import Candidate
 from .candidates import (
     endpoint_curvature,
     inverse_map,
@@ -27,14 +26,9 @@ def implementation():
         centered=power_centered,
         reciprocal_valid=_reciprocal_valid,
         candidates=(
-            Candidate("inverse_map", inverse_map, ranges=("V", "U")),
-            Candidate("endpoint_curvature", endpoint_curvature, ranges=("V", "U")),
-            Candidate(
-                "reciprocal_extrema",
-                reciprocal_extrema,
-                "inverse_center_square",
-                ranges=("natural_range",),
-            ),
+            ("inverse_map", inverse_map),
+            ("endpoint_curvature", endpoint_curvature),
+            ("reciprocal_extrema", reciprocal_extrema),
         ),
     )
 
@@ -45,12 +39,5 @@ def integer_implementation():
         value_range=integer_image,
         centered=partial(power_centered, native="ipow"),
         reciprocal_valid=_reciprocal_valid,
-        candidates=(
-            Candidate(
-                "reciprocal_extrema",
-                reciprocal_extrema,
-                "inverse_center_square",
-                ranges=("natural_range",),
-            ),
-        ),
+        candidates=(("reciprocal_extrema", reciprocal_extrema),),
     )

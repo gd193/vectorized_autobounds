@@ -161,36 +161,34 @@ def _shared_range(inner, region, c, g, offset, V, i, j, diagonal):
         cross, squares = ia.multiply(z[i], z[j]), ia.power(z[i], 2)
         monomial = ia.map_structure(lambda sq, cr: jnp.where(diagonal, sq, cr), squares, cross)
         return ia.add(V, ia.sum(ia.multiply(a, monomial), axis=0))
-    if rule == "scalar_cubic":
-        return ia.add(
-            _point(c, like=a),
+    # The remaining non-monomial rule is scalar cubic.
+    return ia.add(
+        _point(c, like=a),
+        ia.add(
+            offset,
             ia.add(
-                offset,
-                ia.add(
-                    ia.multiply_interval_by_point(ia.power(z[0], 2), inner.real_coeffs[2]),
-                    ia.multiply(a[0], ia.power(z[0], 3)),
-                ),
+                ia.multiply_interval_by_point(ia.power(z[0], 2), inner.real_coeffs[2]),
+                ia.multiply(a[0], ia.power(z[0], 3)),
             ),
-        )
-    # Independent monomial hulls, as in the Warp polynomial reader.
-    return ipoly.enclose_in_trust_region(inner, region, 0).interval_coeffs[0]
+        ),
+    )
 
 
-def parts(inner, region, supplied_range, *, degree, transfer, representation=None):
+def parts(inner, region, supplied_range, *, degree, specialized=False, representation=None):
     """Normalize the working layout and evaluate its admitted range once."""
     dim = inner.dim
     if region.ndim < 1 or region.shape[0] != dim:
         raise ValueError("Polynomial and region dimensions must match")
-    if transfer != "generic" and degree != 2 and (degree, dim) != (3, 1):
+    if specialized and degree != 2 and (degree, dim) != (3, 1):
         raise ValueError("Specialized parts require degree 2 or degree 3 in dimension 1")
     stored = inner.num_real_coeffs, inner.num_interval_coeffs
     target = working_coefficient_layout(dim, degree)
     normalized = inner.basis == "monomial" and supports_coefficient_layout(stored, target)
-    if not normalized and transfer != "generic":
+    if not normalized and specialized:
         raise ValueError("Unsupported stored coefficient layout")
     if normalized:
-        inner = _normalize(inner, degree, representation if transfer != "generic" else None)
-    if transfer == "generic":
+        inner = _normalize(inner, degree, representation if specialized else None)
+    if not specialized:
         storage = inner.interval_coeffs
         if isinstance(storage, ScalarRadius):
             inner = MixedIntervalPolynomial(
@@ -206,9 +204,7 @@ def parts(inner, region, supplied_range, *, degree, transfer, representation=Non
     elif representation is not None:
         region = ia.convert(region, representation)
 
-    c = inner[0]
-    if ia.is_interval(c):
-        c = ia.lower(c)
+    c = inner.real_coeffs[0]
     a = inner.interval_coeffs
     g = V = offset = i = j = diagonal = weights = None
     if normalized and range_rule(dim, degree) != "monomial_box":
@@ -223,7 +219,7 @@ def parts(inner, region, supplied_range, *, degree, transfer, representation=Non
             else ia.sum(ia.multiply_interval_by_point(z, g), axis=0)
         )
         V = ia.add(_point(c, like=a), offset)
-        if transfer != "generic":
+        if specialized:
             extent = jnp.maximum(jnp.abs(ia.lower(z)), jnp.abs(ia.upper(z)))
             scale = jnp.max(extent, axis=0)
             # A common positive scale leaves ordering invariant and prevents score overflow.

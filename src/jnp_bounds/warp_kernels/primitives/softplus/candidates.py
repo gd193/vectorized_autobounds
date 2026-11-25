@@ -25,12 +25,12 @@ def clip_curvature(dtype):
 
 
 @cache
-def path_hooks(dtype, *, unchecked):
+def path_hooks(dtype):
     secant = softplus_secant_function(dtype)
     interval = dtype_to_vec2_map[dtype]
     clip = clip_curvature(dtype)
     add, _, point, _, _, _, nonneg_mul, _ = corrected_interval_arithmetic(
-        dtype, unchecked=unchecked
+        dtype
     )
 
     @wp.func(module="unique")
@@ -42,24 +42,22 @@ def path_hooks(dtype, *, unchecked):
             wp.where(right < dtype(0), dtype(0), wp.where(right > dtype(1), dtype(1), right)),
         )
 
-    return PathHooks(slope, point, nonneg_mul, add, curvature=clip, unchecked_safe=True)
+    return PathHooks(slope, point, nonneg_mul, add, curvature=clip)
 
 
 @cache
-def softplus_scalar(dtype, dim, *, unchecked):
-    if unchecked:
-        raise ValueError("The scalar Softplus candidate requires checked arithmetic")
+def softplus_scalar(dtype, dim):
     if dim != 1:
         raise ValueError("The scalar Softplus candidate requires one dimension")
     types = layout(dtype, dim, 2)
-    prepared, real, top, interval = types.prepared, types.real, types.top, types.interval
+    prepared, top, interval = types.prepared, types.top, types.interval
     add, points, point, _, square, _, _, _ = corrected_interval_arithmetic(
-        dtype, unchecked=unchecked
+        dtype
     )
     clip = clip_curvature(dtype)
 
     @wp.func(module="unique")
-    def candidate(p: prepared, scalar_top: interval, slope: dtype, output: real, base: top) -> top:
+    def candidate(p: prepared, scalar_top: interval, slope: dtype) -> top:
         q = clip(scalar_top)
         g = p.r[1]
         z = interval(p.lo[0], p.hi[0])
@@ -75,9 +73,9 @@ def softplus_scalar(dtype, dim, *, unchecked):
 
 
 @cache
-def softplus_convex(dtype, dim, *, unchecked):
+def softplus_convex(dtype, dim):
     interval = dtype_to_vec2_map[dtype]
-    point_nonneg = corrected_interval_arithmetic(dtype, unchecked=unchecked)[7]
+    point_nonneg = corrected_interval_arithmetic(dtype)[7]
 
     @wp.func(module="unique")
     def candidate(a: interval, slope: dtype, base: interval, diagonal: bool):
@@ -85,11 +83,7 @@ def softplus_convex(dtype, dim, *, unchecked):
         # Record NaN before the device min/max functions can suppress it.
         anchor_sum = anchor[0] + anchor[1]
         base_sum = base[0] + base[1]
-        if wp.static(unchecked):
-            # Opposite infinities may also trigger a safe checked retry.
-            failed = wp.isnan(anchor_sum + base_sum)
-        else:
-            failed = wp.isnan(anchor_sum) or wp.isnan(base_sum)
+        failed = wp.isnan(anchor_sum) or wp.isnan(base_sum)
         if diagonal:
             return interval(wp.min(anchor[0], base[1]), base[1]), failed
         return interval(wp.min(anchor[0], base[0]), wp.max(anchor[1], base[1])), failed

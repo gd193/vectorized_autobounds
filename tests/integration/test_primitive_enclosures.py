@@ -246,12 +246,11 @@ def test_actual_value_image_contains_native(group, subtests):
                     params=spec.params,
                     algorithm="generic",
                     fused=True,
-                    supplied_range=value,
-                    image=True,
                 ),
                 inner,
                 Interval(jnp.array([0], value.dtype), jnp.array([0], value.dtype)),
                 supplied_range=value,
+                return_value_range=True,
             )[1]
 
     points = jnp.stack((ia.lower(region), centers, ia.upper(region)))

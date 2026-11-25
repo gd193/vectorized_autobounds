@@ -11,7 +11,7 @@ def implementation():
     from .hooks import any_domain
 
     return EXP.implementation(
-        path=lambda dtype, dim, unchecked: monotone_path(
+        path=lambda dtype, dim: monotone_path(
             dtype,
             dim,
             EXP.ratio(dtype, 1),

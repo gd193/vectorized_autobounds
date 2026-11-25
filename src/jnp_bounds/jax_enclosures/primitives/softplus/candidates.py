@@ -23,7 +23,7 @@ def curvature(enclose, c, domain):
 PATH = PathHooks(slope, curvature)
 
 
-def softplus_scalar(prepared, enclose, native, real, base):
+def softplus_scalar(prepared, enclose, native):
     """Evaluate the convex scalar candidate on the admitted input domain."""
     center = _point(prepared.c, like=prepared.a)
     domain = _hull(center, prepared.U)
@@ -82,7 +82,7 @@ def softplus_cubic(p, enclose, native):
     return ia.map_structure(lambda x: x[None], top)
 
 
-def softplus_convex(p, enclose, native, real, top):
+def softplus_convex(p, native, top):
     """Use convexity for diagonal lower bounds and hull the signed cross terms."""
     a = p.a
     base = ia.multiply_interval_by_point(a, native[1])

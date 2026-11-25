@@ -48,7 +48,7 @@
 ## Warp kernel architecture
 
 - Preserve the layer split (see `src/jnp_bounds/warp_kernels/README.md`):
-  Composition nodes and primitive hooks contain register-local endpoint math
+  Composition functions and primitive helpers contain register-local endpoint math
   only and never inspect storage codecs, buffer shapes, or launches. Storage
   packing (`IntervalCodec`), layout normalization (`supports_coefficient_layout`
   + `coefficient_reader`), and addressing (`array_reader`/`array_writer`) live
@@ -61,10 +61,12 @@
   optional device helpers lazily and expose only active buffers across FFI
   (via `_group_kernel`); never pass zero-row dummy arrays or duplicate kernel
   templates for optional flags.
-- Bind composition nodes and scalar hooks from the static plan. Split distinct
-  mathematical algorithms into separate node factories rather than `wp.static`
-  behavioral forks. Apply the supplied range only in `parts` and reuse its
-  admitted range for all nodes and `return_value_range`.
+- Bind every Warp composition as one register function
+  `compose(P, X, Y) -> (enclosure, range)`. Keep mathematical helpers and
+  interval arithmetic inside the composition. Apply the supplied range in
+  `parts` and reuse the admitted range for the primitive image.
+  Share the kernel builder with affine graph fusion. The output request
+  controls whether the builder writes the range.
 - Generalize graph optimizations (`graph_optimizations.py`) through
   `bindings.Registry`, `dispatch.plan`, and codec/dtype/layout predicates—never
   primitive-name or algorithm-name allowlists. Fused graph lowerings must
@@ -75,7 +77,9 @@
   (a) primitive/algorithm hardcoding in orchestration or graph fusion,
   (b) zero-row dummy FFI buffers or copy-pasted kernel templates,
   (c) duplicated JAX/Warp layout, codec, or range logic,
-  (d) multi-way `wp.static` behavioral forks in one composition node factory, or
+  (d) behavioral `wp.static` forks in a composition or helper factory
+      (compile-time unrolling and static-parameter case analysis of one
+      formula are not behavioral), or
   (e) cache-key divergence or PTX register/local-memory regressions.
   Surface the mismatch to the user and propose extending or refactoring the
   shared abstraction (updating all callers with no shims) before proceeding.

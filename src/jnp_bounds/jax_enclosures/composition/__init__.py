@@ -1,107 +1,158 @@
-"""Execute a static composition graph using the JAX nodes."""
+"""JAX composition functions over offset boxes and optional admitted ranges."""
 
 from functools import cache
 
 import jax
 
-from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.composition import nodes
 from jnp_bounds.jax_enclosures.composition.parts import parts, restore_storage
 from jnp_bounds.primitives.composition import (
     supports_coefficient_layout,
     working_coefficient_layout,
 )
-from jnp_bounds.types import Interval, MixedIntervalPolynomial, ScalarRadius
+from jnp_bounds.types import (
+    Interval, IntervalRep, MixedIntervalPolynomial, ScalarRadius, TaylorEnclosure,
+)
+
+
+def generic(math, P, X, Y):
+    p, native = math.prepare(P, X, Y)
+    binding = math.binding
+    poly = nodes.generic(math.enclose, native, p, binding.degree)
+    target = working_coefficient_layout(binding.dim, binding.degree)
+    if binding.degree <= 3 and supports_coefficient_layout(binding.stored, target):
+        poly = MixedIntervalPolynomial(
+            nodes.fixed(native, p, binding.degree), poly.interval_coeffs,
+            dim=poly.dim, basis=poly.basis,
+        )
+    return poly, p.U
+
+
+def _path(math, p, native):
+    fixed = nodes.fixed(native, p, 2)
+    top = nodes.path(math.hooks.path, math.enclose, p, native, fixed)
+    return fixed, top
+
+
+def path(math, P, X, Y):
+    p, native = math.prepare(P, X, Y, specialized=True, representation=math.hooks.path.representation)
+    fixed, top = _path(math, p, native)
+    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+
+
+def log(math, P, X, Y):
+    p, native = math.prepare(P, X, Y, specialized=True, representation=math.hooks.path.representation)
+    fixed, top = _path(math, p, native)
+    proposed = math.alternatives["centered"](p, native, fixed)
+    top = nodes.select(top, proposed, region=p.weights)
+    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+
+
+def softplus_scalar(math, P, X, Y):
+    p, native = math.prepare(P, X, Y, specialized=True, representation=math.hooks.path.representation)
+    fixed, top = _path(math, p, native)
+    proposed = math.alternatives["softplus_scalar"](p, math.enclose, native)
+    top = nodes.select(top, proposed, region=p.weights)
+    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+
+
+def softplus_convex(math, P, X, Y):
+    p, native = math.prepare(P, X, Y, specialized=True, representation=math.hooks.path.representation)
+    fixed, top = _path(math, p, native)
+    proposed = math.alternatives["softplus_convex"](p, native, top)
+    top = nodes.select(top, proposed, region=p.weights)
+    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+
+
+def _centered(math, p, native):
+    fixed = nodes.fixed(native, p, 2)
+    top, valid = nodes.centered(math.hooks.centered(**math.params), p, native, fixed)
+    return fixed, top, valid
+
+
+def centered(math, P, X, Y):
+    p, native = math.prepare(P, X, Y, specialized=True, representation=Interval)
+    fixed, top, _ = _centered(math, p, native)
+    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+
+
+def positive_power(math, P, X, Y):
+    p, native = math.prepare(P, X, Y, specialized=True, representation=Interval)
+    fixed, top, valid = _centered(math, p, native)
+    inverse = math.alternatives["inverse_map"](p, **math.params)
+    curvature = math.alternatives["endpoint_curvature"](p, **math.params)
+    top = nodes.select(top, nodes.mask(inverse, valid), nodes.mask(curvature, valid), region=p.weights)
+    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+
+
+def _reciprocal(math, p, native):
+    fixed = nodes.fixed(native, p, 2)
+    valid = math.hooks.reciprocal_valid(p, native, fixed, **math.params)
+    return fixed, nodes.reciprocal(p, valid)
+
+
+def reciprocal(math, P, X, Y):
+    p, native = math.prepare(P, X, Y, specialized=True, representation=Interval)
+    fixed, top = _reciprocal(math, p, native)
+    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+
+
+def reciprocal_extrema(math, P, X, Y):
+    p, native = math.prepare(P, X, Y, specialized=True, representation=Interval)
+    fixed, top = _reciprocal(math, p, native)
+    proposed = math.alternatives["reciprocal_extrema"](p, native)
+    top = nodes.select(top, proposed, region=p.weights)
+    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+
+
+def softplus_cubic(math, P, X, Y):
+    p, native = math.prepare(P, X, Y, specialized=True)
+    fixed = nodes.fixed(native, p, 3)
+    top = math.hooks.cubic(p, math.enclose, native)
+    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+
+
+class _Math:
+    """Bind a provider's scalar helpers before tracing."""
+
+    def __init__(self, binding):
+        from jnp_bounds.primitives import catalog
+
+        self.binding = binding
+        self.hooks = binding.provider.jax.hooks
+        self.enclose = catalog.jax_elemental(binding.provider, binding.params)
+        self.params = dict(binding.params)
+        self.native = jax.jit(lambda c: self.hooks.fixed(c, binding.degree, **self.params), inline=True)
+        self.alternatives = dict(self.hooks.candidates)
+
+    def prepare(self, P, X, Y, *, specialized=False, representation=None):
+        if isinstance(P.interval_coeffs, ScalarRadius):
+            representation = Interval
+        p = parts(P, X, Y, degree=self.binding.degree, specialized=specialized, representation=representation)
+        return p, self.native(p.c)
 
 
 @cache
-def _bind(plan, provider):
-    from jnp_bounds.primitives import catalog
+def bind(binding, implementation):
+    math = _Math(binding)
+    provider = binding.provider.jax
 
-    hooks = provider.jax.hooks
-    enclose = catalog.jax_elemental(provider, plan.params)
-    params = dict(plan.params)
-    centered = hooks.centered(**params) if plan.base == "centered" else None
-    registered = dict(hooks.candidates)
-    candidates = tuple(registered[name] for name in plan.candidates)
-
-    def native_at(c):
-        return hooks.fixed(c, plan.degree, **params)
-
-    # Compile the scalar JVPs together even when the caller is eager. Warp's
-    # native helpers reproduce the GPU instructions of the compiled JVPs.
-    native = jax.jit(native_at, inline=True)
-    return provider.jax, hooks, enclose, params, centered, candidates, native
-
-
-def _check_top_shape(top, expected, node):
-    if not ia.is_interval(top) or top.shape != expected:
-        raise ValueError(f"Composition node {node!r} returned the wrong top block dimensions")
-
-
-def compose(plan, provider, inner, region, supplied_range, *, image):
-    """Return the assembled polynomial and optional image of its admitted range."""
-    assert (plan.primitive, plan.provider) == (provider.primitive, provider.id)
-    assert plan.supplied_range == (supplied_range is not None)
-    assert plan.image == (image and provider.jax.value_range is not None)
-    implementation, hooks, enclose, params, centered, candidates, native_at = _bind(plan, provider)
-    # Match the Warp reader's endpoint arithmetic before reducing radii
-    # across features. Reducing radii during the graph widens intermediate boxes.
-    prepared = parts(
-        inner,
-        region,
-        supplied_range,
-        degree=plan.degree,
-        transfer=plan.base,
-        representation=(
-            Interval
-            if isinstance(inner.interval_coeffs, ScalarRadius)
-            or plan.base in ("centered", "reciprocal")
-            else hooks.path.representation
-            if plan.base == "path"
-            else None
-        ),
-    )
-    native = native_at(prepared.c)
-    storage = inner.interval_coeffs
-    if plan.base == "generic":
-        poly = nodes.generic(enclose, native, prepared, plan.degree)
-        if poly.dim != plan.dim:
-            raise ValueError("Generic composition returned the wrong polynomial dimension")
-        real = poly.real_coeffs
-        target = working_coefficient_layout(plan.dim, plan.degree)
-        if plan.degree <= 3 and supports_coefficient_layout(plan.stored, target):
-            real = nodes.fixed(native, prepared, plan.degree)
+    def compose(
+        P: TaylorEnclosure, X: IntervalRep, Y: IntervalRep | None
+    ) -> tuple[TaylorEnclosure, IntervalRep]:
+        storage = P.interval_coeffs
+        poly, admitted = implementation(math, P, X, Y)
         poly = MixedIntervalPolynomial(
-            real,
-            restore_storage(poly.interval_coeffs, storage),
-            dim=poly.dim,
-            basis=poly.basis,
+            poly.real_coeffs, restore_storage(poly.interval_coeffs, storage),
+            dim=poly.dim, basis=poly.basis,
         )
-    else:
-        real = nodes.fixed(native, prepared, plan.degree)
-        valid = None
-        match plan.base:
-            case "path":
-                top = nodes.path(hooks.path, enclose, prepared, native, real)
-            case "centered":
-                top, valid = nodes.centered(centered, prepared, native, real)
-            case "reciprocal":
-                top = nodes.reciprocal(
-                    prepared, hooks.reciprocal_valid(prepared, native, real, **params)
-                )
-            case "cubic":
-                top = hooks.cubic(prepared, enclose, native)
-        expected = prepared.a.shape
-        _check_top_shape(top, expected, plan.base)
-        boxes = tuple(body(prepared, enclose, native, real, top, **params) for body in candidates)
-        for name, box in zip(plan.candidates, boxes, strict=True):
-            _check_top_shape(box, expected, name)
-        if valid is not None:
-            # A centered candidate shares the base's admitted curvature domain.
-            boxes = tuple(nodes.mask(box, valid) for box in boxes)
-        top = nodes.select(top, *boxes, region=prepared.weights)
-        top = restore_storage(top, storage)
-        poly = MixedIntervalPolynomial.create(real, top, dim=plan.dim)
-    image = nodes.image(implementation, prepared.U, **params) if plan.image else None
-    return poly, image
+        output_range = (
+            nodes.image(provider, admitted, **math.params)
+            if provider.value_range is not None
+            else None
+        )
+        if output_range is None:
+            output_range = parts(poly, X, None, degree=binding.degree).U
+        return poly, output_range
+
+    return compose

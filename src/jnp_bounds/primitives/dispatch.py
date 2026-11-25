@@ -2,7 +2,7 @@
 
 A plan is made from metadata before tracing: the selected provider, degree,
 dimension, dtype and stored coefficient layout. Both backends select from the
-provider's same static graph rows.
+provider's same composition registrations.
 """
 
 from dataclasses import dataclass
@@ -13,7 +13,6 @@ import numpy as np
 from jnp_bounds.primitives import catalog
 from jnp_bounds.primitives.composition import (
     CompositionPlan,
-    Rule,
     supports_coefficient_layout,
     working_coefficient_layout,
 )
@@ -64,9 +63,6 @@ def plan(
     selection: Selection,
     params: catalog.Params = (),
     *,
-    image: bool = False,
-    supplied_range: bool = False,
-    batched: bool = False,
     epilogue: Literal["affine"] | None = None,
     compute_dtype=None,
     prepare_matmul: int = 0,
@@ -79,13 +75,20 @@ def plan(
         raise ValueError(
             f"Polynomial dimension {inner.dim} does not match composition dimension {selection.dim}"
         )
+    degree, dim = int(selection.degree), int(selection.dim)
+    if degree < 1:
+        raise ValueError("Composition requires a positive degree")
+    stored = int(inner.num_real_coeffs), int(inner.num_interval_coeffs)
+    target = working_coefficient_layout(dim, degree)
+    if stored[1] and stored[0] < target[0]:
+        raise NotImplementedError(
+            f"Unsupported coefficient layout {stored}: interval coefficients below "
+            f"composition degree {degree}"
+        )
     provider = catalog.select(primitive, selection.providers)
     names = catalog.param_names(params)
     params = tuple(sorted(params))
     dtype = np.dtype(inner.dtype)
-    degree, dim = int(selection.degree), int(selection.dim)
-    stored = int(inner.num_real_coeffs), int(inner.num_interval_coeffs)
-    target = working_coefficient_layout(dim, degree)
     normalizes = inner.basis == "monomial" and supports_coefficient_layout(stored, target)
     if prepare_matmul and epilogue != "affine":
         raise ValueError("Preparing a dot operand requires the affine epilogue")
@@ -93,7 +96,6 @@ def plan(
         if epilogue is not None:
             raise NotImplementedError("Affine epilogues require Warp")
         catalog.jax_enclosure(provider, degree, dtype, params)
-        image = image and provider.jax.value_range is not None
     else:
         from jnp_bounds.warp_kernels.protocols import as_warp_dtype
 
@@ -106,6 +108,7 @@ def plan(
             not supports_warp_launch(dim)
             or not normalizes
             or scalar is None
+            or implementation.hooks is None
             or wp_dtype not in scalar.dtypes
             or set(scalar.params) != names
         ):
@@ -124,33 +127,11 @@ def plan(
                 prepare_matmul=prepare_matmul,
             ):
                 raise NotImplementedError("Unsupported Warp affine epilogue")
-        image = (
-            image
-            and implementation.value_range is not None
-            and (implementation.value_range(wp_dtype, **dict(params)) is not None)
-        )
-    row = Rule(degree, "generic")
-    if selection.algorithm == "specialized" and normalizes:
-        rows = provider.plan_rules
-        row = next(
-            (rule for rule in rows if rule.supports(degree, dim, dtype, params)),
-            row,
-        )
-    if selection.backend == "jax" and batched and row.base == "generic":
-        raise NotImplementedError("Batched evaluation requires a supported specialized composition")
+    composition = catalog.select_composition(
+        provider, selection.algorithm, params, degree, dim, dtype, stored, normalizes
+    )
     return CompositionPlan(
-        primitive,
-        provider.id,
-        params,
-        degree,
-        dim,
-        dtype,
-        stored,
-        row.base,
-        row.candidates,
-        bool(image),
-        supplied_range,
-        arithmetic=row.arithmetic,
+        composition,
         epilogue=epilogue,
         launch="fused" if selection.backend == "warp_fused" else "unfused",
     )

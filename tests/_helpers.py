@@ -22,10 +22,6 @@ Caller-side discipline:
       n_ulp=16  small JIT-compiled function with internal reordering
                 where exact ulp count is hard to predict.
 
-  - `assert_brackets(interval, value, n_ulp=1, ...)` — `lower ≤ value ≤ upper`
-    with at most n_ulp slop on each side (default 1, since bound validity
-    should hold at machine precision).
-
   - `assert_dtype(arr, dtype)` — exact dtype match, no implicit promotion.
 
 Failure messages report worst-element location, raw diff, tolerance, and
@@ -125,75 +121,6 @@ def assert_close(actual, expected, *, n_ulp=4, dtype=None, abs_floor=None, msg="
     )
 
 
-def assert_brackets(interval, value, *, n_ulp=1, dtype=None, abs_floor=None, msg=""):
-    """Assert `interval.lower ≤ value ≤ interval.upper` per element, with
-    at most `n_ulp` slop on each side.
-
-    Bound validity SHOULD hold at machine precision (n_ulp=1 default).
-    Increase only when the bound construction includes documented
-    widening (e.g. WIDEN_MATMUL adds ~2*eps slack).
-
-    Args:
-      interval: an object with `.lower` and `.upper` array-like
-        attributes, OR a plain array (degenerate point bracket where
-        lower = upper = the array).
-      value: array-like, same shape as interval.lower / interval.upper.
-      n_ulp: tolerance budget per side. Default 1.
-      dtype, abs_floor, msg: as in assert_close.
-    """
-    if hasattr(interval, "lower") and hasattr(interval, "upper"):
-        lo = np.asarray(interval.lower)
-        hi = np.asarray(interval.upper)
-    else:
-        # Degenerate: a plain array is treated as a point bracket.
-        # Common when an ipoly.eval result has no interval coeffs and
-        # therefore returns a bare ndarray rather than an Interval.
-        arr = np.asarray(interval)
-        lo = arr
-        hi = arr
-    v = np.asarray(value)
-
-    if lo.shape != hi.shape:
-        raise AssertionError(f"{msg}interval lower/upper shape mismatch: {lo.shape} vs {hi.shape}")
-    if v.shape != lo.shape:
-        raise AssertionError(f"{msg}value shape {v.shape} doesn't match interval shape {lo.shape}")
-
-    use_dtype = dtype if dtype is not None else v.dtype
-    if not np.issubdtype(use_dtype, np.floating):
-        # Integer interval: exact bracketing.
-        if not (np.all(lo <= v) and np.all(v <= hi)):
-            raise AssertionError(f"{msg}value {v} not in integer interval [{lo}, {hi}]")
-        return
-
-    # Tolerance computed against the value's magnitude (the thing being
-    # bracketed); slop applies symmetrically on each side.
-    slop = _per_elem_tol(v, n_ulp=n_ulp, dtype=use_dtype, abs_floor=abs_floor)
-
-    below = (lo - v) > slop  # lo > v + slop  → lower bound violated
-    above = (v - hi) > slop  # v > hi + slop  → upper bound violated
-
-    if not (np.any(below) or np.any(above)):
-        return
-
-    if np.any(below):
-        idx = np.unravel_index(np.argmax(lo - v), lo.shape)
-        raise AssertionError(
-            f"{msg}lower bound violated at {idx}:\n"
-            f"  lower = {lo[idx]!r}\n"
-            f"  value = {v[idx]!r}\n"
-            f"  diff  = {float((lo - v)[idx]):.3e}, "
-            f"slop  = {float(slop[idx]):.3e}  (n_ulp={n_ulp})"
-        )
-    idx = np.unravel_index(np.argmax(v - hi), hi.shape)
-    raise AssertionError(
-        f"{msg}upper bound violated at {idx}:\n"
-        f"  upper = {hi[idx]!r}\n"
-        f"  value = {v[idx]!r}\n"
-        f"  diff  = {float((v - hi)[idx]):.3e}, "
-        f"slop  = {float(slop[idx]):.3e}  (n_ulp={n_ulp})"
-    )
-
-
 def assert_dtype(arr, dtype, *, msg=""):
     """Assert exact dtype match (no implicit promotion accepted)."""
     actual = np.asarray(arr).dtype
@@ -210,8 +137,6 @@ def warp_plan(
     degree=2,
     fused=True,
     params=(),
-    supplied_range=None,
-    image=False,
     bias=None,
 ):
     """Resolve a plan for direct Warp adapter tests."""
@@ -224,7 +149,5 @@ def warp_plan(
         inner,
         selection,
         params,
-        image=image,
-        supplied_range=supplied_range is not None,
         epilogue="affine" if bias is not None else None,
     )

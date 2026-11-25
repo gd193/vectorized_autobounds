@@ -8,11 +8,10 @@ __all__ = ["implementation"]
 def implementation():
     """Describe this primitive without importing launch orchestration."""
     from ...composition.hooks import monotone_path
-    from ...protocols import Candidate
     from .hooks import centered_candidate, positive_domain
 
     return LOG.implementation(
-        path=lambda dtype, dim, unchecked: monotone_path(
+        path=lambda dtype, dim: monotone_path(
             dtype,
             dim,
             LOG.ratio(dtype, 1),
@@ -20,6 +19,6 @@ def implementation():
             positive_domain(dtype),
             increasing=False,
         ),
-        candidates=(Candidate("centered", centered_candidate, "centered", ranges=("offset", "U")),),
+        candidates=(("centered", centered_candidate),),
         value_range=value_range,
     )

@@ -10,7 +10,7 @@ warp_kernels/
 ├── protocols.py              # immutable Python factory contracts
 ├── registry.py               # binds catalog providers to device functions, cached
 ├── orchestration.py          # composition, product, range, enclosure and root launchers
-├── composition/              # static register graph, nodes and range rules
+├── composition/              # register compositions and mathematical helpers
 ├── common/
 │   ├── composition.py        # register-local multiply/reduce
 │   ├── degree_reduction.py   # monomial factoring, polynomial box range
@@ -24,7 +24,7 @@ warp_kernels/
 │   ├── types.py              # enclosure structs/coefficient adapters
 │   ├── ffi.py                # JAX FFI binding
 │   └── io/
-│       ├── arrays.py         # packed, strided and volatile access
+│       ├── arrays.py         # packed and strided access
 │       ├── enclosures.py     # layout-normalizing readers, region reader, writer
 │       └── intervals.py      # native interval storage codecs
 └── primitives/
@@ -44,38 +44,24 @@ warp_kernels/
 
 ## Composition
 
-`dispatch.plan` selects a frozen `CompositionPlan` from backend-neutral rows.
-The plan is the static graph key. Node factories bind one base transfer
-(generic, path, centered, reciprocal or Softplus cubic), ordered candidates
-and optional image. The
-[primitive provider guide](../primitives/README.md) describes planning and
-whole-box selection.
+`dispatch.plan` selects a composition using static provider and layout
+metadata. Every Warp composition exposes one register function
+`compose(P, X, Y) -> (enclosure, range)`. `P` stores fixed and top-degree
+interval coefficients, `X` stores coordinate bounds, and `Y` stores absolute
+argument bounds. Use `[-inf, inf]` for an unconstrained argument.
 
-Each thread prepares `c = P(0)`, the linear part `l`, the remainder
-`q = P - c - l`, and `V = range_X(c + l)` as needed. The parts node
-evaluates the full polynomial range once per pass and intersects it with
-the optional supplied range `Y` to obtain `U`. All consumers, including the
-image, reuse `U`. The fixed node uses scalar hooks that follow the compiled
-native JAX rule. Transfers and candidates produce only the top block. Compare
-specialized JAX and Warp plans on matching layouts and inputs, allowing for
-floating-point differences. Generic Warp composition reduces powers stepwise
-while JAX composes before reducing, so their generic top boxes can differ.
+The parts helper evaluates the polynomial range over `X` and intersects it
+with `Y`. A provider's range rule maps this admitted range through the
+primitive. A composition without a provider range rule evaluates the output
+enclosure over `X`. Lower-degree coefficients follow the compiled native JAX
+value and derivative rules. Each composition owns its mathematical helpers,
+candidate selection and interval arithmetic.
 
-The `checked` arithmetic mode uses checked interval operations.
-`fast_then_checked` runs the fast graph and reloads inputs to repeat the
-thread with checked arithmetic when its NaN probes trigger. This mode is
-currently bound for the quadratic Softplus convex candidate rows. It preserves
-the planned transfer and candidate list on retry.
-
-Warp composition launches require monomial input, dimension 1–3 and a
-supported degree and dtype. `compose_enclosure` binds the plan to
-`build_composition_kernel` using matching storage and compute precision.
-`warp_fused` runs the graph and writes the result and optional image in one
-launch. `warp` uses two launches and carries the prepared parts and elemental
-packet across their boundary. Graph fusion requests an affine epilogue
-through the plan in either launch mode. Bias fusion supports all composition
-codecs. Prepared dot output requires MidpointRadius storage so it uses the
-same independent-radius contraction as the separate dot.
+Composition launches support monomial inputs in dimensions 1–3. One builder
+reads the inputs into registers, applies an affine epilogue when requested,
+calls the composition, and writes the enclosure. The caller can request the
+range output buffer. Bias fusion supports all composition codecs. Prepared
+dot output requires MidpointRadius storage.
 
 ## Composition I/O
 
@@ -131,13 +117,10 @@ on register values. Buffer addressing, codecs and launching belong to the
 shared I/O and orchestration layers. Add scalar reference cases and cover new
 capabilities in the Warp protocol tests.
 
-`get_composition_thread(plan)` returns `(compose, enclose, image)` for embedding
-in external Warp kernels. Call `compose` with working fixed and interval
-vectors, region endpoints and a supplied-range endpoint vector when the plan
-uses one. The signature always takes that vector, so pass a default vector
-when the plan has no supplied range. The composer returns the fixed block,
-selected top box and image vector. The image function is optional and the
-returned image vector is default-initialized when absent.
+`plan.composition.warp` is the cached register function.
+`composition.nodes.layout(dtype, dim, degree)` provides the matching enclosure,
+box and interval types. Construct the enclosure from its fixed vector and
+interleaved top endpoints and the box from its lower and upper vectors.
 
 ## Common mathematics
 
@@ -175,7 +158,7 @@ applies to both FFI and raw strided launches, including cubic polynomials.
 Composition's existing fused/unfused choice controls its enclosure and transfer
 launches. Roots can consume either mode's stored result. A standalone root query
 adds a terminal launch; it does not automatically merge with an earlier FFI call.
-For a single composition-to-roots kernel, use `get_composition_thread` with the ray-restriction and root functions directly in registers.
+For a single composition-to-roots kernel, use `plan.composition.warp` with the ray-restriction and root functions directly in registers.
 The integration regression compares both stored composition modes with this
 embedding on 3D quadratic and 1D cubic layouts, including cubic radius solving,
 both dtypes and interval formats. The root suite covers degrees/dimensions 1–3.

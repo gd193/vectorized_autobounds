@@ -24,7 +24,7 @@ def positive_domain(dtype):
 
 
 @cache
-def centered_candidate(dtype, dim, *, unchecked):
+def centered_candidate(dtype, dim):
     types = layout(dtype, dim, 2)
     interval, prepared, real, top = types.interval, types.prepared, types.real, types.top
     top1 = LOG.functions(dtype, 1)["top"]
@@ -61,7 +61,7 @@ def centered_candidate(dtype, dim, *, unchecked):
     )
 
     @wp.func(module="unique")
-    def candidate(p: prepared, curve: interval, slope: dtype, output: real, base: top) -> top:
+    def candidate(p: prepared, curve: interval, slope: dtype, output: real) -> top:
         value, _ = transfer(p, curve, slope, output)
         return value
 

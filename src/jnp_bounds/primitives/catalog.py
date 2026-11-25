@@ -30,7 +30,7 @@ from jnp_bounds.jax_enclosures.primitives import (
 from jnp_bounds.jax_enclosures.primitives import pow as power
 from jnp_bounds.jax_enclosures.protocols import JaxImplementation, ScalarEnclosure
 from jnp_bounds.primitives import composition_rules as rules
-from jnp_bounds.primitives.composition import Rule
+from jnp_bounds.primitives.composition import Composition, Rule
 
 # Hashable provider selection: sorted (primitive, provider id) pairs.
 Providers = tuple[tuple[str, str], ...]
@@ -46,7 +46,7 @@ class Provider:
     jax: JaxImplementation | None = None
     # Returns a warp_kernels.protocols.WarpImplementation.
     warp: Callable[[], Any] | None = None
-    plan_rules: tuple[Rule, ...] = ()
+    compositions: tuple[Rule, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.primitive or not self.id:
@@ -81,29 +81,19 @@ def register(provider: Provider, *, default: bool = False) -> None:
         and not provider.backends <= get(provider.primitive).backends
     ):
         raise ValueError("A provider cannot add a backend its primitive's default lacks")
-    if provider.jax is not None:
-        hooks = provider.jax.hooks
-        required = {
-            "generic": hooks.fixed,
-            "path": hooks.path,
-            "centered": hooks.centered,
-            "reciprocal": hooks.reciprocal_valid,
-            "cubic": hooks.cubic,
-        }
-        candidates = dict(hooks.candidates)
-        for rule in provider.plan_rules:
-            if provider.jax.spec(rule.degree) is None:
-                raise ValueError(f"Composition row requires a degree-{rule.degree} enclosure")
-            if required.get(rule.base) is None:
-                raise ValueError(f"Composition row requires the {rule.base!r} hook")
-            for name in rule.candidates:
-                if name not in candidates:
-                    raise ValueError(f"Composition row requires candidate {name!r}")
-                if not callable(candidates[name]):
-                    raise TypeError(f"Composition candidate {name!r} must be callable")
     _providers[key] = provider
     if default:
         _defaults[provider.primitive] = provider.id
+
+
+def select_composition(provider, selector, params, degree, dim, dtype, stored, normalizes):
+    """Bind the first composition whose capability predicate matches."""
+    choices = provider.compositions if selector == "specialized" and normalizes else ()
+    factory = next(
+        (rule.composition for rule in choices if rule.supports(degree, dim, dtype, params)),
+        rules.GENERIC,
+    )
+    return Composition(factory, provider, params, degree, dim, dtype, stored)
 
 
 def primitives() -> frozenset[str]:

@@ -22,40 +22,18 @@ or `"specialized"`) and `composition_implementation`
 
 ## Composition planning
 
-`dispatch.plan` builds one frozen, array-free `CompositionPlan` per elementwise
-composition. Its canonical cache key includes the primitive and provider ID,
-sorted static parameters, dtype, degree, dimension, stored coefficient counts,
-base transfer, ordered candidates, image and supplied-range flags, arithmetic,
-epilogue and launch mode.
+The catalog selects a provider by primitive and provider ID, then selects a
+composition using the algorithm selector and its degree, dimension and dtype
+predicates. `dispatch.plan` records the composition, sorted static parameters,
+dtype, degree, dimension, stored layout, epilogue and launch metadata. A
+request outside the selected backend's capabilities raises during setup.
 
-Both backends use the same provider rows in `composition_rules.py`.
-`"generic"` picks generic polynomial composition. `"specialized"` picks the
-first matching row for the normalized working layout, or plans generic
-composition when no row matches. Unsupported backend requests raise during
-setup. Execution follows the selected graph without runtime transfer or
-backend fallback.
-
-The working monomial layout stores fixed coefficients below degree `d` and
-interval coefficients at degree `d`. `supports_coefficient_layout` accepts
-that layout and nonempty fixed-only prefixes that fit it. Normalization pads
-missing rows with zeros and promotes fixed terms in the top block to point
-intervals. Output storage follows the input interval representation.
-
-| Base transfer | Use |
-| --- | --- |
-| Generic | Elemental enclosure on the admitted range, followed by polynomial composition and reduction |
-| Path | Degree-two transfer along the linear part and from the linear part to the full argument |
-| Centered | Degree-two transfer using divided differences centered at the constant term |
-| Reciprocal | Degree-two rational transfer for exponent −1 |
-| Cubic | Specialized univariate degree-three Softplus |
-
-The shared fixed node assembles the lower-degree block from the compiled native
-value/JVP rule. Candidates propose alternative top blocks, such as the centered
-log box, scalar or convex Softplus boxes, power inverse-map and endpoint-curvature
-boxes, and univariate reciprocal extrema. Selection prefers finite boxes and
-accepts a strict decrease in the sum of coefficient widths weighted by
-`max_X |z^alpha|` over the offset box `X`. It keeps the entire winning box and
-retains the earlier box on ties.
+Each registered composition binds a JAX and Warp function with the signature
+`compose(P, X, Y) -> (enclosure, range)`. The functions own their preparation,
+fixed terms, interval arithmetic and selection. Generic composition and
+specialized path, centered, reciprocal and cubic formulas share this interface.
+Fixed-only inputs are normalized to fixed coefficients below degree `d`
+with interval coefficients at degree `d`.
 
 **Static parameters** (e.g. a pow exponent) are sorted `(name, value)` pairs.
 A graph binding fixes them: `Binding("pow", (("exponent", 0.5), ("native", "sqrt")))`
@@ -86,9 +64,8 @@ static `dim=1`. Composition retains the inner polynomial's dimension.
    (see `warp_kernels/README.md`).
 3. Register it in `catalog.py`:
    `register(Provider("<name>", "<id>", <jax>.IMPLEMENTATION, _warp("<name>"), rules.ROWS), default=True)`.
-   Add ordered plan rows for specialized combinations and bind each named
-   candidate in the backend hooks. Candidate bodies consume prepared parts
-   and return an alternative top box for the shared fixed polynomial.
+   Add ordered capability rules for specialized compositions. Bind complete
+   JAX and Warp functions and keep their helpers private to composition.
 4. Bind its graph form with `bindings.register_primitive(jax_primitive, Binding(name, params))`
    or `bindings.register_composite(function, Binding(name, params))` before constructing bounds.
    Nested pure calls preserve known captures; the interpreter and batching need no edits.

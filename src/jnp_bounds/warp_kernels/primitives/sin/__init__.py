@@ -10,8 +10,8 @@ def sincos_implementation(order: int):
     from ...composition.hooks import derivative_path
 
     return (SIN, COS)[order].implementation(
-        path=lambda dtype, dim, unchecked: derivative_path(
-            dtype, slope_range_function(dtype, order), unchecked=unchecked
+        path=lambda dtype, dim: derivative_path(
+            dtype, slope_range_function(dtype, order)
         ),
     )
 

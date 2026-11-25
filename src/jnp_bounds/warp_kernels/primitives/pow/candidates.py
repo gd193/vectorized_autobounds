@@ -20,7 +20,7 @@ from .enclosures import POW, power_image, power_side_function
 
 
 @cache
-def reciprocal_extrema(dtype, dim, *, unchecked=False, **params):
+def reciprocal_extrema(dtype, dim, **params):
     """Evaluate the coefficient endpoint extrema using the prepared natural range."""
     if dim != 1:
         raise ValueError("Reciprocal extrema require one dimension")
@@ -109,7 +109,7 @@ def reciprocal_extrema(dtype, dim, *, unchecked=False, **params):
         return result
 
     @wp.func(module="unique")
-    def candidate(p: prepared, invc2: interval, slope: dtype, out: real, base: top) -> top:
+    def candidate(p: prepared, invc2: interval, slope: dtype, out: real) -> top:
         c, g = p.r[0], p.r[1]
         domain = p.natural_range
         valid = (
@@ -189,10 +189,8 @@ def normal_fixed_valid(dtype, dim, exponent):
 
 
 @cache
-def power_centered(dtype, dim, *, exponent, native, unchecked=False):
+def power_centered(dtype, dim, *, exponent, native):
     """Select a centered hook family from the static power parameters."""
-    if unchecked:
-        raise ValueError("Centered power requires checked arithmetic")
     if exponent > 0 and not float(exponent).is_integer():
         return _fractional_centered(dtype, dim, exponent, native)
     return _normal_centered(dtype, dim, exponent, native)
@@ -251,7 +249,7 @@ def _fractional_centered(dtype, dim, exponent, native):
         return p.U[0] <= p.r[0] and p.r[0] <= p.U[1] and not wp.isnan(curve[0])
 
     return CenteredHooks(
-        ratios, offset, mul, add, points, point, active_terms, valid, offset_field="V"
+        ratios, offset, mul, add, points, point, active_terms, valid
     )
 
 
@@ -302,24 +300,24 @@ def _normal_centered(dtype, dim, exponent, native):
     return CenteredHooks(ratios, offset, mul, add, points, point, active_terms, valid)
 
 
-def _positive_power_context(dtype, dim, exponent, native, unchecked):
+def _positive_power_context(dtype, dim, exponent, native):
     constants = inverse_parameters(exponent, native, numpy_dtype(dtype))
     if constants is None:
         raise ValueError("Power candidates require inverse-map parameters")
     return (
         layout(dtype, dim, 2),
-        corrected_interval_arithmetic(dtype, unchecked=unchecked),
+        corrected_interval_arithmetic(dtype),
         reciprocal_interval_function(dtype),
         constants,
     )
 
 
 @cache
-def inverse_map(dtype, dim, *, exponent, native, unchecked=False):
+def inverse_map(dtype, dim, *, exponent, native):
     types, arithmetic, inverse, constants = _positive_power_context(
-        dtype, dim, exponent, native, unchecked
+        dtype, dim, exponent, native
     )
-    prepared, real, top, interval = types.prepared, types.real, types.top, types.interval
+    prepared, top, interval = types.prepared, types.top, types.interval
     pairs, rows, count = types.pairs, types.gradient_rows, types.count
     (p_lo, p_hi), (k_lo, k_hi), m, n = constants
     add, points, point, mul, _, _, _, _ = arithmetic
@@ -330,7 +328,7 @@ def inverse_map(dtype, dim, *, exponent, native, unchecked=False):
     refine = m != (0.0, 0.0) and (convex or (m[0] >= 0 and m[1] <= 1))
 
     @wp.func(module="unique")
-    def candidate(p: prepared, curve: interval, slope: dtype, output: real, base: top) -> top:
+    def candidate(p: prepared) -> top:
         c = p.r[0]
         domain = p.U
         offset = add(p.V, interval(-c, -c))
@@ -347,8 +345,6 @@ def inverse_map(dtype, dim, *, exponent, native, unchecked=False):
         if (
             not has_gradient
             or not (w[0] > dtype(0) and y[0] > dtype(0))
-            or not (domain[0] <= c <= domain[1])
-            or wp.isnan(curve[0])
         ):
             return top(dtype(wp.nan))
         weight = interval()
@@ -386,19 +382,15 @@ def inverse_map(dtype, dim, *, exponent, native, unchecked=False):
 
 
 @cache
-def endpoint_curvature(dtype, dim, *, exponent, native, unchecked=False):
+def endpoint_curvature(dtype, dim, *, exponent, native):
     types, arithmetic, inverse, constants = _positive_power_context(
-        dtype, dim, exponent, native, unchecked
+        dtype, dim, exponent, native
     )
-    prepared, real, top, interval = types.prepared, types.real, types.top, types.interval
+    prepared, top, interval = types.prepared, types.top, types.interval
     pairs, rows, count = types.pairs, types.gradient_rows, types.count
     (p_lo, p_hi), _, _, _ = constants
     add, points, point, mul, square, _, _, _ = arithmetic
     image = power_image(dtype, exponent=exponent, native=native)
-    try:
-        ratio1 = POW.functions(dtype, 1, exponent=exponent, native=native)["ratio"]
-    except NotImplementedError:
-        ratio1 = None
     ratio2 = POW.functions(dtype, 2, exponent=exponent, native=native)["ratio"]
     power = 1 / 3 if native == "cbrt" else float(exponent)
     convex_power = power > 1
@@ -410,11 +402,11 @@ def endpoint_curvature(dtype, dim, *, exponent, native, unchecked=False):
             return interval(dtype(wp.nan), dtype(wp.nan))
         return interval(wp.min(a[0], b[0]), wp.max(a[1], b[1]))
 
-    @wp.func(module="unique")
-    def slope_bound(x: dtype, y: dtype) -> interval:
-        if wp.static(ratio1 is not None):
-            return ratio1(x, y)
-        else:
+    try:
+        slope_bound = POW.functions(dtype, 1, exponent=exponent, native=native)["ratio"]
+    except NotImplementedError:
+        @wp.func(module="unique")
+        def slope_bound(x: dtype, y: dtype) -> interval:
             segment = interval(wp.min(x, y), wp.max(x, y))
             return mul(interval(dtype(p_lo), dtype(p_hi)), mul(image(segment), inverse(segment)))
 
@@ -446,10 +438,10 @@ def endpoint_curvature(dtype, dim, *, exponent, native, unchecked=False):
         return x, square(weight), v
 
     @wp.func(module="unique")
-    def candidate(p: prepared, curve: interval, slope: dtype, output: real, base: top) -> top:
+    def candidate(p: prepared) -> top:
         c, domain = p.r[0], p.U
         offset = add(p.V, interval(-c, -c))
-        if not (domain[0] > dtype(0) and domain[0] <= c <= domain[1]) or wp.isnan(curve[0]):
+        if not domain[0] > dtype(0):
             return top(dtype(wp.nan))
         low, high = dtype(wp.inf), dtype(-wp.inf)
         coupled = True

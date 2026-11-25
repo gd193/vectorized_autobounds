@@ -21,9 +21,7 @@ from .common.polynomial_roots import (
     real_root_function,
     restriction_function,
 )
-from .composition import get_composition_thread
 from .protocols import (
-    Candidate,
     CompositionHooks,
     EnclosureFactory,
     RegisterStage,
@@ -32,7 +30,6 @@ from .protocols import (
 )
 
 __all__ = [
-    "Candidate",
     "CompositionHooks",
     "EnclosureFactory",
     "RegisterStage",
@@ -47,7 +44,6 @@ __all__ = [
     "compose_enclosure",
     "cubic_bound_function",
     "degree_reduction_function",
-    "get_composition_thread",
     "get_enclosure",
     "multiply_enclosures",
     "polynomial_range",

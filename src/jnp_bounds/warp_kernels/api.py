@@ -19,7 +19,6 @@ from .orchestration import build_enclosure_kernel as build_enclosure_kernel
 from .orchestration import build_quadratic_distance_kernel as build_quadratic_distance_kernel
 from .orchestration import build_ray_roots_kernel as build_ray_roots_kernel
 from .orchestration import build_stage_kernel as build_stage_kernel
-from .orchestration import composition_reads_supplied
 from .registry import get_enclosure as get_enclosure
 
 
@@ -286,15 +285,14 @@ def compose_enclosure(
     bias=None,
     prepare_matmul=0,
     supplied_range=None,
+    return_value_range=False,
 ):
     """Launch the plan using coefficient-major input buffers and the input codec."""
     from jnp_bounds import interval_arithmetic as ia
     from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
     from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
-    degree, fused = plan.degree, plan.launch == "fused"
-    if plan.supplied_range != (supplied_range is not None):
-        raise ValueError("Plan must match the supplied range")
+    degree = plan.degree
     # Metadata-only checks run while constructing/tracing the call. No validation
     # kernels or device-side dispatch are introduced at the FFI boundary.
     if not isinstance(degree, Integral) or isinstance(degree, bool) or degree < 1:
@@ -379,21 +377,13 @@ def compose_enclosure(
         prepare_matmul=prepare_matmul,
         interval_representation=codec.representation,
         vector_features=vector_features,
+        supplied_range=supplied_range is not None,
+        return_value_range=return_value_range,
         **region_options,
     )
-    if fused:
-        result = launch(*shared_inputs, *coeff_inputs)
-    else:
-        scalar, compose = launch
-        (handoff,) = scalar(*shared_inputs, *coeff_inputs)
-        read_inputs = (
-            shared_inputs[:-2]
-            if plan.supplied_range and not composition_reads_supplied(plan)
-            else shared_inputs
-        )
-        result = compose(*read_inputs, handoff, *coeff_inputs)
+    result = launch(*shared_inputs, *coeff_inputs)
     r, lo, hi = result[:3]
-    image = Interval(*(x.reshape(shape) for x in result[3:])) if plan.image else None
+    image = Interval(*(x.reshape(shape) for x in result[3:])) if return_value_range else None
     if prepare_matmul:
         output = PreparedMatmulPolynomial(
             r.reshape(num_real, *shape),
@@ -411,7 +401,7 @@ def compose_enclosure(
             ),
             dim=dim,
         )
-    return (output, image) if plan.image else output
+    return (output, image) if return_value_range else output
 
 
 def ray_envelope_roots(poly, direction, *, side, domain, lower_open, level):

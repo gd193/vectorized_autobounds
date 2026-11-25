@@ -7,13 +7,12 @@ __all__ = ["implementation"]
 
 def implementation():
     """Describe this primitive without importing launch orchestration."""
-    from ...composition.hooks import derivative_path
+    from ...composition.hooks import secant_path
 
     return SWISH.implementation(
-        path=lambda dtype, dim, unchecked: derivative_path(
+        path=lambda dtype, dim: secant_path(
             dtype,
             derivative_range_function(dtype),
             secant_range_function(dtype),
-            unchecked=unchecked,
         ),
     )

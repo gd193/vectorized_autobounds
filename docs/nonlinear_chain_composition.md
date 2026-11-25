@@ -2,7 +2,7 @@
 
 `composition_algorithm="specialized"` selects from the shared plan table.
 Unsupported specialized layouts plan generic where the backend supports it. Select `composition_implementation`
-as `"jax"`, `"warp"` (separate enclosure/composition), or `"warp_fused"`.
+as `"jax"`, `"warp"`, or `"warp_fused"`. Both Warp selections use the same composition kernel.
 The purpose is to reduce avoidable nonlinear coefficient growth. Dependence
 lost through successive matrix layers remains a separate problem.
 
@@ -123,8 +123,8 @@ JAX assembly lives in [composition/nodes.py](../src/jnp_bounds/jax_enclosures/co
 Warp mirrors the graph in [warp_kernels/composition](../src/jnp_bounds/warp_kernels/composition).
 Primitive modules supply scalar math; shared interval utilities and coefficient
 I/O handle arithmetic and storage. Range state adds two endpoints per output,
-propagated through input, affine, arithmetic and shape rules. Providers without
-an image rule drop that state; a polynomial range is derived when needed.
+propagated through input, affine, arithmetic and shape rules. Compositions
+without a primitive image rule evaluate the output enclosure over the box.
 Point-matrix range transport uses the existing interval matmul infrastructure.
 
 The shared range rule computes the polynomial range once, evaluates endpoint
@@ -133,10 +133,9 @@ and intersects that range with any supplied interval. The admitted range feeds
 the transfer and the image. The reciprocal extrema candidate also reuses the
 natural range for its unrestricted sign certificate.
 
-Fused Warp computes the elemental enclosure, composition and supported image in
-one launch. Unfused Warp passes a packed payload at the elemental cut, including
-the prepared range. Generic Warp reduces powers stepwise. Generic JAX composes
-the full polynomial before reducing it.
+Each Warp composition is one register function that returns an enclosure and
+its range. The kernel writes the range when requested. Generic Warp reduces
+powers stepwise. Generic JAX composes the full polynomial before reducing it.
 
 For a normalized polynomial, both backends return the fixed prefix from
 the same chain-rule formula regardless of transfer. In degree three, each

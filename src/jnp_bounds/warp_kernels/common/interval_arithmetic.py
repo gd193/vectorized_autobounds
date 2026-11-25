@@ -6,7 +6,7 @@ from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
 
 
 @cache
-def corrected_interval_arithmetic(dtype, *, unchecked=False):
+def corrected_interval_arithmetic(dtype):
     """Directed endpoint operations; no final-enclosure padding.
 
     CUDA uses hardware round-down/up add and multiply (default non-fast-math
@@ -24,10 +24,6 @@ def corrected_interval_arithmetic(dtype, *, unchecked=False):
     Returns (add, points, point, mul, square, mul_nonneg, nonneg_mul,
     point_nonneg); the *nonneg operations require the named operand >= 0.
 
-    unchecked=True returns the same operations without the per-operation NaN
-    branch: a result contains NaN exactly when the checked operation would
-    have taken its checked fallback (min/max inside mul propagate NaN). Callers
-    must detect NaN before any NaN-dropping min/max and redo the work checked.
     """
     if dtype not in (wp.float32, wp.float64):
         raise ValueError("Corrected interval arithmetic requires float32/float64")
@@ -92,41 +88,6 @@ def corrected_interval_arithmetic(dtype, *, unchecked=False):
     )
     def mul_raw(a: dtype, b: dtype, upper: bool) -> dtype: ...
 
-    # NaN-propagating min/max; identical to wp.min/wp.max for non-NaN inputs.
-    nan_minmax = (
-        (
-            'float r; asm("min.NaN.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r;',
-            'float r; asm("max.NaN.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r;',
-        )
-        if dtype == wp.float32
-        else (
-            "return (a != a || b != b) ? a + b : fmin(a, b);",
-            "return (a != a || b != b) ? a + b : fmax(a, b);",
-        )
-    )
-
-    @wp.func_native(
-        f"""
-        #ifdef __CUDA_ARCH__
-        {nan_minmax[0]}
-        #else
-        return (a != a || b != b) ? a + b : ((a <= b) ? a : b);
-        #endif
-    """
-    )
-    def min_nan(a: dtype, b: dtype) -> dtype: ...
-
-    @wp.func_native(
-        f"""
-        #ifdef __CUDA_ARCH__
-        {nan_minmax[1]}
-        #else
-        return (a != a || b != b) ? a + b : ((a >= b) ? a : b);
-        #endif
-    """
-    )
-    def max_nan(a: dtype, b: dtype) -> dtype: ...
-
     @wp.func
     def add(a: interval, b: interval) -> interval:
         return interval(add_endpoint(a[0], b[0], False), add_endpoint(a[1], b[1], True))
@@ -136,7 +97,7 @@ def corrected_interval_arithmetic(dtype, *, unchecked=False):
         return interval(mul_endpoint(a, b, False), mul_endpoint(a, b, True))
 
     @wp.func
-    def point_checked(a: interval, b: dtype) -> interval:
+    def point(a: interval, b: dtype) -> interval:
         # Preserve the original min/max behavior for invalid NaN endpoints.
         if wp.isnan(a[0]) or wp.isnan(a[1]):
             l = points(a[0], b)
@@ -147,22 +108,24 @@ def corrected_interval_arithmetic(dtype, *, unchecked=False):
         return interval(mul_endpoint(lo, b, False), mul_endpoint(hi, b, True))
 
     @wp.func
-    def point(a: interval, b: dtype) -> interval:
-        if wp.static(not unchecked):
-            return point_checked(a, b)
-        # The unchecked caller detects NaNs and retries the whole stage.
-        lo = mul_raw(wp.where(b >= dtype(0), a[0], a[1]), b, False)
-        hi = mul_raw(wp.where(b >= dtype(0), a[1], a[0]), b, True)
-        return interval(lo, hi)
-
-    product_min = min_nan if unchecked else wp.min
-    product_max = max_nan if unchecked else wp.max
-
-    @wp.func
     def mul(a: interval, b: interval) -> interval:
-        l = point(a, b[0])
-        u = point(a, b[1])
-        return interval(product_min(l[0], u[0]), product_max(l[1], u[1]))
+        a0, a1, b0, b1 = a[0], a[1], b[0], b[1]
+        # A strictly signed multiplier needs only the two monotone extrema.
+        # The four-corner form uses fewer registers in float64.
+        # Keep zero endpoints on the four-corner path to preserve signed zeros.
+        if wp.static(dtype == wp.float32):
+            if a0 <= a1 and b0 <= b1 and b0 != dtype(0) and b1 != dtype(0):
+                positive = a0 > dtype(0)
+                if positive or a1 < dtype(0):
+                    left = wp.where(positive, b0, b1)
+                    right = wp.where(positive, b1, b0)
+                    return interval(
+                        mul_endpoint(wp.where(left >= dtype(0), a0, a1), left, False),
+                        mul_endpoint(wp.where(right >= dtype(0), a1, a0), right, True),
+                    )
+        l = point(a, b0)
+        u = point(a, b1)
+        return interval(wp.min(l[0], u[0]), wp.max(l[1], u[1]))
 
     @wp.func
     def nonneg_products(a: interval, m: interval) -> interval:
@@ -176,17 +139,15 @@ def corrected_interval_arithmetic(dtype, *, unchecked=False):
     @wp.func
     def mul_nonneg(a: interval, m: interval) -> interval:
         r = nonneg_products(a, m)
-        if wp.static(not unchecked):  # noqa: SIM102 (compile-time pruning)
-            if wp.isnan(r[0]) or wp.isnan(r[1]):
-                return mul(a, m)
+        if wp.isnan(r[0]) or wp.isnan(r[1]):
+            return mul(a, m)
         return r
 
     @wp.func
     def nonneg_mul(m: interval, a: interval) -> interval:
         r = nonneg_products(a, m)
-        if wp.static(not unchecked):  # noqa: SIM102 (compile-time pruning)
-            if wp.isnan(r[0]) or wp.isnan(r[1]):
-                return mul(m, a)
+        if wp.isnan(r[0]) or wp.isnan(r[1]):
+            return mul(m, a)
         return r
 
     @wp.func
@@ -194,9 +155,8 @@ def corrected_interval_arithmetic(dtype, *, unchecked=False):
         # Requires b >= 0; equals point(a, b) bitwise. A NaN b is caught below.
         lo = mul_raw(a[0], b, False)
         hi = mul_raw(a[1], b, True)
-        if wp.static(not unchecked):  # noqa: SIM102 (compile-time pruning)
-            if wp.isnan(lo) or wp.isnan(hi):
-                return point_checked(a, b)
+        if wp.isnan(lo) or wp.isnan(hi):
+            return point(a, b)
         return interval(lo, hi)
 
     @wp.func
@@ -208,9 +168,6 @@ def corrected_interval_arithmetic(dtype, *, unchecked=False):
         if a[0] <= dtype(0) and a[1] >= dtype(0):
             lo = dtype(0)
         hi = mul_raw(far, far, True)
-        if wp.static(unchecked):
-            # One marker is enough for the caller's retry probe.
-            hi = wp.where(wp.isnan(a[0]) or wp.isnan(a[1]), dtype(wp.nan), hi)
         return interval(lo, hi)
 
     return add, points, point, mul, square, mul_nonneg, nonneg_mul, point_nonneg

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from functools import cache
+from typing import Any
 
 import warp as wp
 
@@ -27,6 +28,8 @@ class Layout:
     top: type
     region: type
     interval: type
+    enclosure: type
+    box: type
     weights: type
     prepared: type
     gradient_rows: tuple[int, ...]
@@ -36,7 +39,7 @@ class Layout:
 
 @cache
 def layout(dtype, dim, degree):
-    """Working register types shared by all nodes of the graph."""
+    """Working register types shared by composition functions and I/O."""
     if degree > 3:
         raise ValueError("Warp composition supports degrees one through three")
     nr, count = working_coefficient_layout(dim, degree)
@@ -46,6 +49,16 @@ def layout(dtype, dim, degree):
     interval = dtype_to_vec2_map[dtype]
     weights_t = wp.types.vector(length=count, dtype=dtype)
     axes, pairs = quadratic_layout(dim)
+
+    @wp.struct
+    class Enclosure:
+        fixed: real
+        remainder: top
+
+    @wp.struct
+    class Box:
+        lower: region
+        upper: region
 
     @wp.struct
     class Prepared:
@@ -63,6 +76,8 @@ def layout(dtype, dim, degree):
         top,
         region,
         interval,
+        Enclosure,
+        Box,
         weights_t,
         Prepared,
         tuple(1 + axes.index(i) for i in range(dim)),
@@ -85,15 +100,13 @@ def hull(dtype):
 
 
 @cache
-def parts(dtype, dim, degree, *, supplied_range, unchecked=False):
-    """Compute the working ranges and apply Y once, in the common graph."""
+def parts(dtype, dim, degree, *, supplied_range):
+    """Compute the working ranges and apply the supplied range once."""
     types = layout(dtype, dim, degree)
     real, top, region, interval = types.real, types.top, types.region, types.interval
     prepared = types.prepared
     rows, pairs, count = types.gradient_rows, types.pairs, types.count
-    add, _, point, mul, square, mul_nonneg, _, _ = corrected_interval_arithmetic(
-        dtype, unchecked=unchecked
-    )
+    add, _, point, mul, square, mul_nonneg, _, _ = corrected_interval_arithmetic(dtype)
     intersect = value_range_intersection(dtype)
     rule = range_rule(dim, degree)
     if rule == "quadratic_extrema":
@@ -154,7 +167,8 @@ def parts(dtype, dim, degree, *, supplied_range, unchecked=False):
         u = evaluate(r, a, lo, hi, offset, v)
         natural_range = u
         if wp.static(supplied_range):
-            u = intersect(u, admitted)
+            if admitted[0] != dtype(-wp.inf) or admitted[1] != dtype(wp.inf):
+                u = intersect(u, admitted)
         return prepared(r, a, lo, hi, offset, v, u, natural_range)
 
     return prepare
@@ -329,43 +343,41 @@ def generic(dtype, dim, degree):
     return transfer
 
 
+@wp.func
+def unchanged_curve(curve: Any):
+    return curve
+
+
+@wp.func
+def unchanged_top(p: Any, slope: Any, output: Any, top: Any):
+    return top
+
+
 @dataclass(frozen=True)
 class PathHooks:
     slope: wp.Function
     point_product: wp.Function
     product: wp.Function
     add: wp.Function
-    curvature: wp.Function | None = None
-    finish: wp.Function | None = None
-    unchecked_safe: bool = False
+    curvature: wp.Function = unchanged_curve
+    finish: wp.Function = unchanged_top
 
 
 @cache
-def path(dtype, dim, hooks, candidate=None):
+def path(dtype, dim, hooks):
     """Apply the shared quadratic path transfer with scalar arithmetic hooks."""
     types = layout(dtype, dim, 2)
     real, top, interval, prepared = types.real, types.top, types.interval, types.prepared
     count, pairs, rows = types.count, types.pairs, types.gradient_rows
     point_product, product, add = hooks.point_product, hooks.product, hooks.add
     curvature, finish = hooks.curvature, hooks.finish
-    score_mul, score_add, _, _ = native_jax(dtype)
-    weights_t = types.weights
-    weights = extents(dtype, dim, 2) if candidate is not None else None
-    choose = select_scored(dtype, dim, 2) if candidate is not None else None
 
     @wp.func(module="unique")
     def transfer(
         p: prepared, scalar_top: interval, factor: interval, native_slope: dtype, output: real
     ):
-        curve = scalar_top
-        if wp.static(curvature is not None):
-            curve = curvature(curve)
-        result, alternative = top(), top()
-        base_score, candidate_score = dtype(0), dtype(0)
-        failed_candidate = False
-        region = weights_t()
-        if wp.static(candidate is not None):
-            region = weights(p.lo, p.hi)
+        curve = curvature(scalar_top)
+        result = top()
         # Packed pairs are grouped by their first axis.
         first = interval()
         for k in range(wp.static(count)):
@@ -379,27 +391,60 @@ def path(dtype, dim, hooks, candidate=None):
             value = add(q, product(factor, a))
             result[2 * k] = value[0]
             result[2 * k + 1] = value[1]
-            if wp.static(candidate is not None):
-                proposed, failed = candidate(a, native_slope, value, wp.static(i == j))
-                failed_candidate = failed_candidate or failed
-                alternative[2 * k] = proposed[0]
-                alternative[2 * k + 1] = proposed[1]
-                width = score_mul(value[1] - value[0], region[k])
-                proposed_width = score_mul(proposed[1] - proposed[0], region[k])
-                if wp.static(k == 0):
-                    base_score, candidate_score = width, proposed_width
-                else:
-                    base_score = score_add(base_score, width)
-                    candidate_score = score_add(candidate_score, proposed_width)
-        if wp.static(finish is not None):
-            result = finish(p, native_slope, output, result)
-        if wp.static(candidate is not None):
-            if failed_candidate:
-                return result, dtype(wp.nan)
-            return choose(
-                result, alternative, base_score, candidate_score
-            ), base_score + candidate_score
-        return result, dtype(0)
+        result = finish(p, native_slope, output, result)
+        return result
+
+    return transfer
+
+
+@cache
+def path_convex(dtype, dim, hooks, candidate):
+    """Score the convex Softplus alternative as each path coefficient is computed."""
+    types = layout(dtype, dim, 2)
+    top, interval, prepared = types.top, types.interval, types.prepared
+    count, pairs, rows = types.count, types.pairs, types.gradient_rows
+    point_product, product, add = hooks.point_product, hooks.product, hooks.add
+    curvature = hooks.curvature
+    score_mul, score_add, _, _ = native_jax(dtype)
+    weights = extents(dtype, dim, 2)
+    choose = select_scored(dtype, dim, 2)
+
+    @wp.func(module="unique")
+    def transfer(
+        p: prepared, scalar_top: interval, factor: interval, native_slope: dtype
+    ):
+        curve = curvature(scalar_top)
+        result, alternative = top(), top()
+        base_score, candidate_score = dtype(0), dtype(0)
+        failed_candidate = False
+        region = weights(p.lo, p.hi)
+        # Packed pairs are grouped by their first axis.
+        first = interval()
+        for k in range(wp.static(count)):
+            i, j = wp.static(pairs[k][0]), wp.static(pairs[k][1])
+            if wp.static(k == 0 or pairs[k][0] != pairs[k - 1][0]):
+                first = point_product(curve, p.r[wp.static(rows[i])])
+            q = point_product(first, p.r[wp.static(rows[j])])
+            if wp.static(i != j):
+                q = point_product(q, dtype(2))
+            a = interval(p.a[2 * k], p.a[2 * k + 1])
+            value = add(q, product(factor, a))
+            result[2 * k] = value[0]
+            result[2 * k + 1] = value[1]
+            proposed, failed = candidate(a, native_slope, value, wp.static(i == j))
+            failed_candidate = failed_candidate or failed
+            alternative[2 * k] = proposed[0]
+            alternative[2 * k + 1] = proposed[1]
+            width = score_mul(value[1] - value[0], region[k])
+            proposed_width = score_mul(proposed[1] - proposed[0], region[k])
+            if wp.static(k == 0):
+                base_score, candidate_score = width, proposed_width
+            else:
+                base_score = score_add(base_score, width)
+                candidate_score = score_add(candidate_score, proposed_width)
+        if failed_candidate:
+            return result
+        return choose(result, alternative, base_score, candidate_score)
 
     return transfer
 
@@ -414,7 +459,6 @@ class CenteredHooks:
     point_product: wp.Function
     active_terms: wp.Function
     valid: wp.Function
-    offset_field: str = "offset"
 
 
 @cache

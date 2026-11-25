@@ -66,7 +66,7 @@ _CENTERED = CenteredHooks(
 )
 
 
-def _centered_candidate(p, enclose, native, real, base):
+def _centered_candidate(p, native, real):
     top, _ = centered(_CENTERED, p, native, real)
     return top
 

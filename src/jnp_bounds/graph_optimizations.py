@@ -176,9 +176,6 @@ def _candidate(
                 inner,
                 selection,
                 binding.params,
-                image=True,
-                supplied_range=supplied_range is not None,
-                batched=mapped,
                 epilogue="affine",
                 compute_dtype=compute_dtype,
                 prepare_matmul=prepare_size,
@@ -187,7 +184,7 @@ def _candidate(
             return None
         from jnp_bounds.warp_kernels.api import compose_enclosure
 
-        result = compose_enclosure(
+        result, image = compose_enclosure(
             selected,
             inner,
             context.region,
@@ -196,8 +193,8 @@ def _candidate(
             prepare_matmul=prepare_size,
             compute_dtype=compute_dtype,
             supplied_range=supplied_range,
+            return_value_range=True,
         )
-        result, image = result if selected.image else (result, None)
         if contract is not None:
             result = (
                 jax.vmap(contract, in_axes=1, out_axes=1)(result) if mapped else contract(result)

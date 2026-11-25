@@ -282,8 +282,6 @@ class TaylorEnclosureArithmetic:
         provider's value range; Warp returns it from the composition kernel.
         """
 
-        provider = catalog.select(primitive, self.selection.providers)
-
         def finish(enclosure, value_range=None):
             return (
                 IntermediateEnclosure(enclosure, value_range) if return_intermediate else enclosure
@@ -310,9 +308,6 @@ class TaylorEnclosureArithmetic:
                 arg_enclosure,
                 self.selection,
                 params,
-                image=return_intermediate,
-                supplied_range=arg_trust_region is not None,
-                batched=query_region is not None,
             )
             if self.selection.backend != "jax":
                 from jnp_bounds.warp_kernels.api import compose_enclosure
@@ -325,20 +320,15 @@ class TaylorEnclosureArithmetic:
                     batched=query_region is not None,
                     compute_dtype=compute_dtype,
                     supplied_range=arg_trust_region,
+                    return_value_range=return_intermediate,
                 )
-                return finish(*result) if selected.image else finish(result)
-            from jnp_bounds.jax_enclosures.composition import compose
+                return finish(*result) if return_intermediate else finish(result)
 
             composing_region = (
                 region if query_region is None else _jax_query_region(arg_enclosure, region)
             )
-            enclosure, image = compose(
-                selected,
-                provider,
-                arg_enclosure,
-                composing_region,
-                arg_trust_region,
-                image=return_intermediate,
+            enclosure, image = selected.composition.jax(
+                arg_enclosure, composing_region, arg_trust_region
             )
             self._validate_taylor_enclosure(enclosure)
             return finish(enclosure, image)

@@ -21,7 +21,6 @@ def coefficient_reader(
     *,
     interval_representation: str | type = "endpoints",
     contiguous: bool = False,
-    volatile: bool = False,
     vector_features: int = 1,
 ) -> Any:
     """Read stored fixed and interval coefficients into the target register layout."""
@@ -32,7 +31,6 @@ def coefficient_reader(
         batch,
         interval_codec(interval_representation).representation,
         contiguous,
-        volatile,
         vector_features,
     )
 
@@ -45,7 +43,6 @@ def _coefficient_reader(
     batch: int,
     interval_representation: str | type = "endpoints",
     contiguous: bool = False,
-    volatile: bool = False,
     vector_features: int = 1,
 ) -> Any:
     """read(r, al, au, tid) -> (fixed, top endpoints) in the target layout.
@@ -65,7 +62,7 @@ def _coefficient_reader(
     real_t = wp.types.vector(length=fixed, dtype=dtype)
     top_t = wp.types.vector(length=2 * count, dtype=dtype)
     stored_t = wp.types.vector(length=num_real, dtype=dtype)
-    options = {"contiguous": contiguous, "volatile": volatile}
+    options = {"contiguous": contiguous}
     rr = array_reader(num_real, dtype, batch, **options)
     ra: Any = None
     rb: Any = None
@@ -118,7 +115,6 @@ def region_reader(
     *,
     interval_representation: str | type = "endpoints",
     contiguous: bool = False,
-    volatile: bool = False,
     radius_dim: int | None = None,
     radius_features: int = 1,
 ) -> Any:
@@ -129,7 +125,6 @@ def region_reader(
         batch,
         interval_codec(interval_representation).representation,
         contiguous,
-        volatile,
         radius_dim,
         radius_features,
     )
@@ -142,7 +137,6 @@ def _region_reader(
     batch: int,
     interval_representation: str | type = "endpoints",
     contiguous: bool = False,
-    volatile: bool = False,
     radius_dim: int | None = None,
     radius_features: int = 1,
 ) -> Any:
@@ -151,14 +145,14 @@ def _region_reader(
     converted = codec.requires_conversion
     unpack: Any = codec.device_functions(dtype)[1] if converted else None
     interval = dtype_to_vec2_map[dtype]
-    rz = array_reader(dim, dtype, batch, contiguous=contiguous, volatile=volatile)
+    rz = array_reader(dim, dtype, batch, contiguous=contiguous)
     z_t = wp.types.vector(length=dim, dtype=dtype)
     stored_dim = dim if radius_dim is None else radius_dim
     read_radius: Any = None
     radius_t: Any = None
     if codec.compact:
         read_radius = array_reader(
-            stored_dim, dtype, batch // radius_features, contiguous=contiguous, volatile=volatile
+            stored_dim, dtype, batch // radius_features, contiguous=contiguous
         )
         radius_t = wp.types.vector(length=stored_dim, dtype=dtype)
     arr = wp.array2d(dtype=dtype)
@@ -187,15 +181,15 @@ def _region_reader(
 
 
 def value_range_reader(
-    dtype: Any, batch: int, *, contiguous: bool = False, volatile: bool = False
+    dtype: Any, batch: int, *, contiguous: bool = False
 ) -> Any:
     """Read endpoint buffers [1, columns], including stacked outer-vmap launches."""
-    return _value_range_reader(as_warp_dtype(dtype), batch, contiguous, volatile)
+    return _value_range_reader(as_warp_dtype(dtype), batch, contiguous)
 
 
 @cache
-def _value_range_reader(dtype: Any, batch: int, contiguous: bool, volatile: bool) -> Any:
-    read_one = array_reader(1, dtype, batch, contiguous=contiguous, volatile=volatile)
+def _value_range_reader(dtype: Any, batch: int, contiguous: bool) -> Any:
+    read_one = array_reader(1, dtype, batch, contiguous=contiguous)
     one_t = wp.types.vector(length=1, dtype=dtype)
     interval = dtype_to_vec2_map[dtype]
     arr = wp.array2d(dtype=dtype)

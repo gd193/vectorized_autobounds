@@ -79,18 +79,29 @@ def fixed(native, prepared, degree):
 def generic(enclose, native, prepared, degree):
     """Compose the elemental interval polynomial, then reduce over X."""
     inner, region = prepared.inner, prepared.region
-    elemental = (
-        enclose if not inner.data_shape else jax.vmap(enclose, in_axes=(0, 0, None), out_axes=1)
-    )
-    outer = elemental(prepared.c, prepared.U, degree)
+    elemental = enclose
+    for _ in inner.data_shape:
+        elemental = jax.vmap(elemental, in_axes=(0, 0, None), out_axes=1)
+    admitted = ia.map_structure(lambda x: jnp.broadcast_to(x, inner.data_shape), prepared.U)
+    outer = elemental(prepared.c, admitted, degree)
     outer = MixedIntervalPolynomial.create(native, outer.interval_coeffs, dim=1)
     polynomial = ipoly.compose_polynomials(outer, inner)
-    reduce = lambda poly: ipoly.enclose_in_trust_region(poly, region, degree)
-    return (
-        reduce(polynomial)
-        if not inner.data_shape
-        else jax.vmap(reduce, in_axes=1, out_axes=1)(polynomial)
-    )
+
+    def reduce(poly, box):
+        return ipoly.enclose_in_trust_region(poly, box, degree)
+
+    if region.ndim == 1:
+        for _ in inner.data_shape:
+            reduce = jax.vmap(reduce, in_axes=(1, None), out_axes=1)
+    else:
+        aligned = (inner.dim,) + (1,) * (len(inner.data_shape) + 1 - region.ndim) + region.shape[1:]
+        region = ia.map_structure(
+            lambda x: jnp.broadcast_to(x.reshape(aligned), (inner.dim, *inner.data_shape)),
+            region,
+        )
+        for _ in inner.data_shape:
+            reduce = jax.vmap(reduce, in_axes=(1, 1), out_axes=1)
+    return reduce(polynomial, region)
 
 
 @dataclass(frozen=True)

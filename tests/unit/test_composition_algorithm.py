@@ -293,10 +293,11 @@ def test_specialized_power_declines_other_degrees(degree, dim, exponent, native)
     inner = MixedIntervalPolynomial.create(
         jnp.ones((n, 1)), Interval(jnp.zeros((total - n, 1)), jnp.zeros((total - n, 1))), dim=dim
     )
-    from jnp_bounds.primitives import dispatch
-
     params = (("exponent", exponent), ("native", native))
-    assert dispatch.plan("pow", inner, arithmetic.selection, params).base == "generic"
+    specialized = arithmetic.get_elementwise_fun("pow", params=params)(inner)
+    generic = TaylorEnclosureArithmetic(degree, region, composition_algorithm="generic")
+    expected = generic.get_elementwise_fun("pow", params=params)(inner)
+    jax.tree.map(np.testing.assert_array_equal, specialized, expected)
 
 
 @pytest.mark.parametrize("implementation", _BACKENDS)
@@ -656,7 +657,7 @@ def test_specialized_formula_and_upper_cap(dtype):
         dim=1,
     )
     region = Interval(jnp.array([0.0], dtype), jnp.array([1.0], dtype))
-    prepared = parts(inner, region, None, degree=2, transfer="path")
+    prepared = parts(inner, region, None, degree=2, specialized=True)
 
     def enclose(center, domain, degree):
         return MixedIntervalPolynomial.create(
@@ -665,9 +666,7 @@ def test_specialized_formula_and_upper_cap(dtype):
             dim=1,
         )
 
-    out = softplus_scalar(
-        prepared, enclose, outer.real_coeffs, inner.real_coeffs, outer.interval_coeffs
-    )
+    out = softplus_scalar(prepared, enclose, outer.real_coeffs)
     expected_lower = np.asarray([-0.375, 1.0], dtype=np.dtype(dtype))
     # First state selects UT=.25; second selects UC=2.5 rather than UT=3.
     expected_upper = np.asarray([0.25, 2.5], dtype=np.dtype(dtype))
@@ -721,7 +720,7 @@ def test_specialized_cap_avoids_square_first_overflow():
         dim=1,
     )
     region = Interval(jnp.zeros(1, dtype), jnp.zeros(1, dtype))
-    prepared = parts(inner, region, None, degree=2, transfer="path")
+    prepared = parts(inner, region, None, degree=2, specialized=True)
 
     def enclose(center, domain, degree):
         return MixedIntervalPolynomial.create(
@@ -730,9 +729,7 @@ def test_specialized_cap_avoids_square_first_overflow():
             dim=1,
         )
 
-    out = softplus_scalar(
-        prepared, enclose, outer.real_coeffs, inner.real_coeffs, outer.interval_coeffs
-    )
+    out = softplus_scalar(prepared, enclose, outer.real_coeffs)
     expected = np.float64(2.0**-10) * np.float64(2.0**66) ** 2
     assert np.isfinite(np.asarray(out.upper)).all()
     assert float(out.upper[0, 0]) >= expected
@@ -760,7 +757,7 @@ def test_specialized_dispatch_and_growth(dim):
 def test_specialized_elemental_evaluation_count(dim, affine, monkeypatch):
     from dataclasses import replace
 
-    from jnp_bounds.primitives import catalog, dispatch
+    from jnp_bounds.primitives import catalog
 
     source = catalog.get("softplus")
     spec = source.jax.spec(2)
@@ -777,7 +774,7 @@ def test_specialized_elemental_evaluation_count(dim, affine, monkeypatch):
         id="test/softplus-count",
         jax=implementation,
         warp=None,
-        plan_rules=tuple(row for row in source.plan_rules if row.degree == 2),
+        compositions=tuple(row for row in source.compositions if row.degree == 2),
     )
     monkeypatch.setattr(catalog, "_providers", dict(catalog._providers))
     catalog.register(provider)
@@ -798,7 +795,6 @@ def test_specialized_elemental_evaluation_count(dim, affine, monkeypatch):
     # An optional full-path range must not replace the linear-path domain.
     supplied = Interval(jnp.array([-100.0]), jnp.array([100.0]))
     result = arithmetic.get_elementwise_fun("softplus")(inner, supplied)
-    assert dispatch.plan("softplus", inner, arithmetic.selection).base == "path"
     # Both affine and mixed scalar layouts evaluate the path and scalar candidate.
     assert calls == (2 if dim == 1 else 1)
     if dim > 1:
@@ -817,14 +813,12 @@ def test_specialized_uses_generic_fallback():
         composition_algorithm="specialized",
         composition_implementation=implementation,
     )
-    inner = MixedIntervalPolynomial.create(
-        jnp.array([[0.0], [1.0]]),
-        Interval(jnp.zeros((1, 1)), jnp.zeros((1, 1))),
-        dim=1,
-    )
-    from jnp_bounds.primitives import dispatch
-
-    assert dispatch.plan("softplus", inner, arithmetic.selection).base == "generic"
+    real = jnp.array([[2.0], [0.25], [0.0]])
+    top = jnp.zeros((1, 1))
+    inner = MixedIntervalPolynomial.create(real, Interval(top, top), dim=1)
+    specialized = arithmetic.get_elementwise_fun("log")(inner)
+    generic = TaylorEnclosureArithmetic(3, region, composition_algorithm="generic")
+    jax.tree.map(np.testing.assert_array_equal, specialized, generic.get_elementwise_fun("log")(inner))
 
 
 @pytest.mark.parametrize("primitive", ["sin", "cos", "tanh", "sigmoid", "swish", "gelu"])
@@ -1292,7 +1286,8 @@ def test_modular_thread_embedding(dtype, primitive, degree, dim):
     import warp as wp
 
     from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
-    from jnp_bounds.warp_kernels import compose_enclosure, get_composition_thread, get_enclosure
+    from jnp_bounds.warp_kernels import compose_enclosure
+    from jnp_bounds.warp_kernels.composition.nodes import layout
 
     scalar = wp.dtype_from_jax(dtype)
     selection = {
@@ -1322,10 +1317,11 @@ def test_modular_thread_embedding(dtype, primitive, degree, dim):
     region = Interval(jnp.asarray(lower), jnp.asarray(upper))
     supplied = Interval(jnp.asarray(actual[0]), jnp.asarray(actual[1]))
     plan = warp_plan(
-        inner, degree=degree, supplied_range=supplied, image=True, **selection
+        inner, degree=degree, **selection
     )
-    compose, enclose, image = get_composition_thread(plan)
-    assert enclose is get_enclosure(primitive, scalar, degree, params=selection.get("params", ()))
+    compose = plan.composition.warp
+    types = layout(scalar, dim, degree)
+    enclosure_t, box_t = types.enclosure, types.box
 
     @wp.kernel(enable_backward=False, module="unique")
     def embedded(
@@ -1342,11 +1338,10 @@ def test_modular_thread_embedding(dtype, primitive, degree, dim):
         # Capture annotation types under Python's deferred annotation semantics.
         r, a = real_t(rs[tid]), top_t(tops[tid])
         lo, hi = region_t(lows[tid]), region_t(highs[tid])
-        new_r, new_a, propagated = compose(r, a, lo, hi, interval_t(actuals[tid]))
-        result[tid] = new_r
-        top_result[tid] = new_a
-        if wp.static(image is not None):
-            image_result[tid] = propagated
+        output, propagated = compose(enclosure_t(r, a), box_t(lo, hi), interval_t(actuals[tid]))
+        result[tid] = output.fixed
+        top_result[tid] = output.remainder
+        image_result[tid] = propagated
 
     device_inputs = [
         wp.array(value[None], dtype=kind, device="cuda:0")
@@ -1362,12 +1357,12 @@ def test_modular_thread_embedding(dtype, primitive, degree, dim):
     wp.launch(
         embedded, 1, inputs=[*device_inputs, result, top_result, image_result], device="cuda:0"
     )
-    expected = compose_enclosure(plan, inner, region, supplied_range=supplied)
-    if image is not None:
-        expected, expected_image = expected
-        np.testing.assert_array_equal(
-            image_result.numpy()[0], np.asarray(ia.endpoints(expected_image))[:, 0]
-        )
+    expected, expected_image = compose_enclosure(
+        plan, inner, region, supplied_range=supplied, return_value_range=True
+    )
+    np.testing.assert_array_equal(
+        image_result.numpy()[0], np.asarray(ia.endpoints(expected_image))[:, 0]
+    )
     # Different compilation contexts may contract FMAs differently. This is
     # coefficient agreement, while separate quotient tests check containment.
     eps = np.finfo(np.dtype(dtype)).eps
@@ -1416,16 +1411,6 @@ def test_unknown_composition_algorithm_is_rejected(algorithm):
         _arithmetic(composition_algorithm=algorithm)
 
 
-@pytest.mark.parametrize("primitive", sorted({s.primitive for s in PRIMITIVES.values()}))
-def test_generic_bypasses_jax_composers(primitive):
-    from jnp_bounds.primitives import dispatch
-
-    inner = MixedIntervalPolynomial.create(
-        jnp.ones((2, 1)), Interval(jnp.zeros((1, 1)), jnp.ones((1, 1))), dim=1
-    )
-    params = next(spec.params for spec in PRIMITIVES.values() if spec.primitive == primitive)
-    plan = dispatch.plan(primitive, inner, dispatch.Selection(2, 1, "generic"), params)
-    assert plan.base == "generic" and not plan.candidates
 
 
 @pytest.mark.parametrize("primitive", ["exp", "log"])

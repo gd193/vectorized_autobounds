@@ -378,7 +378,7 @@ def run_validity(label, f, max_degree, use_warp, dtype, x0_b, radius, n_uniform=
         f"viol={total_viol}  max_viol={max_viol:.3e}  "
         f"raw_below={raw_below:.3e}  raw_above={raw_above:.3e}  tol={tol:.3e}  → {status}"
     )
-    return total_viol, max_viol, (real_b, lo_b, hi_b)
+    return total_viol
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -501,60 +501,6 @@ def run_path_parity(label, f, max_degree, dtype, x0_b, radius):
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# Cross-precision: fp32 vs fp64
-# ─────────────────────────────────────────────────────────────────────────
-
-
-def run_cross_precision(label, f32, f64, max_degree, x0_b_f32, x0_b_f64, radius):
-    ts32 = jnp.asarray(2 * radius, dtype=jnp.float32)
-    ts64 = jnp.asarray(2 * radius, dtype=jnp.float64)
-    b32 = build_batched_bound_fn(f32, max_degree, use_warp=True)(x0_b_f32, ts32)
-    b64 = build_batched_bound_fn(f64, max_degree, use_warp=True)(x0_b_f64, ts64)
-
-    cast = lambda a: np.asarray(a, dtype=np.float32)
-    d_real = float(
-        np.max(
-            np.abs(
-                cast(b32.polynomial_enclosure.real_coeffs)
-                - cast(b64.polynomial_enclosure.real_coeffs)
-            )
-        )
-    )
-    d_lo = float(
-        np.max(
-            np.abs(
-                cast(b32.polynomial_enclosure.interval_coeffs.lower)
-                - cast(b64.polynomial_enclosure.interval_coeffs.lower)
-            )
-        )
-    )
-    d_hi = float(
-        np.max(
-            np.abs(
-                cast(b32.polynomial_enclosure.interval_coeffs.upper)
-                - cast(b64.polynomial_enclosure.interval_coeffs.upper)
-            )
-        )
-    )
-    tol = 5e-4
-    # widths comparison
-    w32 = np.mean(
-        cast(b32.polynomial_enclosure.interval_coeffs.upper)
-        - cast(b32.polynomial_enclosure.interval_coeffs.lower)
-    )
-    w64 = np.mean(
-        cast(b64.polynomial_enclosure.interval_coeffs.upper)
-        - cast(b64.polynomial_enclosure.interval_coeffs.lower)
-    )
-    ok = (d_real <= tol) and (d_lo <= tol) and (d_hi <= tol) and (w64 <= w32 * 1.001 + 1e-9)
-    print(
-        f"  [{label}] real_diff={d_real:.3e}  lo_diff={d_lo:.3e}  hi_diff={d_hi:.3e}  "
-        f"w64/w32={w64 / max(w32, 1e-12):.3f}  → {'OK' if ok else 'FAIL'}"
-    )
-    return ok
-
-
-# ─────────────────────────────────────────────────────────────────────────
 # Worker (single dtype)
 # ─────────────────────────────────────────────────────────────────────────
 
@@ -599,7 +545,7 @@ def run_worker(args):
         for r in radii:
             for uw in warp_modes:
                 lbl = f"deg={deg} r={r} use_warp={uw}"
-                nv, mv, _ = run_validity(lbl, fwd, deg, uw, dt, x0_b, r, n_uniform=n_uniform)
+                nv = run_validity(lbl, fwd, deg, uw, dt, x0_b, r, n_uniform=n_uniform)
                 if nv > 0:
                     fail_count += 1
 

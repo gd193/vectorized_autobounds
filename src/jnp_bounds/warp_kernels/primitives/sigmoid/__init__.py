@@ -10,7 +10,7 @@ def implementation():
     from ...composition.hooks import derivative_path
 
     return SIGMOID.implementation(
-        path=lambda dtype, dim, unchecked: derivative_path(
-            dtype, derivative_range_function(dtype), unchecked=unchecked
+        path=lambda dtype, dim: derivative_path(
+            dtype, derivative_range_function(dtype)
         ),
     )

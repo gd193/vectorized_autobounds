@@ -137,7 +137,7 @@ def reciprocal_quadratic_bounds(c, g, a_lower, a_upper, z_lower, z_upper, domain
     )
 
 
-def reciprocal_extrema(p, enclose, scalar, real, base, **params):
+def reciprocal_extrema(p, scalar):
     c, g = p.c, p.g[0]
     zl, zu = (endpoint[0] for endpoint in ia.endpoints(p.region))
     top = reciprocal_quadratic_bounds(c, g, p.a.lower[0], p.a.upper[0], zl, zu, p.natural_range)
@@ -222,7 +222,7 @@ def power_centered(exponent, *, native):
     return CenteredHooks(ratios, offset, mul, add, active_terms, valid)
 
 
-def inverse_map(prepared, enclose, scalar, real, base, *, exponent, native):
+def inverse_map(prepared, *, exponent, native):
     """Bound the inverse-map residual on the positive branch."""
     c, a, full = prepared.c, prepared.a, prepared.U
     params = {"exponent": exponent, "native": native}
@@ -281,10 +281,10 @@ def inverse_map(prepared, enclose, scalar, real, base, *, exponent, native):
     )
     alt = ia.multiply(slope, ia.subtract(a, ia.multiply(curvature, gg)))
     use = (w.lower > 0) & (y.lower > 0) & jnp.any(active, axis=0)
-    return mask(alt, use & _center_inside(prepared))
+    return mask(alt, use)
 
 
-def endpoint_curvature(prepared, enclose, scalar, real, base, *, exponent, native):
+def endpoint_curvature(prepared, *, exponent, native):
     """Bound the endpoint curvature residual on the positive branch."""
     c, a, full = prepared.c, prepared.a, prepared.U
     params = {"exponent": exponent, "native": native}
@@ -368,4 +368,4 @@ def endpoint_curvature(prepared, enclose, scalar, real, base, *, exponent, nativ
     use &= jnp.isfinite(low) & jnp.isfinite(high) & (low <= high) & jnp.isfinite(demand.upper)
     use &= jnp.isfinite(transport) & jnp.isfinite(ql) & jnp.isfinite(qu) & (ql <= qu)
     use &= jnp.all(active | ((a.lower == 0) & (a.upper == 0)), axis=0)
-    return mask(alt, use & _center_inside(prepared))
+    return mask(alt, use)

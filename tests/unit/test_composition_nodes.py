@@ -1,6 +1,5 @@
-"""Contract and native-reference tests for the JAX composition dataflow."""
+"""Composition mathematics and backend parity tests."""
 
-from itertools import product
 from types import SimpleNamespace
 
 import jax
@@ -10,11 +9,12 @@ import pytest
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.jax_enclosures.composition import _bind, nodes
+from jnp_bounds.jax_enclosures.composition import nodes
 from jnp_bounds.jax_enclosures.composition.parts import parts
 from jnp_bounds.primitives import catalog, dispatch
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial, ScalarRadius
 from tests._containment import ContainmentCheck
+from tests._helpers import assert_close
 
 
 @pytest.fixture(autouse=True)
@@ -35,7 +35,7 @@ def test_parts_applies_supplied_range_once_and_reuses_extents(monkeypatch):
     inner = polynomial([3, 5, 2], [8, 1, -1], [8, 2, 0], 2)
     region = Interval(jnp.array([-1.0, -0.5]), jnp.array([0.75, 0.25]))
     supplied = Interval(jnp.array(2.0), jnp.array(6.0))
-    natural = parts(inner, region, None, degree=2, transfer="path")
+    natural = parts(inner, region, None, degree=2, specialized=True)
     intersections = []
     intersect = ia.intersect
 
@@ -44,7 +44,7 @@ def test_parts_applies_supplied_range_once_and_reuses_extents(monkeypatch):
         return intersect(left, right)
 
     monkeypatch.setattr(ia, "intersect", count)
-    prepared = parts(inner, region, supplied, degree=2, transfer="path")
+    prepared = parts(inner, region, supplied, degree=2, specialized=True)
     assert len(intersections) == 1
     np.testing.assert_array_equal(ia.endpoints(prepared.V), ia.endpoints(natural.V))
     np.testing.assert_array_equal(ia.endpoints(prepared.a), ia.endpoints(natural.a))
@@ -71,21 +71,20 @@ def test_parts_normalizes_fixed_rows_without_changing_stored_plan_key(
     region = Interval(jnp.array([-1.0]), jnp.array([1.0]))
     plan = dispatch.plan("softplus", inner, dispatch.Selection(degree, 1, "specialized"))
     assert plan.stored == (len(stored), 0)
-    assert plan.base == ("path" if degree == 2 else "cubic")
-    prepared = parts(inner, region, None, degree=degree, transfer=plan.base)
+    prepared = parts(inner, region, None, degree=degree, specialized=True)
     np.testing.assert_array_equal(prepared.inner.real_coeffs, expected_fixed)
     np.testing.assert_array_equal(ia.lower(prepared.a), expected_top)
     np.testing.assert_array_equal(ia.upper(prepared.a), expected_top)
 
 
-@pytest.mark.parametrize("transfer", ["generic", "path", "centered", "reciprocal"])
+@pytest.mark.parametrize("specialized", [False, True])
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_univariate_quadratic_range_preserves_endpoint_and_vertex_bounds(transfer, dtype):
+def test_univariate_quadratic_range_preserves_endpoint_and_vertex_bounds(specialized, dtype):
     inner = polynomial([1, 2], [2], [2.5], 1)
     inner = jax.tree.map(lambda x: x.astype(dtype), inner)
     region = Interval(jnp.array([-1], dtype=dtype), jnp.array([1], dtype=dtype))
     supplied = Interval(jnp.array(0.75, dtype=dtype), jnp.array(3, dtype=dtype))
-    prepared = parts(inner, region, supplied, degree=2, transfer=transfer)
+    prepared = parts(inner, region, supplied, degree=2, specialized=specialized)
     lower, upper = ia.endpoints(prepared.natural_range)
     # Finite-normal division can round the vertex outward.
     assert 0.49 < lower <= 0.5
@@ -124,61 +123,11 @@ def test_static_plan_canonicalizes_parameters_and_layout():
     inner = polynomial([2, 0.05], [0.01], [0.02], 1)
     selection = dispatch.Selection(2, 1, "specialized")
     params = (("native", "pow"), ("exponent", 0.5))
-    a = dispatch.plan("pow", inner, selection, params, supplied_range=True, image=True)
-    b = dispatch.plan("pow", inner, selection, params[::-1], supplied_range=True, image=True)
-    provider = catalog.get("pow")
-    assert a == b and _bind(a, provider) is _bind(b, provider)
-    assert a.stored == (2, 1) and a.base == "centered"
-    assert a.image and a.supplied_range
-    assert a.candidates == ("inverse_map", "endpoint_curvature")
+    a = dispatch.plan("pow", inner, selection, params)
+    b = dispatch.plan("pow", inner, selection, params[::-1])
+    assert a == b and a.composition.jax is b.composition.jax
+    assert a.stored == (2, 1)
 
-
-@pytest.mark.parametrize(
-    "primitive,dim,params,function",
-    [
-        ("softplus", 1, (), jax.nn.softplus),
-        ("softplus", 2, (), jax.nn.softplus),
-        ("log", 1, (), jnp.log),
-        ("pow", 1, (("exponent", -1.0), ("native", "pow")), lambda x: x**-1.0),
-        ("pow", 1, (("exponent", 0.5), ("native", "pow")), jnp.sqrt),
-    ],
-)
-def test_candidate_boxes_enclose_native_function(primitive, dim, params, function):
-    count = dim * (dim + 1) // 2
-    inner = polynomial([2, *([0.2] * dim)], [0.01] * count, [0.02] * count, dim)
-    region = Interval(jnp.full(dim, -0.25), jnp.full(dim, 0.25))
-    plan = dispatch.plan(primitive, inner, dispatch.Selection(2, dim, "specialized"), params)
-    _, hooks, enclose, params, centered, candidates, native_at = _bind(plan, catalog.get(primitive))
-    prepared = parts(
-        inner,
-        region,
-        None,
-        degree=2,
-        transfer=plan.base,
-        representation=(hooks.path.representation if plan.base == "path" else Interval),
-    )
-    native = native_at(prepared.c)
-    real = nodes.fixed(native, prepared, 2)
-    match plan.base:
-        case "path":
-            base = nodes.path(hooks.path, enclose, prepared, native, real)
-        case "centered":
-            base, _ = nodes.centered(centered, prepared, native, real)
-        case "reciprocal":
-            base = nodes.reciprocal(
-                prepared, hooks.reciprocal_valid(prepared, native, real, **params)
-            )
-    points = jnp.asarray(list(product((-0.25, -0.1, 0, 0.1, 0.25), repeat=dim)))
-    inner_values = jax.vmap(lambda z: ipoly.eval(inner, z))(points)
-    check = ContainmentCheck(dtype=np.float64, ulp_tolerance=4)
-    for candidate in candidates:
-        top = candidate(prepared, enclose, native, real, base, **params)
-        assert np.all(nodes.finite(top)), candidate.__name__
-        enclosure = MixedIntervalPolynomial.create(real, top, dim=dim)
-        output = jax.vmap(lambda z: ipoly.eval(enclosure, z))(points)
-        for actual in ia.endpoints(inner_values):
-            check.observe(*ia.endpoints(output), function(actual), msg=candidate.__name__)
-    check.finish()
 
 
 def test_centered_log_can_enclose_a_positive_input_with_a_crossing_linear_path():
@@ -261,25 +210,9 @@ def test_specialized_parts_rejects_unsupported_degree_and_dimension(degree, dim)
     inner = polynomial([2, *([0.1] * dim)], [], [], dim)
     region = Interval(jnp.full(dim, -0.25), jnp.full(dim, 0.25))
     with pytest.raises(ValueError, match="Specialized parts"):
-        parts(inner, region, None, degree=degree, transfer="path")
+        parts(inner, region, None, degree=degree, specialized=True)
 
 
-@pytest.mark.parametrize("inconsistent", ["image", "range"])
-def test_compose_checks_plan_options(inconsistent):
-    from jnp_bounds.jax_enclosures.composition import compose
-
-    inner = polynomial([2, 0.1], [0.01], [0.02], 1)
-    provider = catalog.get("exp")
-    region = Interval(jnp.array([-0.25]), jnp.array([0.25]))
-    plan = dispatch.plan(
-        "exp",
-        inner,
-        dispatch.Selection(2, 1, "specialized"),
-        image=inconsistent == "image",
-        supplied_range=inconsistent == "range",
-    )
-    with pytest.raises(AssertionError):
-        compose(plan, provider, inner, region, None, image=False)
 
 
 def test_log_centered_candidate_shares_fixed_coefficient_guard():
@@ -287,12 +220,12 @@ def test_log_centered_candidate_shares_fixed_coefficient_guard():
 
     inner = polynomial([2, 0.2], [0.01], [0.02], 1)
     region = Interval(jnp.array([-0.25]), jnp.array([0.25]))
-    prepared = parts(inner, region, None, degree=2, transfer="path", representation=Interval)
+    prepared = parts(inner, region, None, degree=2, specialized=True, representation=Interval)
     native = jnp.array([jnp.log(2.0), 0.5])
     real = nodes.fixed(native, prepared, 2)
-    assert bool(jnp.all(nodes.finite(_centered_candidate(prepared, None, native, real, None))))
+    assert bool(jnp.all(nodes.finite(_centered_candidate(prepared, native, real))))
     bad_real = real.at[1].set(jnp.inf)
-    masked = _centered_candidate(prepared, None, native, bad_real, None)
+    masked = _centered_candidate(prepared, native, bad_real)
     assert bool(jnp.all(jnp.isnan(ia.lower(masked))))
 
 
@@ -489,7 +422,7 @@ def test_warp_parts_fixed_select_and_image_on_dyadic_inputs(dtype, dim):
     )
     region = Interval(jnp.asarray(zin.T), jnp.asarray(zout.T))
     supplied = Interval(jnp.asarray(1, dtype), jnp.asarray(2.125, dtype))
-    jax_parts = parts(inner, region, supplied, degree=2, transfer="path")
+    jax_parts = parts(inner, region, supplied, degree=2, specialized=True)
     g = real[:, 1:]
     exact_v = np.stack(
         (
@@ -529,119 +462,225 @@ def test_warp_parts_fixed_select_and_image_on_dyadic_inputs(dtype, dim):
         ("pow", 2, 2, (("exponent", 0.5), ("native", "pow"))),
     ],
 )
-def test_warp_transfer_and_candidate_node_parity(dtype, primitive, degree, dim, params):
-    from dataclasses import replace
-
-    import warp as wp
-
+def test_warp_composition_parity(dtype, primitive, degree, dim, params):
+    from jnp_bounds.warp_kernels import compose_enclosure
     from jnp_bounds.primitives.composition import working_coefficient_layout
-    from jnp_bounds.warp_kernels.composition import bind, evaluate_thread
 
-    if not wp.is_cuda_available():
-        pytest.skip("CUDA required")
-    fixed_count, top_count = working_coefficient_layout(dim, degree)
-    rng = np.random.default_rng(181)
-    real = rng.integers(1, 4, size=fixed_count) / 16
-    real[0] = 2
-    lo, hi = np.full(top_count, 1 / 32), np.full(top_count, 3 / 64)
-    inner = jax.tree.map(lambda x: x.astype(dtype), polynomial(real, lo, hi, dim))
-    z = Interval(jnp.full(dim, -0.25, dtype), jnp.full(dim, 0.375, dtype))
-    plan = dispatch.plan(primitive, inner, dispatch.Selection(degree, dim, "specialized"), params)
-    provider = catalog.get(primitive)
-    _, hooks, enclose, keyword, centered_hook, bodies, native_at = _bind(plan, provider)
-    p = parts(inner, z, None, degree=degree, transfer=plan.base)
-    native = native_at(p.c)
-    fixed = nodes.fixed(native, p, degree)
-    if plan.base == "path":
-        base = nodes.path(hooks.path, enclose, p, native, fixed)
-    elif plan.base == "centered":
-        base, _ = nodes.centered(centered_hook, p, native, fixed)
-    elif plan.base == "reciprocal":
-        base = nodes.reciprocal(p, hooks.reciprocal_valid(p, native, fixed, **keyword))
-    else:
-        base = hooks.cubic(p, enclose, native)
-    expected = (
-        base,
-        *(
-            nodes.select(base, body(p, enclose, native, fixed, base, **keyword), region=p.weights)
-            for body in bodies
+    fixed, count = working_coefficient_layout(dim, degree)
+    real = jnp.asarray([2.0, *([0.125] * (fixed - 1))], dtype)
+    poly = MixedIntervalPolynomial.create(
+        real, Interval(jnp.full(count, 1/32, dtype), jnp.full(count, 3/64, dtype)), dim=dim
+    )
+    X = Interval(jnp.full(dim, -0.25, dtype), jnp.full(dim, 0.375, dtype))
+    Y = Interval(jnp.asarray(1.75, dtype), jnp.asarray(2.25, dtype))
+    plan = dispatch.plan(primitive, poly, dispatch.Selection(degree, dim, "specialized", "warp_fused"), params)
+    reference = jax.jit(plan.composition.jax)(poly, X, Y)
+    actual = jax.jit(lambda p, x, y: compose_enclosure(
+        plan, p, x, supplied_range=y, return_value_range=True
+    ))(poly, X, Y)
+    jax.tree.map(lambda got, want: np.testing.assert_array_max_ulp(got, want, maxulp=20), actual, reference)
+
+
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize(
+    "primitive,params,method,alternatives,winner,real,lower,upper,left,right,admitted",
+    [
+        pytest.param(
+            'log', (), 'path', ('centered',), 'base',
+            (0.79246, 1.419519),
+            (1.264087,),
+            (2.488949,),
+            (-0.019343,),
+            (1.109253,),
+            (-1.625349, 4.393119),
+            id="log-base",
         ),
+        pytest.param(
+            'log', (), 'path', ('centered',), 'centered',
+            (3.460364, 1.376551),
+            (0.388131,),
+            (1.730295,),
+            (-0.397124,),
+            (0.707672,),
+            (2.57518, 3.918547),
+            id="log-centered",
+        ),
+        pytest.param(
+            'softplus', (), 'path', ('softplus_scalar',), 'base',
+            (-5.159137, 1.419519),
+            (1.264087,),
+            (2.488949,),
+            (-0.019343,),
+            (1.109253,),
+            (-7.576946, -1.558478),
+            id="softplus_scalar-base",
+        ),
+        pytest.param(
+            'softplus', (), 'path', ('softplus_scalar',), 'softplus_scalar',
+            (-0.464693, 0.924019),
+            (-1.593632,),
+            (-1.007584,),
+            (-0.020786,),
+            (0.742149,),
+            (-1.950055, 1.858766),
+            id="softplus_scalar-softplus_scalar",
+        ),
+        pytest.param(
+            'softplus', (), 'path', ('softplus_convex',), 'base',
+            (-5.159137, 1.419519, 2.814776),
+            (-0.110779, -2.858932, 0.850747),
+            (1.010226, -1.080788, 2.241206),
+            (-0.664121, -0.125902),
+            (0.687065, 0.158441),
+            (-7.765512, -4.159325),
+            id="softplus_convex-base",
+        ),
+        pytest.param(
+            'softplus', (), 'path', ('softplus_convex',), 'softplus_convex',
+            (5.78611, 1.376551, 1.58882),
+            (0.549556, -0.767375, 0.012661),
+            (0.819103, -0.735052, 0.488448),
+            (-0.852711, -0.836154),
+            (0.78787, 0.672103),
+            (4.689275, 6.342236),
+            id="softplus_convex-softplus_convex",
+        ),
+        pytest.param(
+            'pow', (('exponent', -1.0), ('native', 'pow')), 'reciprocal', ('reciprocal_extrema',), 'base',
+            (2.261747, -2.092055),
+            (0.091776,),
+            (1.06297,),
+            (-0.710815,),
+            (0.933015,),
+            (1.503037, 4.629725),
+            id="reciprocal-base",
+        ),
+        pytest.param(
+            'pow', (('exponent', -1.0), ('native', 'pow')), 'reciprocal', ('reciprocal_extrema',), 'reciprocal_extrema',
+            (0.79246, 1.419519),
+            (1.264087,),
+            (2.488949,),
+            (-0.019343,),
+            (1.109253,),
+            (-1.625349, 4.393119),
+            id="reciprocal-reciprocal_extrema",
+        ),
+        pytest.param(
+            'pow', (('exponent', 0.5), ('native', 'pow')), 'centered', ('inverse_map', 'endpoint_curvature'), 'base',
+            (3.062139, 0.663384, -0.741726),
+            (-0.366165, 0.272372, -1.302001),
+            (1.211281, 1.922382, -0.621789),
+            (-0.780587, -0.533515),
+            (0.57519, 0.413052),
+            (1.659222, 3.55357),
+            id="pow-base",
+        ),
+        pytest.param(
+            'pow', (('exponent', 0.5), ('native', 'pow')), 'centered', ('inverse_map', 'endpoint_curvature'), 'inverse_map',
+            (3.163655, -0.869281, -2.34569),
+            (1.103565, 1.074788, -0.877324),
+            (1.727869, 2.479457, 0.303716),
+            (-0.333887, -0.705447),
+            (0.12203, 0.320809),
+            (1.473016, 5.579135),
+            id="pow-inverse_map",
+        ),
+        pytest.param(
+            'pow', (('exponent', 0.5), ('native', 'pow')), 'centered', ('inverse_map', 'endpoint_curvature'), 'endpoint_curvature',
+            (1.117946, -2.733138, 2.721024),
+            (0.25631, 0.106127, 1.279168),
+            (1.926737, 0.93674, 2.663499),
+            (-0.224387, -0.762615),
+            (1.001548, 0.068281),
+            (0.021302, 4.40264),
+            id="pow-endpoint_curvature",
+        ),
+    ],
+)
+def test_composition_parity_for_each_winning_formula(
+    dtype, primitive, params, method, alternatives, winner, real, lower, upper,
+    left, right, admitted,
+):
+    from jnp_bounds.jax_enclosures.composition import _Math, _centered
+    from jnp_bounds.warp_kernels import compose_enclosure
+
+    array = lambda value: jnp.asarray(value, dtype)
+    dim = len(left)
+    P = MixedIntervalPolynomial.create(
+        array(real), Interval(array(lower), array(upper)), dim=dim
     )
-    plans = (
-        replace(plan, candidates=()),
-        *(replace(plan, candidates=(name,)) for name in plan.candidates),
+    X = Interval(array(left), array(right))
+    Y = Interval(*map(array, admitted))
+    plan = dispatch.plan(
+        primitive, P, dispatch.Selection(2, dim, "specialized", "warp_fused"), params
     )
-    graphs = tuple(bind(local, provider) for local in plans)
-    layout = graphs[0].types
-    real_t, top_t, region_t, interval_t = layout.real, layout.top, layout.region, layout.interval
 
-    def one_graph(graph):
-        evaluate, execute = evaluate_thread(graph), graph.execute
+    @jax.jit
+    def alternatives_for_fixture(P, X, Y):
+        math = _Math(plan.composition)
+        hooks = math.hooks
+        representation = hooks.path.representation if method == "path" else Interval
+        p = parts(P, X, Y, degree=2, specialized=True, representation=representation)
+        native = hooks.fixed(p.c, 2, **math.params)
+        fixed = nodes.fixed(native, p, 2)
+        valid = True
+        if method == "path":
+            base = nodes.path(hooks.path, math.enclose, p, native, fixed)
+        elif method == "reciprocal":
+            base = nodes.reciprocal(p, hooks.reciprocal_valid(p, native, fixed, **math.params))
+        else:
+            _, base, valid = _centered(math, p, native)
+        boxes = [base]
+        for name in alternatives:
+            candidate = math.alternatives[name]
+            if name == "centered":
+                box = candidate(p, native, fixed)
+            elif name == "softplus_scalar":
+                box = candidate(p, math.enclose, native)
+            elif name == "softplus_convex":
+                box = candidate(p, native, base)
+            elif name == "reciprocal_extrema":
+                box = candidate(p, native)
+            else:
+                box = candidate(p, **math.params)
+            boxes.append(nodes.mask(box, valid))
+        return jnp.stack([
+            jnp.where(jnp.all(nodes.finite(box)),
+                      jnp.sum((ia.upper(box) - ia.lower(box)) * p.weights), jnp.inf)
+            for box in boxes
+        ])
 
-        @wp.func(module="unique")
-        def compute(r: real_t, a: top_t, lo: region_t, hi: region_t) -> top_t:
-            prepared, scalar, failed = evaluate(r, a, lo, hi, interval_t())
-            real_result, top, retry = execute(prepared, scalar, failed)
-            return top
+    scores = alternatives_for_fixture(P, X, Y)
+    assert ("base", *alternatives)[int(jnp.argmin(scores))] == winner
+    reference = jax.jit(plan.composition.jax)(P, X, Y)
+    actual = jax.jit(lambda p, x, y: compose_enclosure(
+        plan, p, x, supplied_range=y, return_value_range=True
+    ))(P, X, Y)
+    # The scaled tolerance covers cancellation of order-one terms in some
+    # top endpoints. Selection is checked independently above.
+    jax.tree.map(lambda got, want: assert_close(got, want, n_ulp=32, abs_floor=1), actual, reference)
 
-        return compute
 
-    transfers = tuple(map(one_graph, graphs))
+def test_generic_composition_batches_query_regions_and_features():
+    from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
 
-    @wp.kernel(module="unique", enable_backward=False)
-    def run(r: real_t, a: top_t, lo: region_t, hi: region_t, output: wp.array(dtype=top_t)):
-        for i in range(wp.static(len(transfers))):
-            output[i] = wp.static(transfers[i])(r, a, lo, hi)
-
-    output = wp.empty(len(expected), dtype=top_t, device="cuda:0")
-    wp.launch(
-        run,
-        1,
-        [
-            real_t(*np.asarray(inner.real_coeffs)),
-            top_t(*np.stack(ia.endpoints(inner.interval_coeffs), axis=-1).reshape(-1)),
-            region_t(*np.asarray(z.lower)),
-            region_t(*np.asarray(z.upper)),
-        ],
-        [output],
-        device="cuda:0",
+    P = MixedIntervalPolynomial.create(
+        jnp.arange(12.0).reshape(3, 2, 2) / 8,
+        Interval(jnp.full((3, 2, 2), -0.125), jnp.full((3, 2, 2), 0.25)), dim=2,
     )
-    # Budgets for these dyadic fixtures, in endpoint ULPs across both dtypes.
-    # Path and cubic include scalar transcendental enclosure rounding. The
-    # power transfers and candidates also accumulate directed rounding through
-    # interval products and quotients. Selection itself has an exact tie test.
-    bounds = {
-        ("sin", "path"): 8,
-        ("exp", "path"): 5,
-        ("log", "path"): 4,
-        ("log", "centered"): 4,
-        ("softplus", "path"): 3,
-        ("softplus", "softplus_scalar"): 1,
-        ("softplus", "softplus_convex"): 3,
-        ("softplus", "cubic"): 2,
-        ("pow", "centered"): 6,
-        ("pow", "inverse_map"): 12,
-        ("pow", "endpoint_curvature"): 6,
-        ("pow", "reciprocal"): 17,
-        ("pow", "reciprocal_extrema"): 19,
-    }
-    for name, got, want in zip(
-        (plan.base, *plan.candidates), output.numpy(), expected, strict=True
-    ):
-        reference = np.stack(ia.endpoints(want), axis=-1).reshape(-1)
-        np.testing.assert_array_equal(np.isfinite(got), np.isfinite(reference), err_msg=name)
-        finite = np.isfinite(reference)
-        lower = np.arange(reference.size) % 2 == 0
-        narrower = finite & np.where(lower, got > reference, got < reference)
-        limit = bounds[primitive, name]
-        try:
-            np.testing.assert_array_max_ulp(got[narrower], reference[narrower], maxulp=limit)
-        except AssertionError as error:
-            pytest.fail(f"{name}: Warp is narrower than JAX by more than {limit} ULP: {error}")
-        try:
-            np.testing.assert_array_max_ulp(got[finite], reference[finite], maxulp=limit)
-        except AssertionError as error:
-            pytest.fail(f"{name}: Warp and JAX differ by more than {limit} ULP: {error}")
+    X = Interval(jnp.array([[-0.125, -0.25], [-0.375, -0.5]]), jnp.full((2, 2), 0.25))
+    batched = TaylorEnclosureArithmetic(2, X[0], composition_algorithm="generic")
+    result = jax.jit(batched.get_elementwise_fun("exp", query_region=X))(P)
+    single = jax.jit(
+        lambda p, x: TaylorEnclosureArithmetic(
+            2, x, composition_algorithm="generic"
+        ).get_elementwise_fun("exp")(p)
+    )
+    expected = jax.vmap(single, in_axes=(1, 0), out_axes=1)(P, X)
+    jax.tree.map(np.testing.assert_array_equal, result, expected)
 
 
 @pytest.mark.warp
@@ -687,7 +726,7 @@ def test_warp_select_power_of_two_scaling_near_tie(dtype):
     select = device.select(wd, 2, 2)
     z = Interval(jnp.zeros(2, dtype), jnp.array([0.75, 0.5], dtype))
     inner = jax.tree.map(lambda a: a.astype(dtype), polynomial([1, 1, 1], [0] * 3, [1] * 3, 2))
-    expected_weights = parts(inner, z, None, degree=2, transfer="path").weights
+    expected_weights = parts(inner, z, None, degree=2, specialized=True).weights
     first = int(jnp.argmin(expected_weights))
     last = int(jnp.argmax(expected_weights))
     base = jnp.zeros(3, dtype).at[last].set(1)

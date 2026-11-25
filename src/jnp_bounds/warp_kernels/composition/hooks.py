@@ -1,5 +1,6 @@
 """Reusable scalar hook factories for quadratic path providers."""
 
+from dataclasses import replace
 from functools import cache
 
 import warp as wp
@@ -15,21 +16,31 @@ from jnp_bounds.warp_kernels.composition.nodes import PathHooks, hull, layout
 
 
 @cache
-def derivative_path(dtype, derivative, secant=None, *, unchecked=False):
+def derivative_path(dtype, derivative):
     interval = dtype_to_vec2_map[dtype]
-    add, _, point, mul, _, _, _, _ = corrected_interval_arithmetic(dtype, unchecked=unchecked)
-    intersect = value_range_intersection(dtype)
+    add, _, point, mul, _, _, _, _ = corrected_interval_arithmetic(dtype)
 
     @wp.func(module="unique")
     def slope(v: interval, u: interval) -> interval:
         if wp.isnan(v[0]) or wp.isnan(v[1]) or wp.isnan(u[0]) or wp.isnan(u[1]):
             return interval(dtype(wp.nan), dtype(wp.nan))
-        d = derivative(wp.min(v[0], u[0]), wp.max(v[1], u[1]))
-        if wp.static(secant is not None):
-            d = intersect(d, secant(v, u))
-        return d
+        return derivative(wp.min(v[0], u[0]), wp.max(v[1], u[1]))
 
     return PathHooks(slope, point, mul, add)
+
+
+@cache
+def secant_path(dtype, derivative, secant):
+    hooks = derivative_path(dtype, derivative)
+    interval = dtype_to_vec2_map[dtype]
+    derivative_slope = hooks.slope
+    intersect = value_range_intersection(dtype)
+
+    @wp.func(module="unique")
+    def slope(v: interval, u: interval) -> interval:
+        return intersect(derivative_slope(v, u), secant(v, u))
+
+    return replace(hooks, slope=slope)
 
 
 @cache

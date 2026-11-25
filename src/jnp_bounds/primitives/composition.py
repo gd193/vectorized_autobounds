@@ -1,15 +1,14 @@
-"""Static composition graph descriptions shared by backends."""
+"""Static composition registrations and layout metadata shared by backends."""
 
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Literal
 
 import numpy as np
 
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
-Transfer = Literal["generic", "path", "centered", "reciprocal", "cubic"]
-Arithmetic = Literal["checked", "fast_then_checked"]
 Params = tuple[tuple[str, Hashable], ...]
 
 
@@ -35,15 +34,40 @@ def supports_coefficient_layout(stored: tuple[int, int], target: tuple[int, int]
 
 
 @dataclass(frozen=True)
+class CompositionFactory:
+    jax: Callable
+    warp: Callable
+
+
+@dataclass(frozen=True)
+class Composition:
+    """One registered composition with its provider and static parameters bound."""
+
+    factory: CompositionFactory
+    provider: object
+    params: Params
+    degree: int
+    dim: int
+    dtype: np.dtype
+    stored: tuple[int, int]
+
+    @cached_property
+    def jax(self):
+        return self.factory.jax(self)
+
+    @cached_property
+    def warp(self):
+        return self.factory.warp(self)
+
+
+@dataclass(frozen=True)
 class Rule:
-    """One specialized plan row. An empty dimension tuple supports every dimension."""
+    """Capability predicate for a specialized composition."""
 
     degree: int
-    base: Transfer
-    candidates: tuple[str, ...] = ()
+    composition: CompositionFactory
     dimensions: tuple[int, ...] = ()
     when: Callable[[np.dtype, Params], bool] | None = None
-    arithmetic: Arithmetic = "checked"
 
     def supports(self, degree: int, dim: int, dtype, params: Params) -> bool:
         return (
@@ -55,19 +79,24 @@ class Rule:
 
 @dataclass(frozen=True)
 class CompositionPlan:
-    """Canonical, array-free key describing one composition graph."""
+    """Canonical, array-free key for a bound composition and its launch."""
 
-    primitive: str
-    provider: str
-    params: tuple[tuple[str, Hashable], ...]
-    degree: int
-    dim: int
-    dtype: np.dtype
-    stored: tuple[int, int]
-    base: Transfer
-    candidates: tuple[str, ...]
-    image: bool
-    supplied_range: bool
-    arithmetic: Arithmetic = "checked"
+    composition: Composition
     epilogue: Literal["affine"] | None = None
     launch: Literal["fused", "unfused"] = "unfused"
+
+    @property
+    def degree(self):
+        return self.composition.degree
+
+    @property
+    def dim(self):
+        return self.composition.dim
+
+    @property
+    def dtype(self):
+        return self.composition.dtype
+
+    @property
+    def stored(self):
+        return self.composition.stored
