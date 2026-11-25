@@ -72,8 +72,10 @@ supported degree and dtype. `compose_enclosure` binds the plan to
 `build_composition_kernel` using matching storage and compute precision.
 `warp_fused` runs the graph and writes the result and optional image in one
 launch. `warp` uses two launches and carries the prepared parts and elemental
-packet across their boundary. Graph fusion is intended to bind affine
-epilogues through the plan and gate them by shared support predicates.
+packet across their boundary. Graph fusion requests an affine epilogue
+through the plan in either launch mode. Bias fusion supports all composition
+codecs. Prepared dot output requires MidpointRadius storage so it uses the
+same independent-radius contraction as the separate dot.
 
 ## Composition I/O
 

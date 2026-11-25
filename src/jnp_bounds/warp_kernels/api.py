@@ -313,8 +313,6 @@ def compose_enclosure(
         raise TypeError("Coefficients and region must share a dtype")
     if (batched and region.ndim != 2) or (not batched and region.ndim < 1):
         raise ValueError("Regions must be [B,D] when batched, or [D,...] otherwise")
-    if prepare_matmul and not fused:
-        raise ValueError("Prepared matmul output requires fused composition")
     dtype = inner.real_coeffs.dtype
     dim = inner.dim
     shape = inner.real_coeffs.shape[1:]

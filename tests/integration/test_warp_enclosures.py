@@ -554,21 +554,6 @@ def test_softplus_opt_in_rejects_mixed_precision(dtype):
     prepared = replace(plan, epilogue="affine")
     with pytest.raises(ValueError, match="Prepared matmul output"):
         build_composition_kernel(prepared, 1, prepare_matmul=4)
-    with pytest.raises(ValueError, match="Prepared matmul output"):
-        build_composition_kernel(
-            replace(prepared, launch="unfused"),
-            1,
-            interval_representation=MidpointRadius,
-            prepare_matmul=4,
-        )
-    if dtype == jnp.float64:
-        with pytest.raises(ValueError, match="Prepared matmul output"):
-            build_composition_kernel(
-                prepared,
-                1,
-                interval_representation=MidpointRadius,
-                prepare_matmul=4,
-            )
 
 
 @pytest.mark.warp
@@ -660,11 +645,9 @@ def test_softplus_affine_graph_fusion(
     ffi = list(calls(program.jaxpr))
     per_layer = 1 if implementation == "warp_fused" else 2
     assert len(ffi) == 2 * per_layer
-    eligible = (
-        dtype == jnp.float32
-        and representation == "midpoint_radius"
-        and implementation == "warp_fused"
-        and consumer not in ("shared-activation", "late-point")
+    eligible = representation == "midpoint_radius" and consumer not in (
+        "shared-activation",
+        "late-point",
     )
     first_has_bias = consumer != "producer-no-bias"
     second_has_bias = consumer not in ("shared-bias", "no-bias")
@@ -702,6 +685,76 @@ def test_softplus_affine_graph_fusion(
     fresh = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options)
     jax.make_jaxpr(fresh)(w, b, x, **kwargs)
     assert (2 in sizes) == eligible
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize(
+    "degree,dim,dtype,representation,implementation,activation",
+    [
+        (2, 1, jnp.float64, "midpoint_radius", "warp", jax.nn.softplus),
+        (2, 2, jnp.float32, "midpoint_radius", "warp_fused", jnp.exp),
+        (3, 1, jnp.float32, "midpoint_radius", "warp", jax.nn.softplus),
+        (3, 2, jnp.float64, "midpoint_radius", "warp_fused", jax.nn.softplus),
+        (3, 3, jnp.float32, "endpoints", "warp_fused", jax.nn.softplus),
+        (2, 2, jnp.float64, "scalar_radius", "warp", jax.nn.softplus),
+    ],
+)
+def test_mlp_affine_epilogue_matches_separate_operations(
+    degree, dim, dtype, representation, implementation, activation, monkeypatch
+):
+    from jnp_bounds.autobounds import taylor_bounds
+    from jnp_bounds.warp_kernels import api
+
+    if not wp.is_cuda_available():
+        pytest.skip("CUDA required")
+    w = jnp.asarray([[0.25, -0.5, 0.125], [0.75, 0.25, -0.375]], dtype)[:, :dim]
+    projection = jnp.asarray([[0.5, -0.75], [-0.125, 0.25]], dtype)
+    bias = jnp.asarray([0.25, -0.125], dtype)
+    center = jnp.asarray([0.125, 0.5, -0.25], dtype)[:dim]
+
+    def network(w, projection, bias, x):
+        return projection @ activation(w @ x + bias)
+
+    options = {
+        "interval_representation": representation,
+        "composition_algorithm": "specialized",
+        "composition_implementation": implementation,
+    }
+    build = api.build_composition_kernel
+    requests = []
+
+    def record(plan, *args, **kwargs):
+        requests.append(
+            (
+                plan.degree,
+                plan.dim,
+                plan.supplied_range,
+                plan.image,
+                kwargs["compute_dtype"],
+                kwargs["prepare_matmul"],
+            )
+        )
+        return build(plan, *args, **kwargs)
+
+    monkeypatch.setattr(api, "build_composition_kernel", record)
+    inputs = (w, projection, bias, center)
+    radius = jnp.asarray(0.035, dtype)
+    fused = jax.jit(taylor_bounds(network, degree, **options))(*inputs, trust_region_size=radius)
+    assert requests == [
+        (
+            degree,
+            dim,
+            True,
+            activation is jnp.exp,
+            dtype,
+            2 if representation == "midpoint_radius" else 0,
+        )
+    ]
+    separate = jax.jit(taylor_bounds(network, degree, optimize=False, **options))(
+        *inputs, trust_region_size=radius
+    )
+    for got, want in zip(jax.tree.leaves(fused), jax.tree.leaves(separate), strict=True):
+        assert np.asarray(got).tobytes() == np.asarray(want).tobytes()
 
 
 @pytest.mark.warp

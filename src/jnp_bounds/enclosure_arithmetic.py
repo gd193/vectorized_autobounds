@@ -47,7 +47,7 @@ _PRECISION_MODES = ("fp32", "mixed", "fp64")
 CompositionImplementation = dispatch.Backend
 
 
-def _resolve_compute_dtype(precision_mode: str | None, storage_dtype: Any) -> Any:
+def resolve_compute_dtype(precision_mode: str | None, storage_dtype: Any) -> Any:
     """Map (precision_mode, storage_dtype) -> compute_dtype, validating combos.
 
     None and matching modes return ``storage_dtype`` (no-op refactor).
@@ -317,7 +317,7 @@ class TaylorEnclosureArithmetic:
             if self.selection.backend != "jax":
                 from jnp_bounds.warp_kernels.api import compose_enclosure
 
-                compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
+                compute_dtype = resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
                 result = compose_enclosure(
                     selected,
                     arg_enclosure,
@@ -381,7 +381,7 @@ class TaylorEnclosureArithmetic:
     def _warp_product(self, a: TaylorEnclosure, b: TaylorEnclosure) -> bool:
         from jnp_bounds.warp_kernels.api import supported_product
 
-        compute = _resolve_compute_dtype(self.precision_mode, a.dtype)
+        compute = resolve_compute_dtype(self.precision_mode, a.dtype)
         return jnp.dtype(compute) == jnp.dtype(a.dtype) and supported_product(a, b, self.max_degree)
 
     def negative(self, a: TaylorEnclosure) -> TaylorEnclosure:

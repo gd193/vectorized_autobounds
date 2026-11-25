@@ -4,7 +4,6 @@ import linecache
 from functools import cache
 from typing import Any, cast
 
-import jax.numpy as jnp
 import warp as wp
 
 from jnp_bounds.primitives import catalog
@@ -30,6 +29,15 @@ from jnp_bounds.warp_kernels.common.types import (
 
 from .common.io.intervals import interval_codec
 from .protocols import RegisterStage, as_warp_dtype
+
+
+def supports_affine_epilogue(dtype, representation, *, compute_dtype=None, prepare_matmul=0):
+    """Bias works for every codec; prepared dot output requires independent radii."""
+    return (
+        (compute_dtype is None or as_warp_dtype(compute_dtype) == as_warp_dtype(dtype))
+        and prepare_matmul >= 0
+        and (not prepare_matmul or interval_codec(representation).prepared_matmul)
+    )
 
 
 def composition_reads_supplied(plan):
@@ -145,6 +153,10 @@ def build_composition_kernel(
         raise ValueError(f"Stored coefficient layout {plan.stored} does not fit {layout}")
     if bool(bias_size or prepare_matmul) != (plan.epilogue == "affine"):
         raise ValueError("Plan epilogue must match the affine kernel arguments")
+    if plan.epilogue == "affine" and not supports_affine_epilogue(
+        dtype, codec.representation, prepare_matmul=prepare_matmul
+    ):
+        raise ValueError("Prepared matmul output requires midpoint/radius storage")
     return _build_composition_kernel(
         plan,
         provider,
@@ -183,10 +195,6 @@ def _build_composition_kernel(
     dim, degree, stored = plan.dim, plan.degree, plan.stored
     fused = plan.launch == "fused"
     codec = interval_codec(interval_representation)
-    if prepare_matmul and not (
-        degree == 2 and fused and codec.prepared_matmul and dim == 3 and dtype == wp.float32
-    ):
-        raise ValueError("Prepared matmul output requires fused 3D f32 midpoint/radius")
     if bias_size < 0 or (bias_size and batch % bias_size):
         raise ValueError("bias_size must divide the flattened output count")
     checked = bind(plan, provider)
@@ -376,7 +384,7 @@ def _build_composition_kernel(
     if prepare_matmul:
         from jnp_bounds.interval_arithmetic import midpoint_radius_matmul_factors
 
-        prepared_factors = midpoint_radius_matmul_factors(prepare_matmul, jnp.float32)
+        prepared_factors = midpoint_radius_matmul_factors(prepare_matmul, plan.dtype)
     store = coefficient_writer(
         dtype,
         layout,

@@ -68,6 +68,8 @@ def plan(
     supplied_range: bool = False,
     batched: bool = False,
     epilogue: Literal["affine"] | None = None,
+    compute_dtype=None,
+    prepare_matmul: int = 0,
 ) -> CompositionPlan:
     """Select how to enclose primitive(inner); unsupported requests raise.
 
@@ -85,7 +87,11 @@ def plan(
     stored = int(inner.num_real_coeffs), int(inner.num_interval_coeffs)
     target = working_coefficient_layout(dim, degree)
     normalizes = inner.basis == "monomial" and supports_coefficient_layout(stored, target)
+    if prepare_matmul and epilogue != "affine":
+        raise ValueError("Preparing a dot operand requires the affine epilogue")
     if selection.backend == "jax":
+        if epilogue is not None:
+            raise NotImplementedError("Affine epilogues require Warp")
         catalog.jax_enclosure(provider, degree, dtype, params)
         image = image and provider.jax.value_range is not None
     else:
@@ -108,6 +114,16 @@ def plan(
                 f"{degree}, dimension {dim}, coefficient layout {stored} "
                 f"and parameters {sorted(names)}"
             )
+        if epilogue == "affine":
+            from jnp_bounds.warp_kernels.orchestration import supports_affine_epilogue
+
+            if not supports_affine_epilogue(
+                dtype,
+                type(inner.interval_coeffs),
+                compute_dtype=compute_dtype,
+                prepare_matmul=prepare_matmul,
+            ):
+                raise NotImplementedError("Unsupported Warp affine epilogue")
         image = (
             image
             and implementation.value_range is not None

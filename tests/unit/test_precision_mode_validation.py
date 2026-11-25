@@ -1,6 +1,6 @@
-"""Pattern E — ``_resolve_compute_dtype`` rejects mismatched precision_mode/storage.
+"""Pattern E — ``resolve_compute_dtype`` rejects mismatched precision_mode/storage.
 
-The mixed-precision plan in ``enclosure_arithmetic._resolve_compute_dtype``
+The mixed-precision plan in ``enclosure_arithmetic.resolve_compute_dtype``
 defines four invalid combinations that must raise ``ValueError`` rather
 than silently demote/promote:
 
@@ -30,7 +30,7 @@ import pytest
 
 from jnp_bounds.enclosure_arithmetic import (
     TaylorEnclosureArithmetic,
-    _resolve_compute_dtype,  # pyright: ignore[reportPrivateUsage]
+    resolve_compute_dtype,
 )
 from jnp_bounds.types import DtypePolicy, Interval
 
@@ -38,7 +38,7 @@ jax.config.update("jax_enable_x64", True)  # needed for fp64-storage tests below
 
 
 # ──────────────────────────────────────────────────────────────────────
-# _resolve_compute_dtype — error paths (Pattern E)
+# resolve_compute_dtype — error paths (Pattern E)
 # ──────────────────────────────────────────────────────────────────────
 
 
@@ -47,32 +47,32 @@ def test_precision_mode_fp32_rejects_fp64_storage():
     demote (the silent-demotion path is the bug guard from the
     mixed-precision plan)."""
     with pytest.raises(ValueError, match="requires fp32 input"):
-        _resolve_compute_dtype("fp32", jnp.float64)
+        resolve_compute_dtype("fp32", jnp.float64)
 
 
 def test_precision_mode_fp64_rejects_fp32_storage():
     """fp64 mode demands fp64 storage — fp32 input must raise, not silently
     promote (silent promotion would defeat the storage-dtype contract)."""
     with pytest.raises(ValueError, match="requires fp64 input"):
-        _resolve_compute_dtype("fp64", jnp.float32)
+        resolve_compute_dtype("fp64", jnp.float32)
 
 
 def test_precision_mode_mixed_rejects_fp64_storage():
     """mixed mode is fp32-storage / fp64-compute by definition — fp64
     storage must raise (the user wanted plain fp64, not 'mixed')."""
     with pytest.raises(ValueError, match="requires fp32 storage"):
-        _resolve_compute_dtype("mixed", jnp.float64)
+        resolve_compute_dtype("mixed", jnp.float64)
 
 
 def test_precision_mode_unknown_string_rejected():
     """Unknown precision_mode strings must raise — silent fallback to a
     default would mask user typos like 'fp16' or 'bf16'."""
     with pytest.raises(ValueError, match="unknown precision_mode"):
-        _resolve_compute_dtype("fp16", jnp.float32)
+        resolve_compute_dtype("fp16", jnp.float32)
 
 
 # ──────────────────────────────────────────────────────────────────────
-# _resolve_compute_dtype — accept paths (Pattern D: exact behaviour)
+# resolve_compute_dtype — accept paths (Pattern D: exact behaviour)
 #
 # The four valid (mode, storage) combos must return the exact compute
 # dtype the design doc promises — no widening, no narrowing, no
@@ -85,25 +85,25 @@ def test_precision_mode_none_returns_fp32_storage_unchanged():
     """precision_mode=None must be a pure no-op — compute = storage so
     the pre-mixed-precision code path is preserved bit-for-bit when
     callers do not opt into the new flag."""
-    assert _resolve_compute_dtype(None, jnp.float32) == jnp.float32
+    assert resolve_compute_dtype(None, jnp.float32) == jnp.float32
 
 
 def test_precision_mode_none_returns_fp64_storage_unchanged():
     """Same no-op contract on fp64 storage — None must not invent a
     'mixed' interpretation when storage happens to be fp64."""
-    assert _resolve_compute_dtype(None, jnp.float64) == jnp.float64
+    assert resolve_compute_dtype(None, jnp.float64) == jnp.float64
 
 
 def test_precision_mode_fp32_with_fp32_storage_returns_fp32():
     """The matching (fp32, fp32) combo returns fp32 compute — locks in
     that the validation gate does not accidentally promote."""
-    assert _resolve_compute_dtype("fp32", jnp.float32) == jnp.float32
+    assert resolve_compute_dtype("fp32", jnp.float32) == jnp.float32
 
 
 def test_precision_mode_fp64_with_fp64_storage_returns_fp64():
     """The matching (fp64, fp64) combo returns fp64 compute — symmetric
     accept-path test to the fp32 one above."""
-    assert _resolve_compute_dtype("fp64", jnp.float64) == jnp.float64
+    assert resolve_compute_dtype("fp64", jnp.float64) == jnp.float64
 
 
 def test_precision_mode_mixed_with_fp32_storage_returns_fp64():
@@ -111,7 +111,7 @@ def test_precision_mode_mixed_with_fp32_storage_returns_fp64():
     If this ever returns fp32 the entire mixed-precision contract is
     broken silently — the kernel would run at the storage precision and
     the user would never know."""
-    assert _resolve_compute_dtype("mixed", jnp.float32) == jnp.float64
+    assert resolve_compute_dtype("mixed", jnp.float32) == jnp.float64
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -119,7 +119,7 @@ def test_precision_mode_mixed_with_fp32_storage_returns_fp64():
 #
 # The constructor at ``enclosure_arithmetic.py:124-127`` has its own
 # ``unknown precision_mode`` check *before* anything calls
-# ``_resolve_compute_dtype``. That gate is independent and needs its
+# ``resolve_compute_dtype``. That gate is independent and needs its
 # own coverage — without it, a future refactor that drops the inner
 # call would still pass the inner-resolver tests but break the public
 # surface silently.
@@ -209,7 +209,7 @@ def test_taylor_enclosure_arithmetic_mixed_mode_sets_fp64_compute_dtype():
 # ``taylor_bounds`` (autobounds.py:185) and
 # ``TaylorEnclosureArithmetic.__init__`` (enclosure_arithmetic.py:130).
 # It has its own ValueError for the (mixed, fp64) case independent of
-# ``_resolve_compute_dtype``. Cover it directly so a refactor that
+# ``resolve_compute_dtype``. Cover it directly so a refactor that
 # bypasses one path still trips the other.
 # ──────────────────────────────────────────────────────────────────────
 
@@ -226,7 +226,7 @@ def test_dtype_policy_from_x0_mixed_rejects_fp64_input():
 def test_dtype_policy_from_x0_mixed_with_fp32_yields_fp64_compute():
     """Pattern D at the policy entry point: (mixed, fp32) → storage
     fp32 / compute fp64. Direct unit-tier lock so the policy contract
-    cannot drift independently of _resolve_compute_dtype."""
+    cannot drift independently of resolve_compute_dtype."""
     x0_fp32 = jnp.zeros((3,), dtype=jnp.float32)
     policy = DtypePolicy.from_x0(x0_fp32, precision_mode="mixed")
     assert policy.storage_dtype == jnp.dtype(jnp.float32)

@@ -234,6 +234,63 @@ def test_warp_register_graph_cache_excludes_launch_metadata():
     assert bind(plan, provider) is bind(other, provider)
 
 
+@pytest.mark.parametrize("backend", ["warp", "warp_fused"])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize("degree,dim", [(1, 3), (2, 1), (2, 2), (3, 3)])
+def test_warp_plan_owns_affine_eligibility(backend, dtype, degree, dim):
+    from jnp_bounds.warp_kernels import build_composition_kernel
+
+    inner = _layout_polynomial(degree, dim, dtype)
+    selection = dispatch.Selection(degree, dim, "specialized", backend)
+    for codec in (Interval, MidpointRadius, ScalarRadius):
+        packed = MixedIntervalPolynomial.create(
+            inner.real_coeffs, ia.convert(inner.interval_coeffs, codec), dim=dim
+        )
+        bias_plan = dispatch.plan("softplus", packed, selection, epilogue="affine")
+        assert bias_plan.epilogue == "affine"
+        options = {"epilogue": "affine", "prepare_matmul": 2, "compute_dtype": dtype}
+        if codec is MidpointRadius:
+            dot_plan = dispatch.plan("softplus", packed, selection, **options)
+            build_composition_kernel(dot_plan, 4, interval_representation=codec, prepare_matmul=2)
+        else:
+            with pytest.raises(NotImplementedError, match="affine epilogue"):
+                dispatch.plan("softplus", packed, selection, **options)
+        other = jnp.float64 if dtype == jnp.float32 else jnp.float32
+        with pytest.raises(NotImplementedError, match="affine epilogue"):
+            dispatch.plan("softplus", packed, selection, epilogue="affine", compute_dtype=other)
+
+
+def test_graph_fusion_delegates_eligibility_to_plan():
+    import ast
+    import inspect
+
+    from jnp_bounds import graph_optimizations
+
+    syntax = ast.parse(inspect.getsource(graph_optimizations))
+    names = {n.id for n in ast.walk(syntax) if isinstance(n, ast.Name)}
+    attributes = {n.attr for n in ast.walk(syntax) if isinstance(n, ast.Attribute)}
+    literals = {n.value for n in ast.walk(syntax) if isinstance(n, ast.Constant)}
+    assert not names & {"MidpointRadius", "ScalarRadius"}
+    assert not attributes & {"degree", "max_degree", "float32", "float64"}
+    assert not literals & {"endpoints", "midpoint_radius", "scalar_radius", "fp32", "fp64"}
+    for node in ast.walk(syntax):
+        if isinstance(node, ast.Compare) and any(
+            isinstance(item, ast.Attribute) and item.attr == "dim" for item in ast.walk(node)
+        ):
+            assert not any(isinstance(item, ast.Constant) for item in ast.walk(node))
+    (affine_plan,) = [
+        node
+        for node in ast.walk(syntax)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "dispatch"
+        and node.func.attr == "plan"
+    ]
+    forwarded = {kw.arg for kw in affine_plan.keywords}
+    assert {"epilogue", "compute_dtype", "prepare_matmul", "supplied_range", "image"} <= forwarded
+
+
 @pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
 def test_unsupported_warp_composition_raises(implementation):
     arithmetic = TaylorEnclosureArithmetic(
@@ -496,6 +553,17 @@ def test_composition_ffi_active_inputs(fused, fixed_only, with_bias, with_suppli
     )
     calls = [eq for eq in program.eqns if eq.primitive.name == "ffi_call"]
     assert [[v.aval.shape for v in eq.invars] for eq in calls] == expected
+    producers = {v: eq for eq in program.eqns for v in eq.outvars if isinstance(v, Var)}
+    for call in calls:
+        for argument, original in zip(
+            call.invars[-len(coefficients) :], program.invars[: len(coefficients)], strict=True
+        ):
+            while argument in producers:
+                eq = producers[argument]
+                assert eq.primitive.name == "reshape"
+                (argument,) = eq.invars
+            assert argument is original
+    assert all(0 not in v.aval.shape for eq in calls for v in (*eq.invars, *eq.outvars))
     r_index = len(expected[-1]) - len(coefficients)
     assert dict(calls[-1].params["input_output_aliases"]) == {
         r_index + i: i for i in range(len(coefficients))
@@ -558,6 +626,50 @@ def test_composition_value_range_reuses_parts(monkeypatch, primitive, algorithm,
         jax.tree.map(np.testing.assert_array_equal, prepared_image, supplied_image)
 
 
+def test_warp_graph_applies_supplied_range_once_and_emits_prepared_range():
+    import ast
+    import inspect
+    import textwrap
+
+    from jnp_bounds.warp_kernels import composition
+    from jnp_bounds.warp_kernels.composition import nodes
+
+    def calls(function, name):
+        syntax = ast.parse(textwrap.dedent(inspect.getsource(function)))
+        return [
+            node
+            for node in ast.walk(syntax)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == name
+        ]
+
+    inner = _layout_polynomial(2, 2, jnp.float32)
+    plan = dispatch.plan(
+        "exp",
+        inner,
+        dispatch.Selection(2, 2, "specialized", "warp_fused"),
+        supplied_range=True,
+        image=True,
+    )
+    provider = catalog.get("exp")
+    graph = composition.bind(plan, provider)
+    assert plan.image and graph.image is not None
+    assert len(calls(graph.parts.func, "evaluate")) == 1
+    (intersection,) = calls(graph.parts.func, "intersect")
+    assert [arg.id for arg in intersection.args] == ["u", "admitted"]
+    (prepare,) = calls(composition.evaluate_thread(graph).func, "parts")
+    assert prepare.args[-1].id == "supplied"
+    for node in (graph.elemental, graph.execute, graph.image):
+        assert not calls(node.func, "value_range_intersection")
+        assert not calls(node.func, "intersect")
+        assert not calls(node.func, "polynomial_range_function")
+    assert len(calls(nodes.parts, "value_range_intersection")) == 1
+    emits = calls(composition.thread_graph, "emit")
+    assert {ast.unparse(call.args[-1]) for call in emits} == {"p.U", "p2.U"}
+    assert len(emits) == 2
+
+
 @pytest.mark.parametrize("stored_degree,has_intervals", [(2, True), (4, False)])
 @pytest.mark.parametrize("backend", ["warp", "warp_fused"])
 def test_dispatch_rejects_unsupported_composition_layout(stored_degree, has_intervals, backend):
@@ -572,6 +684,7 @@ def test_dispatch_rejects_unsupported_composition_layout(stored_degree, has_inte
 
 
 def test_builder_cache_keys_are_canonical():
+    from dataclasses import replace
     from math import prod
 
     from jnp_bounds.warp_kernels.common.degree_reduction import range_stage
@@ -593,7 +706,7 @@ def test_builder_cache_keys_are_canonical():
             plan, batch, interval_representation="endpoints", **options
         )
         assert kernel is build_composition_kernel(
-            plan,
+            replace(plan),
             prod((1024, 64)),
             compute_dtype=native,
             interval_representation=Interval,

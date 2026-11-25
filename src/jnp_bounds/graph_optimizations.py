@@ -16,12 +16,10 @@ from jax.core import ShapedArray
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.enclosure_arithmetic import (
-    _resolve_compute_dtype,  # pyright: ignore[reportPrivateUsage]
-)
+from jnp_bounds.enclosure_arithmetic import resolve_compute_dtype
 from jnp_bounds.primitives import bindings, dispatch
 from jnp_bounds.tracing import Graph, Operation
-from jnp_bounds.types import IntermediateEnclosure, Interval, MidpointRadius
+from jnp_bounds.types import IntermediateEnclosure, Interval
 
 if TYPE_CHECKING:
     from jnp_bounds.interpreter import Context, Value
@@ -102,7 +100,7 @@ def _candidate(
             return None
         inner = inner_value.intermediate.enclosure
         mapped = inner_value.mapped
-        if inner.dtype not in (jnp.float32, jnp.float64) or inner.dtype != context.region.dtype:
+        if inner.dtype != context.region.dtype:
             return None
         if bias is not None:
             feature_shape = inner.data_shape[1:] if mapped else inner.data_shape
@@ -139,13 +137,7 @@ def _candidate(
             point_poly = weight.intermediate.enclosure
             output = cast(ShapedArray, dot.outvars[0].aval)
             if not (
-                isinstance(inner.interval_coeffs, MidpointRadius)
-                and selection.dim == 3
-                and selection.degree == 2
-                and inner.dtype == jnp.float32
-                and len(point_poly.data_shape) == 2
-                and point_poly.num_real_coeffs == 1
-                and point_poly.dtype == output.dtype == inner.dtype
+                point_poly.num_real_coeffs == 1 and point_poly.dtype == output.dtype == inner.dtype
             ):
                 return None
             params = dot.eqns[0].params
@@ -177,7 +169,7 @@ def _candidate(
         supplied_range = inner_value.intermediate.trust_region
         if bias is not None and supplied_range is not None:
             supplied_range = ia.add(Interval(*ia.endpoints(supplied_range)), Interval(bias, bias))
-        compute_dtype = _resolve_compute_dtype(arithmetic.precision_mode, inner.dtype)
+        compute_dtype = resolve_compute_dtype(arithmetic.precision_mode, inner.dtype)
         try:
             selected = dispatch.plan(
                 binding.primitive,
@@ -187,7 +179,9 @@ def _candidate(
                 image=True,
                 supplied_range=supplied_range is not None,
                 batched=mapped,
-                epilogue="affine" if bias is not None or prepare_size else None,
+                epilogue="affine",
+                compute_dtype=compute_dtype,
+                prepare_matmul=prepare_size,
             )
         except NotImplementedError:
             return None
@@ -219,22 +213,8 @@ def candidates(graph: Graph, context: Context) -> dict[int, tuple[Fusion, ...]]:
     """Find single-use adjacent spans, preferring the longest eligible lowering."""
     if not context.optimize:
         return {}
-    arithmetic = context.arithmetic
-    selection = arithmetic.selection
-    dtype = arithmetic.policy.storage_dtype
-    if selection.backend not in ("warp", "warp_fused") or arithmetic.precision_mode not in (
-        None,
-        "fp32" if dtype == jnp.float32 else "fp64",
-    ):
+    if context.arithmetic.selection.backend == "jax":
         return {}
-    dot_enabled = (
-        selection.backend == "warp_fused"
-        and arithmetic.precision_mode in (None, "fp32")
-        and dtype == jnp.float32
-        and selection.dim == 3
-        and selection.degree == 2
-        and isinstance(context.region, MidpointRadius)
-    )
     operations = graph.operations
     uses = Counter(
         var
@@ -256,7 +236,7 @@ def candidates(graph: Graph, context: Context) -> dict[int, tuple[Fusion, ...]]:
             ):
                 options = []
                 dot_index = activation_index + 1
-                if dot_enabled and dot_index < len(operations):
+                if dot_index < len(operations):
                     dot = operations[dot_index]
                     if (
                         uses[activation.outvars[0]] == 1

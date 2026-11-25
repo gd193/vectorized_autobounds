@@ -213,7 +213,6 @@ def warp_plan(
     supplied_range=None,
     image=False,
     bias=None,
-    prepare_matmul=0,
 ):
     """Resolve a plan for direct Warp adapter tests."""
     from jnp_bounds.primitives import dispatch
@@ -227,5 +226,5 @@ def warp_plan(
         params,
         image=image,
         supplied_range=supplied_range is not None,
-        epilogue="affine" if bias is not None or prepare_matmul else None,
+        epilogue="affine" if bias is not None else None,
     )
