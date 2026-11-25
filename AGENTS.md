@@ -23,6 +23,25 @@
 - Keep exploratory diagnostics temporary and retain small bug regressions in
   existing suites. Preserve user files and useful research results.
 
+## Uniform composition interface (non-negotiable, permanent)
+
+- Every primitive composition kernel has the same inputs and outputs, in JAX
+  and in Warp: generic or specialized, every transfer, every candidate, every
+  primitive. Different inputs for different kernels are forbidden. This
+  library is built on that uniformity.
+- The graph (planner, executors, Warp builder, graph fusion) treats a
+  composition as opaque. It must not know or branch on whether a composition
+  is generic or specialized, which specialized flavour it is, or what a kernel
+  computes internally. No per-algorithm signatures, extra arguments, side
+  channels, or flags threaded through the graph for one kind of kernel.
+- A kernel never receives another kernel's output (e.g. a base box or the
+  current selection) as input. If an algorithm seems to need that, it is one
+  kernel, not two.
+- Any deviation found in code, review, or a delegated diff must be flagged to
+  the user and purged immediately, never accepted as a documented exception or
+  deferred. Reviewers check this first. Back it with a contract test in
+  `tests/unit/test_warp_protocols.py` that fails on any signature mismatch.
+
 ## Warp kernel architecture
 
 - Preserve the layer split (see `src/jnp_bounds/warp_kernels/README.md`):
