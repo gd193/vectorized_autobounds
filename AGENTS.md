@@ -76,7 +76,9 @@
   (a) primitive/algorithm hardcoding in orchestration or graph fusion,
   (b) zero-row dummy FFI buffers or copy-pasted kernel templates,
   (c) duplicated JAX/Warp layout, codec, or range logic,
-  (d) multi-way `wp.static` behavioral forks in one stage factory, or
+  (d) behavioral `wp.static` forks in a composition or helper factory
+      (compile-time unrolling and static-parameter case analysis of one
+      formula are not behavioral), or
   (e) cache-key divergence or PTX register/local-memory regressions.
   Surface the mismatch to the user and propose extending or refactoring the
   shared abstraction (updating all callers with no shims) before proceeding.
