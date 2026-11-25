@@ -29,6 +29,8 @@ from jnp_bounds.jax_enclosures.primitives import (
 )
 from jnp_bounds.jax_enclosures.primitives import pow as power
 from jnp_bounds.jax_enclosures.protocols import JaxImplementation, ScalarEnclosure
+from jnp_bounds.primitives import composition_rules as rules
+from jnp_bounds.primitives.composition import Rule
 
 # Hashable provider selection: sorted (primitive, provider id) pairs.
 Providers = tuple[tuple[str, str], ...]
@@ -44,6 +46,7 @@ class Provider:
     jax: JaxImplementation | None = None
     # Returns a warp_kernels.protocols.WarpImplementation.
     warp: Callable[[], Any] | None = None
+    plan_rules: tuple[Rule, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.primitive or not self.id:
@@ -78,6 +81,26 @@ def register(provider: Provider, *, default: bool = False) -> None:
         and not provider.backends <= get(provider.primitive).backends
     ):
         raise ValueError("A provider cannot add a backend its primitive's default lacks")
+    if provider.jax is not None:
+        hooks = provider.jax.hooks
+        required = {
+            "generic": hooks.fixed,
+            "path": hooks.path,
+            "centered": hooks.centered,
+            "reciprocal": hooks.reciprocal_valid,
+            "cubic": hooks.cubic,
+        }
+        candidates = dict(hooks.candidates)
+        for rule in provider.plan_rules:
+            if provider.jax.spec(rule.degree) is None:
+                raise ValueError(f"Composition row requires a degree-{rule.degree} enclosure")
+            if required.get(rule.base) is None:
+                raise ValueError(f"Composition row requires the {rule.base!r} hook")
+            for name in rule.candidates:
+                if name not in candidates:
+                    raise ValueError(f"Composition row requires candidate {name!r}")
+                if not callable(candidates[name]):
+                    raise TypeError(f"Composition candidate {name!r} must be callable")
     _providers[key] = provider
     if default:
         _defaults[provider.primitive] = provider.id
@@ -161,17 +184,42 @@ def _warp(module: str, factory: str = "implementation") -> Callable[[], Any]:
     return lambda: getattr(import_module(f"jnp_bounds.warp_kernels.primitives.{module}"), factory)()
 
 
-register(Provider("softplus", "softplus", softplus.IMPLEMENTATION, _warp("softplus")), default=True)
-register(Provider("exp", "exp", exp.IMPLEMENTATION, _warp("exp")), default=True)
-register(Provider("tanh", "tanh", tanh.IMPLEMENTATION, _warp("tanh")), default=True)
-register(Provider("sigmoid", "sigmoid", sigmoid.IMPLEMENTATION, _warp("sigmoid")), default=True)
-register(Provider("sin", "sin", sin.IMPLEMENTATION, _warp("sin")), default=True)
-register(Provider("cos", "cos", cos.IMPLEMENTATION, _warp("cos")), default=True)
-register(Provider("swish", "swish", swish.IMPLEMENTATION, _warp("swish")), default=True)
-register(Provider("pow", "pow", power.IMPLEMENTATION, _warp("pow")), default=True)
 register(
-    Provider("ipow", "ipow", power.INTEGER_IMPLEMENTATION, _warp("pow", "integer_implementation")),
+    Provider("softplus", "softplus", softplus.IMPLEMENTATION, _warp("softplus"), rules.SOFTPLUS),
     default=True,
 )
-register(Provider("log", "log", log.IMPLEMENTATION, _warp("log")), default=True)
-register(Provider("gelu", "gelu", gelu.IMPLEMENTATION, _warp("gelu")), default=True)
+register(
+    Provider("exp", "exp", exp.IMPLEMENTATION, _warp("exp"), rules.MONOTONE_PATH), default=True
+)
+register(
+    Provider("tanh", "tanh", tanh.IMPLEMENTATION, _warp("tanh"), rules.QUADRATIC_PATH), default=True
+)
+register(
+    Provider("sigmoid", "sigmoid", sigmoid.IMPLEMENTATION, _warp("sigmoid"), rules.QUADRATIC_PATH),
+    default=True,
+)
+register(
+    Provider("sin", "sin", sin.IMPLEMENTATION, _warp("sin"), rules.QUADRATIC_PATH), default=True
+)
+register(
+    Provider("cos", "cos", cos.IMPLEMENTATION, _warp("cos"), rules.QUADRATIC_PATH), default=True
+)
+register(
+    Provider("swish", "swish", swish.IMPLEMENTATION, _warp("swish"), rules.QUADRATIC_PATH),
+    default=True,
+)
+register(Provider("pow", "pow", power.IMPLEMENTATION, _warp("pow"), rules.POWER), default=True)
+register(
+    Provider(
+        "ipow",
+        "ipow",
+        power.INTEGER_IMPLEMENTATION,
+        _warp("pow", "integer_implementation"),
+        rules.INTEGER_POWER,
+    ),
+    default=True,
+)
+register(Provider("log", "log", log.IMPLEMENTATION, _warp("log"), rules.LOG), default=True)
+register(
+    Provider("gelu", "gelu", gelu.IMPLEMENTATION, _warp("gelu"), rules.QUADRATIC_PATH), default=True
+)

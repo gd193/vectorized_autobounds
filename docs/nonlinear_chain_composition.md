@@ -123,7 +123,7 @@ also remain research variants; their derivations are in the archive below.
 
 ## Implementation and validation
 
-JAX assembly lives in [primitives/_composition.py](../src/jnp_bounds/jax_enclosures/primitives/_composition.py);
+JAX assembly lives in [composition/nodes.py](../src/jnp_bounds/jax_enclosures/composition/nodes.py).
 Warp reuses [common/composition.py](../src/jnp_bounds/warp_kernels/common/composition.py).
 Primitive modules supply scalar math; shared interval utilities and coefficient
 I/O handle arithmetic and storage. Range state adds two endpoints per output,
@@ -205,3 +205,24 @@ intersecting the polynomial range and then taking the hull with the center
 gave about 0.4953× the width of the old JAX hull policy. Both backends now use the
 intersection policy; the duplicate `softplus_cheap` selector was folded into
 `specialized`. [Ablation evidence](/system/user/volkmann/.claude/plans/composition-redesign-evidence.md)
+
+
+### Candidate selection
+
+JAX composition scores each candidate top box by its extent-weighted total
+width, `sum(width(I_alpha) * max_X |z**alpha|)`. This sum bounds the pointwise
+width contribution of the entire top block on the trust region. A candidate
+can improve that bound by narrowing some coefficients while widening another.
+The selector compares whole boxes in declared order. A finite candidate wins
+when its score is strictly lower or the current box is non-finite. Equal
+scores retain the earlier box.
+
+The JAX parts node computes the monomial weights once. It normalizes axis
+extents by the largest extent, matching the Phase 1 multivariate Softplus
+score. For a homogeneous top block this scales every weight by the same
+positive factor when the trust region has a nonzero extent.
+
+For 1D cubic Softplus, the elemental remainder uses the hull of the center
+and the admitted range. Actual arguments belong to `range(P) ∩ Y`, so taking
+the intersection in `parts` can narrow the cubic enclosure. A Phase 1 golden
+lane had a new-to-old score ratio of 0.912399.

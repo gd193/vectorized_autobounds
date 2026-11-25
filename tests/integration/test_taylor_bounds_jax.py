@@ -38,7 +38,7 @@ def test_public_reciprocal_spellings_and_native_coefficients(
     """Common reciprocal spellings retain their native fixed coefficients."""
     from unittest.mock import Mock
 
-    from jnp_bounds.jax_enclosures.primitives.pow import composition
+    from jnp_bounds.jax_enclosures.primitives.pow import candidates
 
     functions = {
         "division": lambda x: 1 / x,
@@ -47,8 +47,8 @@ def test_public_reciprocal_spellings_and_native_coefficients(
         "float_pow": lambda x: x**-1.0,
     }
     forward = functions[spelling]
-    implementation = Mock(wraps=composition.reciprocal_quadratic_bounds)
-    monkeypatch.setattr(composition, "reciprocal_quadratic_bounds", implementation)
+    implementation = Mock(wraps=candidates.reciprocal_quadratic_bounds)
+    monkeypatch.setattr(candidates, "reciprocal_quadratic_bounds", implementation)
     bound_fn = ab.taylor_bounds(forward, degree, composition_algorithm="specialized")
     build = lambda center: bound_fn(center, trust_region_size=dtype(0.5))
     build = jax.jit(build) if compiled else build
@@ -78,12 +78,12 @@ def test_public_reciprocal_spellings_and_native_coefficients(
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 def test_specialized_preserves_mixed_reciprocal_activation_composers(dtype, monkeypatch):
-    from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
+    from jnp_bounds.jax_enclosures.composition import nodes
 
     def generic_was_not_selected(*args, **kwargs):
         raise AssertionError("The mixed specialized chain selected generic composition")
 
-    monkeypatch.setattr(TaylorEnclosureArithmetic, "_compose_generic", generic_was_not_selected)
+    monkeypatch.setattr(nodes, "generic", generic_was_not_selected)
     forward = lambda x: jax.nn.softplus(jax.nn.swish(1 / x))
     build = ab.taylor_bounds(forward, 2, composition_algorithm="specialized")
     x0 = jnp.asarray([1.25], dtype)
@@ -452,8 +452,8 @@ def test_pow_negative_region_contains_native(native, center, degree, dtype):
 @pytest.mark.parametrize("degree", [1, 2, 3])
 def test_public_bounds_are_nan_outside_the_domain(primitive, dtype, degree):
     """taylor_bounds of f(x) on batched regions: one inside the domain, one
-    touching its boundary and one crossing it. The invalid lanes are NaN in every
-    coefficient and in the evaluated bounds; the valid lane is finite and contains f.
+    touching its boundary and one crossing it. Invalid lanes retain native fixed
+    terms and have NaN top and evaluated bounds.
     """
     spec = PRIMITIVES[primitive]
     edge = float(spec.domain[0])
@@ -469,9 +469,24 @@ def test_public_bounds_are_nan_outside_the_domain(primitive, dtype, degree):
     bounds = jax.jit(lambda c, r: build(c, trust_region_size=r))(centers, sizes)
     polynomial = bounds.polynomial_enclosure
     lo, hi = (np.asarray(x) for x in ia.endpoints(polynomial.interval_coeffs))
-    values = [np.asarray(polynomial.real_coeffs), lo, hi]
-    assert all(np.all(np.isfinite(v[:, 0])) for v in values)
-    assert all(np.all(np.isnan(v[:, 1:])) for v in values)
+
+    @jax.jit
+    def fixed(arg):
+        tangent = jnp.ones_like(arg)
+
+        def derivative(x):
+            return jax.jvp(spec.native, (x,), (tangent,))[1]
+
+        coefficients = [
+            spec.native(arg),
+            derivative(arg),
+            jax.jvp(derivative, (arg,), (tangent,))[1] / 2,
+        ]
+        return jnp.stack(coefficients[:degree])
+
+    np.testing.assert_array_equal(polynomial.real_coeffs, fixed(centers))
+    assert all(np.all(np.isfinite(v[:, 0])) for v in (lo, hi))
+    assert all(np.all(np.isnan(v[:, 1:])) for v in (lo, hi))
     points = centers + jnp.asarray(0.25, dtype)
     evaluated = jax.jit(lambda b, x: b(x))(bounds, points)
     out_lo, out_hi = (np.asarray(x) for x in ia.endpoints(evaluated))

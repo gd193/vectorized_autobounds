@@ -55,8 +55,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from jnp_bounds import interval_arithmetic as ia
+from jnp_bounds.jax_enclosures.composition.parts import _hull
 from jnp_bounds.jax_enclosures.primitives import _scalar
-from jnp_bounds.jax_enclosures.primitives._composition import _hull
 from jnp_bounds.jax_enclosures.primitives._numerics import _guard, _horner
 from jnp_bounds.primitive_constants.sincos import (
     _K_ANGLE,

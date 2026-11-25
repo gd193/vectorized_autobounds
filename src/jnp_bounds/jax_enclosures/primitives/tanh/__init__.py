@@ -1,13 +1,20 @@
 """Stable scalar tanh enclosures for JAX."""
 
-from jnp_bounds.jax_enclosures.primitives._composition import quadratic_compositions
+from functools import partial
+
+import jax.numpy as jnp
+
+from jnp_bounds.jax_enclosures.composition.nodes import derivative_path
+from jnp_bounds.jax_enclosures.primitives._scalar import native_coefficients
 from jnp_bounds.jax_enclosures.primitives.tanh.enclosures import (
     SPECS,
     tanh_derivative_range,
 )
-from jnp_bounds.jax_enclosures.protocols import JaxImplementation
+from jnp_bounds.jax_enclosures.protocols import CompositionHooks, JaxImplementation
 
 IMPLEMENTATION = JaxImplementation(
     enclosures=SPECS,
-    compositions=quadratic_compositions(tanh_derivative_range),
+    hooks=CompositionHooks(
+        partial(native_coefficients, jnp.tanh), path=derivative_path(tanh_derivative_range)
+    ),
 )

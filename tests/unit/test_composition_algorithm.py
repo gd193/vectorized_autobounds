@@ -292,12 +292,10 @@ def test_specialized_power_declines_other_degrees(degree, dim, exponent, native)
     inner = MixedIntervalPolynomial.create(
         jnp.ones((n, 1)), Interval(jnp.zeros((total - n, 1)), jnp.zeros((total - n, 1))), dim=dim
     )
-    arithmetic._compose_generic = Mock(return_value=inner)
-    result = arithmetic.get_elementwise_fun(
-        "pow", params=(("exponent", exponent), ("native", native))
-    )(inner)
-    assert result is inner
-    arithmetic._compose_generic.assert_called_once()
+    from jnp_bounds.primitives import dispatch
+
+    params = (("exponent", exponent), ("native", native))
+    assert dispatch.plan("pow", inner, arithmetic.selection, params).base == "generic"
 
 
 @pytest.mark.parametrize("implementation", _BACKENDS)
@@ -397,8 +395,8 @@ def test_specialized_reciprocal_reports_unsafe_intermediate_products(
 
     Underflowed squares/products can turn a necessary remainder into zero;
     inverse input scales can overflow the native fixed slope. These inputs are
-    explicitly unsupported: retain native fixed coefficients and report NaN
-    interval coefficients instead of claiming a finite enclosure.
+    explicitly unsupported by the extrema calculation. The grouped JAX
+    transfer can bound the zero-gradient case with normal intermediates.
     """
 
     region = Interval(jnp.full(dim, -0.5, dtype), jnp.full(dim, 0.5, dtype))
@@ -407,6 +405,7 @@ def test_specialized_reciprocal_reports_unsafe_intermediate_products(
     # Match the full composer's compilation context. GPU eager float-pow can
     # differ by one ULP from its compiled reciprocal simplification at extremes.
     reference = jax.jit(lambda center, slope: jax.jvp(forward, (center,), (slope,)))
+    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
     for sign in (-1, 1):
         center, slope, curvature = (jnp.asarray(sign * v, dtype) for v in (c, g, a))
         inner = MixedIntervalPolynomial.create(
@@ -419,8 +418,22 @@ def test_specialized_reciprocal_reports_unsafe_intermediate_products(
         np.testing.assert_array_equal(
             out.real_coeffs[:, 0], jnp.concatenate((expected[0][None], jnp.full(dim, expected[1])))
         )
-        assert np.isnan(ia.lower(out.interval_coeffs)).all()
-        assert np.isnan(ia.upper(out.interval_coeffs)).all()
+        lower, upper = ia.endpoints(out.interval_coeffs)
+        if implementation == "jax" and dim == 1 and g == 0:
+            # At g=0 the exact-real normalized residual is -a/(c*(c+a*z²)).
+            # Its extrema on this interval occur at z²=0 and z²=1/4.
+            with mp.workdps(120):
+                c_stored, a_stored = (mp.mpf(float(value)) for value in (center, curvature))
+                truth = [
+                    -a_stored / (c_stored * (c_stored + a_stored * t))
+                    for t in (mp.mpf(0), mp.mpf(1) / 4)
+                ]
+                check.observe(lower[0, 0], upper[0, 0], truth[0], msg="reciprocal at center")
+                check.observe(lower[0, 0], upper[0, 0], truth[1], msg="reciprocal at endpoint")
+        else:
+            assert np.isnan(lower).all()
+            assert np.isnan(upper).all()
+    check.finish()
 
 
 @pytest.mark.parametrize("dtype", [np.dtype(d).type for d in _COMPOSITION["dtypes"]])
@@ -616,35 +629,10 @@ def test_audit_coordinates_and_subnormal_ulp():
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_softplus_scalar_argument_range_hulls_all_paths(dtype):
-    from jnp_bounds.jax_enclosures.primitives.softplus.composition import (
-        softplus_scalar_argument_range,
-    )
-
-    region = Interval(jnp.array([0.5], dtype), jnp.array([1.0], dtype))
-    inner = MixedIntervalPolynomial.create(
-        jnp.array([[0.0], [1.0]], dtype),
-        Interval(jnp.array([[-2.0]], dtype), jnp.array([[-2.0]], dtype)),
-        dim=1,
-    )
-    domain = softplus_scalar_argument_range(inner, region)
-
-    z = Interval(region.lower[0], region.upper[0])
-    linear = ia.add(Interval(jnp.array([0.0], dtype), jnp.array([0.0], dtype)), z)
-    full = ia.add(
-        linear,
-        ia.multiply(inner.interval_coeffs[0], ia.power(z, 2)),
-    )
-    assert np.all(np.asarray(full.upper) < np.asarray(linear.upper))
-    assert np.all(np.asarray(domain.lower) <= np.asarray(full.lower))
-    assert np.all(np.asarray(domain.upper) >= np.asarray(linear.upper))
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 def test_specialized_formula_and_upper_cap(dtype):
-    from jnp_bounds.jax_enclosures.primitives.softplus.composition import (
-        compose_softplus_scalar,
-    )
+    from jnp_bounds.jax_enclosures.composition import nodes
+    from jnp_bounds.jax_enclosures.composition.parts import parts
+    from jnp_bounds.jax_enclosures.primitives.softplus.candidates import softplus_scalar
     from tests._helpers import assert_close
 
     inner = MixedIntervalPolynomial.create(
@@ -661,25 +649,35 @@ def test_specialized_formula_and_upper_cap(dtype):
         dim=1,
     )
     region = Interval(jnp.array([0.0], dtype), jnp.array([1.0], dtype))
-    out = compose_softplus_scalar(outer, inner, region)
+    prepared = parts(inner, region, None, degree=2, transfer="path")
+
+    def enclose(center, domain, degree):
+        return MixedIntervalPolynomial.create(
+            jnp.array([0, 0.5], dtype),
+            ia.from_endpoints(outer.interval_coeffs.lower[:, 0], outer.interval_coeffs.upper[:, 0]),
+            dim=1,
+        )
+
+    out = softplus_scalar(
+        prepared, enclose, outer.real_coeffs, inner.real_coeffs, outer.interval_coeffs
+    )
     expected_lower = np.asarray([-0.375, 1.0], dtype=np.dtype(dtype))
     # First state selects UT=.25; second selects UC=2.5 rather than UT=3.
     expected_upper = np.asarray([0.25, 2.5], dtype=np.dtype(dtype))
-    assert_close(
-        np.asarray(out.interval_coeffs.lower[0]), expected_lower, n_ulp=8, dtype=np.dtype(dtype)
+    assert_close(np.asarray(out.lower[0]), expected_lower, n_ulp=8, dtype=np.dtype(dtype))
+    assert_close(np.asarray(out.upper[0]), expected_upper, n_ulp=8, dtype=np.dtype(dtype))
+    result = MixedIntervalPolynomial.create(
+        nodes.fixed(outer.real_coeffs, prepared, 2), out, dim=inner.dim
     )
-    assert_close(
-        np.asarray(out.interval_coeffs.upper[0]), expected_upper, n_ulp=8, dtype=np.dtype(dtype)
-    )
-    assert out.num_real_coeffs == 2 and out.num_interval_coeffs == 1
-    assert out.dtype == dtype
+    assert result.dtype == np.dtype(dtype)
+    assert (result.num_real_coeffs, result.num_interval_coeffs) == (2, 1)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 def test_softplus_secant_limits(dtype):
     """Audit the new scalar operation against real Softplus, using shared ULP policy."""
 
-    from jnp_bounds.jax_enclosures.primitives.softplus.composition import softplus_secant
+    from jnp_bounds.jax_enclosures.primitives.softplus.enclosures import softplus_secant
 
     maximum = np.finfo(np.dtype(dtype)).max
     x = jnp.asarray([-110, 0, 0, -40, 40, -maximum, -2, 2], dtype)
@@ -700,9 +698,8 @@ def test_softplus_secant_limits(dtype):
 
 
 def test_specialized_cap_avoids_square_first_overflow():
-    from jnp_bounds.jax_enclosures.primitives.softplus.composition import (
-        compose_softplus_scalar,
-    )
+    from jnp_bounds.jax_enclosures.composition.parts import parts
+    from jnp_bounds.jax_enclosures.primitives.softplus.candidates import softplus_scalar
 
     dtype = jnp.float32
     g = jnp.asarray(2.0**66, dtype)
@@ -717,10 +714,21 @@ def test_specialized_cap_avoids_square_first_overflow():
         dim=1,
     )
     region = Interval(jnp.zeros(1, dtype), jnp.zeros(1, dtype))
-    out = compose_softplus_scalar(outer, inner, region)
+    prepared = parts(inner, region, None, degree=2, transfer="path")
+
+    def enclose(center, domain, degree):
+        return MixedIntervalPolynomial.create(
+            jnp.array([0, 0.5], dtype),
+            ia.from_endpoints(outer.interval_coeffs.lower[:, 0], outer.interval_coeffs.upper[:, 0]),
+            dim=1,
+        )
+
+    out = softplus_scalar(
+        prepared, enclose, outer.real_coeffs, inner.real_coeffs, outer.interval_coeffs
+    )
     expected = np.float64(2.0**-10) * np.float64(2.0**66) ** 2
-    assert np.isfinite(np.asarray(out.interval_coeffs.upper)).all()
-    assert float(out.interval_coeffs.upper[0, 0]) >= expected
+    assert np.isfinite(np.asarray(out.upper)).all()
+    assert float(out.upper[0, 0]) >= expected
 
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
@@ -742,30 +750,39 @@ def test_specialized_dispatch_and_growth(dim):
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
 @pytest.mark.parametrize("affine", [False, True])
-def test_specialized_evaluates_one_elemental_enclosure(dim, affine, monkeypatch):
-    from jnp_bounds.primitives import catalog
+def test_specialized_elemental_evaluation_count(dim, affine, monkeypatch):
+    from dataclasses import replace
 
-    original = catalog.jax_elemental
+    from jnp_bounds.primitives import catalog, dispatch
+
+    source = catalog.get("softplus")
+    spec = source.jax.spec(2)
     calls = 0
 
-    def counted_elemental(provider, params=()):
-        enclose = original(provider, params)
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return spec.enclosure(*args, **kwargs)
 
-        def counted(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            return enclose(*args, **kwargs)
-
-        return counted
-
-    monkeypatch.setattr(catalog, "jax_elemental", counted_elemental)
+    implementation = replace(source.jax, enclosures=(replace(spec, enclosure=counted),))
+    provider = replace(
+        source,
+        id="test/softplus-count",
+        jax=implementation,
+        warp=None,
+        plan_rules=tuple(row for row in source.plan_rules if row.degree == 2),
+    )
+    monkeypatch.setattr(catalog, "_providers", dict(catalog._providers))
+    catalog.register(provider)
 
     region = Interval(jnp.full((dim,), 0.5), jnp.ones(dim))
     n = 0 if affine else dim * (dim + 1) // 2
     batch = (1,) if dim == 1 else (2, 3)
     if dim > 1:
         region = Interval(jnp.full((dim, 3), 0.5), jnp.ones((dim, 3)))
-    arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm="specialized")
+    arithmetic = TaylorEnclosureArithmetic(
+        2, region, composition_algorithm="specialized", providers={"softplus": provider.id}
+    )
     inner = MixedIntervalPolynomial.create(
         jnp.concatenate((jnp.zeros((1, *batch)), jnp.ones((dim, *batch)))),
         Interval(jnp.full((n, *batch), -2.0), jnp.full((n, *batch), -2.0)),
@@ -774,7 +791,12 @@ def test_specialized_evaluates_one_elemental_enclosure(dim, affine, monkeypatch)
     # An optional full-path range must not replace the linear-path domain.
     supplied = Interval(jnp.array([-100.0]), jnp.array([100.0]))
     result = arithmetic.get_elementwise_fun("softplus")(inner, supplied)
-    assert calls == 1
+    if dim == 1 and affine:
+        assert dispatch.plan("softplus", inner, arithmetic.selection).base == "generic"
+        assert calls == 1
+    else:
+        # Scalar mixed layout evaluates both the path and scalar candidate.
+        assert calls == (2 if dim == 1 else 1)
     if dim > 1:
         without_hint = arithmetic.get_elementwise_fun("softplus")(inner)
         jax.tree.map(np.testing.assert_array_equal, result, without_hint)
@@ -796,10 +818,9 @@ def test_specialized_uses_generic_fallback():
         Interval(jnp.zeros((1, 1)), jnp.zeros((1, 1))),
         dim=1,
     )
-    fallback = Mock(return_value=inner)
-    arithmetic._compose_generic = fallback
-    arithmetic.get_elementwise_fun("softplus")(inner, None)
-    fallback.assert_called_once()
+    from jnp_bounds.primitives import dispatch
+
+    assert dispatch.plan("softplus", inner, arithmetic.selection).base == "generic"
 
 
 @pytest.mark.parametrize("primitive", ["sin", "cos", "tanh", "sigmoid", "swish", "gelu"])
@@ -810,8 +831,6 @@ def test_quadratic_transfer_coefficients_are_radius_free(primitive, dim, case):
 
     Generic expansion instead introduces terms proportional to A**2*r**2.
     """
-    from jnp_bounds.primitives import catalog
-
     axes, pairs = quadratic_layout(dim)
     g = np.array([1.5, -2.0, 0.75][:dim]) * (case != "zero_linear")
     n = 0 if case == "affine" else len(pairs)
@@ -840,10 +859,9 @@ def test_quadratic_transfer_coefficients_are_radius_free(primitive, dim, case):
         top = np.maximum(np.abs(out.interval_coeffs.lower), np.abs(out.interval_coeffs.upper))
         assert np.all(top[:, 0] <= bound * (1 + 1e-12) + 1e-300), (radius, top[:, 0], bound)
     if case == "signed" and (primitive in ("sin", "cos") or dim == 1):
-        elemental = catalog.jax_elemental(catalog.get(primitive))
         generic = TaylorEnclosureArithmetic(
             2, region, composition_algorithm="generic"
-        )._compose_generic(elemental, inner, None)
+        ).get_elementwise_fun(primitive)(inner)
         assert np.max(np.abs(generic.interval_coeffs.upper)) > 1e3 * np.max(bound)
 
 
@@ -964,7 +982,7 @@ def test_nonlinear_chains_do_not_amplify_quadratic_coefficients(
 def test_bounded_gate_secant_range(primitive, dtype, compiled):
     """The structural cap encloses secants, rather than all span derivatives."""
 
-    from jnp_bounds.jax_enclosures.primitives._composition import bounded_gate_secant_range
+    from jnp_bounds.jax_enclosures.composition.nodes import bounded_gate_secant_range
     from jnp_bounds.primitive_constants.gelu import _GELU_HESSIAN_PEAK
 
     k = 0.25 if primitive == "swish" else _GELU_HESSIAN_PEAK
@@ -1056,11 +1074,10 @@ def test_quadratic_transfer_dimension_four_and_batch_layout(primitive, represent
 @pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
 @pytest.mark.parametrize("scalar", [False, True])
 def test_public_api_reaches_specialized(monkeypatch, dim, dtype, representation, scalar):
-    from jnp_bounds.jax_enclosures.primitives.softplus import composition as sc
+    from jnp_bounds.jax_enclosures.composition import nodes
 
-    name = "compose_softplus_scalar" if dim == 1 else "compose_softplus_secant"
-    implementation = Mock(wraps=getattr(sc, name))
-    monkeypatch.setattr(sc, name, implementation)
+    implementation = Mock(wraps=nodes.path)
+    monkeypatch.setattr(nodes, "path", implementation)
 
     def forward(x):
         return jax.nn.softplus(jax.nn.softplus(jnp.sum(x) if scalar else x))
@@ -1417,7 +1434,7 @@ def test_generic_bypasses_jax_composers(primitive):
     )
     params = next(spec.params for spec in PRIMITIVES.values() if spec.primitive == primitive)
     plan = dispatch.plan(primitive, inner, dispatch.Selection(2, 1, "generic"), params)
-    assert plan.compose is None
+    assert plan.base == "generic" and not plan.candidates
 
 
 @pytest.mark.parametrize("primitive", ["exp", "log"])
@@ -1443,7 +1460,7 @@ def test_composition_rejects_mixed_input_dtypes(primitive, algorithm, mismatch, 
 
 @pytest.mark.parametrize("gradient", [0.0, 2.0])
 def test_log_quadratic_linear_domain_and_fixed_layout(gradient, implementation):
-    """Normalize fixed quadratics and retain native terms on domain rejection.
+    """Normalize fixed quadratics and check the positive admitted log domain.
 
     1+2z+2z² is positive on [-1,1], but its auxiliary linear path is not.
     The zero-gradient case exercises the center-to-actual secant directly.
@@ -1466,7 +1483,7 @@ def test_log_quadratic_linear_domain_and_fixed_layout(gradient, implementation):
     ).get_elementwise_fun("log")
     output = jax.jit(compose)(inner, actual)
     np.testing.assert_array_equal(output.real_coeffs, [0.0, gradient])
-    if gradient:
+    if gradient and implementation != "jax":
         assert np.all(np.isnan(ia.lower(output.interval_coeffs)))
         assert np.all(np.isnan(ia.upper(output.interval_coeffs)))
     else:
@@ -1474,9 +1491,11 @@ def test_log_quadratic_linear_domain_and_fixed_layout(gradient, implementation):
         assert np.all(np.isfinite(ia.upper(output.interval_coeffs)))
         points = jnp.linspace(-1.0, 1.0, 65, dtype=dtype)
         bounds = jax.jit(jax.vmap(lambda z: ipoly.eval(output, z[None])))(points)
-        reference = jax.jit(lambda z: jnp.log(1 + 2 * z * z))(points)
+        reference = jax.jit(lambda z: jnp.log(1 + gradient * z + 2 * z * z))(points)
         check = ContainmentCheck(dtype=jnp.float64, ulp_tolerance=4)
-        check.observe(ia.lower(bounds), ia.upper(bounds), reference, msg="log zero gradient")
+        check.observe(
+            ia.lower(bounds), ia.upper(bounds), reference, msg="log positive admitted range"
+        )
         check.finish()
 
 

@@ -149,8 +149,7 @@ two-argument interval bound, not endpoint sampling.
   `lax.sin_p`/`lax.cos_p`. Share their small numerical core per backend;
   avoid duplicating full primitive/composition implementations.
 - Use the existing JAX scalar and composition registries. Register the
-  quadratic transfer under `specialized`. Declare degrees and dimensions explicitly. Use the existing
-  `ANY_DIMENSION` only where implementation supports it.
+  quadratic transfer under `specialized`. Declare supported degrees and dimensions in the provider plan rows.
 - Add Warp providers with static factories and the same transfer. Public Warp
   routing, including batched dispatch, uses provider and capability resolution.
 - Keep degree/function/dtype/layout selection in Python. The fused path loads

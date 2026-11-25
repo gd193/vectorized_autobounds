@@ -1,18 +1,17 @@
 """Static backend and algorithm selection for elementwise primitives.
 
 A plan is made from metadata before tracing: the selected provider, degree,
-dimension, dtype and coefficient layout. JAX uses a provider's composer for the
-requested algorithm where it is declared, and generic polynomial composition
-where it is not or the composer declines. Warp uses the provider's requested
-algorithm, else its generic one, and otherwise raises; it never falls back to JAX.
+dimension, dtype and coefficient layout. JAX uses the provider's static graph
+rows. Warp resolves the requested algorithm through its stage registry.
 """
 
-import functools
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
+import numpy as np
+
 from jnp_bounds.primitives import catalog
+from jnp_bounds.primitives.composition import CompositionPlan, Rule
 from jnp_bounds.types import MixedIntervalPolynomial
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
@@ -49,15 +48,6 @@ class WarpPlan:
     params: catalog.Params = ()
 
 
-@dataclass(frozen=True)
-class JaxPlan:
-    # (center, region, degree) -> scalar enclosure, bound to the static parameters.
-    elemental: Callable
-    # compose(inner, region, *, supplied_range, elemental_provider), or None.
-    # A composer may still return None, selecting generic composition.
-    compose: Callable | None
-
-
 def warp_algorithm(
     primitive: str, selection: Selection, dtype=None, params: catalog.Params = ()
 ) -> str | None:
@@ -91,7 +81,11 @@ def plan(
     inner: MixedIntervalPolynomial,
     selection: Selection,
     params: catalog.Params = (),
-) -> WarpPlan | JaxPlan:
+    *,
+    image: bool = False,
+    supplied_range: bool = False,
+    batched: bool = False,
+) -> WarpPlan | CompositionPlan:
     """Select how to enclose primitive(inner); unsupported requests raise.
 
     params are the primitive's static parameters, e.g. (("exponent", 0.5),).
@@ -121,18 +115,38 @@ def plan(
             f"{selection.degree}, dimension {selection.dim}, coefficient layout {layout} "
             f"and parameters {sorted(names)}"
         )
-    catalog.jax_enclosure(provider, selection.degree, inner.dtype, params)  # Fail before tracing.
-    composition = provider.jax.composition(
-        selection.algorithm, selection.degree, selection.dim, inner.dtype, names
-    )
-    compose = (
-        None
-        if composition is None
-        else functools.partial(
-            composition.compose,
-            degree=selection.degree,
-            dim=selection.dim,
-            **{name: value for name, value in params if name in composition.params},
+    params = tuple(sorted(params))
+    dtype = np.dtype(inner.dtype)
+    degree, dim = int(selection.degree), int(selection.dim)
+    catalog.jax_enclosure(provider, degree, dtype, params)
+    stored = (int(inner.num_real_coeffs), int(inner.num_interval_coeffs))
+    fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
+    top = dim_degree_to_coeff_len_cache[dim, degree] - fixed
+    row = Rule(degree, "generic")
+    if selection.algorithm == "specialized" and inner.basis == "monomial":
+        rows = provider.plan_rules
+        row = next(
+            (
+                rule
+                for rule in rows
+                if rule.supports(degree, dim, stored, fixed, top, dtype, params)
+            ),
+            row,
         )
+    if batched and row.base == "generic":
+        raise NotImplementedError("Batched evaluation requires a supported specialized composition")
+    return CompositionPlan(
+        primitive,
+        provider.id,
+        params,
+        degree,
+        dim,
+        dtype,
+        stored,
+        row.base,
+        row.candidates,
+        image and provider.jax.value_range is not None,
+        supplied_range,
+        layout=row.layout,
+        pack_output=row.pack_output,
     )
-    return JaxPlan(catalog.jax_elemental(provider, params), compose)

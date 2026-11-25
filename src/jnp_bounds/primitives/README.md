@@ -4,7 +4,7 @@
 primitives/
 ├── catalog.py    # providers: (primitive, id) -> JAX and/or Warp implementation
 ├── bindings.py   # JAX primitives and composite functions -> catalog primitive
-└── dispatch.py   # Selection -> WarpPlan | JaxPlan, before tracing
+└── dispatch.py   # Selection -> WarpPlan | CompositionPlan, before tracing
 ```
 
 A **provider** is one mathematical formulation of a primitive, identified by
@@ -24,7 +24,7 @@ or `"specialized"`) and `composition_implementation`
 selects Softplus, sin/cos, tanh/sigmoid and SiLU/GELU transfers,
 as well as degree-two exp/log and reciprocal
 composition (sharp rational extrema in 1D, direct rational transfer in higher
-dimensions). Missing specializations fall back to generic composition.
+dimensions). Unsupported specialized layouts plan generic composition.
 Reciprocal is implemented by `pow` with static exponent -1: `native="pow"`
 preserves floating-power coefficients, while `native="reciprocal"` preserves
 ordinary `1/x`, `x**-1` and `jnp.reciprocal` forward/JVP semantics. Other `pow`
@@ -66,14 +66,14 @@ Scalar providers must return a polynomial with static `dim=1`. Composers retain
 
 1. JAX: a package in `jax_enclosures/primitives/<name>/` exporting
    `IMPLEMENTATION = JaxImplementation(enclosures=(JaxEnclosureSpec(degree, fn,
-   ratio=ratio_fn), ...), compositions=(...))`. Composers receive
-   `elemental_provider` from dispatch; `ratio` is the direct remainder-ratio
-   helper the shared ratio tests evaluate.
+   ratio=ratio_fn), ...), hooks=...)`. Hooks supply native fixed terms and
+   optional scalar transfer hooks and candidates. `ratio` is the direct
+   remainder-ratio helper the shared ratio tests evaluate.
 2. Warp: a package in `warp_kernels/primitives/<name>/` whose `implementation()`
    returns a `WarpImplementation` of `WarpEnclosureSpec(degree, factory,
    ratio=ratio_factory)` (see `warp_kernels/README.md`).
 3. Register it in `catalog.py`:
-   `register(Provider("<name>", "<id>", <jax>.IMPLEMENTATION, _warp("<name>")), default=True)`.
+   `register(Provider("<name>", "<id>", <jax>.IMPLEMENTATION, _warp("<name>"), rules.ROWS), default=True)`.
 4. Bind its graph form with `bindings.register_primitive(jax_primitive, Binding(name, params))`
    or `bindings.register_composite(function, Binding(name, params))` before constructing bounds.
    Nested pure calls preserve known captures; the interpreter and batching need no edits.

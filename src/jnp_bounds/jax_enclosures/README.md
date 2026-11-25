@@ -24,27 +24,24 @@ Scalar results carry static `dim=1`; composition preserves the inner polynomial'
 input dimension, independently of its output shape. Dispatch rejects mismatched
 polynomial, selection and region dimensions before device execution.
 
-Composers take an inner polynomial and a region of offsets from the original
-input center. Their supplied argument range, when present, is absolute.
-`primitives.dispatch` selects a `JaxComposition` by provider, algorithm, degree,
-dimension and dtype; the primitive package owns coefficient-layout eligibility.
-The explicit `"generic"` selector bypasses these composers. A missing
-specialization falls back to existing generic polynomial arithmetic.
-Softplus's quadratic specialization supports every positive dimension; its cubic
-specialization supports dimension one. This is declared as
-`((2, ANY_DIMENSION), (3, 1))`, using the explicit marker from `protocols`.
-Sin, cos, tanh, sigmoid, swish and exact GELU register their quadratic transfer
-under `"specialized"` for affine or mixed
-quadratic inputs in every positive dimension. Shared assembly lives in
-`primitives/_composition.py`; primitives supply derivative ranges and optional
-secant refinements. `"specialized"` also enables the degree-two 1D reciprocal
-composer and centered transfers for other powers; unsupported layouts decline to
-generic composition. See the [chain analysis](../../../docs/nonlinear_chain_composition.md)
-for formulas, numerical safeguards and limits on depth stability.
-Capability dimensions reject `None`; actual composition requests require a
-positive integer dimension, never a wildcard. Primitive packages keep JAX
-numerics and degree declarations in `enclosures.py`; cos shares sin's module.
-Softplus also keeps its specialized algorithm in `composition.py`.
+Composition runs over a box of offsets from the input center. A supplied
+argument range uses absolute values. `primitives.dispatch` builds a
+`CompositionPlan` from metadata and the provider's plan rows. The plan
+specifies a base transfer and ordered whole-box candidates. The explicit
+`"generic"` selector and layouts outside the specialized rows use polynomial
+composition and degree reduction.
+
+`composition/parts.py` normalizes coefficient layouts, prepares the linear
+and full argument ranges, and intersects the full range with the supplied
+range. `composition/nodes.py` assembles native fixed terms, runs the path,
+centered, reciprocal, or generic transfer, selects the top box, and
+propagates the image. The specialized 1D cubic Softplus rule and alternative
+top boxes live with their providers. See the
+[chain analysis](../../../docs/nonlinear_chain_composition.md) for the
+candidate score, formulas, and numerical safeguards.
+
+Primitive packages keep scalar numerics and degree declarations in
+`enclosures.py`. Cos shares sin's module.
 Constants and turning-point tables shared with Warp live in `jnp_bounds.primitive_constants`.
 Shared scalar validation/assembly lives in `primitives/_scalar.py`; numerical
 guards and reusable turning-point rules live in `primitives/_numerics.py`.

@@ -1,5 +1,7 @@
 """Provider catalog contracts: single-backend providers, defaults, selection, parameters."""
 
+from functools import partial
+
 import jax
 import jax.extend as jex
 import jax.numpy as jnp
@@ -10,7 +12,12 @@ from jax.interpreters import ad, mlir
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.autobounds import taylor_bounds
 from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
-from jnp_bounds.jax_enclosures.protocols import JaxComposition, JaxEnclosureSpec, JaxImplementation
+from jnp_bounds.jax_enclosures.primitives._scalar import native_coefficients
+from jnp_bounds.jax_enclosures.protocols import (
+    CompositionHooks,
+    JaxEnclosureSpec,
+    JaxImplementation,
+)
 from jnp_bounds.primitives import bindings, catalog
 from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
@@ -29,12 +36,19 @@ def negated(center, region, *, scale):
     return scaled(center, region, scale=-scale)
 
 
-def _jax_only(enclosure):
-    return JaxImplementation((JaxEnclosureSpec(1, enclosure, params=("scale",)),))
+def _scaled_fixed(center, degree, *, scale, sign=1):
+    return native_coefficients(lambda x: (sign * scale) * x, center, degree)
+
+
+def _jax_only(enclosure, sign=1):
+    return JaxImplementation(
+        (JaxEnclosureSpec(1, enclosure, params=("scale",)),),
+        CompositionHooks(partial(_scaled_fixed, sign=sign)),
+    )
 
 
 catalog.register(catalog.Provider("test_scale", "test/scale", jax=_jax_only(scaled)), default=True)
-catalog.register(catalog.Provider("test_scale", "test/negated", jax=_jax_only(negated)))
+catalog.register(catalog.Provider("test_scale", "test/negated", jax=_jax_only(negated, sign=-1)))
 scale_p = jex.core.Primitive("test_scale")
 scale_p.def_abstract_eval(lambda x: x)
 bindings.register_primitive(scale_p, bindings.Binding("test_scale", (("scale", 2.0),)))
@@ -118,7 +132,8 @@ def test_scalar_resolution_enforces_its_dtype():
         "test_float32",
         "test/float32",
         jax=JaxImplementation(
-            (JaxEnclosureSpec(1, scaled, dtypes=(np.float32,), params=("scale",)),)
+            (JaxEnclosureSpec(1, scaled, dtypes=(np.float32,), params=("scale",)),),
+            CompositionHooks(_scaled_fixed),
         ),
     )
     with pytest.raises(NotImplementedError, match="float64"):
@@ -129,7 +144,7 @@ def test_scalar_resolution_enforces_its_dtype():
         enclosure(center, Interval(center, center))
 
 
-def test_provider_results_preserve_declared_dimensions(monkeypatch):
+def test_provider_results_preserve_declared_dimensions():
     def multivariate(center, region):
         coefficients = jnp.ones((3, *center.shape), center.dtype)
         top = ia.from_point(coefficients[1:], like=region)
@@ -138,38 +153,15 @@ def test_provider_results_preserve_declared_dimensions(monkeypatch):
     provider = catalog.Provider(
         "test_multivariate",
         "test/multivariate",
-        jax=JaxImplementation((JaxEnclosureSpec(1, multivariate),)),
+        jax=JaxImplementation(
+            (JaxEnclosureSpec(1, multivariate),),
+            CompositionHooks(partial(native_coefficients, jnp.ones_like)),
+        ),
     )
     enclosure = catalog.jax_enclosure(provider, 1, np.float32)
     center = jnp.asarray([0.5], jnp.float32)
     with pytest.raises(ValueError, match="dim=1"):
         enclosure(center, Interval(center, center))
-    monkeypatch.setattr(catalog, "_providers", dict(catalog._providers))
-    monkeypatch.setattr(catalog, "_defaults", dict(catalog._defaults))
-    catalog.register(
-        catalog.Provider(
-            "test_invalid_composer",
-            "test/invalid-composer",
-            jax=JaxImplementation(
-                (JaxEnclosureSpec(1, lambda c, r: scaled(c, r, scale=1)),),
-                (
-                    JaxComposition(
-                        "specialized",
-                        ((1, 1),),
-                        lambda inner, region, **kwargs: multivariate(inner.real_coeffs[0], region),
-                    ),
-                ),
-            ),
-        ),
-        default=True,
-    )
-    empty = jnp.empty((0, 1), jnp.float32)
-    inner = MixedIntervalPolynomial(jnp.ones((2, 1), jnp.float32), Interval(empty, empty), dim=1)
-    arithmetic = TaylorEnclosureArithmetic(
-        1, Interval(-center, center), composition_algorithm="specialized"
-    )
-    with pytest.raises(ValueError, match="dimension"):
-        arithmetic.get_elementwise_fun("test_invalid_composer")(inner)
 
 
 @pytest.mark.parametrize("implementation", ["jax", "warp", "warp_fused"])
@@ -341,6 +333,9 @@ def registered_quadratic(monkeypatch):
             fixed, ia.from_endpoints(top - slack, top + slack, like=region), dim=1
         )
 
+    def fixed(center, degree, *, scale):
+        return native_coefficients(lambda x: opaque(scale, x), center, degree)
+
     calls = []
     for provider, slack in (("exact", 0.0), ("wider", 0.25)):
 
@@ -352,7 +347,9 @@ def registered_quadratic(monkeypatch):
             catalog.Provider(
                 "test_quadratic",
                 "test/" + provider,
-                jax=JaxImplementation((JaxEnclosureSpec(2, selected, params=("scale",)),)),
+                jax=JaxImplementation(
+                    (JaxEnclosureSpec(2, selected, params=("scale",)),), CompositionHooks(fixed)
+                ),
             ),
             default=provider == "exact",
         )
@@ -496,3 +493,59 @@ def test_registered_literal_prefix_composite_uses_whole_provider(registered_quad
                     np.testing.assert_array_equal(endpoint, jax.vmap(forward)(centers))
             else:
                 _check_native_quadratic(bounds, forward, centers)
+
+
+@pytest.mark.parametrize(
+    "degree,base,candidates,message",
+    [
+        (4, "path", (), "degree-4 enclosure"),
+        (2, "centered", (), "'centered' hook"),
+        (2, "path", ("unknown",), "candidate 'unknown'"),
+    ],
+)
+def test_composition_rows_require_registered_math(degree, base, candidates, message):
+    from dataclasses import replace
+
+    from jnp_bounds.primitives.composition import Rule
+
+    sin = catalog.get("sin")
+    provider = replace(sin, id="test/invalid-plan", plan_rules=(Rule(degree, base, candidates),))
+    with pytest.raises(ValueError, match=message):
+        catalog.register(provider)
+
+
+@pytest.mark.parametrize("kind", ["base", "candidate"])
+def test_composition_rejects_wrong_node_dimensions(kind, monkeypatch):
+    from dataclasses import replace
+
+    from jnp_bounds.primitives.composition import Rule
+
+    def wrong(*args):
+        return Interval(jnp.zeros((2, 1)), jnp.ones((2, 1)))
+
+    source = catalog.get("softplus")
+    hooks = source.jax.hooks
+    degree = 3 if kind == "base" else 2
+    if kind == "base":
+        rule = Rule(3, "cubic", dimensions=(1,))
+        hooks = replace(hooks, cubic=wrong)
+    else:
+        rule = Rule(2, "path", ("wrong",), (1,))
+        hooks = replace(hooks, candidates=(("wrong", wrong),))
+    provider = replace(
+        source,
+        id="test/wrong-dimension",
+        jax=replace(source.jax, hooks=hooks),
+        plan_rules=(rule,),
+    )
+    monkeypatch.setattr(catalog, "_providers", dict(catalog._providers))
+    catalog.register(provider)
+    region = Interval(jnp.array([-0.25]), jnp.array([0.25]))
+    inner = MixedIntervalPolynomial.create(
+        jnp.ones((degree, 1)), Interval(jnp.zeros((1, 1)), jnp.ones((1, 1))), dim=1
+    )
+    arithmetic = TaylorEnclosureArithmetic(
+        degree, region, composition_algorithm="specialized", providers={"softplus": provider.id}
+    )
+    with pytest.raises(ValueError, match="wrong top block dimensions"):
+        arithmetic.get_elementwise_fun("softplus")(inner)

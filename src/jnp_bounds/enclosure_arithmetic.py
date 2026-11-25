@@ -15,7 +15,7 @@
 """Code for performing arithmetic on Taylor enclosures."""
 
 from collections.abc import Callable, Mapping
-from typing import Any, cast
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -25,7 +25,6 @@ from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.primitives import catalog, dispatch
 from jnp_bounds.types import (
     DtypePolicy,
-    ElementwiseTaylorEnclosure,
     IntermediateEnclosure,
     Interval,
     IntervalInput,
@@ -256,21 +255,6 @@ class TaylorEnclosureArithmetic:
         )
         return self._truncate_if_necessary(bil_result_polynomial)
 
-    def compose_enclosures(
-        self,
-        elementwise_enclosure: ElementwiseTaylorEnclosure,
-        arg_enclosure: TaylorEnclosure,
-    ) -> MixedIntervalPolynomial:
-        """Generic JAX polynomial composition of an elementwise and an argument enclosure."""
-        self._validate_taylor_enclosure(arg_enclosure)
-        if self.composition_implementation != "jax":
-            raise NotImplementedError(
-                f"JAX polynomial composition requested with composition_implementation="
-                f"{self.composition_implementation!r}; Warp composition is selected by "
-                "primitives.dispatch and never falls back to JAX"
-            )
-        return ipoly.compose_polynomials(elementwise_enclosure, arg_enclosure)
-
     def divide(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
         raise NotImplementedError("Division is not yet implemented.")
 
@@ -308,7 +292,6 @@ class TaylorEnclosureArithmetic:
         """
 
         provider = catalog.select(primitive, self.selection.providers)
-        jax_image = None if provider.jax is None else provider.jax.value_range
 
         def finish(enclosure, value_range=None):
             return (
@@ -331,7 +314,15 @@ class TaylorEnclosureArithmetic:
                 != arg_enclosure.data_shape
             ):
                 raise ValueError("Supplied value range must broadcast to the polynomial data shape")
-            selected = dispatch.plan(primitive, arg_enclosure, self.selection, params)
+            selected = dispatch.plan(
+                primitive,
+                arg_enclosure,
+                self.selection,
+                params,
+                image=return_intermediate,
+                supplied_range=arg_trust_region is not None,
+                batched=query_region is not None,
+            )
             if isinstance(selected, dispatch.WarpPlan):
                 from jnp_bounds.warp_kernels.api import compose_enclosure
 
@@ -354,103 +345,23 @@ class TaylorEnclosureArithmetic:
                     return_value_range=with_range,
                 )
                 return finish(*result) if with_range else finish(result)
-            image = None
-            if return_intermediate and jax_image is not None:
-                if arg_trust_region is None:
-                    arg_trust_region = self.value_range(arg_enclosure, query_region=query_region)
-                arg_trust_region = Interval(*interval_arithmetic.endpoints(arg_trust_region))
-                image = jax_image(arg_trust_region, **dict(params))
-            if selected.compose is not None:
-                composing_region = (
-                    _jax_query_region(arg_enclosure, region) if query_region is not None else region
-                )
-                specialized = selected.compose(
-                    arg_enclosure,
-                    composing_region,
-                    supplied_range=arg_trust_region,
-                    elemental_provider=selected.elemental,
-                )
-                if specialized is not None:
-                    self._validate_taylor_enclosure(specialized)
-                    return finish(specialized, image)
-            if query_region is not None:
-                raise NotImplementedError(
-                    "Batched evaluation requires a supported specialized composition"
-                )
-            return finish(
-                self._compose_generic(selected.elemental, arg_enclosure, arg_trust_region), image
+            from jnp_bounds.jax_enclosures.composition import compose
+
+            composing_region = (
+                region if query_region is None else _jax_query_region(arg_enclosure, region)
             )
+            enclosure, image = compose(
+                selected,
+                provider,
+                arg_enclosure,
+                composing_region,
+                arg_trust_region,
+                image=return_intermediate,
+            )
+            self._validate_taylor_enclosure(enclosure)
+            return finish(enclosure, image)
 
         return func
-
-    def _compose_generic(
-        self,
-        elemental: Callable,
-        arg_enclosure: TaylorEnclosure,
-        arg_trust_region: IntervalRep | None,
-    ) -> TaylorEnclosure:
-        """Elemental enclosure over the argument range, then polynomial composition."""
-        if isinstance(arg_enclosure.interval_coeffs, ScalarRadius):
-            # Generic composition needs aligned working radii when mapping
-            # the feature axis; only the final output is
-            # reboxed, keeping coefficient and query axes independent.
-            def expanded(value):
-                return (
-                    interval_arithmetic.scalar_radius_expand(value)
-                    if isinstance(value, ScalarRadius)
-                    else value
-                )
-
-            arithmetic = TaylorEnclosureArithmetic(
-                self.max_degree,
-                expanded(self.trust_region),
-                composition_algorithm="generic",
-                precision_mode=self.precision_mode,
-                policy=self.policy,
-            )
-            result = arithmetic._compose_generic(
-                elemental,
-                MixedIntervalPolynomial(
-                    arg_enclosure.real_coeffs,
-                    expanded(arg_enclosure.interval_coeffs),
-                    dim=arg_enclosure.dim,
-                    basis=arg_enclosure.basis,
-                ),
-                expanded(arg_trust_region),
-            )
-            return MixedIntervalPolynomial(
-                result.real_coeffs,
-                interval_arithmetic.scalar_radius_compact(
-                    result.interval_coeffs, vector_axis=-1 if result.data_shape else None
-                ),
-                dim=result.dim,
-                basis=result.basis,
-            )
-        # Both intervals enclose the actual value; the independent one may
-        # exclude fictitious polynomial-family values (AutoBound Definition 4).
-        natural = ipoly.enclose_in_trust_region(
-            arg_enclosure, self.trust_region, 0
-        ).interval_coeffs[0]
-        arg_trust_region = (
-            natural
-            if arg_trust_region is None
-            else interval_arithmetic.intersect(
-                natural, interval_arithmetic.convert(arg_trust_region, type(natural))
-            )
-        )
-        x0 = arg_enclosure[0]
-        if interval_arithmetic.is_interval(x0):
-            x0 = interval_arithmetic.endpoints(x0)[0]
-        scalar = arg_enclosure.data_shape == ()
-        enclose = elemental if scalar else jax.vmap(elemental, in_axes=(0, 0, None), out_axes=1)
-        elementwise_enclosure = cast(
-            ElementwiseTaylorEnclosure, enclose(x0, arg_trust_region, self.max_degree)
-        )
-        composition_enclosure = self.compose_enclosures(elementwise_enclosure, arg_enclosure)
-        if scalar:
-            return self._truncate_if_necessary(composition_enclosure)
-        # Axis 0 stores coefficients; axis 1 indexes output features.
-        return jax.vmap(self._truncate_if_necessary, in_axes=1, out_axes=1)(composition_enclosure)
 
     def multiply(
         self,

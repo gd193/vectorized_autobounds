@@ -338,21 +338,6 @@ def test_unsupported_warp_composition_raises(implementation):
         )
 
 
-@pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
-def test_jax_polynomial_composition_rejects_warp_configuration(implementation):
-    region = Interval(-jnp.ones(1), jnp.ones(1))
-    arithmetic = TaylorEnclosureArithmetic(
-        1, region, composition_algorithm="generic", composition_implementation=implementation
-    )
-    inner = MixedIntervalPolynomial.create(
-        jnp.zeros((1, 1)),
-        Interval(jnp.ones((1, 1)), jnp.ones((1, 1))),
-        dim=1,
-    )
-    with pytest.raises(NotImplementedError, match="never falls back to JAX"):
-        arithmetic.compose_enclosures(inner, inner)
-
-
 def test_unregistered_storage_is_rejected():
     with pytest.raises(ValueError, match="Unknown interval representation"):
         interval_codec("missing")
