@@ -410,7 +410,6 @@ def power_functions(dtype, dim, enclose, exponent, native):
     secant, ratio1 = first.get("top"), first.get("ratio")
     second = POW.functions(dtype, 2, exponent=exponent, native=native)
     native_terms, ratio2 = second["native"], second["ratio"]
-    integer_square = native == "ipow" and exponent == 2
     odd_integer = (
         native != "ipow" and exponent >= 3 and int(exponent) == exponent and int(exponent) % 2 == 1
     )
@@ -521,9 +520,7 @@ def power_functions(dtype, dim, enclose, exponent, native):
                 offset = add(offset, point(interval(lo[k], hi[k]), r[wp.static(indices[k])]))
             else:
                 valid = valid and normal_product(slope0, r[k + 1])
-        if wp.static(integer_square):
-            slope = add(domain, add(interval(c, c), offset))
-        elif wp.static(secant is None):
+        if wp.static(secant is None):
             derivative = mul(point(image(interval(c, c)), dtype(exponent)), inverse(interval(c, c)))
             slope = add(derivative, mul(outer.top, add(domain, interval(-c, -c))))
         else:
@@ -533,9 +530,7 @@ def power_functions(dtype, dim, enclose, exponent, native):
                 delta = add(domain, interval(-c, -c))
                 slope = add(secant(c, c, c), mul(outer.top, delta))
         factor = slope
-        if not wp.static(integer_square) and (
-            not wp.static(positive) or offset[0] != dtype(0) or offset[1] != dtype(0)
-        ):
+        if not wp.static(positive) or offset[0] != dtype(0) or offset[1] != dtype(0):
             factor = add(slope, mul(outer.top, offset))
         curve_weight, scale = interval(), interval()
         alternatives = top()
@@ -590,7 +585,7 @@ def power_functions(dtype, dim, enclose, exponent, native):
                 if ak[0] != dtype(0) or ak[1] != dtype(0):
                     v = add(v, mul(factor, ak))
             else:
-                principal = gg if wp.static(integer_square) else mul(outer.top, gg)
+                principal = mul(outer.top, gg)
                 v = add(principal, mul(factor, ak))
                 if not normal(v):
                     v = interval(dtype(wp.nan), dtype(wp.nan))

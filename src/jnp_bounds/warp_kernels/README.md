@@ -45,7 +45,7 @@ warp_kernels/
 
 ## Supported behavior
 
-Softplus scalar enclosures support degrees 1–3 in f32/f64. Its `softplus_cheap`
+Softplus scalar enclosures support degrees 1–3 in f32/f64. Its `specialized`
 algorithm supports degrees 1/2 in dimensions 1–3 and degree 3 in dimension 1.
 Degree 1 uses the common generic transfer. The explicit `generic` algorithm
 supports all three degrees in dimensions 1–3.
@@ -93,8 +93,7 @@ Exp, log, tanh, sigmoid, swish, exact GELU, pow and ipow support degrees 1–3 w
 Pow compiles its `exponent` and `native` parameters in; its fixed coefficients
 copy XLA's simplified GPU chain of the bound function (`common/native_jax.py`).
 Sin, cos, tanh, sigmoid, swish and exact GELU register the shared degree-2
-derivative-based quadratic transfer (dimensions 1–3) under `softplus_cheap` and
-`specialized`, matching JAX. Their `generic` algorithm is the fallback at
+derivative-based quadratic transfer (dimensions 1–3) under `specialized`, matching JAX. Their `generic` algorithm is the fallback at
 degrees 1 and 3. Exp and log use a separate monotone quadratic transfer that
 uses scalar secant enclosures. Stored and fused composition share the
 thread-local stages in `common/composition.py`. See the
@@ -121,7 +120,7 @@ directly between nonlinearities without JAX image computation or packing kernels
 `compose_enclosure(..., primitive=..., algorithm=..., fused=...)` selects an
 algorithm directly. Bound propagation (`composition_implementation="warp"` or
 `"warp_fused"`) asks each primitive's provider for the selected algorithm
-(required: `"generic"`, `"softplus_cheap"` or `"specialized"`) where it supports the degree,
+(required: `"generic"` or `"specialized"`) where it supports the degree,
 dimension and dtype, else its `generic` algorithm: the same fallback JAX makes
 when a composer declines. A primitive without a Warp provider, or an
 unsupported layout, raises; there is no fallback to JAX inside a Warp graph.

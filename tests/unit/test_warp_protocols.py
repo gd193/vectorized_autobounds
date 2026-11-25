@@ -159,11 +159,8 @@ WARP_COMPOSITIONS = {
     for primitive in ("softplus", "exp", *_TRANSFERS, "pow", "ipow", "log")
 }
 for _primitive in _TRANSFERS:
-    WARP_COMPOSITIONS[_primitive].update(
-        {algorithm: {2: _ALL} for algorithm in ("softplus_cheap", "specialized")}
-    )
-for _algorithm in ("softplus_cheap", "specialized"):
-    WARP_COMPOSITIONS["softplus"][_algorithm] = {1: _ALL, 2: _ALL, 3: (1,)}
+    WARP_COMPOSITIONS[_primitive]["specialized"] = {2: _ALL}
+WARP_COMPOSITIONS["softplus"]["specialized"] = {1: _ALL, 2: _ALL, 3: (1,)}
 for _primitive in ("pow", "ipow"):
     WARP_COMPOSITIONS[_primitive]["specialized"] = {2: _ALL}
 for _primitive in ("exp", "log"):
@@ -229,12 +226,6 @@ def test_provider_capabilities(primitive):
             stages = get_composition_functions(dtype, dim, **options)
             assert stages is get_composition_functions(dtype, dim, **options)
             assert stages.enclose is get_enclosure(primitive, dtype, degree, params=params)
-            # Aliases share device functions and their compilation/cache entries.
-            alias = "softplus_cheap" if algorithm == "specialized" else None
-            if alias in compositions:
-                assert stages is get_composition_functions(
-                    dtype, dim, degree=degree, primitive=primitive, algorithm=alias, params=params
-                )
 
 
 @pytest.mark.parametrize("dtype", [wp.float32, wp.float64])
@@ -282,10 +273,9 @@ def test_storage_codec_uses_interval_backend(representation):
 @pytest.mark.parametrize(
     "primitive,degree,dim,algorithm,selected",
     [
-        ("softplus", 2, 1, "softplus_cheap", "softplus_cheap"),
-        ("softplus", 3, 3, "softplus_cheap", "generic"),
+        ("softplus", 2, 1, "specialized", "specialized"),
+        ("softplus", 3, 3, "specialized", "generic"),
         ("softplus", 2, 2, "generic", "generic"),
-        ("exp", 2, 1, "softplus_cheap", "generic"),
         ("exp", 3, 2, "generic", "generic"),
         ("exp", 2, 3, "specialized", "specialized"),
         ("exp", 1, 2, "specialized", "generic"),
@@ -295,16 +285,16 @@ def test_storage_codec_uses_interval_backend(representation):
         ("log", 3, 3, "specialized", "generic"),
         ("sin", 2, 3, "specialized", "specialized"),
         ("tanh", 2, 3, "specialized", "specialized"),
-        ("sigmoid", 2, 2, "softplus_cheap", "softplus_cheap"),
+        ("sigmoid", 2, 2, "specialized", "specialized"),
         ("swish", 2, 3, "specialized", "specialized"),
         ("gelu", 2, 2, "specialized", "specialized"),
         ("cos", 1, 2, "generic", "generic"),
-        ("cos", 2, 1, "softplus_cheap", "softplus_cheap"),
+        ("cos", 2, 1, "specialized", "specialized"),
         ("sin", 3, 1, "generic", "generic"),
-        ("cos", 3, 3, "softplus_cheap", "generic"),
-        ("swish", 2, 1, "softplus_cheap", "softplus_cheap"),
+        ("cos", 3, 3, "specialized", "generic"),
+        ("swish", 2, 1, "specialized", "specialized"),
         ("swish", 3, 3, "generic", "generic"),
-        ("gelu", 1, 2, "softplus_cheap", "generic"),
+        ("gelu", 1, 2, "specialized", "generic"),
         ("gelu", 3, 1, "generic", "generic"),
         ("log", 3, 3, "generic", "generic"),
         *((primitive, 2, 2, "generic", "generic") for primitive in WARP_COMPOSITIONS),
@@ -342,7 +332,7 @@ def test_unsupported_warp_composition_raises(implementation):
             inner,
             Interval(-jnp.ones(2), jnp.ones(2)),
             primitive="softplus",
-            algorithm="softplus_cheap",
+            algorithm="specialized",
             degree=2,
             fused=implementation == "warp_fused",
         )
@@ -456,7 +446,7 @@ def test_registered_storage_composes_without_primitive_changes(dtype, fused):
         ia.from_endpoints(lower, upper, like=ReflectedStorage),
         dim=1,
     )
-    options = {"fused": fused, "primitive": "softplus", "algorithm": "softplus_cheap"}
+    options = {"fused": fused, "primitive": "softplus", "algorithm": "specialized"}
     actual = jax.jit(lambda p: compose_enclosure(p, region, **options))(encoded)
     expected = jax.jit(lambda p: compose_enclosure(p, region, **options))(endpoint)
     assert type(actual.interval_coeffs) is ReflectedStorage
@@ -827,7 +817,7 @@ def test_builder_cache_keys_are_canonical():
     for dtype, native in [(jnp.float32, wp.float32), (jnp.float64, wp.float64)]:
         options: dict[str, Any] = {
             "primitive": "softplus",
-            "algorithm": "softplus_cheap",
+            "algorithm": "specialized",
             "return_jax_ffi_flag": False,
         }
         kernel = build_kernel(batch, dtype, 1, interval_representation="endpoints", **options)

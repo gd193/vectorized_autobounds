@@ -23,7 +23,7 @@ jax.config.update("jax_enable_x64", True)
 pytestmark = pytest.mark.warp
 
 # Explicit Warp composition selection for the optimized Softplus kernels.
-SOFTPLUS: dict[str, Any] = {"primitive": "softplus", "algorithm": "softplus_cheap"}
+SOFTPLUS: dict[str, Any] = {"primitive": "softplus", "algorithm": "specialized"}
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
@@ -31,7 +31,7 @@ SOFTPLUS: dict[str, Any] = {"primitive": "softplus", "algorithm": "softplus_chea
 @pytest.mark.parametrize(
     "primitive,algorithm,supplied",
     [
-        ("softplus", "softplus_cheap", True),
+        ("softplus", "specialized", True),
         ("exp", "specialized", True),
         ("exp", "specialized", False),
         ("log", "specialized", True),
@@ -193,7 +193,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
         arithmetic = TaylorEnclosureArithmetic(
             2,
             iv(lo, hi),
-            composition_algorithm="softplus_cheap",
+            composition_algorithm="specialized",
             composition_implementation=implementation,
         )
         return arithmetic.get_elementwise_fun("softplus")(inner)
@@ -597,7 +597,7 @@ def test_softplus_affine_graph_fusion(
     options = {
         "batched": batched,
         "interval_representation": representation,
-        "composition_algorithm": "softplus_cheap",
+        "composition_algorithm": "specialized",
         "composition_implementation": implementation,
     }
     optimized = taylor_bounds(
@@ -711,7 +711,7 @@ def test_softplus_prepared_parameters(dtype, degree, dim, nested, representation
             degree,
             batched=batched,
             interval_representation=representation,
-            composition_algorithm="softplus_cheap",
+            composition_algorithm="specialized",
             composition_implementation="warp_fused",
         )
     )

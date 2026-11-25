@@ -541,20 +541,20 @@ def test_fp64_nested_calls_are_handled_by_public_bound_api(native, wrapper) -> N
 
 def _chain_cases():
     # The generic JAX composition compiles 40k+ StableHLO lines once dim >= 2
-    # and depth >= 2 (about 100-425s of XLA compile at dim 3); the softplus_cheap
+    # and depth >= 2 (about 100-425s of XLA compile at dim 3); the specialized
     # JAX path stays under ~20s and Warp under 2s at depth 8.
     for dim in (1, 2, 3):
         for algorithm, implementation in (
             (None, "jax"),
-            ("softplus_cheap", "jax"),
-            ("softplus_cheap", "warp"),
-            ("softplus_cheap", "warp_fused"),
+            ("specialized", "jax"),
+            ("specialized", "warp"),
+            ("specialized", "warp_fused"),
         ):
             for degree in (1, 2, 3) if implementation == "jax" or dim == 1 else (1, 2):
                 for depth in (1, 2, 4, 8):
                     marks = [pytest.mark.warp] if implementation != "jax" else []
                     # Cubic multidimensional composition currently uses the
-                    # generic path even when softplus_cheap is selected.
+                    # generic path even when specialized is selected.
                     if (
                         implementation == "jax"
                         and dim >= 2

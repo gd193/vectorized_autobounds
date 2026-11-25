@@ -31,7 +31,7 @@ from tests._primitive_references import PRIMITIVES
 
 _COMPOSITION = settings()["quadratic_composition"]
 # Explicit Warp composition selection for the optimized Softplus kernels.
-SOFTPLUS = {"primitive": "softplus", "algorithm": "softplus_cheap"}
+SOFTPLUS = {"primitive": "softplus", "algorithm": "specialized"}
 _RECIPROCAL = settings()["reciprocal_composition"]
 _RECIPROCAL_BACKENDS = [
     ("jax", False),
@@ -42,7 +42,6 @@ _RECIPROCAL_BACKENDS = [
 # All selectors support JAX and the two Warp launch modes.
 _IMPLEMENTATIONS = {
     "generic": ("jax", "warp", "warp_fused"),
-    "softplus_cheap": ("jax", "warp", "warp_fused"),
     "specialized": ("jax", "warp", "warp_fused"),
 }
 
@@ -617,9 +616,9 @@ def test_audit_coordinates_and_subnormal_ulp():
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_softplus_cheap_argument_range_hulls_all_paths(dtype):
+def test_softplus_scalar_argument_range_hulls_all_paths(dtype):
     from jnp_bounds.jax_enclosures.primitives.softplus.composition import (
-        softplus_cheap_argument_range,
+        softplus_scalar_argument_range,
     )
 
     region = Interval(jnp.array([0.5], dtype), jnp.array([1.0], dtype))
@@ -628,8 +627,7 @@ def test_softplus_cheap_argument_range_hulls_all_paths(dtype):
         Interval(jnp.array([[-2.0]], dtype), jnp.array([[-2.0]], dtype)),
         dim=1,
     )
-    supplied = Interval(jnp.array([-0.25], dtype), jnp.array([0.25], dtype))
-    domain = softplus_cheap_argument_range(inner, region, supplied)
+    domain = softplus_scalar_argument_range(inner, region)
 
     z = Interval(region.lower[0], region.upper[0])
     linear = ia.add(Interval(jnp.array([0.0], dtype), jnp.array([0.0], dtype)), z)
@@ -640,14 +638,12 @@ def test_softplus_cheap_argument_range_hulls_all_paths(dtype):
     assert np.all(np.asarray(full.upper) < np.asarray(linear.upper))
     assert np.all(np.asarray(domain.lower) <= np.asarray(full.lower))
     assert np.all(np.asarray(domain.upper) >= np.asarray(linear.upper))
-    assert np.all(np.asarray(domain.lower) <= np.asarray(supplied.lower))
-    assert np.all(np.asarray(domain.upper) >= np.asarray(supplied.upper))
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_softplus_cheap_formula_and_upper_cap(dtype):
+def test_specialized_formula_and_upper_cap(dtype):
     from jnp_bounds.jax_enclosures.primitives.softplus.composition import (
-        compose_softplus_cheap,
+        compose_softplus_scalar,
     )
     from tests._helpers import assert_close
 
@@ -665,7 +661,7 @@ def test_softplus_cheap_formula_and_upper_cap(dtype):
         dim=1,
     )
     region = Interval(jnp.array([0.0], dtype), jnp.array([1.0], dtype))
-    out = compose_softplus_cheap(outer, inner, region)
+    out = compose_softplus_scalar(outer, inner, region)
     expected_lower = np.asarray([-0.375, 1.0], dtype=np.dtype(dtype))
     # First state selects UT=.25; second selects UC=2.5 rather than UT=3.
     expected_upper = np.asarray([0.25, 2.5], dtype=np.dtype(dtype))
@@ -703,9 +699,9 @@ def test_softplus_secant_limits(dtype):
     check.finish()
 
 
-def test_softplus_cheap_cap_avoids_square_first_overflow():
+def test_specialized_cap_avoids_square_first_overflow():
     from jnp_bounds.jax_enclosures.primitives.softplus.composition import (
-        compose_softplus_cheap,
+        compose_softplus_scalar,
     )
 
     dtype = jnp.float32
@@ -721,17 +717,17 @@ def test_softplus_cheap_cap_avoids_square_first_overflow():
         dim=1,
     )
     region = Interval(jnp.zeros(1, dtype), jnp.zeros(1, dtype))
-    out = compose_softplus_cheap(outer, inner, region)
+    out = compose_softplus_scalar(outer, inner, region)
     expected = np.float64(2.0**-10) * np.float64(2.0**66) ** 2
     assert np.isfinite(np.asarray(out.interval_coeffs.upper)).all()
     assert float(out.interval_coeffs.upper[0, 0]) >= expected
 
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
-def test_softplus_cheap_dispatch_and_growth(dim):
+def test_specialized_dispatch_and_growth(dim):
     region = Interval(-jnp.ones(dim), jnp.ones(dim))
     generic = TaylorEnclosureArithmetic(2, region, composition_algorithm="generic")
-    cheap = TaylorEnclosureArithmetic(2, region, composition_algorithm="softplus_cheap")
+    cheap = TaylorEnclosureArithmetic(2, region, composition_algorithm="specialized")
     n = dim * (dim + 1) // 2
     inner = MixedIntervalPolynomial.create(
         jnp.concatenate((jnp.array([[0.3]]), jnp.ones((dim, 1)))),
@@ -742,16 +738,11 @@ def test_softplus_cheap_dispatch_and_growth(dim):
     b = generic.get_elementwise_fun("softplus")(inner, None)
     assert float(a.interval_coeffs.upper[0, 0]) < float(b.interval_coeffs.upper[0, 0]) / 10
     np.testing.assert_array_equal(a.real_coeffs, b.real_coeffs)
-    # The same selection must not apply Softplus algebra to another primitive.
-    for ar in (generic, cheap):
-        ar._compose_generic = Mock(return_value=inner)
-        ar.get_elementwise_fun("exp")(inner, None)
-        ar._compose_generic.assert_called_once()
 
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
 @pytest.mark.parametrize("affine", [False, True])
-def test_softplus_cheap_evaluates_one_elemental_enclosure(dim, affine, monkeypatch):
+def test_specialized_evaluates_one_elemental_enclosure(dim, affine, monkeypatch):
     from jnp_bounds.primitives import catalog
 
     original = catalog.jax_elemental
@@ -774,7 +765,7 @@ def test_softplus_cheap_evaluates_one_elemental_enclosure(dim, affine, monkeypat
     batch = (1,) if dim == 1 else (2, 3)
     if dim > 1:
         region = Interval(jnp.full((dim, 3), 0.5), jnp.ones((dim, 3)))
-    arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm="softplus_cheap")
+    arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm="specialized")
     inner = MixedIntervalPolynomial.create(
         jnp.concatenate((jnp.zeros((1, *batch)), jnp.ones((dim, *batch)))),
         Interval(jnp.full((n, *batch), -2.0), jnp.full((n, *batch), -2.0)),
@@ -791,13 +782,13 @@ def test_softplus_cheap_evaluates_one_elemental_enclosure(dim, affine, monkeypat
         assert result.num_interval_coeffs == dim * (dim + 1) // 2
 
 
-def test_softplus_cheap_uses_generic_fallback():
+def test_specialized_uses_generic_fallback():
     implementation = "jax"
     region = Interval(jnp.array([-1.0]), jnp.array([1.0]))
     arithmetic = TaylorEnclosureArithmetic(
         3,
         region,
-        composition_algorithm="softplus_cheap",
+        composition_algorithm="specialized",
         composition_implementation=implementation,
     )
     inner = MixedIntervalPolynomial.create(
@@ -865,13 +856,13 @@ def test_quadratic_transfer_coefficients_are_radius_free(primitive, dim, case):
         (("sigmoid",), "specialized", 1),
         (("swish",), "specialized", 1),
         (("gelu",), "specialized", 1),
-        (("softplus",), "softplus_cheap", 1),
-        (("softplus", "tanh"), "softplus_cheap", 1),
-        (("softplus", "sigmoid"), "softplus_cheap", 1),
-        (("softplus", "tanh"), "softplus_cheap", 2),
-        (("softplus", "tanh"), "softplus_cheap", 3),
+        (("softplus",), "specialized", 1),
+        (("softplus", "tanh"), "specialized", 1),
+        (("softplus", "sigmoid"), "specialized", 1),
+        (("softplus", "tanh"), "specialized", 2),
+        (("softplus", "tanh"), "specialized", 3),
         (("swish", "gelu"), "specialized", 1),
-        (("swish", "gelu"), "softplus_cheap", 3),
+        (("swish", "gelu"), "specialized", 3),
     ],
 )
 def test_nonlinear_chains_do_not_amplify_quadratic_coefficients(
@@ -1064,10 +1055,10 @@ def test_quadratic_transfer_dimension_four_and_batch_layout(primitive, represent
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
 @pytest.mark.parametrize("scalar", [False, True])
-def test_public_api_reaches_softplus_cheap(monkeypatch, dim, dtype, representation, scalar):
+def test_public_api_reaches_specialized(monkeypatch, dim, dtype, representation, scalar):
     from jnp_bounds.jax_enclosures.primitives.softplus import composition as sc
 
-    name = "compose_softplus_cheap" if dim == 1 else "compose_softplus_secant"
+    name = "compose_softplus_scalar" if dim == 1 else "compose_softplus_secant"
     implementation = Mock(wraps=getattr(sc, name))
     monkeypatch.setattr(sc, name, implementation)
 
@@ -1075,7 +1066,7 @@ def test_public_api_reaches_softplus_cheap(monkeypatch, dim, dtype, representati
         return jax.nn.softplus(jax.nn.softplus(jnp.sum(x) if scalar else x))
 
     bound = autobounds.taylor_bounds(
-        forward, 2, composition_algorithm="softplus_cheap", interval_representation=representation
+        forward, 2, composition_algorithm="specialized", interval_representation=representation
     )
     x0 = jnp.full((dim,), 0.3, dtype=dtype)
     result = jax.jit(lambda x: bound(x, trust_region_size=jnp.array(1.0)))(x0)
@@ -1116,7 +1107,7 @@ def test_softplus_cubic_cheap_quotient(dtype, compiled, without_top, implementat
         arithmetic = TaylorEnclosureArithmetic(
             3,
             region,
-            composition_algorithm="softplus_cheap",
+            composition_algorithm="specialized",
             composition_implementation=implementation,
         )
         return arithmetic.get_elementwise_fun("softplus")(inner)
@@ -1168,7 +1159,7 @@ def test_softplus_odd_public_api(dtype, degree, representation, implementation):
     bound = autobounds.taylor_bounds(
         forward,
         degree,
-        composition_algorithm="softplus_cheap",
+        composition_algorithm="specialized",
         interval_representation=representation,
         composition_implementation=implementation,
     )
@@ -1232,7 +1223,7 @@ def test_softplus_odd_warp_batched_layout(
         forward,
         degree,
         batched=True,
-        composition_algorithm="softplus_cheap",
+        composition_algorithm="specialized",
         composition_implementation=implementation,
         interval_representation=representation,
     )
@@ -1289,7 +1280,7 @@ def test_modular_thread_embedding(dtype, primitive, degree, dim):
     scalar = wp.dtype_from_jax(dtype)
     selection = {
         "primitive": primitive,
-        "algorithm": "softplus_cheap" if primitive == "softplus" else "specialized",
+        "algorithm": "specialized",
     }
     if primitive == "pow":
         selection["params"] = (("exponent", -1.0), ("native", "reciprocal"))
@@ -1512,3 +1503,23 @@ def test_exp_composition_native_cancellation_limit(dtype, implementation):
         msg=f"scaled exp native cancellation {dtype} {implementation}",
     )
     check.finish()
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_softplus_scalar_supplied_range_width(dtype):
+    region = Interval(jnp.array([-1], dtype), jnp.array([1], dtype))
+    inner = MixedIntervalPolynomial.create(
+        jnp.array([3, 5], dtype), Interval(jnp.array([8], dtype), jnp.array([8], dtype)), dim=1
+    )
+    supplied = Interval(jnp.array(71 / 32, dtype), jnp.array(16, dtype))
+    arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm="specialized")
+    top = arithmetic.get_elementwise_fun("softplus")(inner, supplied).interval_coeffs
+    width = np.asarray(top.upper - top.lower)
+    # Fused Warp endpoint reference for the same stored polynomial and range.
+    endpoints = (
+        (7.620593070983887, 8.72048282623291)
+        if dtype == jnp.float32
+        else (7.620593014579466, 8.72048187622033)
+    )
+    reference = np.diff(np.asarray(endpoints, dtype=width.dtype))
+    np.testing.assert_array_max_ulp(width, reference, maxulp=4)

@@ -154,9 +154,7 @@ def taylor_bounds(
         ``None`` (default) adds no work to the walk.
       composition_algorithm: required mathematical composition strategy:
         ``"generic"`` uses generic polynomial composition for every primitive.
-        ``"softplus_cheap"`` selects Softplus and the registered sin/cos,
-        tanh/sigmoid and SiLU/GELU transfers. ``"specialized"`` additionally
-        selects degree-two exp/log and power composition.
+        ``"specialized"`` selects registered primitive-specific transfers.
         Missing specializations use generic composition where supported.
         Warp never falls back to JAX for an unsupported provider or layout.
       composition_implementation: backend for the selected algorithm:

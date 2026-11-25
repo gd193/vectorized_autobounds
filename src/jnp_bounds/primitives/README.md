@@ -16,13 +16,13 @@ permanent, so caches keyed on providers stay valid.
 
 `taylor_bounds(..., providers={"softplus": "<id>"})` selects providers for one
 bound computation; other primitives use their default. The selection is static
-and part of every cache key. Required `composition_algorithm` (`"generic"`,
-`"softplus_cheap"`, or `"specialized"`) and `composition_implementation`
+and part of every cache key. Required `composition_algorithm` (`"generic"`
+or `"specialized"`) and `composition_implementation`
 (`"jax"` by default, `"warp"`, `"warp_fused"`) complete the `dispatch.Selection`.
 
-`"generic"` always uses generic polynomial composition. `"softplus_cheap"`
-selects Softplus and the sin/cos, tanh/sigmoid and SiLU/GELU transfers.
-`"specialized"` additionally enables degree-two exp/log and reciprocal
+`"generic"` always uses generic polynomial composition. `"specialized"`
+selects Softplus, sin/cos, tanh/sigmoid and SiLU/GELU transfers,
+as well as degree-two exp/log and reciprocal
 composition (sharp rational extrema in 1D, direct rational transfer in higher
 dimensions). Missing specializations fall back to generic composition.
 Reciprocal is implemented by `pow` with static exponent -1: `native="pow"`

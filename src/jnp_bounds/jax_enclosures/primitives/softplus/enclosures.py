@@ -37,7 +37,7 @@ against high-precision references; they are not a formal rounding-error proof.
 
 Fixed coefficients are native JAX JVPs: the second is (1 - p1) * p1 for
 p1 = exp(x - softplus(x)), which loses accuracy and flushes to zero for large
-positive x. The softplus_cheap composition in ``composition`` reuses
+positive x. The scalar composition in ``composition`` reuses
 softplus_secant from here.
 """
 

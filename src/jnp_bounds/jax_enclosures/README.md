@@ -34,7 +34,7 @@ Softplus's quadratic specialization supports every positive dimension; its cubic
 specialization supports dimension one. This is declared as
 `((2, ANY_DIMENSION), (3, 1))`, using the explicit marker from `protocols`.
 Sin, cos, tanh, sigmoid, swish and exact GELU register their quadratic transfer
-under `"softplus_cheap"` and `"specialized"` for affine or mixed
+under `"specialized"` for affine or mixed
 quadratic inputs in every positive dimension. Shared assembly lives in
 `primitives/_composition.py`; primitives supply derivative ranges and optional
 secant refinements. `"specialized"` also enables the degree-two 1D reciprocal
@@ -44,7 +44,7 @@ for formulas, numerical safeguards and limits on depth stability.
 Capability dimensions reject `None`; actual composition requests require a
 positive integer dimension, never a wildcard. Primitive packages keep JAX
 numerics and degree declarations in `enclosures.py`; cos shares sin's module.
-Softplus also keeps its softplus_cheap algorithm in `composition.py`.
+Softplus also keeps its specialized algorithm in `composition.py`.
 Constants and turning-point tables shared with Warp live in `jnp_bounds.primitive_constants`.
 Shared scalar validation/assembly lives in `primitives/_scalar.py`; numerical
 guards and reusable turning-point rules live in `primitives/_numerics.py`.

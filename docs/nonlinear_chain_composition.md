@@ -169,3 +169,39 @@ First-miss depths depend on samples and compilation context.
 Replays must set `PYTHONPATH` to this checkout's `src`; the environment's editable
 install can resolve an older checkout. Preserve the distinction between setup,
 compilation and steady-state execution when extending the measurements.
+
+## Evidence: transfer variant ablation (2026-11)
+
+Checkout `b0a39b6` used degree-two monomial enclosures centered at offset zero,
+with coefficient-first endpoint storage in float32 and float64. Each cell
+included 96 seeded mixed quadratics with asymmetric boxes at nominal
+half-extents 0.03, 0.35 and 2.5, plus applicable scalar profiles. Width and
+sampled containment used JAX CPU JIT with native float64 outer references.
+Fused Warp 1.18.0 spot checks ran on an NVIDIA A40.
+
+The ratios below divide the ablated sum of packed coefficient widths by the
+original sum for finite pairs. The median and p90 come from the cell with the
+highest p90. The maximum is across cells.
+
+| Ablation | Median | p90 | Max | Decision |
+|---|---:|---:|---:|---|
+| 1D Softplus, T1 alone | 1 | 1.0270 | 3.3760 | Keep scalar formula |
+| Multivariate Softplus, T1 alone | 1 | 1.1747 | 4.5115 | Keep convex alternative |
+| Power without inverse map | 1 | 1.1602 | 1.9437 | Keep inverse map |
+| Power without endpoint curvature | 1.0129 | 1.4343 | 8.3119 | Keep endpoint curvature |
+| Power without either alternative | 1.0039 | 1.6069 | 8.3119 | Keep both |
+| Integer square, plain T2 | ≈1 | 1.000017 | 1.000042 | Use T2, rounding-scale width change |
+| Odd native integer power, plain T2 | 1 | 1 | 1 | Keep fallback, which saved 128 finite lanes |
+| 1D reciprocal, T3 alone | 1.0022 | 1.4316 | 3.1319 | Keep stationary-point extrema |
+| Log, T2 with library hooks | ≈1 | 1.0552 | 1.2551 | Keep positive-path T1 |
+
+In no-mixing Softplus chains, the maximum width ratios across recorded depths
+were 1.06464×, 1.00845× and 1.00562× for dimensions 1, 2 and 3. By depth 32
+all three were below 1.00007×. Both paths had sampled misses above four ULPs
+against the native reference.
+
+For `P(z)=3+5z+8z²` on `[-1,1]` and supplied range `[71/32,16]`,
+intersecting the polynomial range and then taking the hull with the center
+gave about 0.4953× the width of the old JAX hull policy. Both backends now use the
+intersection policy; the duplicate `softplus_cheap` selector was folded into
+`specialized`. [Ablation evidence](/system/user/volkmann/.claude/plans/composition-redesign-evidence.md)

@@ -1,4 +1,4 @@
-"""Softplus composition: the softplus_cheap algorithm and its layout selection.
+"""Specialized Softplus composition and layout selection.
 
 Root-free Softplus composition (quadratic and JAX-only 1D cubic).
 
@@ -39,7 +39,7 @@ from jnp_bounds.types import (
 )
 
 
-def softplus_cheap_argument_range(
+def softplus_scalar_argument_range(
     inner: MixedIntervalPolynomial,
     region: IntervalRep,
     supplied_range: IntervalRep | None = None,
@@ -51,19 +51,17 @@ def softplus_cheap_argument_range(
     linear = ia.add(_point(c, like=inner.interval_coeffs), ia.multiply_interval_by_point(z, g))
     quadratic = ia.multiply(inner.interval_coeffs[0], ia.power(z, 2))
     full = ia.add(linear, quadratic)
-    domain = _hull(_hull(_point(c, like=inner.interval_coeffs), linear), full)
-    return (
-        domain
-        if supplied_range is None
-        else _hull(domain, ia.convert(supplied_range, type(domain)))
-    )
+    center = _point(c, like=inner.interval_coeffs)
+    if supplied_range is None:
+        return _hull(_hull(center, linear), full)
+    return _hull(center, ia.intersect(full, ia.convert(supplied_range, type(full))))
 
 
-def compose_softplus_cheap(outer, inner, region):
+def compose_softplus_scalar(outer, inner, region):
     """Compose degree-two enclosures, coefficient axis first, arbitrary batch.
 
     ``outer`` must be the elemental Softplus enclosure evaluated on the range
-    returned by :func:`softplus_cheap_argument_range`.
+    returned by :func:`softplus_scalar_argument_range`.
     """
     _check_dimensions(inner, region, 1)
     if outer.dim != 1:
@@ -220,7 +218,7 @@ def compose_softplus(inner, region, *, degree, dim, supplied_range=None, element
         case 3, 1, 3, 0 | 1:
             return compose_softplus_cubic(inner, region, elemental_provider, supplied_range)
         case 2, 1, 2, 1:
-            elemental_region = softplus_cheap_argument_range(inner, region, supplied_range)
+            elemental_region = softplus_scalar_argument_range(inner, region, supplied_range)
             outer = (
                 _elemental(inner.real_coeffs[0], elemental_region, elemental_provider, degree)
                 if isinstance(elemental_region, ScalarRadius) or inner.data_shape == ()
@@ -228,7 +226,7 @@ def compose_softplus(inner, region, *, degree, dim, supplied_range=None, element
                     inner.real_coeffs[0], elemental_region, degree
                 )
             )
-            return compose_softplus_cheap(outer, inner, region)
+            return compose_softplus_scalar(outer, inner, region)
         case 2, dimensions, fixed, top if (
             dimensions > 1
             and fixed == dimensions + 1
@@ -239,7 +237,4 @@ def compose_softplus(inner, region, *, degree, dim, supplied_range=None, element
             return None
 
 
-COMPOSITIONS = tuple(
-    JaxComposition(algorithm, ((2, ANY_DIMENSION), (3, 1)), compose_softplus)
-    for algorithm in ("softplus_cheap", "specialized")
-)
+COMPOSITIONS = (JaxComposition("specialized", ((2, ANY_DIMENSION), (3, 1)), compose_softplus),)

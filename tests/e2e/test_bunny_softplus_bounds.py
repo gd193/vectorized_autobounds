@@ -176,7 +176,7 @@ def build_batched_bound_fn(f, max_degree, use_warp):
         f,
         max_degree,
         composition_implementation=implementation,
-        composition_algorithm="softplus_cheap",
+        composition_algorithm="specialized",
         batched=not use_warp,
     )
     if not use_warp:

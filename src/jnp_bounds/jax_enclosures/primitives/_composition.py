@@ -180,7 +180,7 @@ def bounded_gate_secant_range(linear, full, *, derivative_upper):
 def quadratic_compositions(
     derivative_range, *, gate_derivative_upper: float | None = None
 ) -> tuple[JaxComposition, ...]:
-    """Register the shared transfer under each activation composition selector."""
+    """Register the shared transfer under the specialized selector."""
     secant_range = (
         None
         if gate_derivative_upper is None
@@ -189,10 +189,7 @@ def quadratic_compositions(
     compose = functools.partial(
         compose_quadratic_transfer, derivative_range=derivative_range, secant_range=secant_range
     )
-    return tuple(
-        JaxComposition(algorithm, ((2, ANY_DIMENSION),), compose)
-        for algorithm in ("softplus_cheap", "specialized")
-    )
+    return (JaxComposition("specialized", ((2, ANY_DIMENSION),), compose),)
 
 
 def compose_monotone_quadratic(

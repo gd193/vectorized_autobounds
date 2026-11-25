@@ -41,7 +41,7 @@ def _build(forward, degree, implementation, batched, representation, centers, wi
         degree,
         batched=batched,
         interval_representation=representation,
-        composition_algorithm="softplus_cheap",
+        composition_algorithm="specialized",
         composition_implementation=implementation,
     )
     call = lambda c, w: build(c, trust_region_size=w if batched else jnp.squeeze(w))

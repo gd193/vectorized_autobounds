@@ -62,7 +62,7 @@ def _bench_softplus(args):
             dim,
             region_features=features if shared else 1,
             primitive="softplus",
-            algorithm="softplus_cheap",
+            algorithm="specialized",
         ).kernel
         kernel.module.load(device, block_dim=args.block_dim)
         compile_ms = (time.perf_counter() - start) * 1000

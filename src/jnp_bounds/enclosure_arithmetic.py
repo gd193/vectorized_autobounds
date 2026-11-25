@@ -141,9 +141,7 @@ class TaylorEnclosureArithmetic:
           trust_region: an interval that contains x-x0 (not x!).
           composition_algorithm: required mathematical composition strategy:
             ``"generic"`` uses generic polynomial composition throughout.
-            ``"softplus_cheap"`` selects Softplus and the registered activation
-            transfers. ``"specialized"`` additionally selects degree-two
-            exp/log and power composition. Missing specializations use
+            ``"specialized"`` selects registered primitive-specific transfers. Missing specializations use
             generic composition where supported. See ``primitives.dispatch``.
           composition_implementation: backend for the selected algorithm:
             ``"jax"``, ``"warp"``, or ``"warp_fused"``. Warp settings also
