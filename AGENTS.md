@@ -26,7 +26,7 @@
 ## Warp kernel architecture
 
 - Preserve the layer split (see `src/jnp_bounds/warp_kernels/README.md`):
-  `WarpPrimitive` and `TransferStages` contain register-local endpoint math
+  Composition nodes and primitive hooks contain register-local endpoint math
   only and never inspect storage codecs, buffer shapes, or launches. Storage
   packing (`IntervalCodec`), layout normalization (`supports_coefficient_layout`
   + `coefficient_reader`), and addressing (`array_reader`/`array_writer`) live
@@ -39,11 +39,10 @@
   optional device helpers lazily and expose only active buffers across FFI
   (via `_group_kernel`); never pass zero-row dummy arrays or duplicate kernel
   templates for optional flags.
-- Keep `TransferStages` orthogonal and composable: split distinct mathematical
-  algorithms into separate factories rather than `wp.static` behavioral forks,
-  implement `restrict` wherever an independent value range can tighten bounds,
-  and expose `Context.full` so `return_value_range` reuses the prepared range
-  instead of recomputing `polynomial_range_function`.
+- Bind composition nodes and scalar hooks from the static plan. Split distinct
+  mathematical algorithms into separate node factories rather than `wp.static`
+  behavioral forks. Apply the supplied range only in `parts` and reuse its
+  admitted range for all nodes and `return_value_range`.
 - Generalize graph optimizations (`graph_optimizations.py`) through
   `bindings.Registry`, `dispatch.plan`, and codec/dtype/layout predicates—never
   primitive-name or algorithm-name allowlists. Fused graph lowerings must
@@ -54,7 +53,7 @@
   (a) primitive/algorithm hardcoding in orchestration or graph fusion,
   (b) zero-row dummy FFI buffers or copy-pasted kernel templates,
   (c) duplicated JAX/Warp layout, codec, or range logic,
-  (d) multi-way `wp.static` behavioral forks in one stage factory, or
+  (d) multi-way `wp.static` behavioral forks in one composition node factory, or
   (e) cache-key divergence or PTX register/local-memory regressions.
   Surface the mismatch to the user and propose extending or refactoring the
   shared abstraction (updating all callers with no shims) before proceeding.

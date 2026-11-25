@@ -5,16 +5,12 @@ from typing import Any
 
 import warp as wp
 
+from jnp_bounds.primitives.composition import supports_coefficient_layout
+
 from ...protocols import as_warp_dtype
 from ..types import dtype_to_vec2_map
 from .arrays import array_reader, array_writer
 from .intervals import interval_codec
-
-
-def supports_coefficient_layout(stored: tuple[int, int], target: tuple[int, int]) -> bool:
-    """Whether stored coefficients can be read into the target register layout."""
-    num_real, num_intv = stored
-    return stored == target or (num_intv == 0 and 0 < num_real <= sum(target))
 
 
 def coefficient_reader(

@@ -78,15 +78,6 @@ def _resolve_compute_dtype(precision_mode: str | None, storage_dtype: Any) -> An
     )
 
 
-def _warp_returns_value_range(
-    provider: catalog.Provider, compute_dtype: Any, params: catalog.Params
-) -> bool:
-    from jnp_bounds.warp_kernels.protocols import as_warp_dtype
-
-    image = catalog.warp_implementation(provider).value_range
-    return image is not None and image(as_warp_dtype(compute_dtype), **dict(params)) is not None
-
-
 def _jax_query_region(enclosure: TaylorEnclosure, region: IntervalRep) -> Interval:
     """Change query boxes [B,D] to coordinate-first [D,B,1,...]."""
     if (
@@ -323,28 +314,19 @@ class TaylorEnclosureArithmetic:
                 supplied_range=arg_trust_region is not None,
                 batched=query_region is not None,
             )
-            if isinstance(selected, dispatch.WarpPlan):
+            if self.selection.backend != "jax":
                 from jnp_bounds.warp_kernels.api import compose_enclosure
 
                 compute_dtype = _resolve_compute_dtype(self.precision_mode, arg_enclosure.dtype)
-                with_range = return_intermediate and _warp_returns_value_range(
-                    provider, compute_dtype, selected.params
-                )
                 result = compose_enclosure(
+                    selected,
                     arg_enclosure,
                     region,
-                    degree=self.max_degree,
-                    primitive=primitive,
-                    provider=selected.provider,
-                    algorithm=selected.algorithm,
-                    params=selected.params,
                     batched=query_region is not None,
-                    fused=selected.fused,
                     compute_dtype=compute_dtype,
                     supplied_range=arg_trust_region,
-                    return_value_range=with_range,
                 )
-                return finish(*result) if with_range else finish(result)
+                return finish(*result) if selected.image else finish(result)
             from jnp_bounds.jax_enclosures.composition import compose
 
             composing_region = (

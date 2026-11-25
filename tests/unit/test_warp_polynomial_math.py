@@ -18,14 +18,15 @@ from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_to_exponents_cache,
 )
 from jnp_bounds.warp_kernels import (
+    CompositionHooks,
     WarpEnclosureSpec,
     WarpImplementation,
     compose_enclosure,
     degree_reduction_function,
-    generic_composition_algorithm,
 )
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, enclosure_type
 from tests._containment import ContainmentCheck
+from tests._helpers import warp_plan
 from tests._polynomial_references import exact_evaluate
 from tests._primitive_references import PRIMITIVES, turning_points
 
@@ -71,6 +72,20 @@ def cube_factory(dtype):
     return polynomial_factory(dtype, 3)
 
 
+@cache
+def polynomial_fixed(dtype, degree):
+    @wp.func
+    def fixed(c: dtype):
+        if wp.static(degree == 1):
+            return c, dtype(1), dtype(0)
+        elif wp.static(degree == 2):
+            return c * c, dtype(2) * c, dtype(1)
+        else:
+            return c * c * c, dtype(3) * c * c, dtype(3) * c
+
+    return fixed
+
+
 catalog.register(
     catalog.Provider(
         "test_polynomial",
@@ -81,7 +96,7 @@ catalog.register(
                 WarpEnclosureSpec(2, square_factory),
                 WarpEnclosureSpec(3, cube_factory),
             ),
-            compositions=(generic_composition_algorithm(),),
+            hooks=CompositionHooks(polynomial_fixed),
         ),
     ),
     default=True,
@@ -211,13 +226,16 @@ def compose_dyadic(primitive, dtype, degree, dim, fused, representation, target=
     primitive = primitive if reference is None else reference.primitive
     actual = jax.jit(
         lambda p: compose_enclosure(
+            warp_plan(
+                p,
+                fused=fused,
+                degree=degree,
+                primitive=primitive,
+                algorithm="generic",
+                params=params,
+            ),
             p,
             region,
-            fused=fused,
-            degree=degree,
-            primitive=primitive,
-            algorithm="generic",
-            params=params,
         )
     )(inner)
     rr = np.asarray(actual.real_coeffs)[:, 0]

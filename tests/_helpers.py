@@ -200,3 +200,32 @@ def assert_dtype(arr, dtype, *, msg=""):
     expected = np.dtype(dtype)
     if actual != expected:
         raise AssertionError(f"{msg}dtype mismatch: actual {actual}, expected {expected}")
+
+
+def warp_plan(
+    inner,
+    *,
+    primitive,
+    algorithm,
+    degree=2,
+    fused=True,
+    params=(),
+    supplied_range=None,
+    image=False,
+    bias=None,
+    prepare_matmul=0,
+):
+    """Resolve a plan for direct Warp adapter tests."""
+    from jnp_bounds.primitives import dispatch
+
+    backend = "warp_fused" if fused else "warp"
+    selection = dispatch.Selection(degree, inner.dim, algorithm, backend)
+    return dispatch.plan(
+        primitive,
+        inner,
+        selection,
+        params,
+        image=image,
+        supplied_range=supplied_range is not None,
+        epilogue="affine" if bias is not None or prepare_matmul else None,
+    )

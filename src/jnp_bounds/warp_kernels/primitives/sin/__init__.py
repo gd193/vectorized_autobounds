@@ -7,10 +7,12 @@ __all__ = ["implementation", "sincos_implementation"]
 
 def sincos_implementation(order: int):
     """Scalar degrees 1-3; quadratic transfer under both public algorithm names."""
-    from ...common.composition import quadratic_transfer_algorithms
+    from ...composition.hooks import derivative_path
 
     return (SIN, COS)[order].implementation(
-        compositions=quadratic_transfer_algorithms(lambda dtype: slope_range_function(dtype, order))
+        path=lambda dtype, dim, unchecked: derivative_path(
+            dtype, slope_range_function(dtype, order), unchecked=unchecked
+        ),
     )
 
 

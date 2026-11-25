@@ -33,7 +33,7 @@ from jnp_bounds.jax_enclosures.composition.nodes import (
 from jnp_bounds.jax_enclosures.composition.nodes import (
     finite as _finite,
 )
-from jnp_bounds.jax_enclosures.composition.parts import _hull, _point
+from jnp_bounds.jax_enclosures.composition.parts import _hull, _point, quadratic_value
 from jnp_bounds.jax_enclosures.primitives.pow.enclosures import (
     pow_coefficient_bounds,
     pow_linear_ratio_bounds,
@@ -60,35 +60,7 @@ def _divide(numerator, denominator):
     return ia.multiply_finite_normal(numerator, ia.reciprocal_finite_normal(denominator))
 
 
-def _quadratic(c, g, a, z):
-    return ia.add_finite_normal(
-        c, ia.multiply_finite_normal(z, ia.add_finite_normal(g, ia.multiply_finite_normal(a, z)))
-    )
-
-
-def _quadratic_family_range(c, g, a, zl, zu):
-    """Endpoints and possible vertices; a[0]=a_upper, a[1]=a_lower."""
-    result = _hull(_quadratic(c, g, a, zl), _quadratic(c, g, a, zu))
-    twice_a = _scale(a, 2)
-    dl = ia.add_finite_normal(g, ia.multiply_finite_normal(twice_a, zl))
-    du = ia.add_finite_normal(g, ia.multiply_finite_normal(twice_a, zu))
-    possible = ((ia.lower(dl) <= 0) & (ia.upper(du) >= 0)) | (
-        (ia.upper(dl) >= 0) & (ia.lower(du) <= 0)
-    )
-    active = ia.lower(a) != 0
-    safe_a = _choose(active, a, _point(jnp.ones_like(ia.lower(a))))
-    vertex = _subtract(c, _divide(ia.square_finite_normal(g), _scale(safe_a, 4)))
-    result = _choose(active & possible, _hull(result, vertex), result)
-    # An unresolved derivative sign cannot certify that the vertex is outside.
-    result = _choose(
-        active & ~(_finite(dl) & _finite(du)),
-        _point(jnp.full_like(ia.lower(result), jnp.nan)),
-        result,
-    )
-    return Interval(ia.lower(result)[1], ia.upper(result)[0])
-
-
-def reciprocal_quadratic_bounds(c, g, a_lower, a_upper, z_lower, z_upper):
+def reciprocal_quadratic_bounds(c, g, a_lower, a_upper, z_lower, z_upper, domain):
     """Top coefficient for a 1D reciprocal of a quadratic coefficient family.
 
     Arrays broadcast over independent scalar outputs. The full quadratic
@@ -98,7 +70,6 @@ def reciprocal_quadratic_bounds(c, g, a_lower, a_upper, z_lower, z_upper):
     a = _point(jnp.stack((a_upper, a_lower)))
     cp, gp = _point(c), _point(g)
     zl, zu = _point(z_lower), _point(z_upper)
-    domain = _quadratic_family_range(cp, gp, a, zl, zu)
     ac = ia.multiply_finite_normal(a, cp)
     info = jnp.finfo(c.dtype)
     square_lower = 2.0 ** (info.minexp // 2)
@@ -137,8 +108,8 @@ def reciprocal_quadratic_bounds(c, g, a_lower, a_upper, z_lower, z_upper):
             ia.multiply_finite_normal(numerator, inverse_c2), ia.reciprocal_finite_normal(argument)
         )
 
-    left = quotient(zl, _choose(valid, _quadratic(cp, gp, a, zl), one))
-    right = quotient(zu, _choose(valid, _quadratic(cp, gp, a, zu), one))
+    left = quotient(zl, _choose(valid, quadratic_value(cp, gp, a, zl), one))
+    right = quotient(zu, _choose(valid, quadratic_value(cp, gp, a, zu), one))
     endpoints = _hull(left, right)
 
     # Row zero minimizes and row one maximizes; the role swaps with c's sign.
@@ -169,7 +140,7 @@ def reciprocal_quadratic_bounds(c, g, a_lower, a_upper, z_lower, z_upper):
 def reciprocal_extrema(p, enclose, scalar, real, base, **params):
     c, g = p.c, p.g[0]
     zl, zu = (endpoint[0] for endpoint in ia.endpoints(p.region))
-    top = reciprocal_quadratic_bounds(c, g, p.a.lower[0], p.a.upper[0], zl, zu)
+    top = reciprocal_quadratic_bounds(c, g, p.a.lower[0], p.a.upper[0], zl, zu, p.natural_range)
     slope = scalar[1] * g
     valid = ia.is_normal_or_zero(scalar[0]) & ia.is_normal_or_zero(slope)
     valid &= (g == 0) | (slope != 0)

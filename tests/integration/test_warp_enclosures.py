@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 from typing import Any, cast
 
@@ -18,6 +19,7 @@ from jnp_bounds.types import (
     MidpointRadius,
     MixedIntervalPolynomial,
 )
+from tests._helpers import warp_plan
 
 jax.config.update("jax_enable_x64", True)
 pytestmark = pytest.mark.warp
@@ -221,7 +223,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
 
         def direct_call(p, z):
             return compose_enclosure(
-                p, z, fused=implementation == "warp_fused", batched=True, **SOFTPLUS
+                warp_plan(p, fused=implementation == "warp_fused", **SOFTPLUS), p, z, batched=True
             )
 
         direct = jax.jit(direct_call)(inner_batch, iv(zl, zu))
@@ -235,7 +237,11 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
             )
             with_bias = jax.jit(
                 lambda p, z, b: compose_enclosure(
-                    p, z, fused=implementation == "warp_fused", batched=True, bias=b, **SOFTPLUS
+                    warp_plan(p, fused=implementation == "warp_fused", bias=b, **SOFTPLUS),
+                    p,
+                    z,
+                    batched=True,
+                    bias=b,
                 )
             )(inner_batch, iv(zl, zu), bias)
             jax.tree.map(
@@ -257,7 +263,7 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
         # Output-only buffers must not be passed back as initialized inputs.
         count = 3 if affine else 5
         assert [len(eq.invars) for eq in calls] == (
-            [count] if implementation == "warp_fused" else [count, count + 3]
+            [count] if implementation == "warp_fused" else [count, count + 1]
         )
         assert all(eq.invars[0].aval.shape == (dim, queries) for eq in calls)
         assert all(
@@ -319,12 +325,12 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
     for fused in (False, True):
         jax.tree.map(
             np.testing.assert_array_equal,
-            compose_enclosure(inner, iv(zl[0], zu[0]), fused=fused, **SOFTPLUS),
-            compose_enclosure(inner, wide, fused=fused, **SOFTPLUS),
+            compose_enclosure(warp_plan(inner, fused=fused, **SOFTPLUS), inner, iv(zl[0], zu[0])),
+            compose_enclosure(warp_plan(inner, fused=fused, **SOFTPLUS), inner, wide),
         )
     result = results[0]
     if dtype == jnp.float32 and dim == 3 and not affine:
-        from jnp_bounds.warp_kernels.api import build_kernel
+        from jnp_bounds.warp_kernels.api import build_composition_kernel
 
         # Native Warp callers may use strided views; only the JAX FFI path
         # specializes to packed buffers. Compare both paths on identical data.
@@ -335,13 +341,11 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
             wp.array(np.ascontiguousarray(x.reshape(-1, features).T), device="cuda:0").transpose()
             for x in host
         ]
-        native = build_kernel(
+        native = build_composition_kernel(
+            warp_plan(inner, **SOFTPLUS),
             features,
-            dtype,
-            dim,
             return_jax_ffi_flag=False,
             interval_representation=representation,
-            **SOFTPLUS,
         )
         wp.launch(
             native,
@@ -375,17 +379,20 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
     latter documents known one-ULP f64 differences from contraction choices;
     this is implementation agreement, not a containment test.
     """
-    from jnp_bounds.warp_kernels.api import get_composition_functions
-    from jnp_bounds.warp_kernels.orchestration import (
-        _build_kernel,  # pyright: ignore[reportPrivateUsage]
-    )
+    from jnp_bounds.warp_kernels import get_composition_thread
+    from jnp_bounds.warp_kernels.orchestration import _build_composition_kernel
 
     if not wp.is_cuda_available():
         pytest.skip("CUDA required")
     wd = wp.dtype_from_jax(dtype)
-    stages = get_composition_functions(wd, dim, **SOFTPLUS)
-    prepare, enclose, compose = stages.checked.prepare, stages.enclose, stages.checked.compose
     n, features, queries = dim * (dim + 1) // 2, 32, 64
+    top = jnp.zeros(n, dtype=dtype)
+    inner = MixedIntervalPolynomial.create(
+        jnp.zeros(dim + 1, dtype=dtype), Interval(top, top), dim=dim
+    )
+    plan = warp_plan(inner, **SOFTPLUS)
+    compose, _, _ = get_composition_thread(replace(plan, arithmetic="checked"))
+    interval_t = wp.types.vector(length=2, dtype=wd)
     r_t, a_t, z_t = (wp.types.vector(length=k, dtype=wd) for k in (dim + 1, 2 * n, dim))
     arr = wp.array2d(dtype=wd)
 
@@ -401,9 +408,7 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
         for i in range(wp.static(dim)):
             lo[i] = zl[b * dim + i, h]
             hi[i] = zu[b * dim + i, h]
-        ctx = prepare(real, top, lo, hi)
-        outer = enclose(real[0], ctx.domain[0], ctx.domain[1])
-        res, out, _ = compose(real, top, lo, hi, outer, ctx)
+        res, out, _ = compose(real, top, lo, hi, interval_t())
         for i in range(wp.static(dim + 1)):
             r[b * (dim + 1) + i, h] = res[i]
         for i in range(wp.static(n)):
@@ -414,8 +419,29 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
     reference.__annotations__ = dict.fromkeys(("zl", "zu", "r", "al", "au"), arr)
     options = {"fuse_fp": fuse_fp}
     reference = wp.kernel(enable_backward=False, module="unique", module_options=options)(reference)
+
     # Fresh kernels keep per-test compiler options isolated from cached ones.
-    build = partial(_build_kernel.__wrapped__, stored=(dim + 1, n), **SOFTPLUS)
+    def build(
+        batch, *, return_jax_ffi_flag=True, interval_representation=Interval, prepare_matmul=0
+    ):
+        from jnp_bounds.primitives import catalog
+
+        local_plan = replace(plan, epilogue="affine") if prepare_matmul else plan
+        return _build_composition_kernel.__wrapped__(
+            local_plan,
+            catalog.get(plan.primitive, plan.provider),
+            batch,
+            wd,
+            return_jax_ffi_flag,
+            1,
+            interval_representation,
+            0,
+            prepare_matmul,
+            1,
+            interval_representation,
+            None,
+            1,
+        )
 
     dt = np.dtype(dtype)
     info = np.finfo(dt)
@@ -432,6 +458,8 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
     for x in (lo, hi, r, al, au):
         mask = rng.random(x.shape) < 0.3 / x.shape[0]
         x[mask] = rng.choice(special, int(mask.sum()))
+    # One deterministic lane produces unchecked 0*inf when forming V.
+    r[:, 0], lo[:, 0], hi[:, 0], al[:, 0], au[:, 0] = 0, 0, np.inf, 0, 0
     lo, hi = np.minimum(lo, hi), np.maximum(lo, hi)
     al, au = np.minimum(al, au), np.maximum(al, au)
     host = [
@@ -441,8 +469,8 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
     outputs = []
     for kernel in (
         reference,
-        build(features, wd, dim, return_jax_ffi_flag=False),
-        build(features, wd, dim).kernel,
+        build(features, return_jax_ffi_flag=False),
+        build(features).kernel,
     ):
         kernel.module.options.update(options)
         kernel.module.mark_modified()
@@ -451,7 +479,7 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
         outputs.append([b.numpy() for b in buffers[2:]])
     # Same pathological inputs in coefficient-major buffers exercise volatile
     # reloads as well as the ordinary fast-path addressing.
-    kernel = build(size, wd, dim).kernel
+    kernel = build(size).kernel
     kernel.module.options.update(options)
     kernel.module.mark_modified()
     buffers = [wp.array(np.ascontiguousarray(x), device="cuda:0") for x in (lo, hi, r, al, au)]
@@ -468,6 +496,9 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
         ]
     )
     # Check the layout change before any known checked-vs-FMA discrepancy.
+    for _, lower, upper in outputs:
+        np.testing.assert_array_equal(lower[:n, 0], 0)
+        np.testing.assert_array_equal(upper[:n, 0], 0)
     for got, want in zip(outputs[-1], outputs[2]):
         np.testing.assert_array_equal(got, want)
     if dtype == jnp.float32 and dim == 3:
@@ -479,8 +510,6 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
         for prepare in (0, 32):
             kernel = build(
                 size,
-                wd,
-                dim,
                 interval_representation=MidpointRadius,
                 prepare_matmul=prepare,
             ).kernel
@@ -513,33 +542,32 @@ def test_softplus_nan_fallback_matches_checked(dtype, dim, fuse_fp):
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 def test_softplus_opt_in_rejects_mixed_precision(dtype):
-    from jnp_bounds.warp_kernels.api import build_kernel
+    from jnp_bounds.warp_kernels.api import build_composition_kernel
 
+    top = jnp.zeros(6, dtype=dtype)
+    inner = MixedIntervalPolynomial.create(jnp.zeros(4, dtype=dtype), Interval(top, top), dim=3)
+    plan = warp_plan(inner, **SOFTPLUS)
     other = jnp.float64 if dtype == jnp.float32 else jnp.float32
     with pytest.raises(ValueError, match="mixed precision"):
-        build_kernel(1, dtype, 2, compute_dtype=other, **SOFTPLUS)
+        build_composition_kernel(plan, 1, compute_dtype=other)
 
+    prepared = replace(plan, epilogue="affine")
     with pytest.raises(ValueError, match="Prepared matmul output"):
-        build_kernel(1, dtype, 3, prepare_matmul=4, **SOFTPLUS)
+        build_composition_kernel(prepared, 1, prepare_matmul=4)
     with pytest.raises(ValueError, match="Prepared matmul output"):
-        build_kernel(
+        build_composition_kernel(
+            replace(prepared, launch="unfused"),
             1,
-            dtype,
-            3,
-            mode="compose",
-            interval_representation="midpoint_radius",
+            interval_representation=MidpointRadius,
             prepare_matmul=4,
-            **SOFTPLUS,
         )
     if dtype == jnp.float64:
         with pytest.raises(ValueError, match="Prepared matmul output"):
-            build_kernel(
+            build_composition_kernel(
+                prepared,
                 1,
-                dtype,
-                3,
-                interval_representation="midpoint_radius",
+                interval_representation=MidpointRadius,
                 prepare_matmul=4,
-                **SOFTPLUS,
             )
 
 
@@ -646,7 +674,7 @@ def test_softplus_affine_graph_fusion(
         calls_for_layer = ffi[layer * per_layer : (layer + 1) * per_layer]
         count = 5 + has_bias
         assert [len(eq.invars) for eq in calls_for_layer] == (
-            [count] if per_layer == 1 else [count, count + 3]
+            [count] if per_layer == 1 else [count, count + 1]
         )
         assert all(0 not in v.aval.shape for eq in calls_for_layer for v in eq.invars)
         if has_bias:
@@ -663,14 +691,14 @@ def test_softplus_affine_graph_fusion(
 
     from jnp_bounds.warp_kernels import api as softplus
 
-    build = softplus.build_kernel
+    build = softplus.build_composition_kernel
     sizes = []
 
     def record(*args, **kwargs):
         sizes.append(kwargs.get("prepare_matmul", 0))
         return build(*args, **kwargs)
 
-    monkeypatch.setattr(softplus, "build_kernel", record)
+    monkeypatch.setattr(softplus, "build_composition_kernel", record)
     fresh = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options)
     jax.make_jaxpr(fresh)(w, b, x, **kwargs)
     assert (2 in sizes) == eligible
@@ -737,7 +765,7 @@ def test_composition_and_roots_share_register_functions(dtype, degree, dim, repr
     from jnp_bounds.warp_kernels import (
         compose_enclosure,
         cubic_bound_function,
-        get_composition_functions,
+        get_composition_thread,
         real_root_function,
         restriction_function,
     )
@@ -772,9 +800,8 @@ def test_composition_and_roots_share_register_functions(dtype, degree, dim, repr
         [jnp.ones(batch, dtype), jnp.zeros(batch, dtype), jnp.ones(batch, dtype), level]
     )
 
-    functions = get_composition_functions(wd, dim, **options)
-    prepare, compose = functions.checked.prepare, functions.checked.compose
-    enclose = functions.enclose
+    compose, _, _ = get_composition_thread(warp_plan(inner, **options))
+    interval_t = wp.types.vector(length=2, dtype=wd)
     restrict = restriction_function(wd, dim, degree, True)
     solve = real_root_function(wd, degree, False)
     radius = cubic_bound_function(wd, 6)
@@ -808,9 +835,7 @@ def test_composition_and_roots_share_register_functions(dtype, degree, dim, repr
         tid = wp.tid()
         real, top = read(r, al, au, tid)
         lo, hi = read_region(zl, zu, wp.int32(0))
-        context = prepare(real, top, lo, hi)
-        outer = enclose(real[0], context.domain[0], context.domain[1])
-        result_real, result_top, _ = compose(real, top, lo, hi, outer, context)
+        result_real, result_top, _ = compose(real, top, lo, hi, interval_t())
         line, endpoint = restrict(
             result_real, result_top, read_direction(direction, direction_t(), tid)
         )
@@ -840,7 +865,7 @@ def test_composition_and_roots_share_register_functions(dtype, degree, dim, repr
     for fused in (False, True):
 
         def query(p):
-            composed = compose_enclosure(p, region, fused=fused, **options)
+            composed = compose_enclosure(warp_plan(p, fused=fused, **options), p, region)
             roots = ray_envelope_roots(
                 composed,
                 directions,

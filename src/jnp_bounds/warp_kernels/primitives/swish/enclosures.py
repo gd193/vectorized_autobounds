@@ -150,6 +150,6 @@ def derivative_range_function(dtype: type) -> wp.Function:
 
 def secant_range_function(dtype: type) -> wp.Function:
     """Gate-structure bound on the secant between full and linear paths."""
-    from ...common.composition import bounded_gate_secant_range_function
+    from ...composition.hooks import bounded_gate_secant_range_function
 
     return bounded_gate_secant_range_function(dtype, 0.25)

@@ -7,6 +7,12 @@ from typing import Any, cast
 import jax.numpy as jnp
 import warp as wp
 
+from jnp_bounds.primitives import catalog
+from jnp_bounds.primitives.composition import (
+    supports_coefficient_layout,
+    working_coefficient_layout,
+)
+from jnp_bounds.primitives.dispatch import supports_warp_launch
 from jnp_bounds.types import Interval
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 from jnp_bounds.warp_kernels.common.ffi import wrap_ffi
@@ -16,17 +22,21 @@ from jnp_bounds.warp_kernels.common.io.enclosures import (
     coefficient_writer,
     interval_writer,
     region_reader,
-    supports_coefficient_layout,
     value_range_reader,
 )
 from jnp_bounds.warp_kernels.common.types import (
     dtype_to_vec2_map,
-    enclosure_type,
 )
 
 from .common.io.intervals import interval_codec
 from .protocols import RegisterStage, as_warp_dtype
-from .registry import resolve_composition
+
+
+def composition_reads_supplied(plan):
+    """Whether the composition launch reads Y from its input buffers."""
+    return plan.supplied_range and (
+        plan.launch == "fused" or plan.arithmetic == "fast_then_checked"
+    )
 
 
 def shared_columns(batch: int, name: str, features: int) -> int:
@@ -106,171 +116,101 @@ def _group_kernel(name: str, argnames: list[str], group: Any, arr: Any, bias_arr
     return wp.kernel(enable_backward=False, module="unique", grid_stride=False)(namespace[name])
 
 
-def build_kernel(
+def build_composition_kernel(
+    plan,
     batch: int,
-    dtype: Any,
-    dim: int,
-    mode: str = "fused",
+    *,
     return_jax_ffi_flag: bool = True,
-    compute_dtype: Any = None,
+    compute_dtype=None,
     region_features: int = 1,
-    stored: tuple[int, int] | None = None,
     interval_representation: str | type = Interval,
     bias_size: int = 0,
     prepare_matmul: int = 0,
-    degree: int = 2,
     vector_features: int = 1,
     region_representation: str | type | None = None,
     region_radius_dim: int | None = None,
     region_radius_features: int = 1,
-    supplied_range: bool = False,
-    return_value_range: bool = False,
-    *,
-    primitive: str,
-    algorithm: str,
-    provider: str | None = None,
-    params: tuple[tuple[str, Any], ...] = (),
-) -> Any:
-    """Build a composition kernel that reads stored coefficients into registers.
-
-    The default storage has fixed lower-degree terms and an interval top block.
-    Fixed-only storage is normalized to this layout by the kernel loader.
-    """
-    dtype = as_warp_dtype(dtype)
+):
+    """Build a fused kernel or the two kernels joined by the elemental cut."""
+    if not supports_warp_launch(plan.dim):
+        raise ValueError(f"Warp composition does not support dimension {plan.dim}")
+    provider = catalog.get(plan.primitive, plan.provider)
+    dtype = as_warp_dtype(plan.dtype)
     if compute_dtype is not None and as_warp_dtype(compute_dtype) != dtype:
         raise ValueError("Warp composition has not been audited for mixed precision")
     codec = interval_codec(interval_representation)
     region_codec = codec if region_representation is None else interval_codec(region_representation)
-    num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
-    layout = (num_real, dim_degree_to_coeff_len_cache[(dim, degree)] - num_real)
-    stored = layout if stored is None else stored
-    if not supports_coefficient_layout(stored, layout):
-        raise ValueError(f"Stored coefficient layout {stored} does not fit target layout {layout}")
-    return _build_kernel(
-        batch,
+    layout = working_coefficient_layout(plan.dim, plan.degree)
+    if not supports_coefficient_layout(plan.stored, layout):
+        raise ValueError(f"Stored coefficient layout {plan.stored} does not fit {layout}")
+    if bool(bias_size or prepare_matmul) != (plan.epilogue == "affine"):
+        raise ValueError("Plan epilogue must match the affine kernel arguments")
+    return _build_composition_kernel(
+        plan,
+        provider,
+        int(batch),
         dtype,
-        dim,
-        mode,
         return_jax_ffi_flag,
         region_features,
         codec.representation,
         bias_size,
         prepare_matmul,
-        degree,
         vector_features if codec.compact else 1,
         region_codec.representation,
-        region_radius_dim if region_codec.compact and region_radius_dim != dim else None,
+        region_radius_dim if region_codec.compact and region_radius_dim != plan.dim else None,
         region_radius_features if region_codec.compact else 1,
-        supplied_range,
-        return_value_range,
-        stored=stored,
-        primitive=primitive,
-        algorithm=algorithm,
-        provider=provider,
-        params=params,
     )
 
 
 @cache
-def _build_kernel(
-    batch: int,
-    dtype: type,
-    dim: int,
-    mode: str = "fused",
-    return_jax_ffi_flag: bool = True,
-    region_features: int = 1,
-    interval_representation: str | type = Interval,
-    bias_size: int = 0,
-    prepare_matmul: int = 0,
-    degree: int = 2,
-    features: int = 1,
-    region_representation: type = Interval,
-    region_radius_dim: int | None = None,
-    region_radius_features: int = 1,
-    supplied_range: bool = False,
-    return_value_range: bool = False,
-    *,
-    stored: tuple[int, int],
-    primitive: str,
-    algorithm: str,
-    provider: str | None = None,
-    params: tuple[tuple[str, Any], ...] = (),
-) -> Any:
-    """Coefficient-axis-first wrappers: enclose, compose, or fused.
+def _build_composition_kernel(
+    plan,
+    provider,
+    batch,
+    dtype,
+    contiguous,
+    region_features,
+    interval_representation,
+    bias_size,
+    prepare_matmul,
+    features,
+    region_representation,
+    region_radius_dim,
+    region_radius_features,
+):
+    from .composition import bind, evaluate_thread, thread_graph
 
-    primitive/algorithm/provider select registered device functions; params are
-    the primitive's static parameters, sorted (name, value) pairs compiled in.
-
-    The signature orders region, optional bias and supplied range, outer
-    coefficients (compose only), coefficient inputs and outputs, then optional
-    image outputs.
-    Arrays are flattened to (coefficients, batch) by the caller.
-    Region arrays have the same trailing query shape, including under vmap,
-    with each region column shared by region_features consecutive outputs.
-    The loader fills missing terms with zeros and promotes fixed top-degree
-    terms to point intervals in registers. Composition aliases buffers whose
-    shapes match the output layout and allocates the other outputs through FFI.
-    Bias is an optional flattened feature buffer, added only to c0
-    by the shared loader, including checked reloads. It is not stored separately.
-    prepare_matmul is the next contraction length: store Q=alpha*abs(M)+beta*R
-    instead of R. These outputs are prepared operands, NOT interval coefficients.
-    Only fused 3D f32 midpoint/radius is audited for this producer epilogue.
-    Native precision only: mixed-precision stores need a separate audit.
-    midpoint_radius specializes input/output storage; endpoint formulas stay
-    register-local. return_value_range allocates two endpoint outputs and computes
-    the image in the compose/fused kernel, including input range evaluation when
-    no supplied range exists. Separate enclose/compose rounds its elemental interval once
-    through storage, unlike fused, so coefficient bits can differ.
-    """
-    if mode not in ("enclose", "compose", "fused"):
-        raise ValueError(f"Unknown composition kernel mode {mode!r}")
+    dim, degree, stored = plan.dim, plan.degree, plan.stored
+    fused = plan.launch == "fused"
     codec = interval_codec(interval_representation)
     if prepare_matmul and not (
-        degree == 2
-        and mode == "fused"
-        and codec.prepared_matmul
-        and dim == 3
-        and dtype == wp.float32
+        degree == 2 and fused and codec.prepared_matmul and dim == 3 and dtype == wp.float32
     ):
         raise ValueError("Prepared matmul output requires fused 3D f32 midpoint/radius")
     if bias_size < 0 or (bias_size and batch % bias_size):
         raise ValueError("bias_size must divide the flattened output count")
-    functions = resolve_composition(primitive, dtype, dim, degree, algorithm, provider, params)
-    prepare, compose = functions.checked.prepare, functions.checked.compose
-    enclose, image = functions.enclose, functions.value_range
-    if return_value_range and (image is None or mode == "enclose"):
-        raise ValueError("Output value ranges require a composition with an interval-image rule")
-    fast = functions.unchecked or functions.checked
-    prepare_fast, compose_fast = fast.prepare, fast.compose
-    restrict, restrict_fast = functions.checked.restrict, fast.restrict
+    checked = bind(plan, provider)
+    two_pass = plan.arithmetic == "fast_then_checked"
+    fast = bind(plan, provider, True) if two_pass else checked
+    prepare, elemental = fast.parts, fast.elemental
+    failed_range = fast.probe
+    propagate = fast.image
+    if plan.image and propagate is None:
+        raise ValueError("Plan requires an unavailable Warp image rule")
+    types = fast.types
+    interval = types.interval
+    real_t, top_t, region_t, prepared_t = types.real, types.top, types.region, types.prepared
+    packet_t = fast.packet
+
     groups = shared_columns(batch, "vector_features", features)
     region_batch = shared_columns(batch, "region_features", region_features)
-    num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
-    n = dim_degree_to_coeff_len_cache[(dim, degree)] - num_real
-    # JAX FFI guarantees packed row-major arrays (any dtype/dim): compile-time
-    # strides keep 64-bit addresses from living through the math. Raw Warp
-    # callers may pass strided views, so they keep general addressing.
-    contiguous = return_jax_ffi_flag
-    # The selected stage factory decides whether a checked retry exists.
-    two_pass = functions.unchecked is not None
-    layout = (num_real, n)
-
-    # Features of the same query share region addresses; no (dim, outputs)
-    # broadcast buffer is needed.
     region_tid = shared_column(region_features)
-
+    num_real, n = working_coefficient_layout(dim, degree)
+    layout = (num_real, n)
     arr = wp.array2d(dtype=dtype)
     bias_arr = wp.array(dtype=dtype) if bias_size else arr
-    outer_t = enclosure_type(dtype, degree)
-    argnames = ["zl", "zu"]
-    if bias_size:
-        argnames.append("bias")
-    if supplied_range:
-        argnames += ["actual_l", "actual_u"]
-    if mode == "compose":
-        argnames += ["outer_r", "outer_l", "outer_u"]
 
-    def loader(*, volatile: bool = False) -> Any:
+    def loader(*, volatile=False, read_supplied=False):
         read_coefficients = coefficient_reader(
             dtype,
             stored,
@@ -291,70 +231,79 @@ def _build_kernel(
             contiguous=contiguous,
             volatile=volatile,
         )
+        read_range = (
+            value_range_reader(dtype, batch, contiguous=contiguous, volatile=volatile)
+            if read_supplied
+            else None
+        )
 
         @wp.func
-        def load(zl: arr, zu: arr, r: arr, al: arr, au: arr, bias: bias_arr, tid: wp.int32):
+        def load(
+            zl: arr,
+            zu: arr,
+            r: arr,
+            al: arr,
+            au: arr,
+            bias: bias_arr,
+            actual_l: arr,
+            actual_u: arr,
+            tid: wp.int32,
+        ):
             real, top = read_coefficients(r, al, au, tid)
             lo, hi = read_region(zl, zu, region_tid(tid))
             if wp.static(bias_size > 0):
-                # FFI outer vmap stacks complete launches, including bias buffers.
-                group = tid / wp.int32(wp.static(batch))
+                batch_index = tid / wp.int32(wp.static(batch))
                 feature = tid % wp.int32(wp.static(bias_size))
-                real[0] = real[0] + bias[group * wp.int32(wp.static(bias_size)) + feature]
-            return real, top, lo, hi
+                real[0] = real[0] + bias[batch_index * wp.int32(wp.static(bias_size)) + feature]
+            supplied = interval()
+            if wp.static(read_range is not None):
+                supplied = read_range(actual_l, actual_u, tid)
+            return real, top, lo, hi, supplied
 
         return load
 
-    load = loader()
-    reload: Any = None
-    read_range: Any = None
-    reload_range: Any = None
-    store_range: Any = None
-    input_range: Any = None
-    has_full = False
-    if two_pass:
-        # Volatile re-reads keep the fast path's inputs out of the retry's live registers.
-        reload = loader(volatile=True)
-    if supplied_range and (restrict_fast is not None or return_value_range):
-        read_range = value_range_reader(dtype, batch, contiguous=contiguous)
-    if two_pass and supplied_range and restrict is not None:
-        reload_range = value_range_reader(dtype, batch, contiguous=contiguous, volatile=True)
-    if return_value_range:
-        store_range = interval_writer(dtype, batch, contiguous=contiguous)
-        if not supplied_range:
-            context_type = prepare_fast.adj.arg_types.get("return")
-            has_full = "full" in getattr(context_type, "vars", {})
-            if not has_full:
-                from .common.degree_reduction import polynomial_range_function
+    load = loader(read_supplied=fused and plan.supplied_range)
+    reload = loader(volatile=True, read_supplied=plan.supplied_range) if two_pass else None
+    shared = ["zl", "zu"]
+    if bias_size:
+        shared.append("bias")
+    if plan.supplied_range:
+        shared.extend(("actual_l", "actual_u"))
 
-                input_range = polynomial_range_function(dtype, dim, degree)
+    if fused:
+        evaluate_registers = evaluate_thread(fast)
 
-    if mode == "enclose":
-        store_outer = coefficient_writer(
-            dtype,
-            (degree, 1),
-            batch,
-            interval_representation=interval_representation,
-            contiguous=contiguous,
+        @wp.func
+        def evaluate(
+            r: real_t,
+            a: top_t,
+            lo: region_t,
+            hi: region_t,
+            supplied: interval,
+            handoff: arr,
+            tid: wp.int32,
+        ):
+            return evaluate_registers(r, a, lo, hi, supplied)
+
+    else:
+        load_cut = loader(read_supplied=plan.supplied_range)
+        # Exchange the prepared quantities and scalar enclosure, keeping
+        # original coefficients in their own codec. The second kernel never
+        # evaluates the range again unless the unchecked probe requests retry.
+        packet_rows = fast.packet_rows
+        positions = {
+            name: packet_rows + 2 * index for index, name in enumerate(fast.handoff_ranges)
+        }
+        offset_row, v_row, u_row, natural_row = (
+            positions.get(name, -1) for name in ("offset", "V", "U", "natural_range")
         )
-        outer_radii_t = wp.types.vector(length=1, dtype=dtype)
-        max_outer_radius: Any = None
-        store_outer_radius: Any = None
-        if codec.compact:
-            max_outer_radius = radius_maximum(dtype, 1)
-            store_outer_radius = array_writer(1, dtype, groups, contiguous=contiguous)
-        oa_t = wp.types.vector(length=2, dtype=dtype)
+        handoff_rows = packet_rows + 2 * len(positions)
+        handoff_t = wp.types.vector(length=handoff_rows, dtype=dtype)
+        write_cut = array_writer(handoff_rows, dtype, batch, contiguous=contiguous)
+        read_cut = array_reader(handoff_rows, dtype, batch, contiguous=contiguous)
 
         @wp.func
-        def outer_vectors(outer: outer_t):
-            real, bounds = outer.fixed, outer.top
-            top = oa_t()
-            top[0] = bounds[0]
-            top[1] = bounds[1]
-            return real, top
-
-        @wp.func
-        def enclose_group(
+        def cut(
             zl: arr,
             zu: arr,
             bias: bias_arr,
@@ -363,211 +312,182 @@ def _build_kernel(
             r: arr,
             al: arr,
             au: arr,
-            out_r: arr,
-            out_l: arr,
-            out_u: arr,
-            group: wp.int32,
-        ):
-            radius = outer_radii_t()
-            for feature in range(wp.static(features)):
-                tid = group * wp.int32(wp.static(features)) + feature
-                real, top, lo, hi = load(zl, zu, r, al, au, bias, tid)
-                center = real[0]
-                ctx = prepare_fast(real, top, lo, hi)
-                if wp.static(supplied_range and restrict_fast is not None):
-                    ctx = restrict_fast(ctx, center, read_range(actual_l, actual_u, tid))
-                domain = ctx.domain
-                if wp.static(two_pass):  # noqa: SIM102 (static pruning needs its own if)
-                    if wp.isnan(ctx.probe):
-                        real2, top2, lo2, hi2 = reload(zl, zu, r, al, au, bias, tid)
-                        center = real2[0]
-                        checked_ctx = prepare(real2, top2, lo2, hi2)
-                        if wp.static(supplied_range and restrict is not None):
-                            checked_ctx = restrict(
-                                checked_ctx,
-                                center,
-                                reload_range(actual_l, actual_u, tid),
-                            )
-                        domain = checked_ctx.domain
-                outer = enclose(center, domain[0], domain[1])
-                oreal, otop = outer_vectors(outer)
-                current = store_outer(out_r, out_l, out_u, oreal, otop, tid)
-                if wp.static(codec.compact):
-                    radius = max_outer_radius(radius, current)
-            if wp.static(codec.compact):
-                store_outer_radius(out_u, radius, group)
-
-        output_only_shapes = {
-            "out_r": (degree, batch),
-            "out_l": (1, batch),
-            "out_u": (1, groups),
-        }
-        outputs = list(output_only_shapes)
-        argnames.append("r")
-        if stored[1]:
-            argnames += ["al", "au"]
-        kernel = _group_kernel("enclose_kernel", argnames + outputs, enclose_group, arr, bias_arr)
-    else:
-        prepared_factors = None
-        if prepare_matmul:
-            from jnp_bounds.interval_arithmetic import midpoint_radius_matmul_factors
-
-            prepared_factors = midpoint_radius_matmul_factors(prepare_matmul, jnp.float32)
-        store = coefficient_writer(
-            dtype,
-            layout,
-            batch,
-            interval_representation=interval_representation,
-            contiguous=contiguous,
-            prepared_matmul=prepared_factors,
-        )
-        radii_t = wp.types.vector(length=n, dtype=dtype)
-        max_radius: Any = None
-        store_radius: Any = None
-        read_outer: Any = None
-        outer_struct: Any = None
-        if codec.compact:
-            max_radius = radius_maximum(dtype, n)
-            store_radius = array_writer(n, dtype, groups, contiguous=contiguous)
-        if mode == "compose":
-            read_outer = coefficient_reader(
-                dtype,
-                (degree, 1),
-                (degree, 1),
-                batch,
-                vector_features=features,
-                interval_representation=interval_representation,
-                contiguous=contiguous,
-            )
-            interval = dtype_to_vec2_map[dtype]
-            or_t = wp.types.vector(length=degree, dtype=dtype)
-            oa_t = wp.types.vector(length=2, dtype=dtype)
-
-            @wp.func
-            def _outer_struct(real: or_t, top: oa_t) -> outer_t:
-                return outer_t(real, interval(top[0], top[1]))
-
-            outer_struct = _outer_struct
-
-        @wp.func
-        def compose_thread(
-            zl: arr,
-            zu: arr,
-            bias: bias_arr,
-            actual_l: arr,
-            actual_u: arr,
-            outer_r: arr,
-            outer_l: arr,
-            outer_u: arr,
-            in_r: arr,
-            out_r: arr,
-            al: arr,
-            au: arr,
-            out_y_l: arr,
-            out_y_u: arr,
+            handoff: arr,
             tid: wp.int32,
         ):
-            real, top, lo, hi = load(zl, zu, in_r, al, au, bias, tid)
-            ctx = prepare_fast(real, top, lo, hi)
-            if wp.static(supplied_range and (return_value_range or restrict_fast is not None)):
-                actual = read_range(actual_l, actual_u, tid)
-                if wp.static(return_value_range):
-                    store_range(out_y_l, out_y_u, image(actual), tid)
-                if wp.static(restrict_fast is not None):
-                    ctx = restrict_fast(ctx, real[0], actual)
-            elif wp.static(return_value_range):
-                if wp.static(has_full):
-                    actual = ctx.full
-                else:
-                    actual = input_range(real, top, lo, hi)
-                store_range(out_y_l, out_y_u, image(actual), tid)
-            if wp.static(mode == "fused"):
-                outer = enclose(real[0], ctx.domain[0], ctx.domain[1])
-            else:
-                oreal, otop = read_outer(outer_r, outer_l, outer_u, tid)
-                outer = outer_struct(oreal, otop)
-            fast_real, fast_top, probe = compose_fast(real, top, lo, hi, outer, ctx)
-            if wp.static(not two_pass):
-                return store(out_r, al, au, fast_real, fast_top, tid)
-            else:
-                # Checked retry re-reads only the current feature. Compact input
-                # radii are not overwritten until the entire vector is done.
-                if wp.isnan(probe):
-                    real2, top2, lo2, hi2 = reload(zl, zu, in_r, al, au, bias, tid)
-                    ctx2 = prepare(real2, top2, lo2, hi2)
-                    if wp.static(supplied_range and restrict is not None):
-                        ctx2 = restrict(ctx2, real2[0], reload_range(actual_l, actual_u, tid))
-                    if wp.static(mode == "fused"):
-                        outer = enclose(real2[0], ctx2.domain[0], ctx2.domain[1])
-                    checked_real, checked_top, _ = compose(real2, top2, lo2, hi2, outer, ctx2)
-                    return store(out_r, al, au, checked_real, checked_top, tid)
-                else:
-                    return store(out_r, al, au, fast_real, fast_top, tid)
+            x, a, lo, hi, admitted = load_cut(zl, zu, r, al, au, bias, actual_l, actual_u, tid)
+            p = prepare(x, a, lo, hi, admitted)
+            packet = elemental(p)
+            packed = handoff_t()
+            for i in range(wp.static(packet_rows)):
+                packed[i] = packet[i]
+            if wp.static(offset_row >= 0):
+                packed[wp.static(offset_row)] = p.offset[0]
+                packed[wp.static(offset_row + 1)] = p.offset[1]
+            if wp.static(v_row >= 0):
+                packed[wp.static(v_row)] = p.V[0]
+                packed[wp.static(v_row + 1)] = p.V[1]
+            if wp.static(u_row >= 0):
+                packed[wp.static(u_row)] = p.U[0]
+                packed[wp.static(u_row + 1)] = p.U[1]
+            if wp.static(natural_row >= 0):
+                packed[wp.static(natural_row)] = p.natural_range[0]
+                packed[wp.static(natural_row + 1)] = p.natural_range[1]
+            write_cut(handoff, packed, tid)
 
         @wp.func
-        def compose_group(
-            zl: arr,
-            zu: arr,
-            bias: bias_arr,
-            actual_l: arr,
-            actual_u: arr,
-            outer_r: arr,
-            outer_l: arr,
-            outer_u: arr,
-            in_r: arr,
-            out_r: arr,
-            al: arr,
-            au: arr,
-            out_y_l: arr,
-            out_y_u: arr,
-            group: wp.int32,
+        def evaluate(
+            r: real_t,
+            a: top_t,
+            lo: region_t,
+            hi: region_t,
+            supplied: interval,
+            handoff: arr,
+            tid: wp.int32,
         ):
-            radius = radii_t()
-            for feature in range(wp.static(features)):
-                tid = group * wp.int32(wp.static(features)) + feature
-                current = compose_thread(
+            packed = read_cut(handoff, handoff_t(), tid)
+            packet = packet_t()
+            for i in range(wp.static(packet_rows)):
+                packet[i] = packed[i]
+            offset = interval()
+            if wp.static(offset_row >= 0):
+                offset = interval(packed[wp.static(offset_row)], packed[wp.static(offset_row + 1)])
+            v = interval()
+            if wp.static(v_row >= 0):
+                v = interval(packed[wp.static(v_row)], packed[wp.static(v_row + 1)])
+            u = interval()
+            if wp.static(u_row >= 0):
+                u = interval(packed[wp.static(u_row)], packed[wp.static(u_row + 1)])
+            natural = interval()
+            if wp.static(natural_row >= 0):
+                natural = interval(
+                    packed[wp.static(natural_row)], packed[wp.static(natural_row + 1)]
+                )
+            p = prepared_t(r, a, lo, hi, offset, v, u, natural)
+            return p, packet, failed_range(p)
+
+        argnames = shared + ["r"] + (["al", "au"] if stored[1] else [])
+        enclose_kernel = _group_kernel("enclose_kernel", [*argnames, "handoff"], cut, arr, bias_arr)
+        enclose_launch = allocated_kernel(
+            enclose_kernel, batch, {"handoff": (handoff_rows, batch)}, contiguous
+        )
+
+    prepared_factors = None
+    if prepare_matmul:
+        from jnp_bounds.interval_arithmetic import midpoint_radius_matmul_factors
+
+        prepared_factors = midpoint_radius_matmul_factors(prepare_matmul, jnp.float32)
+    store = coefficient_writer(
+        dtype,
+        layout,
+        batch,
+        interval_representation=interval_representation,
+        contiguous=contiguous,
+        prepared_matmul=prepared_factors,
+    )
+    store_range = interval_writer(dtype, batch, contiguous=contiguous) if plan.image else None
+    radii_t = wp.types.vector(length=n, dtype=dtype)
+    max_radius = radius_maximum(dtype, n) if codec.compact else None
+    store_radius = array_writer(n, dtype, groups, contiguous=contiguous) if codec.compact else None
+
+    @wp.struct
+    class ThreadInputs:
+        zl: arr
+        zu: arr
+        bias: bias_arr
+        actual_l: arr
+        actual_u: arr
+        handoff: arr
+        r: arr
+        al: arr
+        au: arr
+        tid: wp.int32
+        out_r: arr
+        out_y_l: arr
+        out_y_u: arr
+
+    @wp.func
+    def read_input(x: ThreadInputs):
+        r, a, lo, hi, admitted = load(
+            x.zl, x.zu, x.r, x.al, x.au, x.bias, x.actual_l, x.actual_u, x.tid
+        )
+        return evaluate(r, a, lo, hi, admitted, x.handoff, x.tid)
+
+    @wp.func
+    def reload_input(x: ThreadInputs):
+        return reload(x.zl, x.zu, x.r, x.al, x.au, x.bias, x.actual_l, x.actual_u, x.tid)
+
+    propagate = fast.image
+
+    @wp.func
+    def emit(x: ThreadInputs, fixed: real_t, result: top_t, u: interval):
+        if wp.static(plan.image):
+            store_range(x.out_y_l, x.out_y_u, propagate(u), x.tid)
+        return store(x.out_r, x.al, x.au, fixed, result, x.tid)
+
+    compose_thread = thread_graph(
+        fast, checked, ThreadInputs, read_input, reload_input if two_pass else None, emit
+    )
+
+    @wp.func
+    def compose_group(
+        zl: arr,
+        zu: arr,
+        bias: bias_arr,
+        actual_l: arr,
+        actual_u: arr,
+        handoff: arr,
+        in_r: arr,
+        out_r: arr,
+        al: arr,
+        au: arr,
+        out_y_l: arr,
+        out_y_u: arr,
+        group: wp.int32,
+    ):
+        radius = radii_t()
+        for feature in range(wp.static(features)):
+            tid = group * wp.int32(wp.static(features)) + feature
+            current = compose_thread(
+                ThreadInputs(
                     zl,
                     zu,
                     bias,
                     actual_l,
                     actual_u,
-                    outer_r,
-                    outer_l,
-                    outer_u,
+                    handoff,
                     in_r,
-                    out_r,
                     al,
                     au,
+                    tid,
+                    out_r,
                     out_y_l,
                     out_y_u,
-                    tid,
                 )
-                if wp.static(codec.compact):
-                    radius = max_radius(radius, current)
+            )
             if wp.static(codec.compact):
-                store_radius(au, radius, group)
+                radius = max_radius(radius, current)
+        if wp.static(codec.compact):
+            store_radius(au, radius, group)
 
-        separate_real = stored[0] != num_real
-        argnames += ["in_r", "out_r"] if separate_real else ["r"]
-        argnames += ["al", "au"]
-        outputs = ["out_r" if separate_real else "r", "al", "au"]
-        output_only_shapes = {}
-        if separate_real:
-            output_only_shapes["out_r"] = (num_real, batch)
-        if stored[1] == 0:
-            output_only_shapes.update(al=(n, batch), au=(n, groups))
-        if return_value_range:
-            outputs += ["out_y_l", "out_y_u"]
-            argnames += ["out_y_l", "out_y_u"]
-            output_only_shapes.update(out_y_l=(1, batch), out_y_u=(1, batch))
-        kernel = _group_kernel("compose_kernel", argnames, compose_group, arr, bias_arr)
-    return wrap_ffi(
-        kernel,
-        (groups,),
-        outputs,
-        return_jax_ffi_flag,
-        output_only_shapes=output_only_shapes or None,
+    separate_real = stored[0] != num_real
+    reader_inputs = (
+        shared[:-2] if plan.supplied_range and not composition_reads_supplied(plan) else shared
     )
+    argnames = reader_inputs + ([] if fused else ["handoff"])
+    argnames += ["in_r", "out_r"] if separate_real else ["r"]
+    argnames += ["al", "au"]
+    outputs = ["out_r" if separate_real else "r", "al", "au"]
+    shapes = {"out_r": (num_real, batch)} if separate_real else {}
+    if not stored[1]:
+        shapes.update(al=(n, batch), au=(n, groups))
+    if plan.image:
+        outputs += ["out_y_l", "out_y_u"]
+        argnames += ["out_y_l", "out_y_u"]
+        shapes.update(out_y_l=(1, batch), out_y_u=(1, batch))
+    kernel = _group_kernel("compose_kernel", argnames, compose_group, arr, bias_arr)
+    launch = wrap_ffi(kernel, (groups,), outputs, contiguous, output_only_shapes=shapes or None)
+    return launch if fused else (enclose_launch, launch)
 
 
 def input_columns(batch: int, columns: tuple[str, int]):

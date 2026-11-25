@@ -207,7 +207,11 @@ def corrected_interval_arithmetic(dtype, *, unchecked=False):
         lo = wp.max(dtype(0), mul_raw(near, near, False))
         if a[0] <= dtype(0) and a[1] >= dtype(0):
             lo = dtype(0)
-        return interval(lo, mul_raw(far, far, True))
+        hi = mul_raw(far, far, True)
+        if wp.static(unchecked):
+            # One marker is enough for the caller's retry probe.
+            hi = wp.where(wp.isnan(a[0]) or wp.isnan(a[1]), dtype(wp.nan), hi)
+        return interval(lo, hi)
 
     return add, points, point, mul, square, mul_nonneg, nonneg_mul, point_nonneg
 

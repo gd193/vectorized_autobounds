@@ -17,20 +17,16 @@ from jnp_bounds.primitives import catalog, dispatch
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial, ScalarRadius
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 from jnp_bounds.warp_kernels import (
-    CompositionAlgorithm,
-    CompositionCapability,
-    CompositionFunctions,
-    TransferStages,
+    CompositionHooks,
     WarpEnclosureSpec,
     WarpImplementation,
     build_enclosure_kernel,
-    generic_composition_algorithm,
-    get_composition_functions,
+    get_composition_thread,
     get_enclosure,
 )
 from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, enclosure_type
-from tests._helpers import assert_close
+from tests._helpers import assert_close, warp_plan
 from tests._primitive_references import PRIMITIVES
 
 pytestmark = pytest.mark.warp
@@ -49,23 +45,30 @@ def identity_factory(dtype):
     return enclose
 
 
-def register_warp_only(primitive, provider, *compositions, value_range=None):
-    """Default Warp-only test provider with the identity scalar enclosure."""
+@cache
+def identity_fixed(dtype, degree):
+    @wp.func
+    def fixed(c: dtype):
+        return c, dtype(1), dtype(0)
+
+    return fixed
+
+
+def register_warp_only(primitive, provider):
     catalog.register(
         catalog.Provider(
             primitive,
             provider,
             warp=lambda: WarpImplementation(
                 enclosures=(WarpEnclosureSpec(1, identity_factory),),
-                compositions=compositions,
-                value_range=value_range,
+                hooks=CompositionHooks(identity_fixed),
             ),
         ),
         default=True,
     )
 
 
-register_warp_only("test_identity", "test/identity", generic_composition_algorithm(degrees=(1,)))
+register_warp_only("test_identity", "test/identity")
 
 
 @pytest.mark.parametrize("dtype", [wp.float32, wp.float64])
@@ -112,13 +115,22 @@ def scaled_factory(dtype, scale):
     return enclose
 
 
+@cache
+def scaled_fixed(dtype, degree, scale):
+    @wp.func
+    def fixed(c: dtype):
+        return dtype(wp.static(scale)) * c, dtype(wp.static(scale)), dtype(0)
+
+    return fixed
+
+
 catalog.register(
     catalog.Provider(
         "test_scaled",
         "test/scaled",
         warp=lambda: WarpImplementation(
             enclosures=(WarpEnclosureSpec(1, scaled_factory, params=("scale",)),),
-            compositions=(generic_composition_algorithm(degrees=(1,)),),
+            hooks=CompositionHooks(scaled_fixed),
         ),
     ),
     default=True,
@@ -138,34 +150,24 @@ def test_static_parameters_reach_warp_factories(dtype):
         np.testing.assert_array_equal(real.numpy()[0], scale * center.numpy())
         np.testing.assert_array_equal(lower.numpy(), np.full((1, 3), scale))
         np.testing.assert_array_equal(upper.numpy(), np.full((1, 3), scale))
-        functions = get_composition_functions(
-            dtype, 1, degree=1, primitive="test_scaled", algorithm="generic", params=params
+        inner = _layout_polynomial(1, 1, jnp.float32 if dtype == wp.float32 else jnp.float64)
+        plan = warp_plan(
+            inner, degree=1, primitive="test_scaled", algorithm="generic", params=params
         )
-        assert functions.enclose is get_enclosure("test_scaled", dtype, 1, params=params)
+        _, enclose, _ = get_composition_thread(plan)
+        assert enclose is get_enclosure("test_scaled", dtype, 1, params=params)
     for params in ((), (("exponent", 2.0),)):
         with pytest.raises(NotImplementedError, match="parameters"):
             get_enclosure("test_scaled", dtype, 1, params=params)
-        with pytest.raises(NotImplementedError, match="parameters"):
-            get_composition_functions(
-                dtype, 1, degree=1, primitive="test_scaled", algorithm="generic", params=params
-            )
 
 
-# Primitive -> {composition algorithm: {degree: supported dimensions}}.
-_ALL = (1, 2, 3)
-_TRANSFERS = ("sin", "cos", "tanh", "sigmoid", "swish", "gelu")
-WARP_COMPOSITIONS = {
-    primitive: {"generic": dict.fromkeys((1, 2, 3), _ALL)}
-    for primitive in ("softplus", "exp", *_TRANSFERS, "pow", "ipow", "log")
-}
-for _primitive in _TRANSFERS:
-    WARP_COMPOSITIONS[_primitive]["specialized"] = {2: _ALL}
-WARP_COMPOSITIONS["softplus"]["specialized"] = {1: _ALL, 2: _ALL, 3: (1,)}
-for _primitive in ("pow", "ipow"):
-    WARP_COMPOSITIONS[_primitive]["specialized"] = {2: _ALL}
-for _primitive in ("exp", "log"):
-    WARP_COMPOSITIONS[_primitive]["specialized"] = {2: _ALL}
-ALGORITHMS = sorted({a for compositions in WARP_COMPOSITIONS.values() for a in compositions})
+def _layout_polynomial(degree, dim, dtype, stored=None):
+    from jnp_bounds.primitives.composition import working_coefficient_layout
+
+    fixed, top = working_coefficient_layout(dim, degree) if stored is None else stored
+    return MixedIntervalPolynomial.create(
+        jnp.zeros((fixed,), dtype), ia.from_point(jnp.zeros((top,), dtype)), dim=dim
+    )
 
 
 def test_registry_contracts():
@@ -174,91 +176,25 @@ def test_registry_contracts():
     with pytest.raises(ValueError, match="already registered"):
         register_warp_only("test_identity", "test/identity")
 
-    from jnp_bounds.warp_kernels.common.primitive import WarpPrimitive
-    from jnp_bounds.warp_kernels.primitives.exp.enclosures import native, ratio, setup, top
 
-    for degrees in ((1,), (2,), (3,), (1, 3)):
-        primitive = WarpPrimitive(
-            "test_partial_exp", degrees, ratio=ratio, native=native, top=top, setup=setup
-        )
-        implementation = primitive.implementation()
-        assert tuple(spec.degree for spec in implementation.enclosures) == degrees
-        assert (
-            tuple(row.degree for row in implementation.algorithm("generic").capabilities) == degrees
-        )
-        assert primitive.implementation(compositions=()).compositions == ()
-
-
-@pytest.mark.parametrize("primitive", sorted(PRIMITIVES))
-def test_provider_capabilities(primitive):
-    """Every shared-suite primitive: native dtypes, its declared algorithms bind its
-    registered enclosure on their layouts and reject the others."""
-    reference = PRIMITIVES[primitive]
+@pytest.mark.parametrize("case", sorted(PRIMITIVES))
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_provider_uses_same_plan_rows_on_both_backends(case, dtype):
+    reference = PRIMITIVES[case]
     primitive, params = reference.primitive, reference.params
-    compositions = WARP_COMPOSITIONS[primitive]
-    implementation = catalog.warp_implementation(catalog.get(primitive))
-    assert {spec.id for spec in implementation.compositions} == set(compositions)
-    with pytest.raises(NotImplementedError, match="dtype"):
-        get_enclosure(primitive, wp.float16, 2, params=params)
-    with pytest.raises(NotImplementedError, match="degree 4"):
-        get_enclosure(primitive, wp.float32, 4, params=params)
-    for algorithm in ALGORITHMS:
-        if algorithm not in compositions:
-            with pytest.raises(
-                NotImplementedError, match=f"no composition algorithm '{algorithm}'"
-            ):
-                get_composition_functions(
-                    wp.float32, 1, degree=2, primitive=primitive, algorithm=algorithm, params=params
-                )
-            continue
-        layouts = compositions[algorithm]
-        for dtype, degree, dim in product((wp.float32, wp.float64), (1, 2, 3), (1, 2, 3)):
-            options = {
-                "degree": degree,
-                "primitive": primitive,
-                "algorithm": algorithm,
-                "params": params,
-            }
-            if dim not in layouts.get(degree, ()):
-                with pytest.raises(NotImplementedError, match=f"degree-{degree} composition"):
-                    get_composition_functions(dtype, dim, **options)
-                continue
-            stages = get_composition_functions(dtype, dim, **options)
-            assert stages is get_composition_functions(dtype, dim, **options)
-            assert stages.enclose is get_enclosure(primitive, dtype, degree, params=params)
-
-
-@pytest.mark.parametrize("dtype", [wp.float32, wp.float64])
-def test_specialized_pow_parameters_and_generic_stage_identity(dtype):
-    for exponent, native in (
-        (-1.0, "pow"),
-        (-1.0, "reciprocal"),
-        (0.5, "pow"),
-        (0.5, "sqrt"),
-        (-2.0, "pow"),
-    ):
-        params = (("exponent", exponent), ("native", native))
-        stages = get_composition_functions(
-            dtype, 1, degree=2, primitive="pow", algorithm="specialized", params=params
+    for degree, dim in product((1, 2, 3), repeat=2):
+        inner = _layout_polynomial(degree, dim, dtype)
+        jax_plan = dispatch.plan(
+            primitive, inner, dispatch.Selection(degree, dim, "specialized"), params
         )
-        generic = get_composition_functions(
-            dtype, 1, degree=2, primitive="pow", algorithm="generic", params=params
+        warp = warp_plan(
+            inner, primitive=primitive, degree=degree, algorithm="specialized", params=params
         )
-        assert stages is get_composition_functions(
-            dtype, 1, degree=2, primitive="pow", algorithm="specialized", params=params
+        assert (warp.base, warp.candidates, warp.arithmetic) == (
+            jax_plan.base,
+            jax_plan.candidates,
+            jax_plan.arithmetic,
         )
-        assert stages.enclose is get_enclosure("pow", dtype, 2, params=params)
-        assert stages.checked is not generic.checked
-        assert (stages.value_range is not None) == (exponent >= 0 or exponent == -1.0)
-        for degree, dim, expected in (
-            (2, 1, "specialized"),
-            (2, 2, "specialized"),
-            (2, 3, "specialized"),
-            (1, 1, "generic"),
-            (3, 1, "generic"),
-        ):
-            selection = dispatch.Selection(degree, dim, algorithm="specialized", backend="warp")
-            assert dispatch.warp_algorithm("pow", selection, dtype, params) == expected
 
 
 @pytest.mark.parametrize("representation", [Interval, MidpointRadius])
@@ -270,46 +206,32 @@ def test_storage_codec_uses_interval_backend(representation):
     jax.tree.map(np.testing.assert_array_equal, rebuilt, value)
 
 
-@pytest.mark.parametrize(
-    "primitive,degree,dim,algorithm,selected",
-    [
-        ("softplus", 2, 1, "specialized", "specialized"),
-        ("softplus", 3, 3, "specialized", "generic"),
-        ("softplus", 2, 2, "generic", "generic"),
-        ("exp", 3, 2, "generic", "generic"),
-        ("exp", 2, 3, "specialized", "specialized"),
-        ("exp", 1, 2, "specialized", "generic"),
-        ("exp", 3, 1, "specialized", "generic"),
-        ("log", 2, 2, "specialized", "specialized"),
-        ("log", 1, 1, "specialized", "generic"),
-        ("log", 3, 3, "specialized", "generic"),
-        ("sin", 2, 3, "specialized", "specialized"),
-        ("tanh", 2, 3, "specialized", "specialized"),
-        ("sigmoid", 2, 2, "specialized", "specialized"),
-        ("swish", 2, 3, "specialized", "specialized"),
-        ("gelu", 2, 2, "specialized", "specialized"),
-        ("cos", 1, 2, "generic", "generic"),
-        ("cos", 2, 1, "specialized", "specialized"),
-        ("sin", 3, 1, "generic", "generic"),
-        ("cos", 3, 3, "specialized", "generic"),
-        ("swish", 2, 1, "specialized", "specialized"),
-        ("swish", 3, 3, "generic", "generic"),
-        ("gelu", 1, 2, "specialized", "generic"),
-        ("gelu", 3, 1, "generic", "generic"),
-        ("log", 3, 3, "generic", "generic"),
-        *((primitive, 2, 2, "generic", "generic") for primitive in WARP_COMPOSITIONS),
-    ],
-)
-def test_warp_algorithm_follows_provider_capabilities(primitive, degree, dim, algorithm, selected):
-    """The requested algorithm where supported, else generic, as JAX falls back."""
-    arithmetic = TaylorEnclosureArithmetic(
-        degree,
-        Interval(-jnp.ones(dim), jnp.ones(dim)),
-        composition_implementation="warp",
-        composition_algorithm=algorithm,
+@pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
+def test_warp_composition_launch_dimension_limit(implementation):
+    params = ()
+    inner = MixedIntervalPolynomial.create(
+        jnp.ones(5), Interval(jnp.zeros(10), jnp.zeros(10)), dim=4
     )
-    params = next(spec.params for spec in PRIMITIVES.values() if spec.primitive == primitive)
-    assert dispatch.warp_algorithm(primitive, arithmetic.selection, jnp.float32, params) == selected
+    warp = dispatch.Selection(2, 4, "specialized", implementation)
+    jax_selection = dispatch.Selection(2, 4, "specialized")
+    assert not dispatch.supports_warp_enclosure("sin", warp, params)
+    with pytest.raises(NotImplementedError, match="dimension 4"):
+        dispatch.plan("sin", inner, warp, params)
+    assert dispatch.plan("sin", inner, jax_selection, params).base == "path"
+
+
+def test_warp_register_graph_cache_excludes_launch_metadata():
+    from dataclasses import replace
+
+    from jnp_bounds.warp_kernels.composition import bind
+
+    real = jnp.ones(2, dtype=jnp.float32)
+    inner = MixedIntervalPolynomial.create(real, Interval(real[:1], real[:1]), dim=1)
+    choice = dispatch.Selection(2, 1, "specialized", "warp")
+    plan = dispatch.plan("sin", inner, choice)
+    provider = catalog.get("sin")
+    other = replace(plan, stored=(2, 0), launch="fused", epilogue="affine")
+    assert bind(plan, provider) is bind(other, provider)
 
 
 @pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
@@ -329,12 +251,15 @@ def test_unsupported_warp_composition_raises(implementation):
 
     with pytest.raises(ValueError, match="dimensions must match"):
         compose_enclosure(
+            warp_plan(
+                inner,
+                primitive="softplus",
+                algorithm="specialized",
+                degree=2,
+                fused=implementation == "warp_fused",
+            ),
             inner,
             Interval(-jnp.ones(2), jnp.ones(2)),
-            primitive="softplus",
-            algorithm="specialized",
-            degree=2,
-            fused=implementation == "warp_fused",
         )
 
 
@@ -432,8 +357,8 @@ def test_registered_storage_composes_without_primitive_changes(dtype, fused):
         dim=1,
     )
     options = {"fused": fused, "primitive": "softplus", "algorithm": "specialized"}
-    actual = jax.jit(lambda p: compose_enclosure(p, region, **options))(encoded)
-    expected = jax.jit(lambda p: compose_enclosure(p, region, **options))(endpoint)
+    actual = jax.jit(lambda p: compose_enclosure(warp_plan(p, **options), p, region))(encoded)
+    expected = jax.jit(lambda p: compose_enclosure(warp_plan(p, **options), p, region))(endpoint)
     assert type(actual.interval_coeffs) is ReflectedStorage
     np.testing.assert_array_equal(actual.real_coeffs, expected.real_coeffs)
     jax.tree.map(
@@ -449,144 +374,6 @@ def test_registered_storage_composes_without_primitive_changes(dtype, fused):
         lambda p: ray_envelope_roots(p, jnp.ones(1, dtype), side=1, level=1, implementation="warp")
     )
     jax.tree.map(np.testing.assert_array_equal, roots(actual), roots(expected))
-
-
-def test_algorithms_declare_independent_capabilities():
-    from jnp_bounds.warp_kernels.common.composition import generic_composition_functions
-
-    register_warp_only(
-        "test_capabilities",
-        "test/capabilities",
-        CompositionAlgorithm(
-            "one",
-            generic_composition_functions,
-            (CompositionCapability(1, (1,), (wp.float32,)),),
-        ),
-        CompositionAlgorithm(
-            "two",
-            generic_composition_functions,
-            (CompositionCapability(1, (2,), (wp.float64,)),),
-        ),
-    )
-    for algorithm, dim, dtype in [("one", 1, wp.float32), ("two", 2, wp.float64)]:
-        assert get_composition_functions(
-            dtype, dim, degree=1, primitive="test_capabilities", algorithm=algorithm
-        )
-    for algorithm, dim, dtype in [
-        ("one", 2, wp.float32),
-        ("one", 1, wp.float64),
-        ("two", 2, wp.float32),
-    ]:
-        with pytest.raises(NotImplementedError, match="composition"):
-            get_composition_functions(
-                dtype, dim, degree=1, primitive="test_capabilities", algorithm=algorithm
-            )
-    # The generic and cheap Softplus algorithms have different dimension support.
-    assert (
-        get_composition_functions(
-            wp.float64, 3, degree=3, primitive="softplus", algorithm="generic"
-        ).unchecked
-        is None
-    )
-
-
-@cache
-def composition_only_retry_factory(dtype, dim, degree, enclose):
-    """Synthetic stages: marker output proves which branch ran, not enclosure math."""
-    assert dim == degree == 1
-    real = wp.types.vector(length=1, dtype=dtype)
-    top = wp.types.vector(length=2, dtype=dtype)
-    outer_type = enclosure_type(dtype, 1)
-    interval = dtype_to_vec2_map[dtype]
-
-    @wp.struct
-    class Context:
-        domain: interval
-        probe: dtype
-
-    @wp.func
-    def prepare(r: real, a: top, lo: real, hi: real) -> Context:
-        return Context(interval(r[0], r[0]), dtype(0))
-
-    @wp.func
-    def checked(r: real, a: top, lo: real, hi: real, outer: outer_type, ctx: Context):
-        return r, a, dtype(0)
-
-    @wp.func
-    def unchecked(r: real, a: top, lo: real, hi: real, outer: outer_type, ctx: Context):
-        result = real(r[0] + dtype(8))
-        probe = dtype(0)
-        if r[0] > dtype(0):
-            probe = dtype(wp.nan)
-        return result, a, probe
-
-    return CompositionFunctions(
-        enclose, TransferStages(prepare, checked), TransferStages(prepare, unchecked)
-    )
-
-
-@cache
-def identity_image_factory(dtype):
-    interval = dtype_to_vec2_map[dtype]
-
-    @wp.func
-    def image(value: interval) -> interval:
-        return value
-
-    return image
-
-
-register_warp_only(
-    "test_retry",
-    "test/retry",
-    CompositionAlgorithm(
-        "retry", composition_only_retry_factory, (CompositionCapability(1, (1,)),)
-    ),
-    value_range=identity_image_factory,
-)
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-@pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("fixed_only", [False, True])
-def test_composition_only_optimization_retries(dtype, fused, fixed_only):
-    from jnp_bounds.warp_kernels import compose_enclosure
-
-    functions = get_composition_functions(
-        wp.dtype_from_jax(dtype), 1, degree=1, primitive="test_retry", algorithm="retry"
-    )
-    assert functions.unchecked is not None
-    assert functions.checked.prepare is functions.unchecked.prepare
-    real = jnp.array([[-1.0, 1.0]], dtype=dtype)
-    points = jnp.array([[0.5, 0.5]], dtype=dtype)
-    top = Interval(points, points if fixed_only else jnp.ones_like(points))
-    if fixed_only:
-        inner = MixedIntervalPolynomial.create(
-            jnp.concatenate((real, points)), Interval(points[:0], points[:0]), dim=1
-        )
-    else:
-        inner = MixedIntervalPolynomial.create(real, top, dim=1)
-    region = Interval(jnp.array([-0.5], dtype=dtype), jnp.array([0.5], dtype=dtype))
-    actual, image = jax.jit(
-        lambda p: compose_enclosure(
-            p,
-            region,
-            fused=fused,
-            degree=1,
-            primitive="test_retry",
-            algorithm="retry",
-            return_value_range=True,
-        )
-    )(inner)
-    np.testing.assert_array_equal(actual.real_coeffs, [[7.0, 1.0]])
-    jax.tree.map(np.testing.assert_array_equal, actual.interval_coeffs, top)
-    # This provider's prepare context has no full range. The fallback encloses
-    # the original input polynomial on [-0.5, 0.5], even on the checked retry.
-    radius = 0.25 if fixed_only else 0.5
-    lower, upper = real[0] - radius, real[0] + radius
-    assert np.all(image.lower <= lower) and np.all(image.upper >= upper)
-    assert_close(image.lower, lower, n_ulp=1)
-    assert_close(image.upper, upper, n_ulp=1)
 
 
 @pytest.mark.parametrize("representation", [Interval, MidpointRadius, ScalarRadius])
@@ -626,17 +413,20 @@ def test_fixed_only_composition_normalizes_in_registers(
         region = Interval(jnp.full(dim, -0.25, real.dtype), jnp.full(dim, 0.5, real.dtype))
     backend = "warp_fused" if fused else "warp"
     plan = dispatch.plan("exp", inner, dispatch.Selection(degree, dim, "generic", backend))
-    assert isinstance(plan, dispatch.WarpPlan) and plan.fused == fused
+    assert (plan.launch == "fused") == fused
 
     def call(poly, region):
         return compose_enclosure(
+            warp_plan(
+                poly,
+                fused=fused,
+                degree=degree,
+                primitive="exp",
+                algorithm="generic",
+                image=with_range,
+            ),
             poly,
             region,
-            fused=fused,
-            degree=degree,
-            primitive="exp",
-            algorithm="generic",
-            return_value_range=with_range,
         )
 
     compiled = jax.jit(call)
@@ -653,14 +443,14 @@ def test_fixed_only_composition_normalizes_in_registers(
             assert eq.primitive.name == "reshape"
             coefficient_vars.update(eq.outvars)
     assert len(calls) == (1 if fused else 2)
-    assert [len(eq.invars) for eq in calls] == ([3] if fused else [3, 6])
+    assert [len(eq.invars) for eq in calls] == ([3] if fused else [3, 4])
     for eq in calls:
         assert all(0 not in v.aval.shape for v in eq.invars)
         operand = eq.invars[-1]
         assert operand in coefficient_vars
         assert operand.aval.shape == (stored, batch)
     assert dict(calls[-1].params["input_output_aliases"]) == (
-        {(2 if fused else 5): 0} if stored == fixed else {}
+        {(2 if fused else 3): 0} if stored == fixed else {}
     )
 
 
@@ -680,23 +470,29 @@ def test_composition_ffi_active_inputs(fused, fixed_only, with_bias, with_suppli
 
     def call(p, z, b, y):
         return compose_enclosure(
+            warp_plan(
+                p,
+                fused=fused,
+                primitive="exp",
+                algorithm="specialized",
+                bias=b,
+                supplied_range=y,
+                image=True,
+            ),
             p,
             z,
-            fused=fused,
-            primitive="exp",
-            algorithm="specialized",
             bias=b,
             supplied_range=y,
-            return_value_range=True,
         )
 
     program = jax.make_jaxpr(call)(inner, region, bias, actual).jaxpr
     shared = [(2, 1)] * 2 + [(batch,)] * with_bias + [(1, batch)] * (2 * with_supplied)
     coefficients = [(3, batch)] * (1 if fixed_only else 3)
+    second = shared[:-2] if with_supplied else shared
     expected = (
         [shared + coefficients]
         if fused
-        else [shared + coefficients, [*shared, (2, batch), (1, batch), (1, batch), *coefficients]]
+        else [shared + coefficients, [*second, (10, batch), *coefficients]]
     )
     calls = [eq for eq in program.eqns if eq.primitive.name == "ffi_call"]
     assert [[v.aval.shape for v in eq.invars] for eq in calls] == expected
@@ -717,19 +513,17 @@ def test_composition_ffi_active_inputs(fused, fixed_only, with_bias, with_suppli
         ("pow", "specialized", (("exponent", -1.0), ("native", "reciprocal"))),
     ],
 )
-def test_composition_value_range_reuses_context(monkeypatch, primitive, algorithm, params):
+def test_composition_value_range_reuses_parts(monkeypatch, primitive, algorithm, params):
     from jnp_bounds.warp_kernels import compose_enclosure
-    from jnp_bounds.warp_kernels.common import degree_reduction
 
     selection = {"primitive": primitive, "algorithm": algorithm, "params": params}
-    # Resolve the provider first. Building the wrapper must use its prepared
-    # context and must not request another polynomial range function.
-    get_composition_functions(wp.float32, 1, **selection)
 
     def unexpected_range(*args):
-        pytest.fail("The wrapper requested a second polynomial range function")
+        pytest.fail("The univariate quadratic uses the vertex range in parts")
 
-    monkeypatch.setattr(degree_reduction, "polynomial_range_function", unexpected_range)
+    from jnp_bounds.warp_kernels.composition import nodes
+
+    monkeypatch.setattr(nodes, "polynomial_range_function", unexpected_range)
     reciprocal = ("native", "reciprocal") in params
     # On [-1, 1], 4 + z has range [3, 5]. The reciprocal case uses
     # 2 + 2*z + z**2, with exact range [1, 5] although the box reaches zero.
@@ -743,7 +537,10 @@ def test_composition_value_range_reuses_context(monkeypatch, primitive, algorith
 
     def call(p, y):
         return compose_enclosure(
-            p, region, fused=True, supplied_range=y, return_value_range=True, **selection
+            warp_plan(p, fused=True, supplied_range=y, image=True, **selection),
+            p,
+            region,
+            supplied_range=y,
         )
 
     compiled = jax.jit(call)
@@ -764,7 +561,6 @@ def test_composition_value_range_reuses_context(monkeypatch, primitive, algorith
 @pytest.mark.parametrize("stored_degree,has_intervals", [(2, True), (4, False)])
 @pytest.mark.parametrize("backend", ["warp", "warp_fused"])
 def test_dispatch_rejects_unsupported_composition_layout(stored_degree, has_intervals, backend):
-    from jnp_bounds.warp_kernels import compose_enclosure
 
     dim, degree = 2, 3
     total = dim_degree_to_coeff_len_cache[dim, stored_degree]
@@ -773,16 +569,6 @@ def test_dispatch_rejects_unsupported_composition_layout(stored_degree, has_inte
     inner = MixedIntervalPolynomial.create(coeffs[:split], ia.from_point(coeffs[split:]), dim=dim)
     with pytest.raises(NotImplementedError, match="coefficient layout"):
         dispatch.plan("exp", inner, dispatch.Selection(degree, dim, "generic", backend))
-    message = "selected top degree" if has_intervals else "Input degree exceeds"
-    with pytest.raises(ValueError, match=message):
-        compose_enclosure(
-            inner,
-            Interval(-jnp.ones(dim, coeffs.dtype), jnp.ones(dim, coeffs.dtype)),
-            fused=backend == "warp_fused",
-            degree=degree,
-            primitive="exp",
-            algorithm="generic",
-        )
 
 
 def test_builder_cache_keys_are_canonical():
@@ -790,8 +576,8 @@ def test_builder_cache_keys_are_canonical():
 
     from jnp_bounds.warp_kernels.common.degree_reduction import range_stage
     from jnp_bounds.warp_kernels.orchestration import (
+        build_composition_kernel,
         build_cubic_bound_kernel,
-        build_kernel,
         build_quadratic_distance_kernel,
         build_ray_roots_kernel,
         build_stage_kernel,
@@ -800,28 +586,26 @@ def test_builder_cache_keys_are_canonical():
     batch = prod((64, 1024))
     layout = (2, 1)
     for dtype, native in [(jnp.float32, wp.float32), (jnp.float64, wp.float64)]:
-        options: dict[str, Any] = {
-            "primitive": "softplus",
-            "algorithm": "specialized",
-            "return_jax_ffi_flag": False,
-        }
-        kernel = build_kernel(batch, dtype, 1, interval_representation="endpoints", **options)
-        assert kernel is build_kernel(
+        inner = _layout_polynomial(2, 1, dtype, layout)
+        plan = warp_plan(inner, primitive="softplus", algorithm="specialized")
+        options = {"return_jax_ffi_flag": False}
+        kernel = build_composition_kernel(
+            plan, batch, interval_representation="endpoints", **options
+        )
+        assert kernel is build_composition_kernel(
+            plan,
             prod((1024, 64)),
-            native,
-            1,
-            compute_dtype=dtype,
+            compute_dtype=native,
             interval_representation=Interval,
             region_representation="endpoints",
             vector_features=4,
             region_radius_dim=1,
             region_radius_features=4,
-            stored=layout,
             **options,
         )
-        assert kernel is not build_kernel(batch + 1, dtype, 1, **options)
-        assert kernel is not build_kernel(
-            batch, dtype, 1, region_representation=MidpointRadius, **options
+        assert kernel is not build_composition_kernel(plan, batch + 1, **options)
+        assert kernel is not build_composition_kernel(
+            plan, batch, region_representation=MidpointRadius, **options
         )
 
         stage_args = (1, batch, (layout,), (("shared", 1),))
@@ -1005,17 +789,8 @@ def test_coefficient_writer_returns_compact_components_only(representation, monk
 )
 def test_specialized_transfer_uses_supplied_range(fused, primitive, degree, dim, real, top, actual):
     from jnp_bounds.warp_kernels import compose_enclosure
-    from jnp_bounds.warp_kernels.common.composition import generic_composition_functions
 
     params = (("exponent", -1.0), ("native", "reciprocal")) if primitive == "pow" else ()
-    if degree == 1:
-        stages = get_composition_functions(
-            wp.float32, dim, primitive=primitive, degree=degree, algorithm="specialized"
-        )
-        assert (
-            stages.checked
-            is generic_composition_functions(wp.float32, dim, degree, stages.enclose).checked
-        )
 
     fixed = jnp.asarray(real, jnp.float32)
     count = dim_degree_to_coeff_len_cache[dim, degree] - len(real)
@@ -1029,13 +804,17 @@ def test_specialized_transfer_uses_supplied_range(fused, primitive, degree, dim,
 
     def compose(supplied_range):
         return compose_enclosure(
+            warp_plan(
+                inner,
+                fused=fused,
+                degree=degree,
+                primitive=primitive,
+                algorithm="specialized",
+                params=params,
+                supplied_range=supplied_range,
+            ),
             inner,
             region,
-            fused=fused,
-            degree=degree,
-            primitive=primitive,
-            algorithm="specialized",
-            params=params,
             supplied_range=supplied_range,
         )
 

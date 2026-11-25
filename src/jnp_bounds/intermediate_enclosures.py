@@ -250,8 +250,9 @@ def supports_batched(
     return (
         binding is not None
         and arithmetic.composition_implementation in ("warp", "warp_fused")
-        and dispatch.warp_algorithm(binding.primitive, arithmetic.selection, params=binding.params)
-        is not None
+        and dispatch.supports_warp_enclosure(
+            binding.primitive, arithmetic.selection, binding.params
+        )
     )
 
 

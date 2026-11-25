@@ -6,9 +6,32 @@ from typing import Literal
 
 import numpy as np
 
+from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
+
 Transfer = Literal["generic", "path", "centered", "reciprocal", "cubic"]
-StoredLayout = Literal["mixed", "padded", "interval_top"]
+Arithmetic = Literal["checked", "fast_then_checked"]
 Params = tuple[tuple[str, Hashable], ...]
+
+
+def working_coefficient_layout(dim: int, degree: int) -> tuple[int, int]:
+    """Fixed coefficients below degree d and interval coefficients at degree d."""
+    fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
+    return fixed, dim_degree_to_coeff_len_cache[dim, degree] - fixed
+
+
+def range_rule(dim: int, degree: int) -> str:
+    """Range evaluator for the working monomial layout, shared by both backends."""
+    if degree == 2:
+        return "quadratic_extrema" if dim == 1 else "quadratic_box"
+    if (degree, dim) == (3, 1):
+        return "scalar_cubic"
+    return "monomial_box"
+
+
+def supports_coefficient_layout(stored: tuple[int, int], target: tuple[int, int]) -> bool:
+    """Whether fixed rows can be padded and promoted to the working layout."""
+    num_real, num_intv = stored
+    return stored == target or (num_intv == 0 and 0 < num_real <= sum(target))
 
 
 @dataclass(frozen=True)
@@ -19,34 +42,13 @@ class Rule:
     base: Transfer
     candidates: tuple[str, ...] = ()
     dimensions: tuple[int, ...] = ()
-    layout: StoredLayout = "mixed"
-    # Pack comparison boxes into the input storage when the transfer demands it.
-    pack_output: bool = False
-    minimum_dimension: int = 1
     when: Callable[[np.dtype, Params], bool] | None = None
+    arithmetic: Arithmetic = "checked"
 
-    def supports(
-        self,
-        degree: int,
-        dim: int,
-        stored: tuple[int, int],
-        fixed: int,
-        top: int,
-        dtype,
-        params: Params,
-    ) -> bool:
-        real, interval = stored
+    def supports(self, degree: int, dim: int, dtype, params: Params) -> bool:
         return (
             self.degree == degree
-            and dim >= self.minimum_dimension
             and (not self.dimensions or dim in self.dimensions)
-            and (
-                (
-                    real == fixed
-                    and (interval == top or (interval == 0 and self.layout != "interval_top"))
-                )
-                or (self.layout == "padded" and interval == 0 and 0 < real <= fixed + top)
-            )
             and (self.when is None or self.when(dtype, params))
         )
 
@@ -66,7 +68,6 @@ class CompositionPlan:
     candidates: tuple[str, ...]
     image: bool
     supplied_range: bool
-    layout: StoredLayout = "mixed"
-    pack_output: bool = False
+    arithmetic: Arithmetic = "checked"
     epilogue: Literal["affine"] | None = None
     launch: Literal["fused", "unfused"] = "unfused"

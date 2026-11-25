@@ -35,7 +35,7 @@ _BACKENDS = [
 def test_public_reciprocal_spellings_and_native_coefficients(
     dtype, degree, compiled, spelling, monkeypatch
 ):
-    """Common reciprocal spellings retain their native fixed coefficients."""
+    """Check fixed terms and containment against compiled native JAX."""
     from unittest.mock import Mock
 
     from jnp_bounds.jax_enclosures.primitives.pow import candidates
@@ -52,7 +52,9 @@ def test_public_reciprocal_spellings_and_native_coefficients(
     bound_fn = ab.taylor_bounds(forward, degree, composition_algorithm="specialized")
     build = lambda center: bound_fn(center, trust_region_size=dtype(0.5))
     build = jax.jit(build) if compiled else build
-    reference = jax.jit(forward) if compiled else forward
+    # Composition uses compiled native JAX even for an eager caller.
+    # Eager f64 float pow can differ by one ULP at the center.
+    reference = jax.jit(forward)
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
     for center in (-1.25, 1.25):
         x0 = jnp.asarray([center], dtype)
@@ -74,6 +76,38 @@ def test_public_reciprocal_spellings_and_native_coefficients(
             )
     assert (implementation.call_count > 0) == (degree == 2)
     check.finish()
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("degree", [2, 3])
+def test_float_pow_fixed_matches_compiled_native_at_reciprocal_centers(degree):
+    if jax.default_backend() != "gpu":
+        pytest.skip("Warp JAX FFI requires CUDA")
+
+    def forward(x):
+        return x**-1.0
+
+    def builder(backend):
+        bounds = ab.taylor_bounds(
+            forward,
+            degree,
+            composition_algorithm="specialized",
+            composition_implementation=backend,
+        )
+        return lambda x: bounds(x, trust_region_size=jnp.float64(0.5))
+
+    eager = builder("jax")
+    compiled = jax.jit(eager)
+    warp = builder("warp")
+    fused = builder("warp_fused")
+    reference = jax.jit(forward)
+    for center in (-1.25, 1.25):
+        x = jnp.asarray([center], jnp.float64)
+        fixed = np.asarray(eager(x).polynomial_enclosure.real_coeffs)
+        np.testing.assert_array_equal(fixed[0], reference(x))
+        for build in (compiled, warp, fused):
+            other = np.asarray(build(x).polynomial_enclosure.real_coeffs)
+            np.testing.assert_array_equal(other.view(np.uint64), fixed.view(np.uint64))
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])

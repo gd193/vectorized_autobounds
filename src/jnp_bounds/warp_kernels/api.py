@@ -1,24 +1,26 @@
 """Warp entry points used by the rest of jnp_bounds."""
 
-from functools import partial
 from math import prod
 from numbers import Integral
 
 import jax.numpy as jnp
 import warp as wp
 
+from jnp_bounds.primitives.composition import (
+    supports_coefficient_layout,
+    working_coefficient_layout,
+)
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
-from .common.io.enclosures import supports_coefficient_layout
 from .common.io.intervals import interval_codec
+from .orchestration import build_composition_kernel as build_composition_kernel
 from .orchestration import build_cubic_bound_kernel as build_cubic_bound_kernel
 from .orchestration import build_enclosure_kernel as build_enclosure_kernel
-from .orchestration import build_kernel as build_kernel
 from .orchestration import build_quadratic_distance_kernel as build_quadratic_distance_kernel
 from .orchestration import build_ray_roots_kernel as build_ray_roots_kernel
 from .orchestration import build_stage_kernel as build_stage_kernel
+from .orchestration import composition_reads_supplied
 from .registry import get_enclosure as get_enclosure
-from .registry import resolve_composition
 
 
 def _region_columns(lower, upper, shape):
@@ -274,47 +276,25 @@ def polynomial_range(poly, lower, upper, *, batched=False):
     )
 
 
-def get_composition_functions(
-    dtype, dim, degree=2, *, primitive, algorithm, provider=None, params=()
-):
-    return resolve_composition(primitive, dtype, dim, degree, algorithm, provider, params)
-
-
 def compose_enclosure(
+    plan,
     inner,
     region,
     *,
-    fused,
     compute_dtype=None,
     batched=False,
     bias=None,
     prepare_matmul=0,
     supplied_range=None,
-    return_value_range=False,
-    degree=2,
-    primitive,
-    algorithm,
-    provider=None,
-    params=(),
 ):
-    """JAX-facing adapter; reshape/broadcast only, no duplicate device math.
-
-    prepare_matmul returns a PreparedMatmulPolynomial for the next dot, not
-    an enclosure. Its Q buffer must not be interpreted as an interval radius.
-    supplied_range independently encloses the actual argument. Eligible stages
-    intersect it with their full polynomial range inside the kernel.
-    return_value_range also returns the primitive's interval image, computed in
-    the composition launch. Without supplied_range its input range is computed
-    from the polynomial in that launch. Separate endpoint buffers need no pack.
-    Fixed-only coefficients are read as stored. The kernel fills missing terms
-    with zeros and promotes fixed top-degree terms to point intervals in registers.
-    With batched=True, coefficients are [C,B,...] and regions [B,D]; only
-    the small region buffer is transposed, never the coefficient arrays.
-    """
+    """Launch the plan using coefficient-major input buffers and the input codec."""
     from jnp_bounds import interval_arithmetic as ia
     from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
     from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
+    degree, fused = plan.degree, plan.launch == "fused"
+    if plan.supplied_range != (supplied_range is not None):
+        raise ValueError("Plan must match the supplied range")
     # Metadata-only checks run while constructing/tracing the call. No validation
     # kernels or device-side dispatch are introduced at the FFI boundary.
     if not isinstance(degree, Integral) or isinstance(degree, bool) or degree < 1:
@@ -350,9 +330,10 @@ def compose_enclosure(
         raise ValueError("Region trailing dimensions must broadcast to coefficient data")
     if inner.degree > degree:
         raise ValueError("Input degree exceeds the selected composition degree; reduce explicitly")
-    num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
-    n = dim_degree_to_coeff_len_cache[(dim, degree)] - num_real
+    num_real, n = working_coefficient_layout(dim, degree)
     stored = (inner.num_real_coeffs, inner.num_interval_coeffs)
+    if (stored, dim, dtype) != (plan.stored, plan.dim, plan.dtype):
+        raise ValueError("Plan must match coefficient metadata")
     if not supports_coefficient_layout(stored, (num_real, n)):
         if stored[1]:
             raise ValueError(
@@ -391,31 +372,30 @@ def compose_enclosure(
             lower.reshape(stored[1], batch),
             upper.reshape(stored[1], batch // vector_features),
         )
-    build = partial(
-        build_kernel,
-        primitive=primitive,
-        algorithm=algorithm,
-        provider=provider,
-        params=params,
+    launch = build_composition_kernel(
+        plan,
+        batch,
         compute_dtype=compute_dtype,
         region_features=region_features,
-        stored=stored,
         bias_size=bias_size,
-        supplied_range=supplied_range is not None,
         prepare_matmul=prepare_matmul,
-        degree=degree,
         interval_representation=codec.representation,
         vector_features=vector_features,
         **region_options,
     )
-    if not fused:
-        outer = build(batch, dtype, dim, "enclose")(*shared_inputs, *coeff_inputs)
-        shared_inputs += tuple(outer)
-    result = build(
-        batch, dtype, dim, "fused" if fused else "compose", return_value_range=return_value_range
-    )(*shared_inputs, *coeff_inputs)
+    if fused:
+        result = launch(*shared_inputs, *coeff_inputs)
+    else:
+        scalar, compose = launch
+        (handoff,) = scalar(*shared_inputs, *coeff_inputs)
+        read_inputs = (
+            shared_inputs[:-2]
+            if plan.supplied_range and not composition_reads_supplied(plan)
+            else shared_inputs
+        )
+        result = compose(*read_inputs, handoff, *coeff_inputs)
     r, lo, hi = result[:3]
-    image = Interval(*(x.reshape(shape) for x in result[3:])) if return_value_range else None
+    image = Interval(*(x.reshape(shape) for x in result[3:])) if plan.image else None
     if prepare_matmul:
         output = PreparedMatmulPolynomial(
             r.reshape(num_real, *shape),
@@ -433,7 +413,7 @@ def compose_enclosure(
             ),
             dim=dim,
         )
-    return (output, image) if return_value_range else output
+    return (output, image) if plan.image else output
 
 
 def ray_envelope_roots(poly, direction, *, side, domain, lower_open, level):

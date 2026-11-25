@@ -8,6 +8,10 @@ Its image is the public propagated range from a separate image-enabled call,
 or the primary output polynomial's range if the provider supplies no image.
 The separate call keeps historical image propagation from changing which
 argument range the primary composition receives.
+
+Capture once with the save command. The diff command can evaluate the working
+tree or read an existing capture with --actual-label. Use --reference-backend
+to compare matching cases across backends.
 """
 
 import argparse
@@ -69,10 +73,11 @@ def polynomial(degree, dim, dtype):
 
 
 def inputs(grid):
-    if grid == "standard":
+    if grid in ("standard", "all"):
         for degree, dim, dtype in product((1, 2, 3), (1, 2, 3), ("float32", "float64")):
             yield degree, dim, dtype, None, None
-        return
+        if grid == "standard":
+            return
     layouts = ("affine", "fixed", "midpoint_radius", "scalar_radius")
     for dim, dtype, layout in product((1, 2, 3), ("float32", "float64"), layouts):
         # Check every primitive in the scalar layout matrix and representative
@@ -140,7 +145,9 @@ def evaluate(backend, grid="standard"):
                 )
                 if layout is not None:
                     compose = arithmetic.get_elementwise_fun(primitive, params=params)
-                    captures_image = catalog.get(primitive).jax.value_range is not None
+                    captures_image = (
+                        backend != "jax" or catalog.get(primitive).jax.value_range is not None
+                    )
                 for has_range, actual in ((False, None), (True, supplied)):
                     key = f"{case}/degree{degree}/dim{dim}/{dtype}/Y{int(has_range)}/{algorithm}/{backend}"
                     if layout is not None:
@@ -183,13 +190,14 @@ def ulp(a, b):
     return int(np.max(np.maximum(x, y) - np.minimum(x, y), initial=0))
 
 
-def compare(key, actual, reference):
+def compare(key, actual, reference, reference_key=None):
+    reference_key = key if reference_key is None else reference_key
     same_storage = "storage" not in actual or np.array_equal(
-        actual["storage"], reference[f"{key}/storage"]
+        actual["storage"], reference[f"{reference_key}/storage"]
     )
     equal = True
     for field, a in actual.items():
-        b = reference[f"{key}/{field}"]
+        b = reference[f"{reference_key}/{field}"]
         if field == "storage":
             same = np.array_equal(a, b)
             equal &= same
@@ -222,12 +230,12 @@ def compare(key, actual, reference):
             if np.any(valid):
                 summary += f" width_ratio_min/max={ratio[valid].min():.9g}/{ratio[valid].max():.9g}"
         print(f"{key}/{field} {summary}")
-    top, old_top = actual["top"], reference[f"{key}/top"]
+    top, old_top = actual["top"], reference[f"{reference_key}/top"]
     if top.shape == old_top.shape and top.dtype == old_top.dtype:
         bits = np.dtype(f"uint{top.dtype.itemsize * 8}")
         changed = np.any(top.view(bits) != old_top.view(bits), axis=(0, 1))
         finite, old_finite = (np.all(np.isfinite(x), axis=(0, 1)) for x in (top, old_top))
-        real, old_real = actual["real"], reference[f"{key}/real"]
+        real, old_real = actual["real"], reference[f"{reference_key}/real"]
         fixed_changed = (
             np.any(real.view(bits) != old_real.view(bits), axis=0)
             if real.shape == old_real.shape and real.dtype == old_real.dtype == top.dtype
@@ -255,6 +263,24 @@ def compare(key, actual, reference):
     return equal
 
 
+def _in_grid(case, grid):
+    extended = len(case.split("/")) == 8
+    return grid == "all" or extended == (grid == "extended")
+
+
+def _captured_cases(path, grid):
+    with np.load(path, allow_pickle=False) as data:
+        keys = (name.removesuffix("/real") for name in data.files if name.endswith("/real"))
+        for key in keys:
+            if not _in_grid(key, grid):
+                continue
+            fields = ("real", "top", "image", "storage")
+            yield (
+                key,
+                {field: data[f"{key}/{field}"] for field in fields if f"{key}/{field}" in data},
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("save", "diff"))
@@ -262,20 +288,30 @@ def main():
     parser.add_argument("--backend", choices=BACKENDS, action="append")
     parser.add_argument(
         "--grid",
-        choices=("standard", "extended"),
+        choices=("standard", "extended", "all"),
         default="standard",
-        help="Use the standard matrix or its JAX layout/storage supplement.",
+        help="Use the standard matrix, its layout/storage supplement, or both.",
     )
+    parser.add_argument(
+        "--actual-label", help="Compare this saved capture instead of rerunning it."
+    )
+    parser.add_argument("--reference-backend", choices=BACKENDS)
     args = parser.parse_args()
-    if Path(args.label).name != args.label or args.label in ("", ".", ".."):
-        parser.error("label must be a single directory name")
+    if args.mode != "diff" and (args.actual_label or args.reference_backend):
+        parser.error("Capture comparisons require diff mode")
+    for label in (args.label, args.actual_label):
+        if label is not None and (Path(label).name != label or label in ("", ".", "..")):
+            parser.error("label must be a single directory name")
     backends = args.backend or BACKENDS
-    if args.grid == "extended" and tuple(backends) != ("jax",):
-        parser.error("the extended grid requires --backend jax")
     jax.config.update("jax_enable_x64", True)
     for backend in backends:
-        path = ROOT / args.label / f"{backend}.npz"
-        cases = evaluate(backend, args.grid)
+        reference_backend = args.reference_backend or backend
+        path = ROOT / args.label / f"{reference_backend}.npz"
+        cases = (
+            _captured_cases(ROOT / args.actual_label / f"{backend}.npz", args.grid)
+            if args.actual_label
+            else evaluate(backend, args.grid)
+        )
         if args.mode == "save":
             arrays = {
                 f"{key}/{field}": value for key, case in cases for field, value in case.items()
@@ -286,16 +322,21 @@ def main():
             print(f"Saved {sum(key.endswith('/real') for key in arrays)} cases to {path}")
         else:
             with np.load(path, allow_pickle=False) as reference:
-                pending = set(reference.files)
+                pending = {
+                    name for name in reference.files if _in_grid(name.rsplit("/", 1)[0], args.grid)
+                }
                 differences = 0
                 for key, case in cases:
-                    fields = {f"{key}/{field}" for field in case}
+                    key_parts = key.split("/")
+                    key_parts[6] = reference_backend
+                    reference_key = "/".join(key_parts)
+                    fields = {f"{reference_key}/{field}" for field in case}
                     missing = fields - pending
                     if missing:
                         print(f"{key} missing fields in reference: {sorted(missing)}")
                         differences += 1
                     else:
-                        differences += not compare(key, case, reference)
+                        differences += not compare(key, case, reference, reference_key)
                     pending -= fields
                 print(
                     f"{backend}: {differences} differing cases, {len(pending)} reference-only arrays"

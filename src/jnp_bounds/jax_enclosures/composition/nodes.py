@@ -9,6 +9,7 @@ import jax.numpy as jnp
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.jax_enclosures.composition.parts import _hull, _point
+from jnp_bounds.polynomial_layout import quadratic_layout
 from jnp_bounds.types import Interval, MixedIntervalPolynomial, ScalarRadius
 
 
@@ -39,7 +40,11 @@ def select(base, *candidates, region):
     """
 
     def score(box):
-        return jnp.sum((ia.upper(box) - ia.lower(box)) * region, axis=0)
+        terms = (ia.upper(box) - ia.lower(box)) * region
+        total = jnp.zeros_like(terms[0])
+        for term in terms:
+            total = total + term
+        return total
 
     current = base
     for candidate in candidates:
@@ -54,11 +59,21 @@ def select(base, *candidates, region):
 
 def fixed(native, prepared, degree):
     """Compose the native Taylor terms below degree d, independently of U."""
+    if degree == 1:
+        return native[:1]
+    real = prepared.inner.real_coeffs
     if degree == 2:
-        return jnp.concatenate((native[:1], native[1] * prepared.inner.real_coeffs[1:]))
+        return jnp.concatenate((native[:1], native[1] * real[1:]))
     s, k = native[1:3]
-    g, h = prepared.inner.real_coeffs[1:3]
-    return jnp.stack((native[0], s * g, s * h + k * g * g))
+    dim = prepared.inner.dim
+    axes, pairs = quadratic_layout(dim)
+    g, h = real[1 : dim + 1], real[dim + 1 :]
+    left = jnp.asarray(tuple(axes.index(i) for i, _ in pairs))
+    right = jnp.asarray(tuple(axes.index(j) for _, j in pairs))
+    curvature = (k * g[left]) * g[right]
+    multiplicity = jnp.where(left == right, 1, 2).reshape((-1,) + (1,) * (real.ndim - 1))
+    curvature = curvature * multiplicity
+    return jnp.concatenate((native[:1], s * g, s * h + curvature))
 
 
 def generic(enclose, native, prepared, degree):
@@ -86,6 +101,7 @@ class PathHooks:
     product: Callable = ia.multiply
     add: Callable = ia.add
     finish: Callable | None = None
+    representation: type | None = None
 
 
 def path(hooks, enclose, prepared, native, real):
@@ -190,6 +206,7 @@ def monotone_path(coefficient_bounds, slope, domain_valid):
         ia.multiply_finite_normal,
         ia.add_finite_normal,
         finish,
+        Interval,
     )
 
 

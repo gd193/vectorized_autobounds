@@ -1,23 +1,22 @@
 # Degree-two composition in nonlinear chains
 
-`composition_algorithm="specialized"` selects the registered specialized
-composers; unsupported parameter/degree/dimension combinations use generic
-composition where the backend supports it. Select `composition_implementation`
+`composition_algorithm="specialized"` selects from the shared plan table.
+Unsupported specialized layouts plan generic where the backend supports it. Select `composition_implementation`
 as `"jax"`, `"warp"` (separate enclosure/composition), or `"warp_fused"`.
 The purpose is to reduce avoidable nonlinear coefficient growth. Dependence
 lost through successive matrix layers remains a separate problem.
 
 ## Implemented coverage and remaining work
 
-Here `d` is polynomial degree and `D` is input dimension, not batch size.
-Both f32 and f64 have the same declared coverage.
+Here `d` is polynomial degree and `D` is input dimension. Both f32 and f64
+select the same transfer rows from normalized layouts.
 
-| Degree-two family | JAX | Warp |
+| Degree-two family | Base | Candidates |
 | --- | --- | --- |
-| exp, log | Every positive D | D=1–3 |
-| Softplus, tanh, sigmoid, sin, cos, SiLU, exact GELU | Every positive D | D=1–3 |
-| Reciprocal (`pow` exponent -1, native pow or reciprocal) | Every positive D | D=1–3 |
-| sqrt, rsqrt, real cbrt, other supported powers | Every positive D | D=1–3 |
+| exp and the activation families | Path | Softplus scalar in D=1, Softplus convex in D=2–3 |
+| log | Path | Centered |
+| Reciprocal (native pow, reciprocal and integer power) | Rational | Extrema in D=1 |
+| Other supported powers | Centered | Inverse map and endpoint curvature when available |
 
 For powers of `u=c+l+q`, let `S` and `Q` be the scalar degree-one and
 degree-two remainder ratios centered at `c`, both bounded on the actual input
@@ -26,23 +25,20 @@ is `Q*l²+(S+Q*l)*q`. This needs no domain check on the auxiliary value
 `c+l`. Each native spelling retains its scalar domain restrictions.
 Positive noninteger powers also bound the inverse-map residual and the
 remainders at the two endpoint curvatures of the inner quadratic. Each
-candidate replaces the current coefficient box only when all packed intervals
-are at least as narrow. Reciprocal keeps its rational formulas. Nonnegative
-powers and reciprocal propagate their output image to the next operation.
-Fused Warp computes the image and all applicable candidates in the same launch.
+candidate replaces the current box when it is finite and its extent-weighted
+width is strictly smaller. Ties keep the current box. A finite candidate can
+also replace a non-finite current box. Fused Warp evaluates the requested
+image and all applicable candidates in one launch.
 
-Exp/log and powers normalize fixed quadratic monomial inputs. Other JAX
-composers have narrower layout contracts: shared activation transfers require
-D+1 fixed terms and zero or a complete interval quadratic block; D=1 Softplus
-requires an interval quadratic term, and reciprocal accepts affine/mixed input.
-Warp normalizes supported fixed layouts. Non-monomial bases and Warp D>=4 are
-backend/layout gaps, not just missing formula registrations.
+Shared layout eligibility accepts stored fixed coefficients through degree
+`d` or a full mixed layout. Normalization pads missing rows with zero and
+promotes stored fixed top terms to point intervals. Warp normalizes in its
+device reader. JAX normalizes in `parts`. Final interval storage follows the
+input type and ScalarRadius feature grouping.
 
-Outside degree two, the specializations are Softplus degree three at D=1
-(JAX/Warp) and degree one at D=1–3 (Warp). The other supported degree-one/three
-cases use generic composition. Integer powers implemented by polynomial
-arithmetic are separate from this provider inventory. Approximate GELU uses
-its tanh graph rather than a separate provider.
+Softplus has a scalar cubic transfer in D=1. Other supported degree-one and
+degree-three cases use generic composition. Approximate GELU follows its
+tanh graph.
 
 ## Mathematical contract and transfer
 
@@ -124,17 +120,34 @@ also remain research variants; their derivations are in the archive below.
 ## Implementation and validation
 
 JAX assembly lives in [composition/nodes.py](../src/jnp_bounds/jax_enclosures/composition/nodes.py).
-Warp reuses [common/composition.py](../src/jnp_bounds/warp_kernels/common/composition.py).
+Warp mirrors the graph in [warp_kernels/composition](../src/jnp_bounds/warp_kernels/composition).
 Primitive modules supply scalar math; shared interval utilities and coefficient
 I/O handle arithmetic and storage. Range state adds two endpoints per output,
 propagated through input, affine, arithmetic and shape rules. Providers without
 an image rule drop that state; a polynomial range is derived when needed.
 Point-matrix range transport uses the existing interval matmul infrastructure.
 
-Warp computes the scalar enclosure, composition and supported interval image in
-one fused launch, including a missing input range. Unfused mode updates the
-range in its composition launch. Separate endpoint buffers avoid an additional
-image/packing launch. Factories cache setup by dtype, layout and primitive parameters.
+The shared range rule computes the polynomial range once, evaluates endpoint
+coefficient polynomials and relevant vertices for a univariate quadratic,
+and intersects that range with any supplied interval. The admitted range feeds
+the transfer and the image. The reciprocal extrema candidate also reuses the
+natural range for its unrestricted sign certificate.
+
+Fused Warp computes the elemental enclosure, composition and supported image in
+one launch. Unfused Warp passes a packed payload at the elemental cut, including
+the prepared range. Generic Warp reduces powers stepwise. Generic JAX composes
+the full polynomial before reducing it.
+
+For a normalized polynomial, both backends return the fixed prefix from
+the same chain-rule formula regardless of transfer. In degree three, each
+quadratic coefficient is the sum of `s*h` and `(k*g_i)*g_j`, with the
+second term doubled for cross terms. Here `s` and `k` are the stored first
+and second scalar Taylor coefficients. JAX evaluates the native JVPs in
+one compiled hook even when the caller is eager. Warp mirrors the compiled
+scalar rule and uses separately rounded multiplication and addition for
+coefficient assembly. The previous stepwise accumulation rounded the
+products in a different order. Near
+cancellation, compare errors on the sum of the absolute term magnitudes.
 
 The [shared test suite](../tests/README.md) covers mathematical quotient and
 native fixed-term checks, restricted witnesses, domains, representations,

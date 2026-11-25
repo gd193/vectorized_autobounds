@@ -22,6 +22,7 @@ from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.primitives import catalog
 from jnp_bounds.types import Interval, MidpointRadius
 from tests._containment import ContainmentCheck
+from tests._helpers import warp_plan
 from tests._primitive_cases import ScalarGroup, group_params, scalar_groups, settings
 from tests._primitive_references import (
     PRIMITIVES,
@@ -238,15 +239,19 @@ def test_actual_value_image_contains_native(group, subtests):
             zero = jnp.zeros((1, *value.shape), value.dtype)
             inner = MixedIntervalPolynomial.create(jnp.ones_like(zero), Interval(zero, zero), dim=1)
             return compose_enclosure(
+                warp_plan(
+                    inner,
+                    degree=1,
+                    primitive=spec.primitive,
+                    params=spec.params,
+                    algorithm="generic",
+                    fused=True,
+                    supplied_range=value,
+                    image=True,
+                ),
                 inner,
                 Interval(jnp.array([0], value.dtype), jnp.array([0], value.dtype)),
-                degree=1,
-                primitive=spec.primitive,
-                params=spec.params,
-                algorithm="generic",
-                fused=True,
                 supplied_range=value,
-                return_value_range=True,
             )[1]
 
     points = jnp.stack((ia.lower(region), centers, ia.upper(region)))

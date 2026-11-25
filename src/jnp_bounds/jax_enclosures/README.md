@@ -24,21 +24,30 @@ Scalar results carry static `dim=1`; composition preserves the inner polynomial'
 input dimension, independently of its output shape. Dispatch rejects mismatched
 polynomial, selection and region dimensions before device execution.
 
-Composition runs over a box of offsets from the input center. A supplied
-argument range uses absolute values. `primitives.dispatch` builds a
-`CompositionPlan` from metadata and the provider's plan rows. The plan
-specifies a base transfer and ordered whole-box candidates. The explicit
-`"generic"` selector and layouts outside the specialized rows use polynomial
-composition and degree reduction.
+Composition uses an offset box `X` and an optional absolute argument range
+`Y`. `dispatch.plan` binds the same static transfer and candidate rows as Warp
+for supported working layouts.
 
-`composition/parts.py` normalizes coefficient layouts, prepares the linear
-and full argument ranges, and intersects the full range with the supplied
-range. `composition/nodes.py` assembles native fixed terms, runs the path,
-centered, reciprocal, or generic transfer, selects the top box, and
-propagates the image. The specialized 1D cubic Softplus rule and alternative
-top boxes live with their providers. See the
-[chain analysis](../../../docs/nonlinear_chain_composition.md) for the
-candidate score, formulas, and numerical safeguards.
+`composition/parts.py` normalizes the layout and prepares `c = P(0)`, the
+linear part `l`, the remainder `q = P - c - l`, and the ranges
+`V = range_X(c + l)` and `U = range_X(P) ∩ Y` when needed by the working
+layout. Without `Y`, `U` is the full polynomial range. Only parts applies
+`Y`. The transfers and optional image reuse `U`. Range evaluation follows
+the shared layout rule, including endpoint and vertex evaluation in the
+univariate quadratic case.
+
+`composition/nodes.py` assembles the fixed block from the compiled native
+value/JVP helper and runs the planned generic, path, centered or reciprocal
+transfer. The univariate Softplus cubic rule lives with its provider. The
+shared selector compares whole top boxes using their extent-weighted widths.
+Storage is restored from the input representation at output, including
+compact scalar radii. JAX uses its interval operations directly. The
+plan's fast-pass retry mode is implemented in Warp.
+
+Use the compiled native JAX rule as the fixed-coefficient reference. For
+matched specialized plans, compare ranges, candidates and selected top boxes
+within floating-point limitations. Generic top coefficients are a parity
+exception because JAX composes before reducing and Warp reduces stepwise.
 
 Primitive packages keep scalar numerics and degree declarations in
 `enclosures.py`. Cos shares sin's module.
@@ -49,7 +58,7 @@ guards and reusable turning-point rules live in `primitives/_numerics.py`.
 coefficients once during setup. Parameterized pow and log's domain handling keep
 explicit constructors using the same validation/assembly helpers.
 
-To add a primitive, put its scalar construction and optional composer in a
+To add a primitive, put its scalar enclosure, composition hooks and any candidate bodies in a
 primitive package exporting `IMPLEMENTATION = JaxImplementation(...)`, then
 register and bind it in `jnp_bounds.primitives`. JAX implementations do not
 load Warp.
@@ -62,8 +71,9 @@ tanh, sin and cos graph primitives and the `jax.nn.sigmoid`, `jax.nn.softplus`,
 wrappers use these bindings. The default approximate GELU composes from its
 existing tanh and polynomial operations. Sin and cos share one periodic core;
 swish uses sigmoid remainder ratios and exact GELU uses Gaussian-CDF ratios.
-Log is defined on x > 0: lanes whose center or region lower endpoint is not
-positive return NaN in every coefficient, in JAX and Warp alike.
+Scalar log enclosures require a positive center and positive region. Log
+composition assembles its fixed block from the native rule even when the top
+box is invalid.
 
 Pow (degrees 1–3) is one provider with static parameters `exponent` and
 `native` (the bound JAX function: `sqrt`, `rsqrt`, `cbrt`, `reciprocal` or `pow`, whose

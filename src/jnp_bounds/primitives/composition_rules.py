@@ -4,12 +4,11 @@ from jnp_bounds.primitive_constants.pow import inverse_parameters
 from jnp_bounds.primitives.composition import Rule
 
 QUADRATIC_PATH = (Rule(2, "path"),)
-MONOTONE_PATH = (Rule(2, "path", layout="padded"),)
-LOG = (Rule(2, "path", ("centered",), layout="padded"),)
+LOG = (Rule(2, "path", ("centered",)),)
 SOFTPLUS = (
-    Rule(2, "path", ("softplus_scalar",), (1,), "interval_top", pack_output=True),
-    Rule(2, "path", ("softplus_convex",), (2, 3)),
-    Rule(2, "path", minimum_dimension=4),
+    Rule(2, "path", ("softplus_scalar",), (1,)),
+    Rule(2, "path", ("softplus_convex",), (2, 3), arithmetic="fast_then_checked"),
+    Rule(2, "path"),
     Rule(3, "cubic", dimensions=(1,)),
 )
 
@@ -29,17 +28,16 @@ def _positive_noninteger(dtype, items):
 
 
 _RECIPROCAL = (
-    Rule(2, "reciprocal", ("reciprocal_extrema",), (1,), "padded", when=_reciprocal),
-    Rule(2, "reciprocal", layout="padded", when=_reciprocal),
+    Rule(2, "reciprocal", ("reciprocal_extrema",), (1,), when=_reciprocal),
+    Rule(2, "reciprocal", when=_reciprocal),
 )
-_CENTERED = Rule(2, "centered", layout="padded")
+_CENTERED = Rule(2, "centered")
 POWER = (
     *_RECIPROCAL,
     Rule(
         2,
         "centered",
         ("inverse_map", "endpoint_curvature"),
-        layout="padded",
         when=_positive_noninteger,
     ),
     _CENTERED,

@@ -18,9 +18,8 @@ from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.enclosure_arithmetic import (
     _resolve_compute_dtype,  # pyright: ignore[reportPrivateUsage]
-    _warp_returns_value_range,  # pyright: ignore[reportPrivateUsage]
 )
-from jnp_bounds.primitives import bindings, catalog, dispatch
+from jnp_bounds.primitives import bindings, dispatch
 from jnp_bounds.tracing import Graph, Operation
 from jnp_bounds.types import IntermediateEnclosure, Interval, MidpointRadius
 
@@ -126,12 +125,8 @@ def _candidate(
                 )
             if binding is None:
                 return None
-            # The plan checks degree, basis, supported coefficient layouts and
-            # the provider's Warp algorithm for this dtype and static parameters.
-            selected = dispatch.plan(binding.primitive, inner, selection, binding.params)
         except NotImplementedError:
             return None
-        assert isinstance(selected, dispatch.WarpPlan)
 
         prepare_size = 0
         contract = None
@@ -183,27 +178,32 @@ def _candidate(
         if bias is not None and supplied_range is not None:
             supplied_range = ia.add(Interval(*ia.endpoints(supplied_range)), Interval(bias, bias))
         compute_dtype = _resolve_compute_dtype(arithmetic.precision_mode, inner.dtype)
-        provider = catalog.get(binding.primitive, selected.provider)
-        with_range = _warp_returns_value_range(provider, compute_dtype, selected.params)
+        try:
+            selected = dispatch.plan(
+                binding.primitive,
+                inner,
+                selection,
+                binding.params,
+                image=True,
+                supplied_range=supplied_range is not None,
+                batched=mapped,
+                epilogue="affine" if bias is not None or prepare_size else None,
+            )
+        except NotImplementedError:
+            return None
         from jnp_bounds.warp_kernels.api import compose_enclosure
 
         result = compose_enclosure(
+            selected,
             inner,
             context.region,
-            degree=selection.degree,
-            primitive=binding.primitive,
-            provider=selected.provider,
-            algorithm=selected.algorithm,
-            params=selected.params,
             bias=bias,
             batched=mapped,
-            fused=selected.fused,
             prepare_matmul=prepare_size,
             compute_dtype=compute_dtype,
             supplied_range=supplied_range,
-            return_value_range=with_range,
         )
-        result, image = result if with_range else (result, None)
+        result, image = result if selected.image else (result, None)
         if contract is not None:
             result = (
                 jax.vmap(contract, in_axes=1, out_axes=1)(result) if mapped else contract(result)

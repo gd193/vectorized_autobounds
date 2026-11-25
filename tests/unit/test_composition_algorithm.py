@@ -26,6 +26,7 @@ from jnp_bounds.types import (
     ScalarRadius,
 )
 from tests._containment import ContainmentCheck
+from tests._helpers import warp_plan
 from tests._primitive_cases import settings
 from tests._primitive_references import PRIMITIVES
 
@@ -395,8 +396,8 @@ def test_specialized_reciprocal_reports_unsafe_intermediate_products(
 
     Underflowed squares/products can turn a necessary remainder into zero;
     inverse input scales can overflow the native fixed slope. These inputs are
-    explicitly unsupported by the extrema calculation. The grouped JAX
-    transfer can bound the zero-gradient case with normal intermediates.
+    explicitly unsupported by the extrema calculation. The shared grouped
+    transfer can bound the univariate zero-gradient case using normal intermediates.
     """
 
     region = Interval(jnp.full(dim, -0.5, dtype), jnp.full(dim, 0.5, dtype))
@@ -419,7 +420,8 @@ def test_specialized_reciprocal_reports_unsafe_intermediate_products(
             out.real_coeffs[:, 0], jnp.concatenate((expected[0][None], jnp.full(dim, expected[1])))
         )
         lower, upper = ia.endpoints(out.interval_coeffs)
-        if implementation == "jax" and dim == 1 and g == 0:
+        if dim == 1 and g == 0:
+            # The shared grouped node avoids the underflowed product c*a.
             # At g=0 the exact-real normalized residual is -a/(c*(c+a*z²)).
             # Its extrema on this interval occur at z²=0 and z²=1/4.
             with mp.workdps(120):
@@ -501,6 +503,13 @@ def test_quadratic_composition_quotient(
         )
         return arithmetic.get_elementwise_fun(spec.primitive, params=spec.params)(inner, actual)
 
+    @jax.jit
+    def native_fixed_terms(c):
+        # Compile the value and standalone tangent as one coefficient vector.
+        # Keeping the joint JVP primal live can change the lowered sqrt tangent.
+        tangent = jax.jvp(spec.native, (c,), (jnp.ones_like(c),))[1]
+        return jnp.stack((spec.native(c), tangent))
+
     # Box endpoints are runtime inputs: compile once, not once per box.
     f = jax.jit(compose) if compiled else compose
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
@@ -527,9 +536,7 @@ def test_quadratic_composition_quotient(
         out_lo, out_hi = map(np.asarray, ia.endpoints(out.interval_coeffs))
         assert out.num_real_coeffs == dim + 1 and out.num_interval_coeffs == dim * (dim + 1) // 2
         assert np.all(np.isfinite(ia.lower(out.interval_coeffs)))
-        native_value, native_slope = jax.jit(
-            lambda c: jax.jvp(spec.native, (c,), (jnp.ones_like(c),))
-        )(inner.real_coeffs[0])
+        native_value, native_slope = native_fixed_terms(inner.real_coeffs[0])
         expected_fixed = jnp.concatenate((native_value[None], native_slope * inner.real_coeffs[1:]))
         check.observe(
             out.real_coeffs,
@@ -791,12 +798,9 @@ def test_specialized_elemental_evaluation_count(dim, affine, monkeypatch):
     # An optional full-path range must not replace the linear-path domain.
     supplied = Interval(jnp.array([-100.0]), jnp.array([100.0]))
     result = arithmetic.get_elementwise_fun("softplus")(inner, supplied)
-    if dim == 1 and affine:
-        assert dispatch.plan("softplus", inner, arithmetic.selection).base == "generic"
-        assert calls == 1
-    else:
-        # Scalar mixed layout evaluates both the path and scalar candidate.
-        assert calls == (2 if dim == 1 else 1)
+    assert dispatch.plan("softplus", inner, arithmetic.selection).base == "path"
+    # Both affine and mixed scalar layouts evaluate the path and scalar candidate.
+    assert calls == (2 if dim == 1 else 1)
     if dim > 1:
         without_hint = arithmetic.get_elementwise_fun("softplus")(inner)
         jax.tree.map(np.testing.assert_array_equal, result, without_hint)
@@ -1225,9 +1229,9 @@ def test_softplus_odd_warp_batched_layout(
     calls = []
     original = kernels.compose_enclosure
 
-    def observe(inner, region, **kwargs):
+    def observe(plan, inner, region, **kwargs):
         calls.append((kwargs.get("batched"), inner.real_coeffs.shape[1:], region.shape))
-        return original(inner, region, **kwargs)
+        return original(plan, inner, region, **kwargs)
 
     monkeypatch.setattr(kernels, "compose_enclosure", observe)
     w = jnp.asarray(np.linspace(-1.1, 1.3, dim * 4).reshape(dim, 4), dtype)
@@ -1288,11 +1292,7 @@ def test_modular_thread_embedding(dtype, primitive, degree, dim):
     import warp as wp
 
     from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
-    from jnp_bounds.warp_kernels import get_enclosure
-    from jnp_bounds.warp_kernels.api import (
-        compose_enclosure,
-        get_composition_functions,
-    )
+    from jnp_bounds.warp_kernels import compose_enclosure, get_composition_thread, get_enclosure
 
     scalar = wp.dtype_from_jax(dtype)
     selection = {
@@ -1301,17 +1301,31 @@ def test_modular_thread_embedding(dtype, primitive, degree, dim):
     }
     if primitive == "pow":
         selection["params"] = (("exponent", -1.0), ("native", "reciprocal"))
-    stages = get_composition_functions(scalar, dim, degree=degree, **selection)
-    prepare, enclose, compose = stages.checked.prepare, stages.enclose, stages.checked.compose
-    restrict, image = stages.checked.restrict, stages.value_range
-    assert enclose is get_enclosure(primitive, scalar, degree, params=selection.get("params", ()))
-    assert stages.unchecked is None
     num_real = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
     num_top = dim_degree_to_coeff_len_cache[(dim, degree)] - num_real
     real_t = wp.types.vector(length=num_real, dtype=scalar)
     top_t = wp.types.vector(length=2 * num_top, dtype=scalar)
     region_t = wp.types.vector(length=dim, dtype=scalar)
     interval_t = wp.types.vector(length=2, dtype=scalar)
+
+    real = np.linspace(0.3, -0.4, num_real).astype(dtype)
+    if primitive in ("log", "pow"):
+        real[0] += 2
+    top = np.tile(np.asarray([-0.2, 0.3], dtype=dtype), num_top)
+    lower, upper = np.full(dim, -0.3, dtype=dtype), np.full(dim, 0.7, dtype=dtype)
+    actual = np.asarray([real[0] - 0.1, real[0] + 0.1], dtype=dtype)
+    inner = MixedIntervalPolynomial.create(
+        jnp.asarray(real[:, None]),
+        Interval(jnp.asarray(top[::2, None]), jnp.asarray(top[1::2, None])),
+        dim=dim,
+    )
+    region = Interval(jnp.asarray(lower), jnp.asarray(upper))
+    supplied = Interval(jnp.asarray(actual[0]), jnp.asarray(actual[1]))
+    plan = warp_plan(
+        inner, degree=degree, supplied_range=supplied, image=True, **selection
+    )
+    compose, enclose, image = get_composition_thread(plan)
+    assert enclose is get_enclosure(primitive, scalar, degree, params=selection.get("params", ()))
 
     @wp.kernel(enable_backward=False, module="unique")
     def embedded(
@@ -1328,22 +1342,12 @@ def test_modular_thread_embedding(dtype, primitive, degree, dim):
         # Capture annotation types under Python's deferred annotation semantics.
         r, a = real_t(rs[tid]), top_t(tops[tid])
         lo, hi = region_t(lows[tid]), region_t(highs[tid])
-        ctx = prepare(r, a, lo, hi)
-        if wp.static(restrict is not None):
-            ctx = restrict(ctx, r[0], interval_t(actuals[tid]))
-        outer = enclose(r[0], ctx.domain[0], ctx.domain[1])
-        new_r, new_a, probe = compose(r, a, lo, hi, outer, ctx)
+        new_r, new_a, propagated = compose(r, a, lo, hi, interval_t(actuals[tid]))
         result[tid] = new_r
         top_result[tid] = new_a
         if wp.static(image is not None):
-            image_result[tid] = image(interval_t(actuals[tid]))
+            image_result[tid] = propagated
 
-    real = np.linspace(0.3, -0.4, num_real).astype(dtype)
-    if primitive in ("log", "pow"):
-        real[0] += 2
-    top = np.tile(np.asarray([-0.2, 0.3], dtype=dtype), num_top)
-    lower, upper = np.full(dim, -0.3, dtype=dtype), np.full(dim, 0.7, dtype=dtype)
-    actual = np.asarray([real[0] - 0.1, real[0] + 0.1], dtype=dtype)
     device_inputs = [
         wp.array(value[None], dtype=kind, device="cuda:0")
         for value, kind in zip(
@@ -1358,20 +1362,7 @@ def test_modular_thread_embedding(dtype, primitive, degree, dim):
     wp.launch(
         embedded, 1, inputs=[*device_inputs, result, top_result, image_result], device="cuda:0"
     )
-    inner = MixedIntervalPolynomial.create(
-        jnp.asarray(real[:, None]),
-        Interval(jnp.asarray(top[::2, None]), jnp.asarray(top[1::2, None])),
-        dim=dim,
-    )
-    expected = compose_enclosure(
-        inner,
-        Interval(jnp.asarray(lower), jnp.asarray(upper)),
-        degree=degree,
-        fused=True,
-        supplied_range=Interval(jnp.asarray(actual[0]), jnp.asarray(actual[1])),
-        return_value_range=image is not None,
-        **selection,
-    )
+    expected = compose_enclosure(plan, inner, region, supplied_range=supplied)
     if image is not None:
         expected, expected_image = expected
         np.testing.assert_array_equal(
@@ -1483,20 +1474,16 @@ def test_log_quadratic_linear_domain_and_fixed_layout(gradient, implementation):
     ).get_elementwise_fun("log")
     output = jax.jit(compose)(inner, actual)
     np.testing.assert_array_equal(output.real_coeffs, [0.0, gradient])
-    if gradient and implementation != "jax":
-        assert np.all(np.isnan(ia.lower(output.interval_coeffs)))
-        assert np.all(np.isnan(ia.upper(output.interval_coeffs)))
-    else:
-        assert np.all(np.isfinite(ia.lower(output.interval_coeffs)))
-        assert np.all(np.isfinite(ia.upper(output.interval_coeffs)))
-        points = jnp.linspace(-1.0, 1.0, 65, dtype=dtype)
-        bounds = jax.jit(jax.vmap(lambda z: ipoly.eval(output, z[None])))(points)
-        reference = jax.jit(lambda z: jnp.log(1 + gradient * z + 2 * z * z))(points)
-        check = ContainmentCheck(dtype=jnp.float64, ulp_tolerance=4)
-        check.observe(
-            ia.lower(bounds), ia.upper(bounds), reference, msg="log positive admitted range"
-        )
-        check.finish()
+    assert np.all(np.isfinite(ia.lower(output.interval_coeffs)))
+    assert np.all(np.isfinite(ia.upper(output.interval_coeffs)))
+    points = jnp.linspace(-1.0, 1.0, 65, dtype=dtype)
+    bounds = jax.jit(jax.vmap(lambda z: ipoly.eval(output, z[None])))(points)
+    reference = jax.jit(lambda z: jnp.log(1 + gradient * z + 2 * z * z))(points)
+    check = ContainmentCheck(dtype=jnp.float64, ulp_tolerance=4)
+    check.observe(
+        ia.lower(bounds), ia.upper(bounds), reference, msg="log positive admitted range"
+    )
+    check.finish()
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])

@@ -1,8 +1,8 @@
 """Static backend and algorithm selection for elementwise primitives.
 
 A plan is made from metadata before tracing: the selected provider, degree,
-dimension, dtype and coefficient layout. JAX uses the provider's static graph
-rows. Warp resolves the requested algorithm through its stage registry.
+dimension, dtype and stored coefficient layout. Both backends select from the
+provider's same static graph rows.
 """
 
 from dataclasses import dataclass
@@ -11,9 +11,13 @@ from typing import Literal
 import numpy as np
 
 from jnp_bounds.primitives import catalog
-from jnp_bounds.primitives.composition import CompositionPlan, Rule
+from jnp_bounds.primitives.composition import (
+    CompositionPlan,
+    Rule,
+    supports_coefficient_layout,
+    working_coefficient_layout,
+)
 from jnp_bounds.types import MixedIntervalPolynomial
-from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
 Algorithm = Literal["generic", "specialized"]
 Backend = Literal["jax", "warp", "warp_fused"]
@@ -40,40 +44,18 @@ class Selection:
             )
 
 
-@dataclass(frozen=True)
-class WarpPlan:
-    provider: str
-    algorithm: str
-    fused: bool
-    params: catalog.Params = ()
+def supports_warp_launch(dim: int) -> bool:
+    """Warp composition kernels support dimensions one through three."""
+    return 1 <= dim <= 3
 
 
-def warp_algorithm(
-    primitive: str, selection: Selection, dtype=None, params: catalog.Params = ()
-) -> str | None:
-    """Requested algorithm where Warp supports it, else generic, else None.
-
-    dtype None accepts any supported dtype. The scalar enclosure must take
-    exactly the given static parameter names.
-    """
+def supports_warp_enclosure(primitive: str, selection: Selection, params: catalog.Params) -> bool:
+    """Check scalar provider support when only a graph binding is available."""
     provider = catalog.select(primitive, selection.providers)
-    if provider.warp is None:
-        return None
-    from jnp_bounds.warp_kernels.protocols import as_warp_dtype
-
-    implementation = catalog.warp_implementation(provider)
-    names = catalog.param_names(params)
-    scalar = implementation.spec(selection.degree)
-    if scalar is None or set(scalar.params) != names:
-        return None
-    dtype = None if dtype is None else as_warp_dtype(dtype)
-    for name in (selection.algorithm, "generic"):
-        algorithm = implementation.algorithm(name)
-        if algorithm is not None and algorithm.supports(
-            dtype, selection.dim, selection.degree, names
-        ):
-            return name
-    return None
+    if not supports_warp_launch(selection.dim) or provider.warp is None:
+        return False
+    spec = catalog.warp_implementation(provider).spec(selection.degree)
+    return spec is not None and set(spec.params) == catalog.param_names(params)
 
 
 def plan(
@@ -85,7 +67,8 @@ def plan(
     image: bool = False,
     supplied_range: bool = False,
     batched: bool = False,
-) -> WarpPlan | CompositionPlan:
+    epilogue: Literal["affine"] | None = None,
+) -> CompositionPlan:
     """Select how to enclose primitive(inner); unsupported requests raise.
 
     params are the primitive's static parameters, e.g. (("exponent", 0.5),).
@@ -96,44 +79,48 @@ def plan(
         )
     provider = catalog.select(primitive, selection.providers)
     names = catalog.param_names(params)
-    if selection.backend != "jax":
-        from jnp_bounds.warp_kernels.common.io.enclosures import supports_coefficient_layout
-
-        layout = (inner.num_real_coeffs, inner.num_interval_coeffs)
-        algorithm = (
-            warp_algorithm(primitive, selection, inner.dtype, params)
-            if inner.basis == "monomial"
-            else None
-        )
-        if algorithm is not None and inner.degree <= selection.degree:
-            fixed = dim_degree_to_coeff_len_cache[(selection.dim, selection.degree - 1)]
-            top = dim_degree_to_coeff_len_cache[(selection.dim, selection.degree)] - fixed
-            if supports_coefficient_layout(layout, (fixed, top)):
-                return WarpPlan(provider.id, algorithm, selection.backend == "warp_fused", params)
-        raise NotImplementedError(
-            f"No {selection.backend} composition for {primitive} at degree "
-            f"{selection.degree}, dimension {selection.dim}, coefficient layout {layout} "
-            f"and parameters {sorted(names)}"
-        )
     params = tuple(sorted(params))
     dtype = np.dtype(inner.dtype)
     degree, dim = int(selection.degree), int(selection.dim)
-    catalog.jax_enclosure(provider, degree, dtype, params)
-    stored = (int(inner.num_real_coeffs), int(inner.num_interval_coeffs))
-    fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
-    top = dim_degree_to_coeff_len_cache[dim, degree] - fixed
+    stored = int(inner.num_real_coeffs), int(inner.num_interval_coeffs)
+    target = working_coefficient_layout(dim, degree)
+    normalizes = inner.basis == "monomial" and supports_coefficient_layout(stored, target)
+    if selection.backend == "jax":
+        catalog.jax_enclosure(provider, degree, dtype, params)
+        image = image and provider.jax.value_range is not None
+    else:
+        from jnp_bounds.warp_kernels.protocols import as_warp_dtype
+
+        wp_dtype = as_warp_dtype(dtype)
+        implementation = (
+            catalog.warp_implementation(provider) if provider.warp is not None else None
+        )
+        scalar = implementation.spec(degree) if implementation is not None else None
+        if (
+            not supports_warp_launch(dim)
+            or not normalizes
+            or scalar is None
+            or wp_dtype not in scalar.dtypes
+            or set(scalar.params) != names
+        ):
+            raise NotImplementedError(
+                f"No {selection.backend} composition for {primitive} at degree "
+                f"{degree}, dimension {dim}, coefficient layout {stored} "
+                f"and parameters {sorted(names)}"
+            )
+        image = (
+            image
+            and implementation.value_range is not None
+            and (implementation.value_range(wp_dtype, **dict(params)) is not None)
+        )
     row = Rule(degree, "generic")
-    if selection.algorithm == "specialized" and inner.basis == "monomial":
+    if selection.algorithm == "specialized" and normalizes:
         rows = provider.plan_rules
         row = next(
-            (
-                rule
-                for rule in rows
-                if rule.supports(degree, dim, stored, fixed, top, dtype, params)
-            ),
+            (rule for rule in rows if rule.supports(degree, dim, dtype, params)),
             row,
         )
-    if batched and row.base == "generic":
+    if selection.backend == "jax" and batched and row.base == "generic":
         raise NotImplementedError("Batched evaluation requires a supported specialized composition")
     return CompositionPlan(
         primitive,
@@ -145,8 +132,9 @@ def plan(
         stored,
         row.base,
         row.candidates,
-        image and provider.jax.value_range is not None,
+        bool(image),
         supplied_range,
-        layout=row.layout,
-        pack_output=row.pack_output,
+        arithmetic=row.arithmetic,
+        epilogue=epilogue,
+        launch="fused" if selection.backend == "warp_fused" else "unfused",
     )
