@@ -63,7 +63,7 @@ def test_multiply_preserves_nan_and_plain_array_semantics(dtype):
 
 
 def _quadratic(dtype, upper):
-    return MixedIntervalPolynomial.create(
+    return MixedIntervalPolynomial(
         real_coeffs=jnp.zeros((2, 1), dtype),
         interval_coeffs=Interval(jnp.zeros((1, 1), dtype), jnp.full((1, 1), upper, dtype)),
         dim=1,
@@ -106,7 +106,7 @@ def test_interval_polynomial_evaluation_zero_crossing_overflow(dtype, compiled):
 def test_public_center_subnormal_constant_containment(dtype, compiled, ulp_tolerance):
     np_dtype = np.float32 if dtype == jnp.float32 else np.float64
     smallest = np.nextafter(np_dtype(0), np_dtype(1))
-    poly = MixedIntervalPolynomial.create(
+    poly = MixedIntervalPolynomial(
         real_coeffs=jnp.asarray([[smallest], [0]], dtype),
         interval_coeffs=Interval(jnp.zeros((1, 1), dtype), jnp.zeros((1, 1), dtype)),
         dim=1,

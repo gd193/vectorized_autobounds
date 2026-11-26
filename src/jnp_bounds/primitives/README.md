@@ -4,7 +4,7 @@
 primitives/
 ├── catalog.py    # providers: (primitive, id) -> JAX and/or Warp implementation
 ├── bindings.py   # JAX primitives and composite functions -> catalog primitive
-└── dispatch.py   # Selection -> WarpPlan | JaxPlan, before tracing
+└── dispatch.py   # Selection -> CompositionPlan, before tracing
 ```
 
 A **provider** is one mathematical formulation of a primitive, identified by
@@ -16,33 +16,26 @@ permanent, so caches keyed on providers stay valid.
 
 `taylor_bounds(..., providers={"softplus": "<id>"})` selects providers for one
 bound computation; other primitives use their default. The selection is static
-and part of every cache key. Required `composition_algorithm` (`"generic"`,
-`"softplus_cheap"`, or `"specialized"`) and `composition_implementation`
-(`"jax"` by default, `"warp"`, `"warp_fused"`) complete the `dispatch.Selection`.
+and part of every cache key. Required `composition_algorithm` (`"generic"`
+or `"specialized"`) and `composition_implementation`
+(`"jax"` by default, or `"warp"`) complete the `dispatch.Selection`.
 
-`"generic"` always uses generic polynomial composition. `"softplus_cheap"`
-selects Softplus and the sin/cos, tanh/sigmoid and SiLU/GELU transfers.
-`"specialized"` additionally enables degree-two exp/log and reciprocal
-composition (sharp rational extrema in 1D, direct rational transfer in higher
-dimensions). Missing specializations fall back to generic composition.
-Reciprocal is implemented by `pow` with static exponent -1: `native="pow"`
-preserves floating-power coefficients, while `native="reciprocal"` preserves
-ordinary `1/x`, `x**-1` and `jnp.reciprocal` forward/JVP semantics. Other `pow`
-variants use centered degree-two transfer where supported. `ipow` binds integer
-exponents other than the reciprocal spelling and shares the centered degree-two
-transfer.
-Warp factories make the parameter-value choice during setup; capability
-metadata describe parameter names, not value-specific acceleration.
-See the [chain analysis](../../../docs/nonlinear_chain_composition.md) for
-the mathematical contract, numerical limitations and measured costs.
+## Composition planning
 
-Dispatch, per elementwise equation:
+The catalog selects a provider by primitive and provider ID, then selects a
+composition using the algorithm selector and its degree, dimension and dtype
+predicates. `dispatch.plan` records the composition, sorted static parameters,
+dtype, degree, dimension, stored layout, bias presence and the contraction size for prepared matmul.
+Both backends launch through the plan and return an enclosure paired with the
+requested range or `None`. A
+request outside the selected backend's capabilities raises during setup.
 
-- JAX: the provider's composer for the requested algorithm where it declares
-  the degree, dimension and dtype; generic polynomial composition where it does
-  not, or where the composer returns `None`.
-- Warp: the provider's requested algorithm where supported, else its `generic`
-  algorithm; otherwise `NotImplementedError`. Warp never falls back to JAX.
+Each registered composition binds a JAX and Warp function with the signature
+`compose(P, X, Y) -> (enclosure, range)`. The functions own their preparation,
+fixed terms, interval arithmetic and selection. Generic composition and
+specialized path, centered, reciprocal and cubic formulas share this interface.
+Fixed-only inputs are normalized to fixed coefficients below degree `d`
+with interval coefficients at degree `d`.
 
 **Static parameters** (e.g. a pow exponent) are sorted `(name, value)` pairs.
 A graph binding fixes them: `Binding("pow", (("exponent", 0.5), ("native", "sqrt")))`
@@ -51,36 +44,39 @@ coefficients follow. `pow_p` takes its exponent as an operand:
 `bindings.pow_binding` binds it per equation when the walk finds a literal or
 closed-over constant, and raises for a runtime parameter or traced value.
 They travel through `dispatch.plan` into the selected implementation and are
-part of every selection and cache key. A scalar enclosure spec declares the
-names it requires (`params=("exponent",)`) and is selected only for exactly
-those names; it receives them as keyword arguments. A composition declares the
-names it needs, receives only those, and gets an elemental enclosure already
-bound to all of them. A Warp factory compiles them in as constants.
+part of the plan key. Each scalar enclosure spec declares its parameter names
+and receives their values as keyword arguments. The Warp provider binds these
+values at build time.
 
-Only catalog primitives are bound. Resolve scalar enclosures through
-`catalog.jax_enclosure`; construct graph bounds through `taylor_bounds`.
-Scalar providers must return a polynomial with static `dim=1`. Composers retain
-`inner.dim`, which dispatch checks against the selected input dimension.
+Resolve scalar enclosures through `catalog.jax_enclosure` and construct graph
+bounds through `taylor_bounds`. Scalar providers return a polynomial with
+static `dim=1`. Composition retains the inner polynomial's dimension.
 
 ## Adding a primitive
 
 1. JAX: a package in `jax_enclosures/primitives/<name>/` exporting
    `IMPLEMENTATION = JaxImplementation(enclosures=(JaxEnclosureSpec(degree, fn,
-   ratio=ratio_fn), ...), compositions=(...))`. Composers receive
-   `elemental_provider` from dispatch; `ratio` is the direct remainder-ratio
-   helper the shared ratio tests evaluate.
+   ratio=ratio_fn), ...), hooks=...)`. Hooks supply native fixed terms and
+   optional path slope, centered ratio, image and other transfer hooks, plus
+   candidate bodies. `ratio` is the direct
+   remainder-ratio helper the shared ratio tests evaluate.
 2. Warp: a package in `warp_kernels/primitives/<name>/` whose `implementation()`
    returns a `WarpImplementation` of `WarpEnclosureSpec(degree, factory,
-   ratio=ratio_factory)` (see `warp_kernels/README.md`).
+   ratio=ratio_factory)` entries and matching register-local hooks and candidates
+   (see `warp_kernels/README.md`).
 3. Register it in `catalog.py`:
-   `register(Provider("<name>", "<id>", <jax>.IMPLEMENTATION, _warp("<name>")), default=True)`.
+   `register(Provider("<name>", "<id>", <jax>.IMPLEMENTATION, _warp("<name>"), rules.ROWS), default=True)`.
+   Add ordered capability rules for specialized compositions. Bind complete
+   JAX and Warp functions and declare required hooks and candidates on the
+   composition factory. The catalog checks JAX registrations immediately and
+   checks Warp capabilities when the provider first loads.
 4. Bind its graph form with `bindings.register_primitive(jax_primitive, Binding(name, params))`
    or `bindings.register_composite(function, Binding(name, params))` before constructing bounds.
    Nested pure calls preserve known captures; the interpreter and batching need no edits.
-5. Tests: reference in `tests/_primitive_references.py`; scalar and ratio
-   profiles in `tests/data/primitive_cases.toml`; expected capabilities in
-   `JAX_DEGREES` (`tests/integration/test_taylor_bounds_jax.py`) and
-   `WARP_COMPOSITIONS` (`tests/unit/test_warp_protocols.py`).
+5. Add the independent reference in `tests/_primitive_references.py` and its
+   domain profile in `tests/data/primitive_cases.toml`. The scalar suite and
+   public binding tests pick up the reference automatically. Add a specific
+   formula witness for new specialized mathematics. See `tests/README.md`.
 
 Composite matching includes semantic parameters, captured values, dtype and
 weak type. Constant preparation before the callable input's first use is

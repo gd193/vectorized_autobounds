@@ -24,6 +24,17 @@ class Operation:
     binding: bindings.Binding | None = None
     body: Graph | None = None
 
+    def is_elementwise(self, registry: bindings.Registry) -> bool:
+        return (
+            self.body is None
+            and len(self.outvars) == 1
+            and bool(self.invars)
+            and (
+                self.binding is not None
+                or (len(self.eqns) == 1 and self.eqns[0].primitive in registry.primitives)
+            )
+        )
+
 
 @dataclass(frozen=True)
 class Graph:

@@ -5,24 +5,12 @@ from .enclosures import SOFTPLUS
 
 def implementation():
     """Describe this primitive without importing launch orchestration."""
-    from ...common.composition import generic_composition_algorithm
-    from ...protocols import CompositionAlgorithm, CompositionCapability
-    from .compositions import composition_factory
+    from .candidates import path_hooks, softplus_convex, softplus_scalar
 
     return SOFTPLUS.implementation(
-        compositions=(
-            *(
-                CompositionAlgorithm(
-                    algorithm,
-                    composition_factory,
-                    (
-                        CompositionCapability(1, (1, 2, 3)),
-                        CompositionCapability(2, (1, 2, 3)),
-                        CompositionCapability(3, (1,)),
-                    ),
-                )
-                for algorithm in ("softplus_cheap", "specialized")
-            ),
-            generic_composition_algorithm(),
-        )
+        path=lambda dtype, dim: path_hooks(dtype),
+        candidates=(
+            ("softplus_scalar", softplus_scalar),
+            ("softplus_convex", softplus_convex),
+        ),
     )

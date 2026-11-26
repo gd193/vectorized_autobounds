@@ -1,6 +1,5 @@
 """Core types used in this package."""
 
-import dataclasses
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, Protocol, Union, runtime_checkable
 
@@ -18,65 +17,6 @@ Numeric = Number | jax_NDArray
 IntervalInput = Union["IntervalRep", jax_NDArray]
 IndexInput = int | slice | jax_IndexArray
 Axis = int | Sequence[int] | None
-
-
-# ─── Dtype policy ─────────────────────────────────────────────────────
-#
-# Single source of truth for storage/compute dtypes through the bound
-# walk. Construct once at the bound-fun entry; thread through allocation
-# sites via the `arithmetic` object; all `jnp.zeros`/`jnp.array([])`
-# inside the walk go through `.zeros()`/`.empty()` instead of bare jax
-# calls. This kills the `jnp.array([])` → fp64 leak class under
-# x64=True by construction.
-
-
-@dataclasses.dataclass(frozen=True)
-class DtypePolicy:
-    """Storage and compute dtypes for the bound walk.
-
-    storage_dtype: dtype of arrays held between bound-walk steps and
-        passed to/from warp kernels. fp32 in mixed mode, fp32/fp64
-        otherwise.
-    compute_dtype: dtype of in-register arithmetic inside warp compose
-        kernels. fp64 in mixed mode (with fp32 storage), else equals
-        storage_dtype.
-    """
-
-    storage_dtype: jnp.dtype
-    compute_dtype: jnp.dtype
-
-    def zeros(self, shape) -> jnp.ndarray:
-        return jnp.zeros(shape, dtype=self.storage_dtype)
-
-    def empty(self) -> jnp.ndarray:
-        return jnp.array([], dtype=self.storage_dtype)
-
-    def array(self, val) -> jnp.ndarray:
-        return jnp.asarray(val, dtype=self.storage_dtype)
-
-    def cast_compute(self, x: jnp.ndarray) -> jnp.ndarray:
-        return x.astype(self.compute_dtype)
-
-    def cast_storage(self, x: jnp.ndarray) -> jnp.ndarray:
-        return x.astype(self.storage_dtype)
-
-    @classmethod
-    def from_x0(
-        cls, x0: jnp.ndarray | IntervalRep, precision_mode: str | None = None
-    ) -> DtypePolicy:
-        """Build a policy from x0's dtype + the precision_mode flag.
-
-        precision_mode='mixed' → storage=x0.dtype (must be fp32),
-        compute=fp64. Else storage=compute=x0.dtype.
-        """
-        storage = jnp.dtype(x0.dtype)
-        if precision_mode == "mixed":
-            if storage != jnp.dtype(jnp.float32):
-                raise ValueError(f"precision_mode='mixed' requires fp32 input; got {storage}")
-            compute = jnp.dtype(jnp.float64)
-        else:
-            compute = storage
-        return cls(storage_dtype=storage, compute_dtype=compute)
 
 
 # ─── Polynomial-basis tag ─────────────────────────────────────────────
@@ -459,17 +399,6 @@ class MixedIntervalPolynomial:
             return self.real_coeffs.dtype
         else:
             return self.interval_coeffs.dtype
-
-    @classmethod
-    def create(
-        cls,
-        real_coeffs: jax_NDArray,
-        interval_coeffs: IntervalRep,
-        *,
-        dim: int,
-        basis: PolynomialBasis = "monomial",
-    ):
-        return cls(real_coeffs, interval_coeffs, dim=dim, basis=basis)
 
 
 # Semantic annotation names for scalar and multivariate enclosures.

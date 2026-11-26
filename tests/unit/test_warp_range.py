@@ -88,7 +88,7 @@ def test_scalar_radius_range_compact_batch_and_vmap(dtype):
     poly = operand(layouts(dim, 2)["top"], dtype, ScalarRadius, 1, shape=(2, 4), dim=dim)
     lows = jnp.asarray([[LOW, LOW], [-0.125, 0.0]], dtype)
     highs = jnp.asarray([[HIGH, HIGH], [0.0, 0.125]], dtype)
-    dense = MixedIntervalPolynomial.create(
+    dense = MixedIntervalPolynomial(
         poly.real_coeffs, ia.scalar_radius_expand(poly.interval_coeffs), dim=poly.dim
     )
     result = jax.jit(lambda p: polynomial_range(p, lows, highs, batched=True))(poly)
@@ -128,8 +128,8 @@ def test_scalar_radius_ray_roots_read_compact_coefficients(dtype, degree):
     )
     midpoint = jnp.full((count, 2, 4), 0.125, dtype)
     radius = (jnp.arange(count * 2, dtype=dtype).reshape(count, 2, 1) + 4) / 256
-    compact = MixedIntervalPolynomial.create(real, ScalarRadius(midpoint, radius), dim=2)
-    dense = MixedIntervalPolynomial.create(
+    compact = MixedIntervalPolynomial(real, ScalarRadius(midpoint, radius), dim=2)
+    dense = MixedIntervalPolynomial(
         real, ia.scalar_radius_expand(compact.interval_coeffs), dim=2
     )
     direction = jnp.asarray([1.0, -0.25], dtype)

@@ -99,7 +99,7 @@ def test_affine_dot_coefficient_blocks(
         else jnp.empty((0, *variable.shape), dtype)
     )
     hi = lo + dtype(0.5)
-    polynomial = MixedIntervalPolynomial.create(real, Interval(lo, hi), dim=1)
+    polynomial = MixedIntervalPolynomial(real, Interval(lo, hi), dim=1)
     arithmetic = ea.TaylorEnclosureArithmetic(
         max(1, nr + ni - 1),
         Interval(jnp.array([-1], dtype), jnp.array([1], dtype)),
@@ -181,7 +181,7 @@ def test_affine_dot_outer_vmap_and_precision(dtype, algorithm):
     w = jnp.arange(12, dtype=dtype).reshape(4, 3) / 8
     real = jnp.arange(18, dtype=dtype).reshape(2, 3, 3) / 16
     lo = real[:1] - dtype(0.25)
-    poly = MixedIntervalPolynomial.create(real, Interval(lo, lo + dtype(0.5)), dim=1)
+    poly = MixedIntervalPolynomial(real, Interval(lo, lo + dtype(0.5)), dim=1)
     params = {
         "dimension_numbers": (((1,), (0,)), ((), ())),
         "precision": precision,
@@ -195,19 +195,22 @@ def test_affine_dot_outer_vmap_and_precision(dtype, algorithm):
     )
     push = ie._dot_general_pushforward_fun(arithmetic)
 
-    def run(poly, w):
+    def run(poly, w, *, precision=eqn.params["precision"]):
         return push(
             ie.constant_intermediate_enclosure(w, dim=1),
             ie.IntermediateEnclosure(poly),
             eqn.outvars,
-            **eqn.params,
+            **(eqn.params | {"precision": precision}),
         )[0].enclosure
 
     out = jax.jit(jax.vmap(run, in_axes=(1, None), out_axes=1))(poly, w)
     assert out.real_coeffs.shape == (2, 3, 4)
     assert out.interval_coeffs.shape == (1, 3, 4)
     for batch in range(3):
-        expected = run(jax.tree.map(lambda x: x[:, batch], poly), w)
+        # The dyadic dot products are exact in both dtypes. Let the backend
+        # select the single-query algorithm; CUDA can reject F64_F64_F64
+        # for one coefficient row even when the batched dot supports it.
+        expected = run(jax.tree.map(lambda x: x[:, batch], poly), w, precision=None)
         np.testing.assert_array_equal(out.real_coeffs[:, batch], expected.real_coeffs)
         np.testing.assert_array_equal(
             out.interval_coeffs.lower[:, batch], expected.interval_coeffs.lower
@@ -275,7 +278,7 @@ def test_affine_dot_explicit_sharding(dtype, compiled, reverse, case):
 
         for interval_count in (0, 1):
             lo = jnp.full((interval_count, *variable.shape), 0.5, dtype)
-            poly = MixedIntervalPolynomial.create(
+            poly = MixedIntervalPolynomial(
                 jnp.stack((variable, variable * 2)), Interval(lo, lo + 1), dim=1
             )
             build = lambda p, w: run(p, w, explicit=True)
@@ -543,7 +546,7 @@ def _enclosure_with_intervals(data_shape, dtype):
     real = jnp.ones((1, *data_shape), dtype=dtype) * 0.5
     intv_lo = jnp.zeros((1, *data_shape), dtype=dtype)
     intv_hi = jnp.ones((1, *data_shape), dtype=dtype)
-    enc = MixedIntervalPolynomial.create(
+    enc = MixedIntervalPolynomial(
         real_coeffs=real,
         interval_coeffs=Interval(intv_lo, intv_hi),
         dim=1,
@@ -642,7 +645,7 @@ def test_broadcast_in_dim_pushforward_applies_to_each_coeff(dtype):
     # Build a 1-D dim=1 deg=1 enclosure: 2 real coeffs, scalar shape.
     real = jnp.asarray([[1.0], [3.0]], dtype=dtype)  # shape (2, 1)
     empty = jnp.asarray([], dtype=dtype).reshape(0, 1)
-    enc = MixedIntervalPolynomial.create(
+    enc = MixedIntervalPolynomial(
         real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=1
     )
     tr = Interval(jnp.asarray([0.0], dtype=dtype), jnp.asarray([1.0], dtype=dtype))
@@ -724,15 +727,10 @@ def test_elementwise_pushforward_fun_exp_bracket_holds_on_trust_region(dtype):
     arithmetic = ea.TaylorEnclosureArithmetic(
         composition_algorithm="generic", max_degree=2, trust_region=tr
     )
-    # Build an identity enclosure: P(x) = x, dim=1, degree=1.
-    # Real coeffs at degrees [0, ..., N-1] = [const, lin]; here const=0, lin=1.
-    # For dim=1 degree=1, num_real_coeffs=1 (degree<1), num_interval_coeffs=1.
-    # We use degenerate intervals at the leading degree.
-    real_coeffs = jnp.asarray([[0.0]], dtype=dtype)  # constant term = 0
-    intv = jnp.asarray([[1.0]], dtype=dtype)  # linear term = 1 (degenerate)
-    enc_x = MixedIntervalPolynomial.create(
-        real_coeffs=real_coeffs, interval_coeffs=Interval(intv, intv), dim=1
-    )
+    # At target degree two, the identity has fixed constant and linear terms.
+    real = jnp.asarray([[0.0], [1.0]], dtype=dtype)
+    empty = jnp.empty((0, 1), dtype=dtype)
+    enc_x = MixedIntervalPolynomial(real, Interval(empty, empty), dim=1)
     inter = ie.IntermediateEnclosure(enclosure=enc_x, trust_region=tr)
 
     fn = ie._elementwise_pushforward_fun(arithmetic, bindings.Binding("exp"))
@@ -857,7 +855,7 @@ def test_interpreter_reports_invalid_rule_output_with_source(dtype, monkeypatch)
     context = _interpreter_context(dtype)
     center = jnp.asarray([0.0], dtype)
     graph = tracing.plan(jax.make_jaxpr(jnp.sin)(center), context.registry, path=("shape_check",))
-    identity = MixedIntervalPolynomial.create(
+    identity = MixedIntervalPolynomial(
         jnp.asarray([[0.0], [1.0]], dtype),
         Interval(jnp.empty((0, 1), dtype), jnp.empty((0, 1), dtype)),
         dim=1,
@@ -914,7 +912,7 @@ def test_interpreter_observes_actual_fused_operation(dtype, optimize, monkeypatc
     fusion = graph_optimizations.Fusion(
         fused_operation,
         len(graph.operations),
-        lambda values: (
+        lambda values, need_range: (
             ie.constant_intermediate_enclosure(values[0].intermediate.constant_value() + 3, dim=1),
         ),
     )
@@ -926,3 +924,100 @@ def test_interpreter_observes_actual_fused_operation(dtype, optimize, monkeypatc
     assert events[0][0].outvars == (
         fused_operation.outvars if optimize else graph.operations[0].outvars
     )
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_exp_of_multiterm_dot_contains_native_and_reuses_eager_trace(dtype):
+    from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+    from jnp_bounds.autobounds import taylor_bounds
+
+    signs = jnp.array([[1.0, -1.0]], dtype)
+    rows = jnp.stack([signs, signs])
+
+    def forward(x):
+        lhs, rhs = (1 + x) * rows, x * signs
+        return jnp.exp(jax.lax.dot_general(lhs, rhs, (((1, 2), (0, 1)), ((), ()))))
+
+    build = taylor_bounds(forward, 1, composition_algorithm="generic")
+    x0 = jnp.zeros(1, dtype)
+    bound = build(x0, trust_region_size=dtype(0.5))
+    for point in (jnp.array([0.25], dtype), jnp.array([-0.25], dtype)):
+        interval = bound(point)
+        lower, upper = interval.lower, interval.upper
+        truth = forward(point)
+        assert jnp.all(lower <= truth) and jnp.all(truth <= upper)
+    warm = ipoly.arbitrary_bilinear._cache_size()
+    for _ in range(3):
+        build(x0, trust_region_size=dtype(0.5))
+    assert ipoly.arbitrary_bilinear._cache_size() == warm
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_empty_dot_returns_exact_zero(dtype):
+    from jnp_bounds.autobounds import taylor_bounds
+
+    def forward(x):
+        empty = x[:0]
+        return empty @ empty
+
+    bound = taylor_bounds(forward, 2, composition_algorithm="generic")(
+        jnp.array([1.0], dtype), trust_region_size=dtype(0.5)
+    )
+    poly = bound.polynomial_enclosure
+    assert poly.num_coeffs == poly.num_real_coeffs == 1
+    np.testing.assert_array_equal(poly.real_coeffs, [0.0])
+
+
+@pytest.mark.no_required_axes
+@pytest.mark.parametrize("vector", [False, True])
+def test_boundary_reuses_compact_storage_and_regroups_changed_axis(vector):
+    from types import SimpleNamespace
+
+    from jnp_bounds import interpreter
+    from jnp_bounds.types import ScalarRadius
+
+    shape = (3,) if vector else ()
+    region = Interval(-jnp.ones(1), jnp.ones(1))
+    arithmetic = ea.TaylorEnclosureArithmetic(1, region, composition_algorithm="generic")
+    boxes = Interval(jnp.full((2, 1), -1.), jnp.ones((2, 1)))
+    context = SimpleNamespace(arithmetic=arithmetic, region=boxes)
+    eqn = jax.make_jaxpr(jnp.negative)(jnp.ones(shape)).jaxpr.eqns[0]
+    real = jnp.ones((1, 2, *shape))
+    target = -1 if vector else None
+    target_shape = (*real.shape[:-1], 1) if vector else real.shape
+    for axis, radius_shape in (
+        (target, target_shape),
+        (None if vector else -1, real.shape if vector else (*real.shape[:-1], 1)),
+        (target, (1,)),
+    ):
+        top = ScalarRadius(real, jnp.ones(radius_shape), axis)
+        out = ie.IntermediateEnclosure(MixedIntervalPolynomial(real, top, dim=1))
+        (actual,) = interpreter._boundary(eqn, (out,), True, context)
+        assert actual.enclosure.interval_coeffs.vector_axis == target
+        assert actual.enclosure.interval_coeffs.radius.shape == target_shape
+        assert (actual is out) == (axis == target and radius_shape == target_shape)
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize(
+    "left_shape,right_shape,dims",
+    [
+        ((2,), (3,), (((), ()), ((), ()))),
+        ((2, 3, 1), (2, 1, 4), (((2,), (1,)), ((0,), (0,)))),
+    ],
+)
+def test_single_product_dots_use_four_corners(dtype, left_shape, right_shape, dims):
+    def varying(shape):
+        slope = jnp.ones(shape, dtype)
+        top = Interval(slope[None], slope[None])
+        poly = MixedIntervalPolynomial(jnp.zeros_like(slope[None]), top, dim=1)
+        return ie.IntermediateEnclosure(poly, Interval(-slope, slope))
+
+    left, right = varying(left_shape), varying(right_shape)
+    dot = lambda x, y: jax.lax.dot_general(x, y, dims)
+    (eqn,) = jax.make_jaxpr(dot)(left.trust_region.lower, right.trust_region.lower).jaxpr.eqns
+    region = Interval(-jnp.ones(1, dtype), jnp.ones(1, dtype))
+    arithmetic = ea.TaylorEnclosureArithmetic(1, region, composition_algorithm="generic")
+    (result,) = ie._dot_general_pushforward_fun(arithmetic)(left, right, eqn.outvars, **eqn.params)
+    np.testing.assert_array_equal(result.trust_region.lower, -1.0)
+    np.testing.assert_array_equal(result.trust_region.upper, 1.0)

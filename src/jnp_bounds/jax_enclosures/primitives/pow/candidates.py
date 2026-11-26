@@ -1,0 +1,371 @@
+"""Degree-two power composition with fixed native value and linear terms.
+
+The one-dimensional reciprocal uses fixed-size rational extrema.
+
+For u=c+g*z+a*z², the normalized remainder is
+B(a,z)=(g²-c*a+g*a*z)/(c²*u). Its derivative in a is -1/u².
+Consequently the lower coefficient uses a_upper and the upper uses a_lower.
+For each endpoint a, extrema in z occur at the domain endpoints or at
+z1=-g/a and z2=2*c/g-g/a. For c>0 only z1 can minimize B and only z2
+can maximize it; c<0 reverses these roles. This gives six candidates.
+
+Interval operations enclose candidate locations and values. A possible root
+is included even when its location interval overlaps a domain boundary. If
+its location or closed value cannot be resolved numerically, the direct
+rational expression over the certified input range supplies a fallback.
+These are exact-real formulas with the numerical limitations of the interval
+backend, not a floating-point sharpness guarantee. Required nonzero arithmetic
+must remain finite and normal. Unsupported intermediate scales return NaN top
+coefficients; native fixed coefficients are retained.
+"""
+
+import jax.numpy as jnp
+
+from jnp_bounds import interval_arithmetic as ia
+from jnp_bounds.jax_enclosures.composition.nodes import (
+    CenteredHooks,
+    mask,
+    packed_square,
+)
+from jnp_bounds.jax_enclosures.composition.nodes import (
+    choose as _choose,
+)
+from jnp_bounds.jax_enclosures.composition.nodes import (
+    finite as _finite,
+)
+from jnp_bounds.jax_enclosures.composition.parts import _hull, _point, quadratic_value
+from jnp_bounds.jax_enclosures.primitives.pow.enclosures import (
+    pow_coefficient_bounds,
+    pow_linear_ratio_bounds,
+    pow_ratio_bounds,
+    power_image,
+)
+from jnp_bounds.primitive_constants.pow import inverse_parameters
+from jnp_bounds.types import Interval
+
+
+def _nonzero(value):
+    return (ia.lower(value) > 0) | (ia.upper(value) < 0)
+
+
+def _scale(a, factor):
+    return ia.multiply_finite_normal(a, _point(jnp.full_like(ia.lower(a), factor)))
+
+
+def _subtract(a, b):
+    return ia.add_finite_normal(a, ia.negative(b))
+
+
+def _divide(numerator, denominator):
+    return ia.multiply_finite_normal(numerator, ia.reciprocal_finite_normal(denominator))
+
+
+def reciprocal_quadratic_bounds(c, g, a_lower, a_upper, z_lower, z_upper, domain):
+    """Top coefficient for a 1D reciprocal of a quadratic coefficient family.
+
+    Arrays broadcast over independent scalar outputs. The full quadratic
+    family must stay finite on the center's nonzero sign branch. Otherwise
+    return NaN, including a numerically unresolved pole boundary.
+    """
+    a = _point(jnp.stack((a_upper, a_lower)))
+    cp, gp = _point(c), _point(g)
+    zl, zu = _point(z_lower), _point(z_upper)
+    ac = ia.multiply_finite_normal(a, cp)
+    info = jnp.finfo(c.dtype)
+    square_lower = 2.0 ** (info.minexp // 2)
+    square_upper = 2.0 ** (info.maxexp // 2)
+    # Exact powers of two classify the raw inputs, independently of fusion/FTZ.
+    scale_valid = (
+        (jnp.abs(c) >= square_lower)
+        & (jnp.abs(c) <= 1 / square_lower)
+        & ((g == 0) | ((jnp.abs(g) >= square_lower) & (jnp.abs(g) < square_upper)))
+    )
+    valid = (
+        _finite(domain)
+        & jnp.all(_finite(ac), axis=0)
+        & scale_valid
+        & jnp.isfinite(c)
+        & jnp.isfinite(g)
+        & jnp.isfinite(a_lower)
+        & jnp.isfinite(a_upper)
+        & (a_lower <= a_upper)
+        & jnp.isfinite(z_lower)
+        & jnp.isfinite(z_upper)
+        & (z_lower <= z_upper)
+        & (((c > 0) & (domain.lower > 0)) | ((c < 0) & (domain.upper < 0)))
+    )
+    one = _point(jnp.ones_like(c))
+    safe_c = _choose(valid, cp, one)
+    safe_domain = _choose(valid, domain, one)
+    inverse_c2 = ia.square_finite_normal(ia.reciprocal_finite_normal(safe_c))
+    g2 = ia.square_finite_normal(gp)
+
+    def quotient(z, argument):
+        numerator = ia.add_finite_normal(
+            g2, ia.multiply_finite_normal(a, _subtract(ia.multiply_finite_normal(gp, z), cp))
+        )
+        return ia.multiply_finite_normal(
+            ia.multiply_finite_normal(numerator, inverse_c2), ia.reciprocal_finite_normal(argument)
+        )
+
+    left = quotient(zl, _choose(valid, quadratic_value(cp, gp, a, zl), one))
+    right = quotient(zu, _choose(valid, quadratic_value(cp, gp, a, zu), one))
+    endpoints = _hull(left, right)
+
+    # Row zero minimizes and row one maximizes; the role swaps with c's sign.
+    minimize = jnp.arange(2).reshape((2,) + (1,) * c.ndim) == 0
+    first_root = (c > 0) == minimize
+    active = (ia.lower(a) != 0) & (first_root | (g != 0))
+    root_numerator = _choose(first_root, ia.negative(gp), _subtract(_scale(ac, 2), g2))
+    root_denominator = _choose(first_root, a, ia.multiply_finite_normal(a, gp))
+    root_denominator = _choose(active, root_denominator, one)
+    root = _divide(root_numerator, root_denominator)
+    possible = active & ~((ia.upper(root) < z_lower) | (ia.lower(root) > z_upper))
+
+    # B(z1)=-a/c²; B(z2)=a*g²/(c²*(4*a*c-g²)).
+    numerator = _choose(first_root, ia.negative(a), ia.multiply_finite_normal(a, g2))
+    denominator = _choose(first_root, one, _subtract(_scale(ac, 4), g2))
+    resolved = _finite(root) & _finite(denominator) & _nonzero(denominator)
+    safe_denominator = _choose(resolved, denominator, one)
+    critical = ia.multiply_finite_normal(_divide(numerator, safe_denominator), inverse_c2)
+    fallback = quotient(Interval(z_lower, z_upper), safe_domain)
+    critical = _choose(resolved & _finite(critical), critical, fallback)
+    candidates = _choose(possible, _hull(endpoints, critical), endpoints)
+    return Interval(
+        jnp.where(valid, candidates.lower[0], jnp.nan),
+        jnp.where(valid, candidates.upper[1], jnp.nan),
+    )
+
+
+def reciprocal_extrema(p, scalar):
+    c, g = p.c, p.g[0]
+    zl, zu = (endpoint[0] for endpoint in ia.endpoints(p.region))
+    top = reciprocal_quadratic_bounds(c, g, p.a.lower[0], p.a.upper[0], zl, zu, p.natural_range)
+    slope = scalar[1] * g
+    valid = ia.is_normal_or_zero(scalar[0]) & ia.is_normal_or_zero(slope)
+    valid &= (g == 0) | (slope != 0)
+    return ia.map_structure(lambda x: x[None], mask(top, valid))
+
+
+def _normal_transfer(p, native_fixed, fixed, exponent):
+    inner, region, full, a, c = p.inner, p.region, p.U, p.a, p.c
+    normal = ia.is_normal_or_zero
+    zl, zu = ia.endpoints(region)
+    box_valid = jnp.all(normal(zl) & normal(zu) & (zl <= 0) & (zu >= 0), axis=0)
+    box_valid = box_valid.reshape((1,) * (c.ndim - box_valid.ndim) + box_valid.shape)
+    valid = jnp.all(normal(inner.real_coeffs), axis=0)
+    valid &= jnp.all(normal(fixed), axis=0) & normal(native_fixed[1])
+    valid &= (native_fixed[1] != 0) | (exponent == 0) | ((c == 0) & (exponent > 1))
+    valid &= jnp.all(
+        (native_fixed[1] == 0) | (inner.real_coeffs[1:] == 0) | (fixed[1:] != 0), axis=0
+    )
+    valid &= jnp.all(normal(a.lower) & normal(a.upper) & (a.lower <= a.upper), axis=0)
+    return valid & box_valid & normal(full.lower) & normal(full.upper) & (full.lower <= full.upper)
+
+
+def _center_inside(p):
+    return (p.U.lower <= p.c) & (p.c <= p.U.upper)
+
+
+def reciprocal_valid(p, scalar, real, exponent, **params):
+    return _center_inside(p) & _normal_transfer(p, scalar, real, exponent)
+
+
+def power_centered(exponent, *, native):
+    """Bind centered ratios and arithmetic for the requested power family."""
+    params = {"exponent": exponent, "native": native}
+    positive = exponent > 0 and not float(exponent).is_integer()
+    mul, add = (
+        (ia.multiply, ia.add) if positive else (ia.multiply_finite_normal, ia.add_finite_normal)
+    )
+
+    def ratios(c, full):
+        curve = pow_coefficient_bounds(c, full.lower, full.upper, 2, **params)
+        try:
+            secant = pow_coefficient_bounds(c, full.lower, full.upper, 1, **params)
+        except NotImplementedError:
+            if not positive:
+                raise
+            cp = _point(c)
+            derivative = mul(
+                ia.multiply_interval_by_point(
+                    power_image(cp, **params), jnp.full_like(c, exponent)
+                ),
+                ia.reciprocal(cp),
+            )
+            secant = add(derivative, mul(curve, ia.subtract(full, c)))
+        if native != "ipow" and exponent >= 3 and int(exponent) == exponent and int(exponent) % 2:
+            derivative = pow_coefficient_bounds(c, c, c, 1, **params)
+            secant = _choose(
+                _finite(secant), secant, add(derivative, mul(curve, _subtract(full, _point(c))))
+            )
+        return curve, secant
+
+    def offset(p):
+        return ia.subtract(p.V, p.c) if positive else p.offset
+
+    def active_terms(p, quadratic, factor, secant):
+        if not positive:
+            return quadratic, mul(factor, p.a)
+        zero = _point(jnp.zeros_like(p.c))
+        active = (p.g[p.i] != 0) & (p.g[p.j] != 0)
+        quadratic = _choose(active, quadratic, zero)
+        factor = _choose(jnp.all(p.g == 0, axis=0), secant, factor)
+        inherited = mul(factor, p.a)
+        return quadratic, _choose((p.a.lower == 0) & (p.a.upper == 0), zero, inherited)
+
+    def valid(p, scalar, real, curve):
+        if positive:
+            return _center_inside(p) & ~jnp.isnan(curve.lower)
+        return reciprocal_valid(p, scalar, real, exponent)
+
+    return CenteredHooks(ratios, offset, mul, add, active_terms, valid)
+
+
+def inverse_map(prepared, *, exponent, native):
+    """Bound the inverse-map residual on the positive branch."""
+    c, a, full = prepared.c, prepared.a, prepared.U
+    params = {"exponent": exponent, "native": native}
+    offset = ia.subtract(prepared.V, c)
+    active = (prepared.g[prepared.i] != 0) & (prepared.g[prepared.j] != 0)
+    gg = packed_square(prepared, ia.multiply)
+    constants = inverse_parameters(exponent, native, c.dtype)
+    p, k, m, n = constants
+
+    def constant(bounds):
+        return Interval(*(jnp.full_like(c, v) for v in bounds))
+
+    # Dimensionless inverse-map residual about w = 1 + p*L/c.
+    one = _point(jnp.ones_like(c))
+    inv_c = ia.reciprocal(_point(c))
+    w = ia.add(one, ia.multiply(ia.multiply(offset, inv_c), constant(p)))
+    s = power_image(_point(c), **params)
+    y = ia.multiply(power_image(full, **params), ia.reciprocal(s))
+
+    def power_side(x, bounds, upper):
+        # x**e is monotone in x with the sign of e and in e as x >= 1 or x < 1.
+        low, high = bounds
+        if low < 0 < high:
+            raise ValueError("Exponent bounds must not straddle zero")
+        t = x.upper if (low >= 0) == upper else x.lower
+        image = power_image(_point(t), exponent=low, native="pow")
+        if low != high:
+            at_high = power_image(_point(t), exponent=high, native="pow")
+            image = _choose((t >= 1) == upper, at_high, image)
+        return image.upper if upper else image.lower
+
+    def positive_power(x, bounds):
+        return Interval(power_side(x, bounds, False), power_side(x, bounds, True))
+
+    # Under density 2(1-t), E[t]=1/3. Jensen and the endpoint chord bracket
+    # the curvature moment for a convex or concave power, inside its range on [1, w].
+    convex = m[1] <= 0 or m[0] >= 1
+    concave = m[0] >= 0 and m[1] <= 1
+    if m != (0.0, 0.0) and (convex or concave):
+        inv3 = ia.reciprocal(_point(jnp.full_like(c, 3)))
+
+        def mean(x):
+            return ia.add(one, ia.multiply(ia.subtract(x, one), inv3))
+
+        if convex:
+            chord = mean(_point(power_side(w, m, True)))
+            weight = Interval(power_side(mean(w), m, False), chord.upper)
+        else:
+            chord = mean(_point(power_side(w, m, False)))
+            weight = Interval(chord.lower, power_side(mean(w), m, True))
+    else:
+        weight = positive_power(_hull(one, w), m)
+    curvature = ia.multiply(ia.multiply(inv_c, weight), constant(k))
+    slope = ia.multiply(
+        ia.multiply(ia.multiply(s, inv_c), positive_power(_hull(w, y), n)), constant(p)
+    )
+    alt = ia.multiply(slope, ia.subtract(a, ia.multiply(curvature, gg)))
+    use = (w.lower > 0) & (y.lower > 0) & jnp.any(active, axis=0)
+    return mask(alt, use)
+
+
+def endpoint_curvature(prepared, *, exponent, native):
+    """Bound the endpoint curvature residual on the positive branch."""
+    c, a, full = prepared.c, prepared.a, prepared.U
+    params = {"exponent": exponent, "native": native}
+    offset = ia.subtract(prepared.V, c)
+    active = (prepared.g[prepared.i] != 0) & (prepared.g[prepared.j] != 0)
+    gg = packed_square(prepared, ia.multiply)
+    constants = inverse_parameters(exponent, native, c.dtype)
+    # Enclose Q between m L² ± d T², T = sum |g_i z_i|.
+    # The two endpoint quadratics retain their curvature through f.
+    norm = ia.multiply(a, ia.reciprocal(gg))
+    low = jnp.min(jnp.where(active, norm.lower, jnp.inf), axis=0)
+    high = jnp.max(jnp.where(active, norm.upper, -jnp.inf), axis=0)
+    one = _point(jnp.ones_like(c))
+    add, mul = ia.add, ia.multiply
+    constant_p = Interval(*(jnp.full_like(c, value) for value in constants[0]))
+
+    def slope_bound(x, y):
+        try:
+            return pow_linear_ratio_bounds(x, y, **params)
+        except NotImplementedError:
+            segment = _hull(_point(x), _point(y))
+            return mul(constant_p, mul(power_image(segment, **params), ia.reciprocal(segment)))
+
+    deriv = slope_bound(c, c)
+    # Static signs on x > 0 for noninteger p > 0: f'' has the sign of
+    # p(p-1), f‴ that of p(p-1)(p-2). They orient f[x,y], f[c,c,x] and h‴.
+    power = 1 / 3 if native == "cbrt" else float(exponent)
+    convex_power = power > 1
+    ratio_increasing = (power - 1) * (power - 2) > 0
+
+    def endpoint(k, upper):
+        """One endpoint of B_k(L) = f'(c)k + f[c,c,v](1+kL)², v = c+L+kL².
+
+        If h‴ has one sign, B_k is monotone and the endpoint comes from one
+        end of L. f[c,c,.] is monotone, so one argument bounds it.
+        """
+
+        def spine(L):
+            w = add(one, mul(k, L))
+            return add(_point(c), mul(L, w)), w
+
+        v, w = spine(offset)
+        va, wa = spine(_point(offset.lower))
+        vb, wb = spine(_point(offset.upper))
+        slope = add(one, _scale(mul(k, offset), 2))
+        v = _choose((slope.lower >= 0) | (slope.upper <= 0), _hull(va, vb), v)
+        sign = mul(
+            slope,
+            add(
+                mul(ia.subtract(constant_p, _point(jnp.full_like(c, 0.5))), ia.power(slope, 2)),
+                ia.subtract(_scale(mul(k, _point(c)), 6), _point(jnp.full_like(c, 1.5))),
+            ),
+        )
+        # sign(h‴) = sign(p(p-1))·sign; B_k increases where h‴ >= 0.
+        monotone = (sign.lower >= 0) | (sign.upper <= 0)
+        first = ((sign.lower >= 0) == convex_power) != upper
+        span = _choose(monotone, _choose(first, va, vb), v)
+        weight = _choose(monotone, _choose(first, wa, wb), w)
+        x = span.upper if upper == ratio_increasing else span.lower
+        r = pow_ratio_bounds(c, x, **params)
+        r = _point(r.upper if upper else r.lower)
+        b = add(mul(deriv, k), mul(r, ia.power(weight, 2)))
+        return b.upper if upper else b.lower, v
+
+    ql, vl = endpoint(_point(low), False)
+    qu, vu = endpoint(_point(high), True)
+    # f[x,y] is monotone in both arguments with the sign of f''.
+    if convex_power:
+        transport = slope_bound(jnp.maximum(vl.upper, vu.upper), full.upper).upper
+    else:
+        transport = slope_bound(jnp.minimum(vl.lower, vu.lower), full.lower).upper
+    span = ia.subtract(_point(high), _point(low))
+    demand = mul(span, _point(transport))
+    width = ia.subtract(_point(qu), _point(ql))
+    pad = _scale(ia.subtract(demand, width), 0.5).upper
+    pad = jnp.maximum(pad, 0)
+    both = add(Interval(ql, qu), Interval(-pad, pad))
+    alt = mul(gg, both)
+    use = (vl.lower > 0) & (vu.lower > 0) & (full.lower > 0) & jnp.any(active, axis=0)
+    use &= (offset.lower <= 0) & (offset.upper >= 0)
+    use &= jnp.isfinite(low) & jnp.isfinite(high) & (low <= high) & jnp.isfinite(demand.upper)
+    use &= jnp.isfinite(transport) & jnp.isfinite(ql) & jnp.isfinite(qu) & (ql <= qu)
+    use &= jnp.all(active | ((a.lower == 0) & (a.upper == 0)), axis=0)
+    return mask(alt, use)

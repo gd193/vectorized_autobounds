@@ -67,13 +67,13 @@ if WORKER_FLAG in sys.argv:
         "use_warp": use_warp,
     }
     try:
-        implementation = "warp_fused" if use_warp else "jax"
+        implementation = "warp" if use_warp else "jax"
         bound_fn = ab.taylor_bounds(
             f,
             2,
             precision_mode=precision_mode,
             composition_implementation=implementation,
-            composition_algorithm="softplus_cheap" if use_warp else "generic",
+            composition_algorithm="specialized" if use_warp else "generic",
         )
         x0 = jnp.array([0.1, -0.05, 0.2], dtype=storage_dt)
         ts = jnp.array(0.05, dtype=storage_dt)

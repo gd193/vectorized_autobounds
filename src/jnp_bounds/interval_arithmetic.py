@@ -482,41 +482,15 @@ def arbitrary_product_bilinear(
 ) -> IntervalInput:
     """4-corner enumeration of `bilinear(a, b)`.
 
-    **Valid only when `bilinear` factors as a scalar product per output
-    element** — i.e. `bilinear(x, y)` produces an output entry that is
-    `x[I] * y[J]` for some index pair, with no contraction across
-    operand axes. For matmul / dot / tensordot with both args interval,
-    the per-element product depends on multiple independent (x, y)
-    entries and the 4-corner enumeration **under-approximates** the
-    true range — use ``arbitrary_bilinear(..., assume_product=False)``.
+    Each output entry must equal one product `x[I] * y[J]`. This includes
+    outer products and contractions with total contracted extent one.
+    For multi-term contractions use `arbitrary_bilinear(..., assume_product=False)`.
+    Four joint corners can underestimate a sum of independently varying products.
 
-    Soundness guard: when both ``a`` and ``b`` are intervals, their
-    shapes must be broadcast-compatible without a contracting axis.
-    Mismatched shapes (interval vector × interval vector with the same
-    length, indicating a likely contraction) raise ``ValueError``.
+    The caller must establish this property from the operation. Operand
+    shapes alone cannot distinguish vector dot products from outer products.
     """
     a, b = cast(Interval | jax_NDArray, a), cast(Interval | jax_NDArray, b)
-    if isinstance(a, Interval) and isinstance(b, Interval):
-        # Shape guard: scalar-fiber semantics require the bilinear's
-        # output to be a per-element product. We can't introspect
-        # `bilinear`, but we can rule out the most common misuse:
-        # both args 1D vectors of equal length contracting via dot.
-        a_shape = a.lower.shape
-        b_shape = b.lower.shape
-        # Broadcast-compatible without contraction: shapes are equal,
-        # or one is a scalar (), or one is broadcast over the other.
-        # NumPy broadcast rules — checked by attempting the broadcast.
-        try:
-            jnp.broadcast_shapes(a_shape, b_shape)
-        except ValueError as exc:
-            raise ValueError(
-                f"arbitrary_product_bilinear requires broadcast-"
-                f"compatible interval shapes (no contracting axis); "
-                f"got {a_shape} and {b_shape}. For vector dot or "
-                f"matmul of two intervals, use "
-                f"arbitrary_bilinear(..., assume_product=False)."
-            ) from exc
-
     if not isinstance(a, Interval) and not isinstance(b, Interval):
         return bilinear(a, b)
     elif isinstance(a, Interval) and not isinstance(b, Interval):
@@ -648,8 +622,8 @@ def arbitrary_bilinear(
                 "interval operands uses the Theorem-3 sign-split bound "
                 "(autobounds.pdf §3.2.1). Result is conservative when "
                 "entries straddle zero — strictly looser than 4-corner "
-                "truth in that regime. If the bilinear factors as a "
-                "scalar product (and rhs has scalar fibers), pass "
+                "truth in that regime. If each output is a single "
+                "product of operand entries, pass "
                 "assume_product=True for an exact bound. Set "
                 "JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=1 "
                 "to silence.",
@@ -1159,10 +1133,6 @@ def rational_constant_bounds(numerator: int, denominator: int, dtype: Any) -> tu
     """
     value = Fraction(numerator, denominator)
     return float(-_upper_scalar(-value, dtype)), float(_upper_scalar(value, dtype))
-
-
-def _upper_constant(value: Fraction, dtype) -> jax_NDArray:
-    return jnp.asarray(_upper_scalar(value, dtype))
 
 
 def _midrad_point(x):

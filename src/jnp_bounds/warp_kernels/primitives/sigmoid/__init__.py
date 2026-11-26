@@ -7,8 +7,10 @@ __all__ = ["implementation"]
 
 def implementation():
     """Describe this primitive without importing launch orchestration."""
-    from ...common.composition import quadratic_transfer_algorithms
+    from ...composition.hooks import derivative_path
 
     return SIGMOID.implementation(
-        compositions=quadratic_transfer_algorithms(derivative_range_function)
+        path=lambda dtype, dim: derivative_path(
+            dtype, derivative_range_function(dtype)
+        ),
     )

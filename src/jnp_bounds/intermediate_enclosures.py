@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
@@ -13,7 +14,7 @@ from jax.core import ShapedArray
 
 from jnp_bounds import enclosure_arithmetic, interval_arithmetic
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.primitives import bindings, dispatch
+from jnp_bounds.primitives import bindings
 from jnp_bounds.types import *
 
 if TYPE_CHECKING:
@@ -44,6 +45,7 @@ def _broadcast_in_dim_pushforward_fun(
     *,
     outvars=None,
     sharding=None,
+    need_range=True,
     **params,
 ) -> tuple[IntermediateEnclosure, ...]:
     """Enclosure-generating function for jax.lax.broadcast_in_dim."""
@@ -58,7 +60,7 @@ def _broadcast_in_dim_pushforward_fun(
         IntermediateEnclosure(
             enclosure_arithmetic.map_over_enclosure(enclosure, broadcast_ndarray),
             None
-            if intermediate.trust_region is None
+            if not need_range or intermediate.trust_region is None
             else interval_arithmetic.map_structure(broadcast_ndarray, intermediate.trust_region),
         ),
     )
@@ -75,14 +77,25 @@ def constant_intermediate_enclosure(
     # dispatch.
     empty = jnp.empty((0, *val.shape), dtype=val.dtype)
     return IntermediateEnclosure(
-        enclosure=MixedIntervalPolynomial.create(
+        enclosure=MixedIntervalPolynomial(
             jnp.expand_dims(val, axis=0), interval_arithmetic.from_point(empty, like=like), dim=dim
         ),
         trust_region=Interval(val, val),
     )
 
 
-def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic):
+@functools.cache
+def _dot_bilinear(assume_product, params):
+    return functools.partial(
+        interval_arithmetic.arbitrary_bilinear,
+        bilinear=functools.partial(jax.lax.dot_general, **dict(params)),
+        assume_product=assume_product,
+    )
+
+
+def _dot_general_pushforward_fun(
+    arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic, *, need_range=True
+):
     """Dispatch point-operand contractions separately from polynomial products."""
 
     def fun(
@@ -96,6 +109,14 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
             raise NotImplementedError("dot_general with multiple outputs not supported")
         lhs, rhs = lhs_intermediate.enclosure, rhs_intermediate.enclosure
         output = cast(ShapedArray, outvars[0].aval)
+        # dot_general pairs equal-sized contraction axes on lhs and rhs.
+        contracted_axes = params["dimension_numbers"][0][0]
+        terms = math.prod(lhs.data_shape[axis] for axis in contracted_axes)
+        if terms == 0:
+            zero = jnp.zeros(
+                output.shape, dtype=output.dtype, out_sharding=params.get("out_sharding")
+            )
+            return (constant_intermediate_enclosure(zero, dim=lhs.dim, like=lhs.interval_coeffs),)
         lhs_is_point = lhs.num_coeffs == lhs.num_real_coeffs == 1
         if lhs_is_point or rhs.num_coeffs == rhs.num_real_coeffs == 1:
             arithmetic._validate_taylor_enclosure(lhs)  # pyright: ignore[reportPrivateUsage]
@@ -112,9 +133,9 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
             )
             value_range = None
             varying = rhs_intermediate if lhs_is_point else lhs_intermediate
-            if lhs_is_point and rhs.num_coeffs == rhs.num_real_coeffs == 1:
+            if need_range and lhs_is_point and rhs.num_coeffs == rhs.num_real_coeffs == 1:
                 value_range = Interval(result.real_coeffs[0], result.real_coeffs[0])
-            elif varying.trust_region is not None:
+            elif need_range and varying.trust_region is not None:
                 lhs_range = (
                     lhs.real_coeffs[0]
                     if lhs_is_point
@@ -130,50 +151,47 @@ def _dot_general_pushforward_fun(arithmetic: enclosure_arithmetic.TaylorEnclosur
                 )
             return (IntermediateEnclosure(arithmetic._truncate_if_necessary(result), value_range),)
 
-        assume_product = bool(output.shape) and rhs.data_shape in (
-            (1, output.shape[-1]),
-            (output.shape[-1], 1),
-        )
-        bilinear = functools.partial(
-            interval_arithmetic.arbitrary_bilinear,
-            bilinear=functools.partial(jax.lax.dot_general, **params),
-            assume_product=assume_product,
-        )
+        bilinear = _dot_bilinear(terms == 1, tuple(sorted(params.items())))
         return (
             IntermediateEnclosure(
                 arithmetic.arbitrary_bilinear(lhs, rhs, bilinear, output_data_shape=output.shape),
                 bilinear(
                     _value_range(lhs_intermediate, arithmetic),
                     _value_range(rhs_intermediate, arithmetic),
-                ),
+                )
+                if need_range
+                else None,
             ),
         )
 
     return fun
 
 
-def _value_range(intermediate, arithmetic, *, query_region=None):
+def _value_range(intermediate, arithmetic):
     value = intermediate.trust_region
     if value is None:
-        return arithmetic.value_range(intermediate.enclosure, query_region=query_region)
+        return arithmetic.value_range(intermediate.enclosure)
     return Interval(*interval_arithmetic.endpoints(value))
 
 
-def _elementwise_pushforward_fun(arithmetic, binding: bindings.Binding, *, query_region=None):
+def _elementwise_pushforward_fun(
+    arithmetic, binding: bindings.Binding, *, query_region=None, need_range=True
+):
     f = arithmetic.get_elementwise_fun(
         binding.primitive,
         params=binding.params,
         query_region=query_region,
-        return_intermediate=True,
+        return_intermediate=need_range,
     )
 
     def g(intermediate, **params):
-        return (f(intermediate.enclosure, intermediate.trust_region),)
+        result = f(intermediate.enclosure, intermediate.trust_region)
+        return (result if need_range else IntermediateEnclosure(result),)
 
     return g
 
 
-def _pass_thru_pushforward_fun(primitive):
+def _pass_thru_pushforward_fun(primitive, *, need_range=True):
     def fun(intermediate, *, outvars: list[jex.core.Var] | None = None, **params):
         array_fun = functools.partial(primitive.bind, **params)
         interval_fun = None
@@ -184,7 +202,7 @@ def _pass_thru_pushforward_fun(primitive):
             # Native dispatch preserves the endpoint primitive's rounding order;
             # ia.sum uses different, outward-rounded arithmetic.
             interval_fun = functools.partial(interval_arithmetic.apply_elementwise_fn, fn=array_fun)
-        value_range = intermediate.trust_region
+        value_range = intermediate.trust_region if need_range else None
         if value_range is not None:
             value_range = (
                 interval_arithmetic.sum(value_range, axis=params["axes"])
@@ -205,6 +223,8 @@ def _pass_thru_pushforward_fun(primitive):
 
 def pushforward_funs(
     arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic,
+    *,
+    need_range=True,
 ) -> dict[jex.core.Primitive, Callable[..., tuple[IntermediateEnclosure, ...]]]:
     """Structural and arithmetic rules returning ordered enclosure tuples."""
 
@@ -214,7 +234,8 @@ def pushforward_funs(
                 IntermediateEnclosure(
                     f(*[intermediate.enclosure for intermediate in args]),
                     None
-                    if any(intermediate.trust_region is None for intermediate in args)
+                    if not need_range
+                    or any(intermediate.trust_region is None for intermediate in args)
                     else interval_fun(
                         *[_value_range(intermediate, arithmetic) for intermediate in args]
                     ),
@@ -233,11 +254,16 @@ def pushforward_funs(
         jax.lax.neg_p: wrap(arithmetic.negative, interval_arithmetic.negative),
         jax.lax.sub_p: wrap(arithmetic.subtract, interval_arithmetic.subtract),
         # TODO(mstreeter): handle all bilinear primitives in a uniform way.
-        jax.lax.dot_general_p: _dot_general_pushforward_fun(arithmetic),
-        jax.lax.broadcast_in_dim_p: _broadcast_in_dim_pushforward_fun,
+        jax.lax.dot_general_p: _dot_general_pushforward_fun(arithmetic, need_range=need_range),
+        jax.lax.broadcast_in_dim_p: functools.partial(
+            _broadcast_in_dim_pushforward_fun, need_range=need_range
+        ),
     }
     primitive_to_enclosure_fun.update(
-        {primitive: _pass_thru_pushforward_fun(primitive) for primitive in _PASS_THRU_PRIMITIVES}
+        {
+            primitive: _pass_thru_pushforward_fun(primitive, need_range=need_range)
+            for primitive in _PASS_THRU_PRIMITIVES
+        }
     )
     return primitive_to_enclosure_fun
 
@@ -247,12 +273,7 @@ def supports_batched(
     arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic,
 ) -> bool:
     """Whether the elemental backend accepts coefficient-major query batches."""
-    return (
-        binding is not None
-        and arithmetic.composition_implementation in ("warp", "warp_fused")
-        and dispatch.warp_algorithm(binding.primitive, arithmetic.selection, params=binding.params)
-        is not None
-    )
+    return binding is not None and arithmetic.composition_implementation == "warp"
 
 
 def apply(
@@ -262,6 +283,7 @@ def apply(
     binding: bindings.Binding | None,
     *,
     query_region: IntervalRep | None = None,
+    need_range: bool = True,
 ) -> tuple[IntermediateEnclosure, ...]:
     """Apply one uniform rule, keeping operand-specific metadata in the adapter.
 
@@ -270,26 +292,14 @@ def apply(
     operand; those parameters have already been resolved by the registry.
     """
     inputs = tuple(value.intermediate for value in values)
-    if (
-        binding is not None
-        and binding.primitive == "ipow"
-        and arithmetic.max_degree > 3
-        and arithmetic.composition_implementation == "jax"
-        and (exponent := dict(binding.params)["exponent"]) >= 0
-    ):
-        # Higher-degree JAX powers use polynomial multiplication and degree reduction.
-        inner = inputs[0]
-        result = ipoly.integer_power(inner.enclosure, exponent)
-        image = interval_arithmetic.power(_value_range(inner, arithmetic), exponent)
-        return (IntermediateEnclosure(arithmetic._truncate_if_necessary(result), image),)
     if binding is not None:
-        return _elementwise_pushforward_fun(arithmetic, binding, query_region=query_region)(
-            inputs[0]
-        )
+        return _elementwise_pushforward_fun(
+            arithmetic, binding, query_region=query_region, need_range=need_range
+        )(inputs[0])
     if len(operation.eqns) != 1:
         raise NotImplementedError("An unbound multi-equation operation has no transfer rule")
     eqn = operation.eqns[0]
-    rule = pushforward_funs(arithmetic).get(eqn.primitive)
+    rule = pushforward_funs(arithmetic, need_range=need_range).get(eqn.primitive)
     if rule is None:
         raise NotImplementedError(f"No enclosure transfer rule for {eqn.primitive}")
     params = eqn.params

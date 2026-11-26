@@ -7,12 +7,17 @@ __all__ = ["implementation"]
 
 def implementation():
     """Describe this primitive without importing launch orchestration."""
-    from ...common.composition import monotone_quadratic_algorithms
+    from ...composition.hooks import monotone_path
+    from .hooks import any_domain
 
     return EXP.implementation(
-        compositions=monotone_quadratic_algorithms(
-            EXP,
-            positive_domain=False,
+        path=lambda dtype, dim: monotone_path(
+            dtype,
+            dim,
+            EXP.ratio(dtype, 1),
+            EXP.functions(dtype, 1)["top"],
+            any_domain(dtype),
+            increasing=True,
         ),
         value_range=value_range,
     )

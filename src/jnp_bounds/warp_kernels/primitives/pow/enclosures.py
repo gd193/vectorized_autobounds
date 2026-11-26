@@ -482,15 +482,22 @@ def power_side_function(dtype, bounds, upper):
     interval = dtype_to_vec2_map[dtype]
     endpoint = int(upper)
     argument = int((lo >= 0) == upper)
-    fixed = power_image(dtype, exponent=lo, native="pow") if lo == hi else None
+    if lo == hi:
+        fixed = power_image(dtype, exponent=lo, native="pow")
+
+        @wp.func(module="unique")
+        def fixed_side(x: interval) -> dtype:
+            t = x[wp.static(argument)]
+            return fixed(interval(t, t))[wp.static(endpoint)]
+
+        return fixed_side
+
     power = native_roots(dtype)[3]
     outward = outward_image_function(dtype)
 
     @wp.func(module="unique")
     def side(x: interval) -> dtype:
         t = x[wp.static(argument)]
-        if wp.static(fixed is not None):
-            return fixed(interval(t, t))[wp.static(endpoint)]
         e = dtype(lo)
         if (t >= dtype(1)) == wp.static(upper):
             e = dtype(hi)
@@ -510,7 +517,24 @@ def power_image(dtype, *, exponent, native):
     if exponent == -1:
         return reciprocal_interval_function(dtype)
     interval = dtype_to_vec2_map[dtype]
-    simple = integer_power_function(dtype, int(exponent)) if exponent in (0, 1, 2) else None
+    if exponent in (0, 1, 2):
+        evaluate = integer_power_function(dtype, int(exponent))
+    else:
+        evaluate = _power_image_general(dtype, exponent, native)
+
+    @wp.func(module="unique")
+    def image(region: interval) -> interval:
+        if wp.isnan(region) or region[0] > region[1]:
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        return evaluate(region)
+
+    return image
+
+
+def _power_image_general(dtype, exponent, native):
+    from ...common.types import dtype_to_vec2_map
+
+    interval = dtype_to_vec2_map[dtype]
     sqrt, rsqrt, cbrt, _ = native_roots(dtype)
     fun = {"sqrt": sqrt, "rsqrt": rsqrt, "cbrt": cbrt}.get(native)
     if fun is None:
@@ -521,10 +545,6 @@ def power_image(dtype, *, exponent, native):
     @wp.func(module="unique")
     def image(region: interval) -> interval:
         lo, hi = region[0], region[1]
-        if wp.isnan(lo) or wp.isnan(hi) or lo > hi:
-            return interval(dtype(wp.nan), dtype(wp.nan))
-        if wp.static(simple is not None):
-            return simple(region)
         if wp.static(not integer and native != "cbrt"):  # noqa: SIM102 - prune unsupported branch
             if lo < dtype(0):
                 return interval(dtype(wp.nan), dtype(wp.nan))

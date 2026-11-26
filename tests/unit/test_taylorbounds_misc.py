@@ -21,7 +21,7 @@ def test_taylor_bounds_call_evaluates_underlying_polynomial(dtype: Any) -> None:
     """TaylorBounds.__call__ evaluates its enclosure at x - x0."""
     if dtype == jnp.float64:
         jax.config.update("jax_enable_x64", True)
-    poly = MixedIntervalPolynomial.create(
+    poly = MixedIntervalPolynomial(
         real_coeffs=jnp.asarray([1.0, 2.0], dtype=dtype),
         interval_coeffs=Interval(
             jnp.asarray([], dtype=dtype),
@@ -45,7 +45,7 @@ def test_taylor_bounds_call_preserves_interval_output(dtype: Any) -> None:
     """Interval coefficients should produce an Interval result from __call__."""
     if dtype == jnp.float64:
         jax.config.update("jax_enable_x64", True)
-    poly = MixedIntervalPolynomial.create(
+    poly = MixedIntervalPolynomial(
         real_coeffs=jnp.asarray([[1.0]], dtype=dtype),
         interval_coeffs=Interval(
             jnp.asarray([[2.0]], dtype=dtype),
@@ -77,7 +77,7 @@ def test_taylor_bounds_pytree_roundtrip(dtype: Any) -> None:
     """TaylorBounds is registered as a pytree with x0 and enclosure children."""
     if dtype == jnp.float64:
         jax.config.update("jax_enable_x64", True)
-    poly = MixedIntervalPolynomial.create(
+    poly = MixedIntervalPolynomial(
         real_coeffs=jnp.asarray([1.0, 2.0], dtype=dtype),
         interval_coeffs=Interval(jnp.asarray([], dtype=dtype), jnp.asarray([], dtype=dtype)),
         dim=1,
@@ -258,8 +258,7 @@ def test_batched_bounds_rejects_invalid_shapes(argument: str, shape: tuple[int, 
             bounds(invalid)
 
 
-@pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
-def test_batched_bounds_rejects_unsupported_warp_degree_at_factory(implementation):
+def test_batched_bounds_rejects_unsupported_warp_degree_at_factory():
     # A constant function must reject too, before any Warp code is needed.
     with pytest.raises(ValueError, match="Coefficient-major Warp batching"):
         taylor_bounds(
@@ -267,7 +266,7 @@ def test_batched_bounds_rejects_unsupported_warp_degree_at_factory(implementatio
             4,
             composition_algorithm="generic",
             batched=True,
-            composition_implementation=implementation,
+            composition_implementation="warp",
         )
 
 
@@ -314,7 +313,7 @@ def test_bounds_rejects_invalid_settings_for_identity(batched, settings) -> None
 
 def test_map_over_enclosure_maps_real_and_interval_coefficients() -> None:
     """Structural mapping preserves coefficient axis and endpoint ordering."""
-    poly = MixedIntervalPolynomial.create(
+    poly = MixedIntervalPolynomial(
         real_coeffs=jnp.asarray([[1.0, -2.0], [3.0, -4.0]], dtype=jnp.float32),
         interval_coeffs=Interval(
             jnp.asarray([[5.0, -6.0]], dtype=jnp.float32),

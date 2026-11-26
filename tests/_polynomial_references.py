@@ -30,7 +30,7 @@ def operand(layout, dtype, representation, seed, shape=(1,), *, dim):
     real = ((3 * k[:num_real] % 7 - 3) / 16).astype(dtype)
     lower = (-(k[num_real:] % 3 + 1) / 32).astype(dtype)
     upper = ((k[num_real:] % 5) / 32).astype(dtype)
-    return MixedIntervalPolynomial.create(
+    return MixedIntervalPolynomial(
         jnp.asarray(real.reshape(num_real, *shape)),
         ia.from_endpoints(
             jnp.asarray(lower.reshape(num_intv, *shape)),

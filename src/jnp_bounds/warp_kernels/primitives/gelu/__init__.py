@@ -7,10 +7,12 @@ __all__ = ["implementation"]
 
 def implementation():
     """Describe this primitive without importing launch orchestration."""
-    from ...common.composition import quadratic_transfer_algorithms
+    from ...composition.hooks import secant_path
 
     return GELU.implementation(
-        compositions=quadratic_transfer_algorithms(
-            derivative_range_function, secant_factory=secant_range_function
-        )
+        path=lambda dtype, dim: secant_path(
+            dtype,
+            derivative_range_function(dtype),
+            secant_range_function(dtype),
+        ),
     )

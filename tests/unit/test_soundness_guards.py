@@ -2,7 +2,7 @@
 
 Tests for the four fixes shipped to address latent unsoundness:
   - apply_elementwise_fn: explicit `monotone` direction kwarg
-  - arbitrary_product_bilinear: shape guard against vector contractions
+  - arbitrary_product_bilinear: single-product endpoint combinations
   - power: ±inf saturation for negative exponent over zero-touching interval
   - intersect: NaN saturation when disjoint
 """
@@ -95,19 +95,6 @@ def test_apply_elementwise_fn_array_input_passes_through(dtype):
     a = _arr([1.0, 2.0], dtype=dtype)
     r = ia.apply_elementwise_fn(a, jnp.exp)
     assert_close(r, np.asarray([np.exp(1.0), np.exp(2.0)], np_dtype), n_ulp=4, dtype=dtype)
-
-
-# ─── Item 9: arbitrary_product_bilinear shape guard ──────────────────
-
-
-@pytest.mark.no_required_axes  # ValueError raise path; dtype-irrelevant
-def test_arbitrary_product_bilinear_rejects_mismatched_interval_shapes():
-    """Two intervals of incompatible shapes (e.g., (3,) and (5,)) signal
-    a likely contraction misuse. Should raise."""
-    a = _iv(np.zeros(3), np.ones(3))
-    b = _iv(np.zeros(5), np.ones(5))
-    with pytest.raises(ValueError, match="broadcast-compatible"):
-        ia.arbitrary_product_bilinear(a, b, lambda x, y: x * y)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -327,30 +314,6 @@ def test_power_even_neg_integer_straddle_zero_returns_inf(dtype):
     r = ia.power(a, jnp.asarray(-2, dtype=jnp.int32))
     assert np.isneginf(np.asarray(r.lower)[0])
     assert np.isposinf(np.asarray(r.upper)[0])
-
-
-@pytest.mark.no_required_axes  # ValueError raise path; dtype-irrelevant
-def test_arbitrary_product_bilinear_rejects_2d_mismatch():
-    """2D shapes with mismatched non-broadcast axis ((2,3) vs (4,3)) —
-    not broadcast-compatible. Guard must fire on multi-axis cases too,
-    not only 1D length mismatch."""
-    a = _iv(np.zeros((2, 3)), np.ones((2, 3)))
-    b = _iv(np.zeros((4, 3)), np.ones((4, 3)))
-    with pytest.raises(ValueError, match="broadcast-compatible"):
-        ia.arbitrary_product_bilinear(a, b, lambda x, y: x * y)
-
-
-@pytest.mark.no_required_axes  # ValueError raise path; dtype-irrelevant
-def test_multiply_routes_through_arbitrary_product_bilinear_guard():
-    """`multiply(Interval, Interval)` is implemented as
-    `arbitrary_bilinear(..., assume_product=True)` →
-    `arbitrary_product_bilinear`. The shape guard must therefore also
-    fire through `multiply` — preventing silent unsoundness on mismatched
-    interval×interval multiplies in user code."""
-    a = _iv(np.zeros(3), np.ones(3))
-    b = _iv(np.zeros(5), np.ones(5))
-    with pytest.raises(ValueError, match="broadcast-compatible"):
-        ia.multiply(a, b)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)

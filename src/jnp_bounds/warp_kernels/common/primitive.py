@@ -224,10 +224,21 @@ class WarpPrimitive:
             self._enclosures[key] = enclose
         return self._enclosures[key]
 
-    def implementation(self, compositions: tuple | None = None, *, value_range=None):
-        """WarpImplementation with ``compositions``; the common generic one by default."""
-        from jnp_bounds.warp_kernels.common.composition import generic_composition_algorithm
-        from jnp_bounds.warp_kernels.protocols import WarpEnclosureSpec, WarpImplementation
+    def implementation(
+        self,
+        *,
+        path=None,
+        centered=None,
+        reciprocal_valid=None,
+        candidates=(),
+        value_range=None,
+    ):
+        """Expose scalar factories and register-local hooks for the shared plan."""
+        from jnp_bounds.warp_kernels.protocols import (
+            CompositionHooks,
+            WarpEnclosureSpec,
+            WarpImplementation,
+        )
 
         return WarpImplementation(
             enclosures=tuple(
@@ -241,10 +252,14 @@ class WarpPrimitive:
                 )
                 for degree in self.degrees
             ),
-            compositions=(generic_composition_algorithm(degrees=self.degrees),)
-            if compositions is None
-            else compositions,
             value_range=value_range,
+            hooks=CompositionHooks(
+                lambda dtype, degree, **params: self.functions(dtype, degree, **params)["native"],
+                path,
+                centered,
+                reciprocal_valid,
+                candidates,
+            ),
         )
 
 

@@ -48,7 +48,7 @@
 ## Warp kernel architecture
 
 - Preserve the layer split (see `src/jnp_bounds/warp_kernels/README.md`):
-  `WarpPrimitive` and `TransferStages` contain register-local endpoint math
+  Composition functions and primitive helpers contain register-local endpoint math
   only and never inspect storage codecs, buffer shapes, or launches. Storage
   packing (`IntervalCodec`), layout normalization (`supports_coefficient_layout`
   + `coefficient_reader`), and addressing (`array_reader`/`array_writer`) live
@@ -61,11 +61,12 @@
   optional device helpers lazily and expose only active buffers across FFI
   (via `_group_kernel`); never pass zero-row dummy arrays or duplicate kernel
   templates for optional flags.
-- Keep `TransferStages` orthogonal and composable: split distinct mathematical
-  algorithms into separate factories rather than `wp.static` behavioral forks,
-  implement `restrict` wherever an independent value range can tighten bounds,
-  and expose `Context.full` so `return_value_range` reuses the prepared range
-  instead of recomputing `polynomial_range_function`.
+- Bind every Warp composition as one register function
+  `compose(P, X, Y) -> (enclosure, range)`. Keep mathematical helpers and
+  interval arithmetic inside the composition. Apply the supplied range in
+  `parts` and reuse the admitted range for the primitive image.
+  Share the kernel builder with affine graph fusion. The output request
+  controls whether the builder writes the range.
 - Generalize graph optimizations (`graph_optimizations.py`) through
   `bindings.Registry`, `dispatch.plan`, and codec/dtype/layout predicates—never
   primitive-name or algorithm-name allowlists. Fused graph lowerings must

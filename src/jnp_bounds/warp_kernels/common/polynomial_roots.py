@@ -131,14 +131,28 @@ def real_root_function(dtype, degree: int, lower_open: bool):
         roots = roots_t(dtype(wp.inf))
         status = wp.int32(wp.static(ok))
         scale = wp.max(wp.abs(d0), wp.max(wp.abs(e0), wp.max(wp.abs(b0), wp.abs(a0))))
+        # Zero coefficients impose no lower limit on the normalization scale.
+        smallest = wp.min(
+            wp.min(
+                wp.where(d0 == dtype(0), dtype(wp.inf), wp.abs(d0)),
+                wp.where(e0 == dtype(0), dtype(wp.inf), wp.abs(e0)),
+            ),
+            wp.min(
+                wp.where(b0 == dtype(0), dtype(wp.inf), wp.abs(b0)),
+                wp.where(a0 == dtype(0), dtype(wp.inf), wp.abs(a0)),
+            ),
+        )
+        tiny = dtype(wp.static(2.0 ** (-126 if dtype == wp.float32 else -1022)))
+        power = exponent_scale(scale)
         if not (
             wp.isfinite(d0) and wp.isfinite(e0) and wp.isfinite(b0) and wp.isfinite(a0) and lo <= hi
         ):
             status = wp.int32(wp.static(invalid))
         elif scale == dtype(0):
             status = wp.int32(wp.static(zero))
+        elif smallest < power * tiny:
+            status = wp.int32(wp.static(failure))
         else:
-            power = exponent_scale(scale)
             if power == dtype(0):
                 power = dtype(1)
             d, e, b, a = d0 / power, e0 / power, b0 / power, a0 / power
@@ -244,12 +258,27 @@ def real_root_function(dtype, degree: int, lower_open: bool):
 def cubic_bound_function(dtype, steps: int):
     """Nonnegative cubic radius equation, with the JAX fixed-budget correction."""
 
-    @wp.func
-    def divide(a: dtype, b: dtype):
-        divisor = b
-        if divisor == dtype(0):
-            divisor = dtype(1)
-        return a / divisor
+    suffix = "f" if dtype == wp.float32 else ""
+
+    @wp.func_native(f"""
+        int e;
+        #ifdef __CUDA_ARCH__
+        frexp{suffix}(x, &e);
+        #else
+        __builtin_frexp{suffix}(x, &e);
+        #endif
+        return e;
+    """)
+    def exponent(x: dtype) -> int: ...
+
+    @wp.func_native(f"""
+        #ifdef __CUDA_ARCH__
+        return ldexp{suffix}(x, e);
+        #else
+        return __builtin_ldexp{suffix}(x, e);
+        #endif
+    """)
+    def scale(x: dtype, e: int) -> dtype: ...
 
     @wp.func
     def solve(k0: dtype, k1: dtype, k2: dtype, k3: dtype):
@@ -266,21 +295,28 @@ def cubic_bound_function(dtype, steps: int):
             return dtype(wp.nan)
         if k0 == dtype(0):
             return dtype(0)
-        r = dtype(wp.inf)
+        e0 = exponent(k0)
+        shift = 4096
         if k1 > dtype(0):
-            r = k0 / k1
+            shift = e0 - exponent(k1)
         if k2 > dtype(0):
-            r = wp.min(r, wp.sqrt(k0 / k2))
+            shift = wp.min(shift, (e0 - exponent(k2)) // 2)
         if k3 > dtype(0):
-            r = wp.min(r, wp.cbrt(k0 / k3))
-        if k1 == dtype(0) and k2 == dtype(0) and k3 == dtype(0):
+            shift = wp.min(shift, (e0 - exponent(k3)) // 3)
+        if shift == 4096:
             return dtype(wp.inf)
+        # Solve for t = r / 2**shift in the equation divided by 2**e0.
+        m0 = scale(k0, -e0)
+        a = scale(k1, shift - e0) / m0
+        b = scale(k2, 2 * shift - e0) / m0
+        c = scale(k3, 3 * shift - e0) / m0
+        t = dtype(1) / wp.max(a, wp.max(wp.sqrt(b), wp.cbrt(c)))
         for _iteration in range(wp.static(steps)):
-            value = r * (k1 + r * (k2 + r * k3))
-            derivative = k1 + r * (dtype(2) * k2 + r * dtype(3) * k3)
-            r = wp.max(dtype(0), r - divide(value - k0, derivative))
-        value = r * (k1 + r * (k2 + r * k3))
-        return r * wp.min(dtype(1), divide(k0, value))
+            value = t * (a + t * (b + t * c))
+            derivative = a + t * (dtype(2) * b + t * dtype(3) * c)
+            t = wp.max(dtype(0), t - (value - dtype(1)) / derivative)
+        value = t * (a + t * (b + t * c))
+        return scale(t * wp.min(dtype(1), dtype(1) / value), shift)
 
     return solve
 

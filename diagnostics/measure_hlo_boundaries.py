@@ -240,7 +240,7 @@ def build_jitted_bound_fn(
     )
     x0 = jax.random.uniform(jax.random.PRNGKey(1), (batch, 3), jnp.float32, -1.0, 1.0)
 
-    implementation = "warp_fused" if use_warp else "jax"
+    implementation = "warp" if use_warp else "jax"
     bound_fn = ab.taylor_bounds(
         lambda x: net(params, x),
         max_degree,

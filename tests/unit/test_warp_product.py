@@ -38,7 +38,7 @@ def test_scalar_radius_product_compact_storage(dtype, dim, degree):
     assert out.interval_coeffs.radius.shape == (out.num_interval_coeffs, 2, 1)
     assert out.interval_coeffs.radius.size * 4 == out.interval_coeffs.midpoint.size
     # Compare the same register math with independent radii, before compacting.
-    dense = lambda p: MixedIntervalPolynomial.create(
+    dense = lambda p: MixedIntervalPolynomial(
         p.real_coeffs, ia.scalar_radius_expand(p.interval_coeffs), dim=dim
     )
     reference = multiply_enclosures(dense(a), dense(b), box, degree=degree)
@@ -123,7 +123,7 @@ def test_single_column_operand_is_shared(shape_b):
     shapes = layouts(dim, degree)
     a = operand(shapes["top"], dtype, Interval, 0, shape=(5,), dim=dim)
     b = operand(shapes["top"], dtype, Interval, 1, shape=shape_b, dim=dim)
-    wide = MixedIntervalPolynomial.create(
+    wide = MixedIntervalPolynomial(
         jnp.broadcast_to(b.real_coeffs.reshape(-1, 1), (b.num_real_coeffs, 5)),
         ia.map_structure(
             lambda x: jnp.broadcast_to(x.reshape(-1, 1), (b.num_interval_coeffs, 5)),
@@ -214,18 +214,17 @@ def test_point_operand_scales_without_pairwise_product():
                 np.testing.assert_array_equal(x, y)
 
 
-@pytest.mark.parametrize("implementation", ["warp", "warp_fused"])
-def test_unsupported_warp_product_raises(implementation):
+def test_unsupported_warp_product_raises():
     """Warp never falls back to the JAX product; degree 3 has no product kernel."""
     dim, dtype = 3, np.float32
     arithmetic = TaylorEnclosureArithmetic(
         3,
         region(dim, dtype, Interval),
         composition_algorithm="generic",
-        composition_implementation=implementation,
+        composition_implementation="warp",
     )
     poly = operand(layouts(dim, 3)["top"], dtype, Interval, 0, shape=(4,), dim=dim)
-    with pytest.raises(NotImplementedError, match=f"No {implementation} product at degree 3"):
+    with pytest.raises(NotImplementedError, match="No warp product at degree 3"):
         arithmetic.multiply(poly, poly)
 
 
@@ -237,7 +236,7 @@ def test_taylor_bounds_routes_products_to_warp():
     field = lambda x: (jnp.sin(x) * jnp.cos(x @ roll)) @ ones
     x, r = jnp.zeros(3, jnp.float32), jnp.full(3, 0.5, jnp.float32)
     results = {}
-    for impl in ("jax", "warp_fused"):
+    for impl in ("jax", "warp"):
         tb = jb.taylor_bounds(
             field, composition_algorithm="generic", max_degree=2, composition_implementation=impl
         )
@@ -245,7 +244,7 @@ def test_taylor_bounds_routes_products_to_warp():
             lambda x, r: tb(x, x_trust_region=None, trust_region_size=r).polynomial_enclosure
         )
         results[impl] = f(x, r)
-        assert ("binary_enclosure_stage" in f.lower(x, r).as_text()) == (impl == "warp_fused")
+        assert ("binary_enclosure_stage" in f.lower(x, r).as_text()) == (impl == "warp")
     np.testing.assert_allclose(
-        results["warp_fused"].real_coeffs, results["jax"].real_coeffs, rtol=1e-6, atol=1e-6
+        results["warp"].real_coeffs, results["jax"].real_coeffs, rtol=1e-6, atol=1e-6
     )

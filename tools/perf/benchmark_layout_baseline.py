@@ -88,7 +88,7 @@ def _make_poly(
             jnp.empty((0, batch_size), dtype=dtype),
             jnp.empty((0, batch_size), dtype=dtype),
         )
-    poly = MixedIntervalPolynomial.create(real, interval, dim=dim)
+    poly = MixedIntervalPolynomial(real, interval, dim=dim)
     assert poly.dtype == jnp.dtype(dtype), f"Requested {dtype_name}, got {poly.dtype}"
     return poly
 
@@ -131,7 +131,7 @@ def _bench_metadata(
     timings: list[float] = []
     for _ in range(repeat):
         start = time.perf_counter()
-        poly = MixedIntervalPolynomial.create(real_coeffs, interval_coeffs, dim=dim)
+        poly = MixedIntervalPolynomial(real_coeffs, interval_coeffs, dim=dim)
         got_degree = poly.degree
         got_exponents = poly.exponents
         _block_until_ready(got_exponents)

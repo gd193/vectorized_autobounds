@@ -13,10 +13,14 @@ def _bench_softplus(args):
     with coefficient-major (coefficients, queries * hidden features) buffers.
     Cache state and clocks are not controlled: use Nsight for bottleneck data.
     """
+    import jax
+    import jax.numpy as jnp
     import numpy as np
     import warp as wp
 
-    from jnp_bounds.warp_kernels.api import build_kernel
+    from jnp_bounds.primitives import dispatch
+    from jnp_bounds.types import Interval, MixedIntervalPolynomial
+    from jnp_bounds.warp_kernels import build_composition_kernel
 
     dtype = np.float64 if args.precision_mode == "fp64" else np.float32
     wp.init()
@@ -35,6 +39,12 @@ def _bench_softplus(args):
     print(
         "queries,outputs,compile_load_ms,kernel_median_ms,kernel_p10_ms,kernel_p90_ms,outputs_per_s"
     )
+    with jax.enable_x64(dtype == np.float64):
+        a = jnp.zeros(n, dtype)
+        inner = MixedIntervalPolynomial(jnp.zeros(dim + 1, dtype), Interval(a, a), dim=dim)
+        plan = dispatch.plan(
+            "softplus", inner, dispatch.Selection(2, dim, "specialized", "warp")
+        )
     for queries in map(int, args.batch_sizes.split(",")):
         if queries < 1:
             raise ValueError("Batch sizes must be positive")
@@ -56,13 +66,8 @@ def _bench_softplus(args):
         buffers = [wp.array(x, device=device) for x in arrays]
         originals = [wp.clone(x) for x in buffers[2:]]
         start = time.perf_counter()
-        kernel = build_kernel(
-            batch,
-            np.dtype(dtype),
-            dim,
-            region_features=features if shared else 1,
-            primitive="softplus",
-            algorithm="softplus_cheap",
+        kernel = build_composition_kernel(
+            plan, batch, region_features=features if shared else 1
         ).kernel
         kernel.module.load(device, block_dim=args.block_dim)
         compile_ms = (time.perf_counter() - start) * 1000

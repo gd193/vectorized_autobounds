@@ -1,5 +1,6 @@
+from math import comb
+
 import numpy as np
-import scipy
 from numba import njit
 from numpy.typing import NDArray as np_NDArray
 
@@ -105,19 +106,17 @@ def compute_sorted_k_vecs_numba(n_coeff: int, exponent: int):
 
 
 def _multinomial_coefficient(n: int, ks: np_NDArray[np.integer]) -> np_NDArray[np.float64]:
-    """
-    numerically stable NUMPY implementation of the multinomial coefficient.
-    Args:
-        ks: A NUMPY array of non-negative integers (k1, k2, ...).
-    Returns:
-        The multinomial coefficient (n choose k1, k2, ...), where n = sum(ks).
-    """
-    # Compute n! and k_i! in log-space using gammaln(x+1) = log(x!)
-    log_n_factorial = scipy.special.gammaln(n + 1)
-    log_k_factorials = scipy.special.gammaln(ks + 1)
-    # The multinomial coefficient in log-space is log(n!) - sum(log(k_i!))
-    log_result = log_n_factorial - np.sum(log_k_factorials, axis=1)
-    return np.exp(log_result)
+    """Successive binomial choices, rounded once to the cached float64 dtype."""
+    multipliers = np.empty(len(ks), dtype=np.float64)
+    for i, counts in enumerate(ks):
+        remaining = n
+        multiplier = 1
+        for count in counts[counts != 0]:
+            count = int(count)
+            multiplier *= comb(remaining, count)
+            remaining -= count
+        multipliers[i] = multiplier
+    return multipliers
 
 
 def get_n_real_coeffs(poly_num_real_coeffs: int, key: PowerHelperCacheKey) -> int:

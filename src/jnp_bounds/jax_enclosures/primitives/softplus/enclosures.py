@@ -37,7 +37,7 @@ against high-precision references; they are not a formal rounding-error proof.
 
 Fixed coefficients are native JAX JVPs: the second is (1 - p1) * p1 for
 p1 = exp(x - softplus(x)), which loses accuracy and flushes to zero for large
-positive x. The softplus_cheap composition in ``composition`` reuses
+positive x. The scalar candidate in ``candidates`` reuses
 softplus_secant from here.
 """
 
@@ -303,7 +303,7 @@ SPECS = _scalar.specs(
 def degree0(center, region):
     """Range enclosure retained for the degree-zero public scalar request."""
     lower, upper = _scalar.validate("Softplus", center, region)
-    return MixedIntervalPolynomial.create(
+    return MixedIntervalPolynomial(
         jnp.zeros((0, *center.shape), dtype=center.dtype),
         ia.from_endpoints(
             jnp.expand_dims(jnp.broadcast_to(jax.nn.softplus(lower), center.shape), 0),

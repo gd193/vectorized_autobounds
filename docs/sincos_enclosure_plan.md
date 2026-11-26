@@ -149,12 +149,9 @@ two-argument interval bound, not endpoint sampling.
   `lax.sin_p`/`lax.cos_p`. Share their small numerical core per backend;
   avoid duplicating full primitive/composition implementations.
 - Use the existing JAX scalar and composition registries. Register the
-  quadratic transfer under `specialized` and `softplus_cheap`. Declare degrees/dimensions explicitly; use the existing
-  `ANY_DIMENSION` only where implementation supports it.
+  quadratic transfer under `specialized`. Declare supported degrees and dimensions in the provider plan rows.
 - Add Warp providers with static factories and the same transfer. Public Warp
-  routing currently depends on `softplus_cheap`, including batched dispatch;
-  replace that eligibility gate with provider/capability resolution. A direct
-  kernel registration alone is not public sin/cos support.
+  routing, including batched dispatch, uses provider and capability resolution.
 - Keep degree/function/dtype/layout selection in Python. The fused path loads
   one inner polynomial, computes scalar ranges and coefficients in one thread,
   and stores the output once. No per-period loops, iterative solves, global

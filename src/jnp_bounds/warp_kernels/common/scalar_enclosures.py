@@ -185,23 +185,32 @@ def turning_point_range_function(
     """
     interval = dtype_to_vec2_map[dtype]
     extrema = _derivative_extrema_function(dtype, ratio, points)
-    use_window = symmetric_window is not None
-    inner = 0.0 if symmetric_window is None else symmetric_window
-
     @wp.func
-    def top(c: dtype, lo: dtype, hi: dtype) -> interval:
-        left = ratio(c, lo)
-        right = ratio(c, hi)
-        if wp.static(use_window):  # noqa: SIM102 - static policy, then runtime branch
-            if (lo >= dtype(-inner)) and (hi <= dtype(inner)):
-                peak = ratio(c, wp.clamp(-c, lo, hi))
-                return interval(wp.min(left[0], right[0]), peak[1])
+    def outside(lo: dtype, hi: dtype, left: interval, right: interval) -> interval:
         value, turning = extrema(lo, hi)
         if turning:
             return value
         return interval(wp.min(left[0], right[0]), wp.max(left[1], right[1]))
 
-    return top
+    if symmetric_window is None:
+
+        @wp.func(module="unique")
+        def top(c: dtype, lo: dtype, hi: dtype) -> interval:
+            return outside(lo, hi, ratio(c, lo), ratio(c, hi))
+
+        return top
+
+    inner = symmetric_window
+
+    @wp.func(module="unique")
+    def windowed(c: dtype, lo: dtype, hi: dtype) -> interval:
+        left, right = ratio(c, lo), ratio(c, hi)
+        if lo >= dtype(-inner) and hi <= dtype(inner):
+            peak = ratio(c, wp.clamp(-c, lo, hi))
+            return interval(wp.min(left[0], right[0]), peak[1])
+        return outside(lo, hi, left, right)
+
+    return windowed
 
 
 def enclosure_from(

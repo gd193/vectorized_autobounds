@@ -7,7 +7,9 @@ from itertools import product
 from pathlib import Path
 
 import numpy as np
-import pytest
+
+from jnp_bounds.primitives import catalog
+from tests._primitive_references import PRIMITIVES
 
 
 @cache
@@ -18,9 +20,7 @@ def settings() -> dict:
 
 @dataclass(frozen=True)
 class ScalarCase:
-    primitive: str
     dtype: str
-    degree: int
     midpoint: float
     width: float
     center_fraction: float
@@ -46,8 +46,8 @@ class ScalarCase:
 class ScalarGroup:
     """All cases of one profile sharing primitive, dtype, degree and execution.
 
-    Checks evaluate a group with one batched call and report its worst case,
-    so pytest items scale with configuration axes, not with sample points.
+    Groups with the same execution share one evaluation. Each case retains
+    its profile name and geometry in numerical failure reports.
     """
 
     profile: str
@@ -71,6 +71,7 @@ class ScalarGroup:
         return [f"m={c.midpoint} w={c.width} c={c.center_fraction}" for c in self.cases]
 
 
+@cache
 def scalar_groups() -> list[ScalarGroup]:
     """Validated groups for every profile, backend and representation."""
     config = settings()
@@ -79,7 +80,8 @@ def scalar_groups() -> list[ScalarGroup]:
         raise ValueError("Sampling fractions must lie in [0,1] and include both endpoints")
     axes_keys = {"dtypes", "degrees", "backends", "midpoints", "widths", "center_fractions"}
     groups, names = [], set()
-    for entry in config["scalar"]:
+    for profile in config["scalar"]:
+        entry = config["scalar_defaults"] | profile
         # One primitive, or the same geometry for several: "name[primitive]" each.
         keys = set(entry) - axes_keys
         if keys not in ({"name", "primitive"}, {"name", "primitives"}) or (
@@ -100,7 +102,31 @@ def scalar_groups() -> list[ScalarGroup]:
                 raise ValueError(f"Duplicate scalar profile: {profile['name']}")
             names.add(profile["name"])
             groups += _profile_groups(config, profile)
+    named = {g.primitive for g in groups}
+    if named != PRIMITIVES.keys():
+        raise ValueError(f"Scalar profiles and references differ: {named ^ PRIMITIVES.keys()}")
+    referenced = {ref.primitive for ref in PRIMITIVES.values()}
+    if referenced != catalog.primitives():
+        raise ValueError(f"Missing catalog coverage: {referenced ^ catalog.primitives()}")
+    for name, ref in PRIMITIVES.items():
+        provider = catalog.get(ref.primitive)
+        requested = {
+            ("jax" if g.backend == "jax_jit" else g.backend) for g in groups if g.primitive == name
+        }
+        if requested != provider.backends:
+            raise ValueError(
+                f"{name}: profiles request {requested}, provider has {provider.backends}"
+            )
+        if provider.jax is not None:
+            check_scalar_degrees(groups, name, "jax", provider.jax.enclosures)
     return groups
+
+
+def check_scalar_degrees(groups, name, backend, enclosures):
+    expected = {row.degree for row in enclosures if row.degree > 0}
+    covered = {g.degree for g in groups if g.primitive == name and g.backend.startswith(backend)}
+    if covered != expected:
+        raise ValueError(f"{name}: {backend} profiles cover {covered}, expected {expected}")
 
 
 def _profile_groups(config: dict, profile: dict) -> list[ScalarGroup]:
@@ -111,46 +137,37 @@ def _profile_groups(config: dict, profile: dict) -> list[ScalarGroup]:
     ]
     if any(not isinstance(axis, list) or not axis for axis in axes):
         raise ValueError("Every scalar axis must be an explicit nonempty list")
-    for dtype, degree, backend in product(
-        profile["dtypes"], profile["degrees"], profile["backends"]
-    ):
-        if dtype not in ("float32", "float64") or type(degree) is not int or degree < 1:
-            raise ValueError("Need float32/float64 and positive integer degrees")
+    if any(type(d) is not int or d < 1 for d in profile["degrees"]):
+        raise ValueError("Need positive integer degrees")
+    for dtype in profile["dtypes"]:
+        if dtype not in ("float32", "float64"):
+            raise ValueError("Need float32/float64 inputs")
         cases = tuple(
-            ScalarCase(profile["primitive"], dtype, degree, midpoint, width, fraction)
+            ScalarCase(dtype, midpoint, width, fraction)
             for midpoint, width, fraction in product(
                 profile["midpoints"], profile["widths"], profile["center_fractions"]
             )
         )
         for case in cases:
             case.inputs()  # Reject malformed geometry before any backend executes.
-        representations = config["executions"].get(backend)
-        if backend not in ("jax", "jax_jit", "warp") or not representations:
-            raise ValueError(f"Unknown backend or no representation: {backend}")
-        for representation in representations:
-            if representation not in ("endpoints", "midpoint_radius"):
-                raise ValueError(f"Unknown interval representation {representation}")
-            if backend == "warp" and representation != "endpoints":
-                raise ValueError("Standalone Warp enclosures expose endpoint storage")
-            groups.append(
-                ScalarGroup(
-                    profile["name"],
-                    profile["primitive"],
-                    dtype,
-                    degree,
-                    backend,
-                    representation,
-                    cases,
+        for degree, backend in product(profile["degrees"], profile["backends"]):
+            representations = config["executions"].get(backend)
+            if backend not in ("jax", "jax_jit", "warp") or not representations:
+                raise ValueError(f"Unknown backend or no representation: {backend}")
+            for representation in representations:
+                if representation not in ("endpoints", "midpoint_radius"):
+                    raise ValueError(f"Unknown interval representation {representation}")
+                if backend == "warp" and representation != "endpoints":
+                    raise ValueError("Standalone Warp enclosures expose endpoint storage")
+                groups.append(
+                    ScalarGroup(
+                        profile["name"],
+                        profile["primitive"],
+                        dtype,
+                        degree,
+                        backend,
+                        representation,
+                        cases,
+                    )
                 )
-            )
     return groups
-
-
-def group_params(groups: list[ScalarGroup]) -> list:
-    """pytest parameters named by group id, Warp-marked where it runs."""
-    return [
-        pytest.param(
-            group, id=group.id, marks=[pytest.mark.warp] if group.backend == "warp" else []
-        )
-        for group in groups
-    ]

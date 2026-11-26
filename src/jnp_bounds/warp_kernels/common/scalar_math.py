@@ -62,3 +62,33 @@ def endpoint_rule(at_lo: Any, at_hi: Any, increasing: bool):
     if increasing:
         return wp.vector(at_lo[0], at_hi[1])
     return wp.vector(at_hi[0], at_lo[1])
+
+
+@cache
+def inverse_extent_scale(dtype: type):
+    """Exact power-of-two scale for a normal, positive extent.
+
+    Multiplying extents by a common factor preserves weighted score ordering
+    in real arithmetic. Power-of-two scaling avoids one division per axis and
+    keeps normalized extents below one. Zero signals the caller to divide
+    directly when either the input bin or its inverse cannot use a normal
+    floating-point exponent. Near score ties the rounding can differ from
+    normalization by the exact maximum extent.
+    """
+    scalar, unsigned, mantissa, bias = (
+        ("float", "uint32_t", 23, 127) if dtype == wp.float32 else ("double", "uint64_t", 52, 1023)
+    )
+    inverse_bias = 2 * bias - 1
+    native = f"""
+        union {{ {scalar} value; {unsigned} bits; }} bits;
+        bits.value = scale;
+        unsigned exp = bits.bits >> {mantissa};
+        if (!exp || exp >= {inverse_bias}) return 0;
+        bits.bits = {unsigned}({inverse_bias} - exp) << {mantissa};
+        return bits.value;
+    """
+
+    @wp.func_native(native)
+    def reciprocal_scale(scale: dtype) -> dtype: ...
+
+    return reciprocal_scale
