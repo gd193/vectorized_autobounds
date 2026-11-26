@@ -79,7 +79,7 @@ def _random_real_poly(dim, degree, rng, dtype=jnp.float32, scale=1.0):
     n = _num_coeffs(dim, degree)
     real = jnp.asarray(rng.normal(size=(n, 1)).astype(np.float32) * scale, dtype)
     empty = jnp.asarray(np.empty((0, 1)), dtype)
-    return MixedIntervalPolynomial.create(
+    return MixedIntervalPolynomial(
         real_coeffs=real,
         interval_coeffs=Interval(empty, empty),
         dim=dim,
@@ -95,12 +95,12 @@ def _degenerate_mixed_poly(dim, degree, rng, dtype=jnp.float32, scale=1.0):
     real = jnp.asarray(rng.normal(size=(n_real, 1)).astype(np.float32) * scale, dtype)
     if n_intv == 0:
         empty = jnp.asarray(np.empty((0, 1)), dtype)
-        return MixedIntervalPolynomial.create(
+        return MixedIntervalPolynomial(
             real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=dim
         )
     pts = rng.normal(size=(n_intv, 1)).astype(np.float32) * scale
     pts_j = jnp.asarray(pts, dtype)
-    return MixedIntervalPolynomial.create(
+    return MixedIntervalPolynomial(
         real_coeffs=real, interval_coeffs=Interval(pts_j, pts_j), dim=dim
     )
 
@@ -128,14 +128,14 @@ def _random_mixed_poly(dim, degree, rng, dtype=jnp.float32, scale=1.0, intv_radi
     real = jnp.asarray(rng.normal(size=(n_real, 1)).astype(np.float32) * scale, dtype)
     if n_intv == 0:
         empty = jnp.asarray(np.empty((0, 1)), dtype)
-        return MixedIntervalPolynomial.create(
+        return MixedIntervalPolynomial(
             real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=dim
         )
     centers = rng.normal(size=(n_intv, 1)).astype(np.float32) * scale
     radii = rng.uniform(0.001, intv_radius, size=(n_intv, 1)).astype(np.float32)
     lo = jnp.asarray(centers - radii, dtype)
     hi = jnp.asarray(centers + radii, dtype)
-    return MixedIntervalPolynomial.create(
+    return MixedIntervalPolynomial(
         real_coeffs=real, interval_coeffs=Interval(lo, hi), dim=dim
     )
 
@@ -487,7 +487,7 @@ def test_integer_power_structural(dim, degree, power, kind, seed, dtype, centere
     )
     p = factory(dim, degree, rng, scale=0.3, dtype=dtype)
     if centered:
-        p = MixedIntervalPolynomial.create(p.real_coeffs.at[0].set(0), p.interval_coeffs, dim=dim)
+        p = MixedIntervalPolynomial(p.real_coeffs.at[0].set(0), p.interval_coeffs, dim=dim)
     result = ipoly.integer_power(p, power=power, centered=centered)
     expr, _ = _mip_to_sympy(p, dim)
     expected = sp.expand(expr**power)
@@ -563,10 +563,10 @@ def test_compose_structural(dim_inner, outer_deg, inner_deg, kind, seed, dtype):
 def test_compose_rejects_non_univariate_outer():
     """Equal coefficient counts do not make a multivariate outer polynomial univariate."""
     empty = jnp.empty((0, 1), jnp.float32)
-    outer = MixedIntervalPolynomial.create(
+    outer = MixedIntervalPolynomial(
         jnp.asarray([[10.0], [20.0], [30.0]], jnp.float32), Interval(empty, empty), dim=2
     )
-    inner = MixedIntervalPolynomial.create(
+    inner = MixedIntervalPolynomial(
         jnp.asarray([[0.0], [2.0]], jnp.float32), Interval(empty, empty), dim=1
     )
     with pytest.raises(ValueError, match="univariate"):
@@ -804,11 +804,11 @@ def test_multiply_interval_polynomials_broadcasts_empty_blocks():
     """A constant times a data-shaped polynomial keeps the broadcast data shape,
     also in coefficient blocks that are empty (Warp checks them at the FFI)."""
     empty = jnp.zeros((0,), jnp.float32)
-    constant = MixedIntervalPolynomial.create(
+    constant = MixedIntervalPolynomial(
         real_coeffs=jnp.asarray([2.0], jnp.float32), interval_coeffs=Interval(empty, empty), dim=1
     )
     data = jnp.zeros((0, 4, 3), jnp.float32)
-    field = MixedIntervalPolynomial.create(
+    field = MixedIntervalPolynomial(
         real_coeffs=jnp.ones((2, 4, 3), jnp.float32), interval_coeffs=Interval(data, data), dim=1
     )
     for a, b in ((constant, field), (field, constant)):
@@ -822,10 +822,10 @@ def test_multiply_interval_polynomials_routes_coefficients_to_product_slots():
     real_a = jnp.asarray([[1.0], [2.0]], jnp.float32)
     real_b = jnp.asarray([[3.0], [-1.0]], jnp.float32)
     empty = jnp.asarray(np.empty((0, 1)), jnp.float32)
-    pa = MixedIntervalPolynomial.create(
+    pa = MixedIntervalPolynomial(
         real_coeffs=real_a, interval_coeffs=Interval(empty, empty), dim=1
     )
-    pb = MixedIntervalPolynomial.create(
+    pb = MixedIntervalPolynomial(
         real_coeffs=real_b, interval_coeffs=Interval(empty, empty), dim=1
     )
 
@@ -874,7 +874,7 @@ def test_arbitrary_bilinear_unequal_degree_all_real_interval_splits(dim, degree_
 
     def make_poly(coeffs, num_real):
         values = jnp.asarray(coeffs[:, None], dtype=dtype)
-        return MixedIntervalPolynomial.create(
+        return MixedIntervalPolynomial(
             real_coeffs=values[:num_real],
             interval_coeffs=Interval(values[num_real:], values[num_real:]),
             dim=dim,
@@ -965,10 +965,10 @@ def test_point_add_preserves_coefficient_major_tail(dtype, dim):
     real = real.at[1, 0, 0].set(dtype(-0.0))
     lower = jnp.full((dim * (dim + 1) // 2, *shape), -0.5, dtype)
     upper = lower + dtype(0.25)
-    poly = MixedIntervalPolynomial.create(real, Interval(lower, upper), dim=dim)
+    poly = MixedIntervalPolynomial(real, Interval(lower, upper), dim=dim)
     bias = jnp.arange(7, dtype=dtype)[None] / 4
     empty = jnp.empty((0, 7), dtype)
-    point = MixedIntervalPolynomial.create(bias, Interval(empty, empty), dim=dim)
+    point = MixedIntervalPolynomial(bias, Interval(empty, empty), dim=dim)
 
     def add(p, b):
         return ipoly.add.__wrapped__(p, b)
@@ -1043,7 +1043,7 @@ def test_scalar_multiply_nonzero_coeffs_structural(
     p = factory(dim, degree, rng, scale=0.5, dtype=dtype)
     real = np.asarray(p.real_coeffs).copy()
     real[_exponents(dim, degree)[: p.num_real_coeffs].sum(axis=1) <= non_zero_degree] = 0
-    p = MixedIntervalPolynomial.create(jnp.asarray(real, dtype), p.interval_coeffs, dim=dim)
+    p = MixedIntervalPolynomial(jnp.asarray(real, dtype), p.interval_coeffs, dim=dim)
     value = jnp.asarray(scalar, dtype)
     factor = Interval(value, value) if kind in ("interval_scalar", "interval_both") else value
     result = ipoly.scalar_multiply_nonzero_coeffs(p, factor, non_zero_degree=non_zero_degree)
@@ -1087,7 +1087,7 @@ def test_scalar_multiply_nonzero_coeffs_skips_low_degree():
     n = _num_coeffs(1, 2)  # = 3
     real = np.array([[7.0], [9.0], [11.0]], np.float32)  # constant=7, x=9, x²=11
     empty = jnp.asarray(np.empty((0, 1)), jnp.float32)
-    p = MixedIntervalPolynomial.create(
+    p = MixedIntervalPolynomial(
         real_coeffs=jnp.asarray(real, jnp.float32),
         interval_coeffs=Interval(empty, empty),
         dim=1,
@@ -1267,7 +1267,7 @@ def test_add_exhaustive_real_interval_splits(dim, degree_a, degree_b, dtype):
         real = jnp.asarray(center[:num_real], dtype=dtype)
         lower = jnp.asarray((center - width)[num_real:], dtype=dtype)
         upper = jnp.asarray((center + width)[num_real:], dtype=dtype)
-        return MixedIntervalPolynomial.create(
+        return MixedIntervalPolynomial(
             real_coeffs=real,
             interval_coeffs=Interval(lower, upper),
             dim=dim,
@@ -1402,7 +1402,7 @@ def _arbitrary_split_mip(dim, degree, n_real_override, rng, dtype=jnp.float32, s
     else:
         intv_vals = jnp.asarray(vals[n_real_override:], dtype)
         intv = Interval(intv_vals, intv_vals)
-    return MixedIntervalPolynomial.create(real_coeffs=real, interval_coeffs=intv, dim=dim)
+    return MixedIntervalPolynomial(real_coeffs=real, interval_coeffs=intv, dim=dim)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -1525,7 +1525,7 @@ def test_enclose_in_trust_region_with_interval_coeffs_validity(
         # Short fixed prefixes previously let a negative tail slice overwrite
         # the linear coefficient and return the wrong polynomial degree.
         coeffs = jnp.arange(1, 5, dtype=dtype)[:, None]
-        p = MixedIntervalPolynomial.create(
+        p = MixedIntervalPolynomial(
             coeffs[:num_real], ia.from_point(coeffs[num_real:], like=representation), dim=dim
         )
         low, high = 0.0, 0.25
@@ -1625,12 +1625,12 @@ def test_arbitrary_bilinear_nontrivial_output_shape_structural(
     a_vals = rng.normal(size=(n, *shape_extra)).astype(np.float32) * 0.4
     b_vals = rng.normal(size=(n, *shape_extra)).astype(np.float32) * 0.4
     empty = jnp.asarray(np.empty((0, *shape_extra)), dtype)
-    pa = MixedIntervalPolynomial.create(
+    pa = MixedIntervalPolynomial(
         real_coeffs=jnp.asarray(a_vals, dtype),
         interval_coeffs=Interval(empty, empty),
         dim=dim,
     )
-    pb = MixedIntervalPolynomial.create(
+    pb = MixedIntervalPolynomial(
         real_coeffs=jnp.asarray(b_vals, dtype),
         interval_coeffs=Interval(empty, empty),
         dim=dim,
@@ -1641,7 +1641,7 @@ def test_arbitrary_bilinear_nontrivial_output_shape_structural(
     for cell in range(shape_extra[0]):
         a_cell = a_vals[:, cell : cell + 1]
         b_cell = b_vals[:, cell : cell + 1]
-        pa_cell = MixedIntervalPolynomial.create(
+        pa_cell = MixedIntervalPolynomial(
             real_coeffs=jnp.asarray(a_cell, dtype),
             interval_coeffs=Interval(
                 jnp.asarray(np.empty((0, 1)), dtype),
@@ -1649,7 +1649,7 @@ def test_arbitrary_bilinear_nontrivial_output_shape_structural(
             ),
             dim=dim,
         )
-        pb_cell = MixedIntervalPolynomial.create(
+        pb_cell = MixedIntervalPolynomial(
             real_coeffs=jnp.asarray(b_cell, dtype),
             interval_coeffs=Interval(
                 jnp.asarray(np.empty((0, 1)), dtype),
@@ -1666,7 +1666,7 @@ def test_arbitrary_bilinear_nontrivial_output_shape_structural(
         real_cell = np.asarray(pr.real_coeffs)[:, cell : cell + 1]
         intv_lo_cell = np.asarray(pr.interval_coeffs.lower)[:, cell : cell + 1]
         intv_hi_cell = np.asarray(pr.interval_coeffs.upper)[:, cell : cell + 1]
-        pr_cell = MixedIntervalPolynomial.create(
+        pr_cell = MixedIntervalPolynomial(
             real_coeffs=jnp.asarray(real_cell, dtype),
             interval_coeffs=Interval(
                 jnp.asarray(intv_lo_cell, dtype), jnp.asarray(intv_hi_cell, dtype)
@@ -1845,3 +1845,23 @@ def test_polynomial_derivative_is_not_a_function_derivative_bound():
     unsupported = MixedIntervalPolynomial(jnp.zeros(1), Interval(jnp.zeros(2), jnp.ones(2)), dim=1)
     with pytest.raises(NotImplementedError):
         ipoly.restrict_to_line(unsupported, jnp.ones(1))
+
+
+@pytest.mark.no_required_axes
+@pytest.mark.parametrize("representation", [Interval, MidpointRadius, ScalarRadius])
+@pytest.mark.parametrize("batched", [False, True])
+def test_range_over_box_uses_coefficient_representation(representation, batched):
+    top = ia.from_endpoints(jnp.array([[1.0, -2.0]]), jnp.array([[2.0, -1.0]]), like=representation)
+    c = jnp.array([1.0, 0.0])
+    poly = MixedIntervalPolynomial(c[None], top, dim=1)
+    lo, hi = jnp.array([[-1.0], [2.0]]), jnp.array([[0.0], [3.0]])
+    if not batched:
+        lo, hi = lo[0], hi[0]
+    actual = ipoly.range_over_box(poly, lo, hi, batched=batched)
+    assert isinstance(actual, representation)
+    lower, upper = ia.endpoints(actual)
+    assert lower.shape == ((2, 2) if batched else (2,))
+    for x in (lo, hi):
+        for slope in (jnp.array([1.0, -2.0]), jnp.array([2.0, -1.0])):
+            value = c + x * slope
+            assert jnp.all(lower <= value) and jnp.all(value <= upper)

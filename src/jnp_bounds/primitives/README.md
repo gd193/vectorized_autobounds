@@ -18,14 +18,16 @@ permanent, so caches keyed on providers stay valid.
 bound computation; other primitives use their default. The selection is static
 and part of every cache key. Required `composition_algorithm` (`"generic"`
 or `"specialized"`) and `composition_implementation`
-(`"jax"` by default, `"warp"`, `"warp_fused"`) complete the `dispatch.Selection`.
+(`"jax"` by default, or `"warp"`) complete the `dispatch.Selection`.
 
 ## Composition planning
 
 The catalog selects a provider by primitive and provider ID, then selects a
 composition using the algorithm selector and its degree, dimension and dtype
 predicates. `dispatch.plan` records the composition, sorted static parameters,
-dtype, degree, dimension, stored layout, epilogue and launch metadata. A
+dtype, degree, dimension, stored layout, bias presence and the contraction size for prepared matmul.
+Both backends launch through the plan and return an enclosure paired with the
+requested range or `None`. A
 request outside the selected backend's capabilities raises during setup.
 
 Each registered composition binds a JAX and Warp function with the signature
@@ -65,14 +67,16 @@ static `dim=1`. Composition retains the inner polynomial's dimension.
 3. Register it in `catalog.py`:
    `register(Provider("<name>", "<id>", <jax>.IMPLEMENTATION, _warp("<name>"), rules.ROWS), default=True)`.
    Add ordered capability rules for specialized compositions. Bind complete
-   JAX and Warp functions and keep their helpers private to composition.
+   JAX and Warp functions and declare required hooks and candidates on the
+   composition factory. The catalog checks JAX registrations immediately and
+   checks Warp capabilities when the provider first loads.
 4. Bind its graph form with `bindings.register_primitive(jax_primitive, Binding(name, params))`
    or `bindings.register_composite(function, Binding(name, params))` before constructing bounds.
    Nested pure calls preserve known captures; the interpreter and batching need no edits.
-5. Tests: reference in `tests/_primitive_references.py`; scalar and ratio
-   profiles in `tests/data/primitive_cases.toml`; expected capabilities in
-   `JAX_DEGREES` (`tests/integration/test_taylor_bounds_jax.py`) and
-   `test_provider_uses_same_plan_rows_on_both_backends` (`tests/unit/test_warp_protocols.py`).
+5. Add the independent reference in `tests/_primitive_references.py` and its
+   domain profile in `tests/data/primitive_cases.toml`. The scalar suite and
+   public binding tests pick up the reference automatically. Add a specific
+   formula witness for new specialized mathematics. See `tests/README.md`.
 
 Composite matching includes semantic parameters, captured values, dtype and
 weak type. Constant preparation before the callable input's first use is

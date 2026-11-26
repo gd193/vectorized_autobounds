@@ -6,6 +6,30 @@ from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
 
 
 @cache
+def interval_negative_function(dtype):
+    interval = dtype_to_vec2_map[dtype]
+
+    @wp.func
+    def negative(value: interval) -> interval:
+        return interval(-value[1], -value[0])
+
+    return negative
+
+
+@cache
+def interval_hull_function(dtype):
+    interval = dtype_to_vec2_map[dtype]
+
+    @wp.func
+    def join(a: interval, b: interval) -> interval:
+        if wp.isnan(a) or wp.isnan(b):
+            return interval(dtype(wp.nan), dtype(wp.nan))
+        return interval(wp.min(a[0], b[0]), wp.max(a[1], b[1]))
+
+    return join
+
+
+@cache
 def corrected_interval_arithmetic(dtype):
     """Directed endpoint operations; no final-enclosure padding.
 

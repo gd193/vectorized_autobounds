@@ -7,6 +7,8 @@ import warp as wp
 from jnp_bounds.primitive_constants.pow import inverse_parameters
 from jnp_bounds.warp_kernels.common.interval_arithmetic import (
     corrected_interval_arithmetic,
+    interval_hull_function,
+    interval_negative_function,
     normal_interval_arithmetic,
     normal_product_function,
     reciprocal_interval_function,
@@ -26,20 +28,14 @@ def reciprocal_extrema(dtype, dim, **params):
         raise ValueError("Reciprocal extrema require one dimension")
     types = layout(dtype, dim, 2)
     interval, prepared, real, top = types.interval, types.prepared, types.real, types.top
+    negative = interval_negative_function(dtype)
+    join = interval_hull_function(dtype)
     normal_product = normal_product_function(dtype)
     intersect = value_range_intersection(dtype)
     value_at = quadratic_value(dtype)
     normal, add, safe_points, safe_point, safe_mul, square, reciprocal, divide = (
         normal_interval_arithmetic(dtype)
     )
-
-    @wp.func(module="unique")
-    def negative(a: interval) -> interval:
-        return interval(-a[1], -a[0])
-
-    @wp.func(module="unique")
-    def finite(value: interval) -> bool:
-        return wp.isfinite(value[0]) and wp.isfinite(value[1])
 
     @wp.func(module="unique")
     def scale_quotient(numerator: interval, full: interval, invc2: interval) -> interval:
@@ -75,7 +71,7 @@ def reciprocal_extrema(dtype, dim, **params):
         left, right = endpoint_quotient(c, g, a, lo, invc2), endpoint_quotient(c, g, a, hi, invc2)
         if not normal(left) or not normal(right):
             return interval(dtype(wp.nan), dtype(wp.nan))
-        result = interval(wp.min(left[0], right[0]), wp.max(left[1], right[1]))
+        result = join(left, right)
         if a != dtype(0):
             first = (c > dtype(0)) == minimum
             g2 = square(interval(g, g))
@@ -88,24 +84,22 @@ def reciprocal_extrema(dtype, dim, **params):
                 root = divide(numerator, denominator)
                 if not (root[1] < lo or root[0] > hi):
                     critical = interval(dtype(wp.nan), dtype(wp.nan))
-                    if finite(root):
+                    if wp.isfinite(root):
                         if first:
                             critical = safe_point(invc2, -a)
                         else:
                             discriminant = add(
                                 safe_point(safe_points(a, c), dtype(4)), negative(g2)
                             )
-                            if finite(discriminant) and (
+                            if wp.isfinite(discriminant) and (
                                 discriminant[0] > dtype(0) or discriminant[1] < dtype(0)
                             ):
                                 critical = safe_mul(divide(safe_point(g2, a), discriminant), invc2)
-                    if not finite(critical):
+                    if not wp.isfinite(critical):
                         critical = quotient(c, g, a, interval(lo, hi), full, invc2)
                     if not normal(critical):
                         return interval(dtype(wp.nan), dtype(wp.nan))
-                    result = interval(
-                        wp.min(result[0], critical[0]), wp.max(result[1], critical[1])
-                    )
+                    result = join(result, critical)
         return result
 
     @wp.func(module="unique")
@@ -117,8 +111,7 @@ def reciprocal_extrema(dtype, dim, **params):
             and (domain[0] > dtype(0) or domain[1] < dtype(0))
             and normal(invc2)
             and invc2[0] > dtype(0)
-            and wp.isfinite(out[0])
-            and wp.isfinite(out[1])
+            and wp.isfinite(out)
             and normal_product(slope, g)
             and (g == dtype(0) or out[1] != dtype(0))
             and not wp.isnan(p.U[0])
@@ -327,6 +320,8 @@ def inverse_map(dtype, dim, *, exponent, native):
     convex = m[1] <= 0 or m[0] >= 1
     refine = m != (0.0, 0.0) and (convex or (m[0] >= 0 and m[1] <= 1))
 
+    negative = interval_negative_function(dtype)
+
     @wp.func(module="unique")
     def candidate(p: prepared) -> top:
         c = p.r[0]
@@ -373,7 +368,7 @@ def inverse_map(dtype, dim, *, exponent, native):
                 gg = point(gg, dtype(2))
             shift = mul(gg, curve_weight)
             a = interval(p.a[2 * k], p.a[2 * k + 1])
-            value = mul(scale, add(a, interval(-shift[1], -shift[0])))
+            value = mul(scale, add(a, negative(shift)))
             result[2 * k] = value[0]
             result[2 * k + 1] = value[1]
         return result
@@ -396,11 +391,8 @@ def endpoint_curvature(dtype, dim, *, exponent, native):
     convex_power = power > 1
     ratio_increasing = (power - 1) * (power - 2) > 0
 
-    @wp.func(module="unique")
-    def join(a: interval, b: interval) -> interval:
-        if wp.isnan(a[0]) or wp.isnan(a[1]) or wp.isnan(b[0]) or wp.isnan(b[1]):
-            return interval(dtype(wp.nan), dtype(wp.nan))
-        return interval(wp.min(a[0], b[0]), wp.max(a[1], b[1]))
+    negative = interval_negative_function(dtype)
+    join = interval_hull_function(dtype)
 
     try:
         slope_bound = POW.functions(dtype, 1, exponent=exponent, native=native)["ratio"]
@@ -454,7 +446,7 @@ def endpoint_curvature(dtype, dim, *, exponent, native):
                     gg = point(gg, dtype(2))
                 ratio = mul(a, inverse(gg))
                 low, high = wp.min(low, ratio[0]), wp.max(high, ratio[1])
-                coupled = coupled and wp.isfinite(ratio[0]) and wp.isfinite(ratio[1])
+                coupled = coupled and wp.isfinite(ratio)
             else:
                 coupled = coupled and a[0] == dtype(0) and a[1] == dtype(0)
         if not coupled or low > high:
@@ -470,7 +462,7 @@ def endpoint_curvature(dtype, dim, *, exponent, native):
         transport = slope_bound(sx, sy)[1]
         demand = point(add(interval(high, high), interval(-low, -low)), transport)
         width = add(interval(qu, qu), interval(-ql, -ql))
-        pad = wp.max(dtype(0), point(add(demand, interval(-width[1], -width[0])), dtype(0.5))[1])
+        pad = wp.max(dtype(0), point(add(demand, negative(width)), dtype(0.5))[1])
         if not (
             vl[0] > dtype(0)
             and vu[0] > dtype(0)

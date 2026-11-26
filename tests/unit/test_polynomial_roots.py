@@ -70,6 +70,34 @@ def test_root_status_and_domain():
         real_roots(jnp.ones(2, jnp.int32))
 
 
+@pytest.mark.parametrize("implementation", ["jax", pytest.param("warp", marks=pytest.mark.warp)])
+@pytest.mark.parametrize("dtype,exponent", [(jnp.float32, 80), (jnp.float64, 600)])
+def test_root_normalization_underflow(dtype, exponent, implementation):
+    from jnp_bounds.polynomial_roots import ray_envelope_roots
+
+    # Positive constant: no real roots. Negative constant: roots ±2**-exponent.
+    # Neither polynomial has a root at zero. The third column scales into the
+    # subnormal range with an inexact mantissa; the last is an ordinary control.
+    large, small = 2.0**exponent, 2.0**-exponent
+    tiny = np.finfo(dtype).tiny
+    partial = np.nextafter(tiny * large, 0, dtype=np.dtype(dtype))
+    coeffs = jnp.asarray([[small, -small, partial, -1], [0] * 4, [large, large, large, 1]], dtype)
+    if implementation == "jax":
+        result = jax.jit(real_roots)(coeffs)
+    else:
+        poly = MixedIntervalPolynomial(coeffs[:2], Interval(coeffs[2:], coeffs[2:]), dim=1)
+        result = jax.jit(
+            lambda p: ray_envelope_roots(
+                p, jnp.ones(1, dtype), side=1, lower_open=False, implementation="warp"
+            )
+        )(poly)
+    np.testing.assert_array_equal(result.status[:3], RootStatus.NUMERICAL_FAILURE)
+    assert not np.any(result.valid[:, :3])
+    assert np.all(np.isnan(result.roots[:, :3]))
+    assert result.status[3] == RootStatus.OK
+    assert 1 in np.asarray(result.roots[:, 3])
+
+
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("representation", [Interval, MidpointRadius])
 def test_cubic_deflation_recovers_small_roots(dtype, representation):
@@ -175,6 +203,31 @@ def test_nonnegative_bound_equation(dtype, implementation):
             assert jnp.isnan(jax.jit(solve)(*args))
     with pytest.raises(ValueError, match="nonnegative"):
         solve(*jnp.ones(4, dtype), steps=-1)
+
+
+@pytest.mark.parametrize("implementation", ["jax", pytest.param("warp", marks=pytest.mark.warp)])
+@pytest.mark.parametrize("dtype,exponent", [(jnp.float32, 90), (jnp.float64, 900)])
+def test_nonnegative_bound_extreme_exponents(dtype, exponent, implementation):
+    large, small = 2.0**exponent, 2.0**-exponent
+    high = 2.0 ** (np.finfo(dtype).maxexp - 2)
+    # Exact dyadic roots. Both directions of the monomial ratio exceed the
+    # normal exponent range. The last column overflows unscaled Newton at its start.
+    coefficients = jnp.asarray(
+        [
+            [large, small, large, small, 3 * high],
+            [0, 0, 0, 0, high],
+            [0, 0, small, large, high],
+            [small, large, 0, 0, high],
+        ],
+        dtype,
+    )
+    expected = np.asarray(
+        [2.0 ** (2 * exponent // 3), 2.0 ** (-2 * exponent // 3), large, small, 1], dtype
+    )
+    actual = jax.jit(lambda k: solve_3rd_order_bound(*k, implementation=implementation))(
+        coefficients
+    )
+    np.testing.assert_array_max_ulp(np.asarray(actual), expected, maxulp=4)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])

@@ -75,6 +75,11 @@ def test_precompute_integer_power_helpers_maps_expanded_terms_to_basis():
     assert np.isclose(multinomial.sum(), basis.shape[0] ** 2)
 
 
+def test_fifth_power_uses_exact_binomial_multipliers():
+    counts, _, _, multipliers = precompute_integer_power_helpers((1, 1, 5))
+    np.testing.assert_array_equal(multipliers, [comb(5, int(k)) for k in counts[:, 0]])
+
+
 def test_get_n_real_coeffs_all_real_input_keeps_all_power_coeffs_real():
     key = (1, 2, 2)
     _, unique_exponents, _, _ = integer_power_helper_cache.np[key]

@@ -1,6 +1,6 @@
 # Launch-overhead measurement: autobound MLP pipeline
 
-Measures how much wall-clock time the JIT'd `ab.taylor_bounds(composition_implementation="warp_fused")`
+Measures how much wall-clock time the JIT'd Warp `ab.taylor_bounds`
 pipeline spends in host-side dispatch vs actual GPU compute, and
 whether the cuBLAS↔Warp-FFI boundary specifically is expensive.
 

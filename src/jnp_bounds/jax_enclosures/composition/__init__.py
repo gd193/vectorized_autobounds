@@ -3,29 +3,57 @@
 from functools import cache
 
 import jax
+import jax.numpy as jnp
 
+from jnp_bounds import interval_arithmetic as ia
+from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.jax_enclosures.composition import nodes
 from jnp_bounds.jax_enclosures.composition.parts import parts, restore_storage
-from jnp_bounds.primitives.composition import (
-    supports_coefficient_layout,
-    working_coefficient_layout,
-)
 from jnp_bounds.types import (
-    Interval, IntervalRep, MixedIntervalPolynomial, ScalarRadius, TaylorEnclosure,
+    Interval,
+    IntervalRep,
+    MixedIntervalPolynomial,
+    ScalarRadius,
+    TaylorEnclosure,
 )
+
+
+def query_region(enclosure: TaylorEnclosure, region: IntervalRep) -> Interval:
+    """Change query boxes [B,D] to coordinate-first [D,B,1,...]."""
+    if (
+        region.ndim != 2
+        or not enclosure.data_shape
+        or region.shape != (enclosure.data_shape[0], enclosure.dim)
+    ):
+        raise ValueError("Query regions must be [B,D] for coefficients [C,B,...]")
+    lo, hi = ia.endpoints(region)
+    shape = (enclosure.dim, region.shape[0]) + (1,) * (len(enclosure.data_shape) - 1)
+    return Interval(jnp.moveaxis(lo, 1, 0).reshape(shape), jnp.moveaxis(hi, 1, 0).reshape(shape))
 
 
 def generic(math, P, X, Y):
     p, native = math.prepare(P, X, Y)
     binding = math.binding
-    poly = nodes.generic(math.enclose, native, p, binding.degree)
-    target = working_coefficient_layout(binding.dim, binding.degree)
-    if binding.degree <= 3 and supports_coefficient_layout(binding.stored, target):
+    inner = p.inner
+    if 0 < P.degree < binding.degree and P.num_interval_coeffs == 0:
+        # Substitution needs only the stored powers. The empty top inherits
+        # the working representation selected for the region and elemental.
+        inner = MixedIntervalPolynomial(P.real_coeffs, p.a[:0], dim=P.dim)
+    poly = nodes.generic(math.enclose, native, p, binding.degree, inner)
+    if p.normalized and binding.degree <= 3:
         poly = MixedIntervalPolynomial(
             nodes.fixed(native, p, binding.degree), poly.interval_coeffs,
             dim=poly.dim, basis=poly.basis,
         )
     return poly, p.U
+
+
+def integer_power(math, P, X, Y):
+    degree = math.binding.degree
+    X = ia.convert(X, type(P.interval_coeffs))
+    p = parts(P, X, Y, degree=degree)
+    powered = ipoly.integer_power(P, math.params["exponent"])
+    return ipoly.enclose_in_trust_region(powered, X, degree), p.U
 
 
 def _path(math, p, native):
@@ -37,7 +65,7 @@ def _path(math, p, native):
 def path(math, P, X, Y):
     p, native = math.prepare(P, X, Y, specialized=True, representation=math.hooks.path.representation)
     fixed, top = _path(math, p, native)
-    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+    return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
 
 
 def log(math, P, X, Y):
@@ -45,7 +73,7 @@ def log(math, P, X, Y):
     fixed, top = _path(math, p, native)
     proposed = math.alternatives["centered"](p, native, fixed)
     top = nodes.select(top, proposed, region=p.weights)
-    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+    return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
 
 
 def softplus_scalar(math, P, X, Y):
@@ -53,7 +81,7 @@ def softplus_scalar(math, P, X, Y):
     fixed, top = _path(math, p, native)
     proposed = math.alternatives["softplus_scalar"](p, math.enclose, native)
     top = nodes.select(top, proposed, region=p.weights)
-    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+    return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
 
 
 def softplus_convex(math, P, X, Y):
@@ -61,7 +89,7 @@ def softplus_convex(math, P, X, Y):
     fixed, top = _path(math, p, native)
     proposed = math.alternatives["softplus_convex"](p, native, top)
     top = nodes.select(top, proposed, region=p.weights)
-    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+    return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
 
 
 def _centered(math, p, native):
@@ -73,7 +101,7 @@ def _centered(math, p, native):
 def centered(math, P, X, Y):
     p, native = math.prepare(P, X, Y, specialized=True, representation=Interval)
     fixed, top, _ = _centered(math, p, native)
-    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+    return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
 
 
 def positive_power(math, P, X, Y):
@@ -82,7 +110,7 @@ def positive_power(math, P, X, Y):
     inverse = math.alternatives["inverse_map"](p, **math.params)
     curvature = math.alternatives["endpoint_curvature"](p, **math.params)
     top = nodes.select(top, nodes.mask(inverse, valid), nodes.mask(curvature, valid), region=p.weights)
-    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+    return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
 
 
 def _reciprocal(math, p, native):
@@ -94,7 +122,7 @@ def _reciprocal(math, p, native):
 def reciprocal(math, P, X, Y):
     p, native = math.prepare(P, X, Y, specialized=True, representation=Interval)
     fixed, top = _reciprocal(math, p, native)
-    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+    return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
 
 
 def reciprocal_extrema(math, P, X, Y):
@@ -102,14 +130,14 @@ def reciprocal_extrema(math, P, X, Y):
     fixed, top = _reciprocal(math, p, native)
     proposed = math.alternatives["reciprocal_extrema"](p, native)
     top = nodes.select(top, proposed, region=p.weights)
-    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+    return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
 
 
-def softplus_cubic(math, P, X, Y):
+def cubic(math, P, X, Y):
     p, native = math.prepare(P, X, Y, specialized=True)
     fixed = nodes.fixed(native, p, 3)
-    top = math.hooks.cubic(p, math.enclose, native)
-    return MixedIntervalPolynomial.create(fixed, top, dim=p.inner.dim), p.U
+    top = nodes.cubic(p, math.enclose, native)
+    return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
 
 
 class _Math:

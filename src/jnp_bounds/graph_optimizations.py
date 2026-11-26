@@ -16,7 +16,6 @@ from jax.core import ShapedArray
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.enclosure_arithmetic import resolve_compute_dtype
 from jnp_bounds.primitives import bindings, dispatch
 from jnp_bounds.tracing import Graph, Operation
 from jnp_bounds.types import IntermediateEnclosure, Interval
@@ -29,7 +28,7 @@ if TYPE_CHECKING:
 class Fusion:
     operation: Operation
     stop: int
-    apply: Callable[[tuple[Value, ...]], tuple[IntermediateEnclosure, ...] | None]
+    apply: Callable[[tuple[Value, ...], bool], tuple[IntermediateEnclosure, ...] | None]
 
 
 def _primitive(operation: Operation, primitive: jex.core.Primitive) -> bool:
@@ -39,18 +38,6 @@ def _primitive(operation: Operation, primitive: jex.core.Primitive) -> bool:
         and len(operation.eqns) == 1
         and operation.eqns[0].primitive is primitive
         and len(operation.outvars) == 1
-    )
-
-
-def _elementwise(operation: Operation, registry: bindings.Registry) -> bool:
-    return (
-        operation.body is None
-        and len(operation.outvars) == 1
-        and bool(operation.invars)
-        and (
-            operation.binding is not None
-            or (len(operation.eqns) == 1 and operation.eqns[0].primitive in registry.primitives)
-        )
     )
 
 
@@ -77,7 +64,7 @@ def _candidate(
         outvars=operations[stop - 1].outvars,
     )
 
-    def apply(values: tuple[Value, ...]) -> tuple[IntermediateEnclosure, ...] | None:
+    def apply(values: tuple[Value, ...], need_range: bool) -> tuple[IntermediateEnclosure, ...] | None:
         arithmetic = context.arithmetic
         if any(value.intermediate.enclosure.dim != arithmetic.dim for value in values):
             return None
@@ -169,31 +156,21 @@ def _candidate(
         supplied_range = inner_value.intermediate.trust_region
         if bias is not None and supplied_range is not None:
             supplied_range = ia.add(Interval(*ia.endpoints(supplied_range)), Interval(bias, bias))
-        compute_dtype = resolve_compute_dtype(arithmetic.precision_mode, inner.dtype)
         try:
             selected = dispatch.plan(
                 binding.primitive,
                 inner,
                 selection,
                 binding.params,
-                epilogue="affine",
-                compute_dtype=compute_dtype,
+                has_bias=bias is not None,
+                compute_dtype=arithmetic.compute_dtype(inner.dtype),
                 prepare_matmul=prepare_size,
             )
         except NotImplementedError:
             return None
-        from jnp_bounds.warp_kernels.api import compose_enclosure
-
-        result, image = compose_enclosure(
-            selected,
-            inner,
-            context.region,
-            bias=bias,
-            batched=mapped,
-            prepare_matmul=prepare_size,
-            compute_dtype=compute_dtype,
-            supplied_range=supplied_range,
-            return_value_range=True,
+        result, image = selected.launch(
+            inner, context.region, supplied_range, bias=bias, batched=mapped,
+            return_value_range=need_range,
         )
         if contract is not None:
             result = (
@@ -227,7 +204,7 @@ def candidates(graph: Graph, context: Context) -> dict[int, tuple[Fusion, ...]]:
             activation_index += 1
         if activation_index < len(operations):
             activation = operations[activation_index]
-            if _elementwise(activation, context.registry) and (
+            if activation.is_elementwise(context.registry) and (
                 not with_bias
                 or (uses[first.outvars[0]] == 1 and activation.invars[0] == first.outvars[0])
             ):

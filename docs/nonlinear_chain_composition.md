@@ -2,7 +2,7 @@
 
 `composition_algorithm="specialized"` selects from the shared plan table.
 Unsupported specialized layouts plan generic where the backend supports it. Select `composition_implementation`
-as `"jax"`, `"warp"`, or `"warp_fused"`. Both Warp selections use the same composition kernel.
+as `"jax"` or `"warp"`.
 The purpose is to reduce avoidable nonlinear coefficient growth. Dependence
 lost through successive matrix layers remains a separate problem.
 

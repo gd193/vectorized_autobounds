@@ -64,7 +64,7 @@ def assemble(
     coeffs = native_coefficients(function, center, degree)
     if lower.ndim < coeffs.ndim:
         lower, upper = jnp.expand_dims(lower, 0), jnp.expand_dims(upper, 0)
-    return MixedIntervalPolynomial.create(
+    return MixedIntervalPolynomial(
         real_coeffs=coeffs,
         interval_coeffs=ia.from_endpoints(lower, upper, like=region),
         dim=1,

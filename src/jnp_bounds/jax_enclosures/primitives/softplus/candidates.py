@@ -1,4 +1,4 @@
-"""Softplus's scalar and convex quadratic candidates and its cubic transfer."""
+"""Softplus's scalar and convex quadratic candidates."""
 
 import jax.numpy as jnp
 
@@ -63,23 +63,6 @@ def softplus_scalar(prepared, enclose, native):
     upper = jnp.minimum(taylor_upper, cap_upper)
 
     return ia.from_endpoints(lower[None], upper[None], like=prepared.a)
-
-
-def softplus_cubic(p, enclose, native):
-    """Compose the cubic quotient s*A + k*(2*g*w + z*w²) + R3(c,u)*v³."""
-    _, g, h = p.inner.real_coeffs
-    z, a = p.region[0], p.a[0]
-    domain = _hull(p.U, _point(p.c, like=a))
-    remainder = elemental_remainder(enclose, p.c, domain, degree=3)
-    s, k = native[1:3]
-    w = ia.add(_point(h, like=a), ia.multiply(a, z))
-    v = ia.add(_point(g, like=a), ia.multiply(z, w))
-    cross = ia.add(ia.multiply_interval_by_point(w, 2 * g), ia.multiply(z, ia.power(w, 2)))
-    top = ia.add(
-        ia.add(ia.multiply_interval_by_point(a, s), ia.multiply_interval_by_point(cross, k)),
-        ia.multiply(remainder, ia.power(v, 3)),
-    )
-    return ia.map_structure(lambda x: x[None], top)
 
 
 def softplus_convex(p, native, top):

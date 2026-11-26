@@ -41,9 +41,9 @@ def _bench_softplus(args):
     )
     with jax.enable_x64(dtype == np.float64):
         a = jnp.zeros(n, dtype)
-        inner = MixedIntervalPolynomial.create(jnp.zeros(dim + 1, dtype), Interval(a, a), dim=dim)
+        inner = MixedIntervalPolynomial(jnp.zeros(dim + 1, dtype), Interval(a, a), dim=dim)
         plan = dispatch.plan(
-            "softplus", inner, dispatch.Selection(2, dim, "specialized", "warp_fused")
+            "softplus", inner, dispatch.Selection(2, dim, "specialized", "warp")
         )
     for queries in map(int, args.batch_sizes.split(",")):
         if queries < 1:

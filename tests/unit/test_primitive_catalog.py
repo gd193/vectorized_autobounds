@@ -12,20 +12,22 @@ from jax.interpreters import ad, mlir
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.autobounds import taylor_bounds
 from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
+from jnp_bounds.jax_enclosures.composition.parts import parts
 from jnp_bounds.jax_enclosures.primitives._scalar import native_coefficients
 from jnp_bounds.jax_enclosures.protocols import (
     CompositionHooks,
     JaxEnclosureSpec,
     JaxImplementation,
 )
-from jnp_bounds.primitives import bindings, catalog
+from jnp_bounds.primitives import bindings, catalog, dispatch
 from jnp_bounds.types import Interval, MixedIntervalPolynomial
+from tests._helpers import polynomial
 
 
 def scaled(center, region, *, scale):
     """f(x) = scale*x; its degree-1 enclosure is exact."""
     top = jnp.full_like(center, scale)
-    return MixedIntervalPolynomial.create(
+    return MixedIntervalPolynomial(
         jnp.expand_dims(scale * center, 0),
         ia.from_endpoints(top[None], top[None], like=region),
         dim=1,
@@ -47,8 +49,20 @@ def _jax_only(enclosure, sign=1):
     )
 
 
-catalog.register(catalog.Provider("test_scale", "test/scale", jax=_jax_only(scaled)), default=True)
-catalog.register(catalog.Provider("test_scale", "test/negated", jax=_jax_only(negated, sign=-1)))
+@pytest.fixture(scope="module", autouse=True)
+def register_test_providers():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(catalog, "_providers", catalog._providers.copy())
+        patch.setattr(catalog, "_defaults", catalog._defaults.copy())
+        catalog.register(
+            catalog.Provider("test_scale", "test/scale", jax=_jax_only(scaled)), default=True
+        )
+        catalog.register(
+            catalog.Provider("test_scale", "test/negated", jax=_jax_only(negated, sign=-1))
+        )
+        yield
+
+
 scale_p = jex.core.Primitive("test_scale")
 scale_p.def_abstract_eval(lambda x: x)
 bindings.register_primitive(scale_p, bindings.Binding("test_scale", (("scale", 2.0),)))
@@ -61,7 +75,7 @@ def _compose(params, providers=None):
         composition_algorithm="generic",
         providers=providers,
     )
-    inner = MixedIntervalPolynomial.create(
+    inner = MixedIntervalPolynomial(
         jnp.full((1, 1), 0.5, jnp.float32),
         Interval(jnp.ones((1, 1), jnp.float32), jnp.ones((1, 1), jnp.float32)),
         dim=1,
@@ -164,7 +178,7 @@ def test_provider_results_preserve_declared_dimensions():
         enclosure(center, Interval(center, center))
 
 
-@pytest.mark.parametrize("implementation", ["jax", "warp", "warp_fused"])
+@pytest.mark.parametrize("implementation", ["jax", "warp"])
 def test_composition_rejects_input_dimension_mismatch(implementation):
     # The error precedes backend dispatch and needs no Warp launch.
     arithmetic = TaylorEnclosureArithmetic(
@@ -241,13 +255,24 @@ def test_jax_only_provider_has_no_warp_route():
             composition_algorithm="generic",
             composition_implementation="warp",
         ).get_elementwise_fun("test_scale", params=(("scale", 2.0),))(
-            MixedIntervalPolynomial.create(
+            MixedIntervalPolynomial(
                 jnp.zeros((1, 1)), Interval(jnp.ones((1, 1)), jnp.ones((1, 1))), dim=1
             )
         )
 
 
 def test_registration_contracts():
+    from dataclasses import replace
+
+    log = catalog.get("log")
+    for field, missing in (("path", None), ("candidates", ())):
+        hooks = replace(log.jax.hooks, **{field: missing})
+        invalid = replace(log, id="test/incomplete", jax=replace(log.jax, hooks=hooks))
+        with pytest.raises(
+            (TypeError, ValueError),
+            match=r"/jax missing composition (hook path|candidate centered)",
+        ):
+            catalog.register(invalid)
     with pytest.raises(ValueError, match="implements no backend"):
         catalog.Provider("test_scale", "test/empty")
     with pytest.raises(ValueError, match="already registered"):
@@ -329,7 +354,7 @@ def registered_quadratic(monkeypatch):
     def enclosure(center, region, *, scale, slack=0.0):
         fixed = jnp.stack((scale * (center * center), scale * (2 * center)))
         top = jnp.full_like(center, scale)[None]
-        return MixedIntervalPolynomial.create(
+        return MixedIntervalPolynomial(
             fixed, ia.from_endpoints(top - slack, top + slack, like=region), dim=1
         )
 
@@ -493,3 +518,108 @@ def test_registered_literal_prefix_composite_uses_whole_provider(registered_quad
                     np.testing.assert_array_equal(endpoint, jax.vmap(forward)(centers))
             else:
                 _check_native_quadratic(bounds, forward, centers)
+
+
+@pytest.mark.parametrize("algorithm", ["generic", "specialized"])
+@pytest.mark.parametrize("exponent", [0, 2, 5])
+def test_high_degree_ipow_composition(algorithm, exponent):
+    from unittest.mock import patch
+
+    from jnp_bounds.primitives import dispatch
+
+    center = jnp.array([1.0], jnp.float32)
+    X = Interval(-center / 2, center / 2)
+    empty = jnp.empty((0, 1), center.dtype)
+    P = MixedIntervalPolynomial(jnp.stack([center, center]), Interval(empty, empty), dim=1)
+    params = (("exponent", exponent),)
+    plan = dispatch.plan("ipow", P, dispatch.Selection(4, 1, algorithm), params)
+    Y = Interval(center, center * 1.25)
+    result, image = plan.composition.jax(P, X, Y)
+    assert result.degree <= 4
+    expected_image = ia.power(Y, exponent)
+    jax.tree.map(np.testing.assert_array_equal, image, expected_image)
+    forward = lambda x: jax.lax.integer_pow(x, exponent)
+    build = taylor_bounds(forward, 4, composition_algorithm=algorithm)
+    with patch.object(dispatch, "plan", wraps=dispatch.plan) as planner:
+        bound = build(center, trust_region_size=jnp.float32(1))
+    (call,) = planner.call_args_list
+    assert call.args[0] == "ipow" and call.args[3] == params
+    for x in (center / 2, center, center * 1.5):
+        lo, hi = ia.endpoints(bound(x))
+        assert jnp.all(lo <= forward(x)) and jnp.all(forward(x) <= hi)
+
+
+def test_degree_four_integer_power_accepts_partly_fixed_top_degree():
+    box = Interval(-jnp.ones(2, jnp.float32) / 2, jnp.ones(2, jnp.float32) / 2)
+    fixed = jnp.zeros(12, jnp.float32).at[0].set(2)
+    top = jnp.ones(3, jnp.float32)
+    inner = MixedIntervalPolynomial(fixed, Interval(-top, top), dim=2)
+    compose = TaylorEnclosureArithmetic(4, box, composition_algorithm="specialized")
+    result = compose.get_elementwise_fun("ipow", params=(("exponent", 1),))(inner)
+    jax.tree.map(np.testing.assert_array_equal, result, inner)
+
+
+@pytest.mark.parametrize("params", [(), (("exponent", -1),), (("unrelated", 2),)])
+def test_high_degree_ipow_rejects_unsupported_parameters(params):
+    from jnp_bounds.primitives import dispatch
+
+    empty = jnp.empty((0,), jnp.float32)
+    P = MixedIntervalPolynomial(jnp.ones(2, jnp.float32), Interval(empty, empty), dim=1)
+    with pytest.raises(NotImplementedError, match="degree-4"):
+        dispatch.plan("ipow", P, dispatch.Selection(4, 1, "specialized"), params)
+
+
+def test_parts_applies_supplied_range_once_and_reuses_extents(monkeypatch):
+    inner = polynomial([3, 5, 2], [8, 1, -1], [8, 2, 0], 2)
+    region = Interval(jnp.array([-1.0, -0.5]), jnp.array([0.75, 0.25]))
+    supplied = Interval(jnp.array(2.0), jnp.array(6.0))
+    natural = parts(inner, region, None, degree=2, specialized=True)
+    intersections = []
+    intersect = ia.intersect
+
+    def count(left, right):
+        intersections.append((left, right))
+        return intersect(left, right)
+
+    monkeypatch.setattr(ia, "intersect", count)
+    prepared = parts(inner, region, supplied, degree=2, specialized=True)
+    assert len(intersections) == 1
+    np.testing.assert_array_equal(ia.endpoints(prepared.V), ia.endpoints(natural.V))
+    np.testing.assert_array_equal(ia.endpoints(prepared.a), ia.endpoints(natural.a))
+    np.testing.assert_array_equal(
+        ia.endpoints(prepared.U), ia.endpoints(intersect(natural.U, supplied))
+    )
+    np.testing.assert_array_equal(prepared.weights, [0.0625, 0.125, 0.25])
+
+
+@pytest.mark.parametrize(
+    "degree,stored,expected_fixed,expected_top",
+    [
+        (2, [3], [3, 0], [0]),
+        (2, [3, 5], [3, 5], [0]),
+        (2, [3, 5, 8], [3, 5], [8]),
+        (3, [3, 5], [3, 5, 0], [0]),
+        (3, [3, 5, 8, 13], [3, 5, 8], [13]),
+    ],
+)
+def test_parts_normalizes_fixed_rows_without_changing_stored_plan_key(
+    degree, stored, expected_fixed, expected_top
+):
+    inner = polynomial(stored, [], [], 1)
+    region = Interval(jnp.array([-1.0]), jnp.array([1.0]))
+    plan = dispatch.plan("softplus", inner, dispatch.Selection(degree, 1, "specialized"))
+    assert plan.composition.stored == (len(stored), 0)
+    prepared = parts(inner, region, None, degree=degree, specialized=True)
+    np.testing.assert_array_equal(prepared.inner.real_coeffs, expected_fixed)
+    np.testing.assert_array_equal(ia.lower(prepared.a), expected_top)
+    np.testing.assert_array_equal(ia.upper(prepared.a), expected_top)
+
+
+def test_static_plan_canonicalizes_parameters_and_layout():
+    inner = polynomial([2, 0.05], [0.01], [0.02], 1)
+    selection = dispatch.Selection(2, 1, "specialized")
+    params = (("native", "pow"), ("exponent", 0.5))
+    a = dispatch.plan("pow", inner, selection, params)
+    b = dispatch.plan("pow", inner, selection, params[::-1])
+    assert a == b and a.composition.jax is b.composition.jax
+    assert a.composition.stored == (2, 1)

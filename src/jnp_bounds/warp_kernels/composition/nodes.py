@@ -7,7 +7,11 @@ from typing import Any
 import warp as wp
 
 from jnp_bounds.polynomial_layout import quadratic_layout
-from jnp_bounds.primitives.composition import range_rule, working_coefficient_layout
+from jnp_bounds.primitives.composition import (
+    range_rule,
+    supports_warp_register_degree,
+    working_coefficient_layout,
+)
 from jnp_bounds.warp_kernels.common.composition import reduced_product_function
 from jnp_bounds.warp_kernels.common.degree_reduction import polynomial_range_function
 from jnp_bounds.warp_kernels.common.interval_arithmetic import (
@@ -40,7 +44,7 @@ class Layout:
 @cache
 def layout(dtype, dim, degree):
     """Working register types shared by composition functions and I/O."""
-    if degree > 3:
+    if not supports_warp_register_degree(degree):
         raise ValueError("Warp composition supports degrees one through three")
     nr, count = working_coefficient_layout(dim, degree)
     real = wp.types.vector(length=nr, dtype=dtype)
@@ -267,17 +271,6 @@ def select(dtype, dim, degree):
 
 
 @cache
-def image(dtype, function):
-    interval = dtype_to_vec2_map[dtype]
-
-    @wp.func
-    def propagate(u: interval) -> interval:
-        return function(u)
-
-    return propagate
-
-
-@cache
 def fixed(dtype, dim, degree):
     """Assemble lower-degree coefficients from the native scalar Taylor terms."""
     types = layout(dtype, dim, degree)
@@ -363,88 +356,97 @@ class PathHooks:
     finish: wp.Function = unchanged_top
 
 
+def _path_coefficients(dtype, dim, hooks, observe):
+    """Visit each packed coefficient while its products are still in registers."""
+    types = layout(dtype, dim, 2)
+    prepared, interval, top = types.prepared, types.interval, types.top
+    pairs, rows, count = types.pairs, types.gradient_rows, types.count
+    point, product, add = hooks.point_product, hooks.product, hooks.add
+    curvature = hooks.curvature
+
+    @wp.func(module="unique")
+    def evaluate(p: prepared, scalar_top: interval, factor: interval, slope: dtype, state: Any):
+        curve = curvature(scalar_top)
+        result, first = top(), interval()
+        for k in range(wp.static(count)):
+            i, j = wp.static(pairs[k][0]), wp.static(pairs[k][1])
+            if wp.static(k == 0 or pairs[k][0] != pairs[k - 1][0]):
+                first = point(curve, p.r[wp.static(rows[i])])
+            q = point(first, p.r[wp.static(rows[j])])
+            if wp.static(i != j):
+                q = point(q, dtype(2))
+            a = interval(p.a[2 * k], p.a[2 * k + 1])
+            value = add(q, product(factor, a))
+            result[2 * k] = value[0]
+            result[2 * k + 1] = value[1]
+            state = observe(state, k, wp.static(i == j), slope, a, value)
+        return result, state
+
+    return evaluate
+
+
+@wp.func
+def _keep_output(output: Any, k: int, diagonal: bool, slope: Any, a: Any, value: Any):
+    return output
+
+
 @cache
 def path(dtype, dim, hooks):
-    """Apply the shared quadratic path transfer with scalar arithmetic hooks."""
     types = layout(dtype, dim, 2)
-    real, top, interval, prepared = types.real, types.top, types.interval, types.prepared
-    count, pairs, rows = types.count, types.pairs, types.gradient_rows
-    point_product, product, add = hooks.point_product, hooks.product, hooks.add
-    curvature, finish = hooks.curvature, hooks.finish
+    real, interval, prepared = types.real, types.interval, types.prepared
+    coefficients, finish = _path_coefficients(dtype, dim, hooks, _keep_output), hooks.finish
 
     @wp.func(module="unique")
     def transfer(
         p: prepared, scalar_top: interval, factor: interval, native_slope: dtype, output: real
     ):
-        curve = curvature(scalar_top)
-        result = top()
-        # Packed pairs are grouped by their first axis.
-        first = interval()
-        for k in range(wp.static(count)):
-            i, j = wp.static(pairs[k][0]), wp.static(pairs[k][1])
-            if wp.static(k == 0 or pairs[k][0] != pairs[k - 1][0]):
-                first = point_product(curve, p.r[wp.static(rows[i])])
-            q = point_product(first, p.r[wp.static(rows[j])])
-            if wp.static(i != j):
-                q = point_product(q, dtype(2))
-            a = interval(p.a[2 * k], p.a[2 * k + 1])
-            value = add(q, product(factor, a))
-            result[2 * k] = value[0]
-            result[2 * k + 1] = value[1]
-        result = finish(p, native_slope, output, result)
-        return result
+        result, fixed = coefficients(p, scalar_top, factor, native_slope, output)
+        return finish(p, native_slope, fixed, result)
 
     return transfer
 
 
 @cache
 def path_convex(dtype, dim, hooks, candidate):
-    """Score the convex Softplus alternative as each path coefficient is computed."""
     types = layout(dtype, dim, 2)
-    top, interval, prepared = types.top, types.interval, types.prepared
-    count, pairs, rows = types.count, types.pairs, types.gradient_rows
-    point_product, product, add = hooks.point_product, hooks.product, hooks.add
-    curvature = hooks.curvature
+    top, interval, prepared, weights = types.top, types.interval, types.prepared, types.weights
     score_mul, score_add, _, _ = native_jax(dtype)
-    weights = extents(dtype, dim, 2)
+    evaluate_extents = extents(dtype, dim, 2)
     choose = select_scored(dtype, dim, 2)
 
+    @wp.struct
+    class Scores:
+        region: weights
+        alternative: top
+        base: dtype
+        candidate: dtype
+        failed: bool
+
     @wp.func(module="unique")
-    def transfer(
-        p: prepared, scalar_top: interval, factor: interval, native_slope: dtype
-    ):
-        curve = curvature(scalar_top)
-        result, alternative = top(), top()
-        base_score, candidate_score = dtype(0), dtype(0)
-        failed_candidate = False
-        region = weights(p.lo, p.hi)
-        # Packed pairs are grouped by their first axis.
-        first = interval()
-        for k in range(wp.static(count)):
-            i, j = wp.static(pairs[k][0]), wp.static(pairs[k][1])
-            if wp.static(k == 0 or pairs[k][0] != pairs[k - 1][0]):
-                first = point_product(curve, p.r[wp.static(rows[i])])
-            q = point_product(first, p.r[wp.static(rows[j])])
-            if wp.static(i != j):
-                q = point_product(q, dtype(2))
-            a = interval(p.a[2 * k], p.a[2 * k + 1])
-            value = add(q, product(factor, a))
-            result[2 * k] = value[0]
-            result[2 * k + 1] = value[1]
-            proposed, failed = candidate(a, native_slope, value, wp.static(i == j))
-            failed_candidate = failed_candidate or failed
-            alternative[2 * k] = proposed[0]
-            alternative[2 * k + 1] = proposed[1]
-            width = score_mul(value[1] - value[0], region[k])
-            proposed_width = score_mul(proposed[1] - proposed[0], region[k])
-            if wp.static(k == 0):
-                base_score, candidate_score = width, proposed_width
-            else:
-                base_score = score_add(base_score, width)
-                candidate_score = score_add(candidate_score, proposed_width)
-        if failed_candidate:
+    def score(s: Scores, k: int, diagonal: bool, slope: dtype, a: interval, value: interval):
+        proposed, failed = candidate(a, slope, value, diagonal)
+        s.failed = s.failed or failed
+        s.alternative[2 * k] = proposed[0]
+        s.alternative[2 * k + 1] = proposed[1]
+        width = score_mul(value[1] - value[0], s.region[k])
+        proposed_width = score_mul(proposed[1] - proposed[0], s.region[k])
+        if k == 0:
+            s.base = width
+            s.candidate = proposed_width
+        else:
+            s.base = score_add(s.base, width)
+            s.candidate = score_add(s.candidate, proposed_width)
+        return s
+
+    coefficients = _path_coefficients(dtype, dim, hooks, score)
+
+    @wp.func(module="unique")
+    def transfer(p: prepared, scalar_top: interval, factor: interval, native_slope: dtype):
+        initial = Scores(evaluate_extents(p.lo, p.hi), top(), dtype(0), dtype(0), False)
+        result, scores = coefficients(p, scalar_top, factor, native_slope, initial)
+        if scores.failed:
             return result
-        return choose(result, alternative, base_score, candidate_score)
+        return choose(result, scores.alternative, scores.base, scores.candidate)
 
     return transfer
 

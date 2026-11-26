@@ -1,7 +1,6 @@
 """Warp entry points used by the rest of jnp_bounds."""
 
 from math import prod
-from numbers import Integral
 
 import jax.numpy as jnp
 import warp as wp
@@ -12,6 +11,7 @@ from jnp_bounds.primitives.composition import (
 )
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
+from .common.io.enclosures import value_range_layout
 from .common.io.intervals import interval_codec
 from .orchestration import build_composition_kernel as build_composition_kernel
 from .orchestration import build_cubic_bound_kernel as build_cubic_bound_kernel
@@ -69,8 +69,10 @@ def _readable(poly, degree: int) -> bool:
 
 def _operand(poly, codec, width: int):
     """Coefficient buffers as [coefficients, width], and their stored layout."""
-    arrays = (poly.real_coeffs, *codec.components(poly.interval_coeffs))
     layout = (poly.num_real_coeffs, poly.num_interval_coeffs)
+    if not layout[1]:
+        return (poly.real_coeffs.reshape(layout[0], width),), layout
+    arrays = (poly.real_coeffs, *codec.components(poly.interval_coeffs))
     features = _vector_features(poly.interval_coeffs, poly.data_shape) if codec.compact else 1
     return tuple(
         v.reshape(v.shape[0], width // (features if i == 2 else 1)) for i, v in enumerate(arrays)
@@ -201,7 +203,7 @@ def multiply_enclosures(a, b, region, *, degree):
         **region_options,
     )
     r, lo, hi = kernel(zl, zu, *arrays_a, *arrays_b)
-    return MixedIntervalPolynomial.create(
+    return MixedIntervalPolynomial(
         r.reshape(r.shape[0], *shape),
         _rebuild(
             codec,
@@ -280,10 +282,8 @@ def compose_enclosure(
     inner,
     region,
     *,
-    compute_dtype=None,
     batched=False,
     bias=None,
-    prepare_matmul=0,
     supplied_range=None,
     return_value_range=False,
 ):
@@ -292,11 +292,11 @@ def compose_enclosure(
     from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
     from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
-    degree = plan.degree
+    composition = plan.composition
+    degree = composition.degree
+    prepare_matmul = plan.prepare_matmul
     # Metadata-only checks run while constructing/tracing the call. No validation
     # kernels or device-side dispatch are introduced at the FFI boundary.
-    if not isinstance(degree, Integral) or isinstance(degree, bool) or degree < 1:
-        raise ValueError("Warp composition requires a positive integer degree")
     if inner.basis != "monomial":
         raise NotImplementedError("Warp composition requires monomial coefficients")
     ia.validate(inner.interval_coeffs)
@@ -324,19 +324,12 @@ def compose_enclosure(
         and jnp.broadcast_shapes(region.shape[1:], shape) != shape
     ):
         raise ValueError("Region trailing dimensions must broadcast to coefficient data")
-    if inner.degree > degree:
-        raise ValueError("Input degree exceeds the selected composition degree; reduce explicitly")
     num_real, n = working_coefficient_layout(dim, degree)
     stored = (inner.num_real_coeffs, inner.num_interval_coeffs)
-    if (stored, dim, dtype) != (plan.stored, plan.dim, plan.dtype):
+    if (stored, dim, dtype) != (composition.stored, composition.dim, composition.dtype):
         raise ValueError("Plan must match coefficient metadata")
-    if not supports_coefficient_layout(stored, (num_real, n)):
-        if stored[1]:
-            raise ValueError(
-                "Interval coefficients must occupy exactly the selected top degree; "
-                "lower-degree interval terms cannot be promoted by padding"
-            )
-        raise ValueError("Stored fixed coefficients must be nonempty and fit the selected degree")
+    if type(inner.interval_coeffs) is not plan.representation:
+        raise ValueError("Plan must match coefficient representation")
     batch = prod(shape)
     codec = interval_codec(type(inner.interval_coeffs))
     region_features, zl, zu, region_options = _region_storage(codec, region, shape, batched=batched)
@@ -351,14 +344,13 @@ def compose_enclosure(
         bias_size = bias.size
         if bias_size:
             shared_inputs += (bias,)
+    range_layout = None
     if supplied_range is not None:
         ia.validate(supplied_range)
         if supplied_range.dtype != dtype:
             raise TypeError("Supplied value range must have the coefficient dtype")
-        shared_inputs += tuple(
-            jnp.broadcast_to(endpoint, shape).reshape(1, batch)
-            for endpoint in ia.endpoints(supplied_range)
-        )
+        range_layout = value_range_layout(supplied_range.shape, shape)
+        shared_inputs += tuple(endpoint.reshape(1, -1) for endpoint in ia.endpoints(supplied_range))
     real = inner.real_coeffs.reshape(stored[0], batch)
     vector_features = _vector_features(inner.interval_coeffs, shape) if codec.compact else 1
     coeff_inputs = (real,)
@@ -371,13 +363,10 @@ def compose_enclosure(
     launch = build_composition_kernel(
         plan,
         batch,
-        compute_dtype=compute_dtype,
         region_features=region_features,
         bias_size=bias_size,
-        prepare_matmul=prepare_matmul,
-        interval_representation=codec.representation,
         vector_features=vector_features,
-        supplied_range=supplied_range is not None,
+        range_layout=range_layout,
         return_value_range=return_value_range,
         **region_options,
     )
@@ -391,7 +380,7 @@ def compose_enclosure(
             dim=inner.dim,
         )
     else:
-        output = MixedIntervalPolynomial.create(
+        output = MixedIntervalPolynomial(
             r.reshape(num_real, *shape),
             _rebuild(
                 codec,
@@ -401,7 +390,7 @@ def compose_enclosure(
             ),
             dim=dim,
         )
-    return (output, image) if return_value_range else output
+    return output, image
 
 
 def ray_envelope_roots(poly, direction, *, side, domain, lower_open, level):

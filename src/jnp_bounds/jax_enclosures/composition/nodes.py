@@ -76,15 +76,15 @@ def fixed(native, prepared, degree):
     return jnp.concatenate((native[:1], s * g, s * h + curvature))
 
 
-def generic(enclose, native, prepared, degree):
+def generic(enclose, native, prepared, degree, inner):
     """Compose the elemental interval polynomial, then reduce over X."""
-    inner, region = prepared.inner, prepared.region
+    region = prepared.region
     elemental = enclose
     for _ in inner.data_shape:
         elemental = jax.vmap(elemental, in_axes=(0, 0, None), out_axes=1)
     admitted = ia.map_structure(lambda x: jnp.broadcast_to(x, inner.data_shape), prepared.U)
     outer = elemental(prepared.c, admitted, degree)
-    outer = MixedIntervalPolynomial.create(native, outer.interval_coeffs, dim=1)
+    outer = MixedIntervalPolynomial(native, outer.interval_coeffs, dim=1)
     polynomial = ipoly.compose_polynomials(outer, inner)
 
     def reduce(poly, box):
@@ -260,6 +260,23 @@ def reciprocal(prepared, valid):
     top = choose(jnp.all(p.g == 0, axis=0), mul(p.a, ia.negative(mul(invc, invu))), top)
     same_sign = ((p.c > 0) & (p.U.lower > 0)) | ((p.c < 0) & (p.U.upper < 0))
     return mask(top, valid & same_sign)
+
+
+def cubic(p, enclose, native):
+    """Compose the cubic quotient s*A + k*(2*g*w + z*w²) + R3(c,u)*v³."""
+    _, g, h = p.inner.real_coeffs
+    z, a = p.region[0], p.a[0]
+    domain = _hull(p.U, _point(p.c, like=a))
+    remainder = elemental_remainder(enclose, p.c, domain, degree=3)
+    s, k = native[1:3]
+    w = ia.add(_point(h, like=a), ia.multiply(a, z))
+    v = ia.add(_point(g, like=a), ia.multiply(z, w))
+    cross = ia.add(ia.multiply_interval_by_point(w, 2 * g), ia.multiply(z, ia.power(w, 2)))
+    top = ia.add(
+        ia.add(ia.multiply_interval_by_point(a, s), ia.multiply_interval_by_point(cross, k)),
+        ia.multiply(remainder, ia.power(v, 3)),
+    )
+    return ia.map_structure(lambda x: x[None], top)
 
 
 def image(hooks, U, **params):

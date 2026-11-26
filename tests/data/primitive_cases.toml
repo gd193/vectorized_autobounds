@@ -9,54 +9,42 @@ jax = ["endpoints", "midpoint_radius"]
 jax_jit = ["endpoints", "midpoint_radius"]
 warp = ["endpoints"]
 
-[[scalar]]
-name = "ipow_polynomials"
-primitives = ["ipow_0", "ipow_1", "ipow_2", "ipow_4", "ipow_7"]
+[scalar_defaults]
 dtypes = ["float32", "float64"]
 degrees = [1, 2, 3]
 backends = ["jax_jit", "warp"]
+center_fractions = [0.5]
+
+[[scalar]]
+name = "ipow_polynomials"
+primitives = ["ipow_0", "ipow_1", "ipow_2", "ipow_4", "ipow_7"]
 midpoints = [-1.25, 0.0, 1.25]
 widths = [0.0, 0.5]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "ipow_inverse"
 primitives = ["ipow_m2", "ipow_m3"]
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [-1.25, 1.25]
 widths = [0.0, 0.5]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "softplus"
 primitive = "softplus"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [-3.0, -2.0, 0.0, 0.37, 2.0, 3.0]
 widths = [0.0, 0.01, 1.0]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "softplus_grid"
 primitive = "softplus"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 # Large centers and radii up to 100, so the degree-2 peak at -center is either
 # inside the region or clipped to an endpoint.
 midpoints = [-120.0, -100.0, -40.0, -2.0, -0.37, 0.0, 0.37, 2.0, 40.0, 100.0, 120.0]
 widths = [0.0, 0.01, 0.04, 1.0, 4.0, 200.0]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "softplus_tails"
 primitive = "softplus"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [-50.0, 50.0]
 widths = [100.0]
 center_fractions = [0.0, 1.0]
@@ -64,9 +52,7 @@ center_fractions = [0.0, 1.0]
 [[scalar]]
 name = "softplus_turning_points"
 primitive = "softplus"
-dtypes = ["float32", "float64"]
 degrees = [3]
-backends = ["jax_jit", "warp"]
 # +/- acosh(2): zeros of the fourth derivative.
 midpoints = [-1.3169578969248167, 1.3169578969248167]
 widths = [0.02]
@@ -75,50 +61,36 @@ center_fractions = [0.25, 0.5, 0.75]
 [[scalar]]
 name = "exp_finite"
 primitive = "exp"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [-20.0, -2.0, 0.0, 2.0, 20.0, 80.0]
 widths = [0.0001, 0.1, 1.0]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "exp_large_f64"
 primitive = "exp"
 dtypes = ["float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [100.0, 500.0, 700.0]
 widths = [0.01, 1.0]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "exp_subnormal_f32"
 primitive = "exp"
 dtypes = ["float32"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [-90.0, -100.0]
 widths = [0.1]
-center_fractions = [0.5]
 
 # Every listed backend runs the same checks; a missing provider fails rather
 # than being left out of the profile.
 [[scalar]]
 name = "tanh"
 primitive = "tanh"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [-3.0, -1.0, 0.0, 0.37, 1.0, 3.0]
 widths = [0.0, 0.01, 1.0]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "tanh_wide"
 primitive = "tanh"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 # Regions spanning one or both turning points of tanh''.
 midpoints = [0.0, 1.0]
@@ -128,9 +100,7 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 [[scalar]]
 name = "tanh_turning_points"
 primitive = "tanh"
-dtypes = ["float32", "float64"]
 degrees = [2]
-backends = ["jax_jit", "warp"]
 # +/- atanh(1/sqrt(3)): zeros of the third derivative.
 midpoints = [-0.6584789484624084, 0.6584789484624084]
 widths = [0.02]
@@ -139,9 +109,7 @@ center_fractions = [0.25, 0.5, 0.75]
 [[scalar]]
 name = "tanh_cubic_turning_points"
 primitive = "tanh"
-dtypes = ["float32", "float64"]
 degrees = [3]
-backends = ["jax_jit", "warp"]
 # +/- atanh(sqrt(2/3)): nonzero zeros of the fourth derivative (0 is in "tanh").
 midpoints = [-1.1462158347805889, 1.1462158347805889]
 widths = [0.02]
@@ -150,9 +118,6 @@ center_fractions = [0.25, 0.5, 0.75]
 [[scalar]]
 name = "tanh_tails"
 primitive = "tanh"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [-50.0, 50.0]
 widths = [100.0]
 center_fractions = [0.0, 1.0]
@@ -160,18 +125,13 @@ center_fractions = [0.0, 1.0]
 [[scalar]]
 name = "sigmoid"
 primitive = "sigmoid"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [-6.0, -2.0, 0.0, 0.37, 2.0, 6.0]
 widths = [0.0, 0.01, 2.0]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "sigmoid_wide"
 primitive = "sigmoid"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [0.0, 2.0]
 widths = [4.0, 40.0]
@@ -180,9 +140,7 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 [[scalar]]
 name = "sigmoid_turning_points"
 primitive = "sigmoid"
-dtypes = ["float32", "float64"]
 degrees = [2]
-backends = ["jax_jit", "warp"]
 # +/- acosh(2) = 2*atanh(1/sqrt(3)).
 midpoints = [-1.3169578969248167, 1.3169578969248167]
 widths = [0.02]
@@ -191,9 +149,7 @@ center_fractions = [0.25, 0.5, 0.75]
 [[scalar]]
 name = "sigmoid_cubic_turning_points"
 primitive = "sigmoid"
-dtypes = ["float32", "float64"]
 degrees = [3]
-backends = ["jax_jit", "warp"]
 # +/- 2*atanh(sqrt(2/3)).
 midpoints = [-2.2924316695611777, 2.2924316695611777]
 widths = [0.02]
@@ -202,9 +158,6 @@ center_fractions = [0.25, 0.5, 0.75]
 [[scalar]]
 name = "sigmoid_tails"
 primitive = "sigmoid"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [-50.0, 50.0]
 widths = [100.0]
 center_fractions = [0.0, 1.0]
@@ -213,18 +166,13 @@ center_fractions = [0.0, 1.0]
 [[scalar]]
 name = "sin"
 primitive = "sin"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [-3.0, -1.0, 0.0, 0.37, 1.0, 3.0]
 widths = [0.0, 0.01, 1.0]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "sin_wide"
 primitive = "sin"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 # Inside and outside the Theorem 2 window of half-width pi, and many periods.
 midpoints = [0.0, 1.0, 3.0]
@@ -234,9 +182,6 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 [[scalar]]
 name = "sin_quadrants"
 primitive = "sin"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 # Stored neighbors of pi/2, pi, 3*pi/2 and 2*pi: turning points of f' and f''.
 # Degree-3 float32 fixed-coefficient cancellation near zeros can miss native values.
 midpoints = [1.5707963267948966, 3.141592653589793, 4.71238898038469, 6.283185307179586]
@@ -246,9 +191,6 @@ center_fractions = [0.0, 0.25, 0.5, 0.75, 1.0]
 [[scalar]]
 name = "sin_large"
 primitive = "sin"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 # Translated through many periods; the reference uses the stored inputs.
 # Known failure (kept deliberately): float32 degree 2, m=1e5 w=0.1 c=0 misses
 # native sin at the upper endpoint by 4.6 output ulp. Rounding of the fixed
@@ -262,18 +204,13 @@ center_fractions = [0.0, 0.5, 1.0]
 [[scalar]]
 name = "cos"
 primitive = "cos"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [-3.0, -1.0, 0.0, 0.37, 1.0, 3.0]
 widths = [0.0, 0.01, 1.0]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "cos_wide"
 primitive = "cos"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 # Inside and outside the Theorem 2 window of half-width pi, and many periods.
 midpoints = [0.0, 1.0, 3.0]
@@ -283,9 +220,6 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 [[scalar]]
 name = "cos_quadrants"
 primitive = "cos"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 # Stored neighbors of pi/2, pi, 3*pi/2 and 2*pi: turning points of f' and f''.
 # Degree-3 float32 has the same near-zero cancellation as sin_quadrants.
 midpoints = [1.5707963267948966, 3.141592653589793, 4.71238898038469, 6.283185307179586]
@@ -295,9 +229,6 @@ center_fractions = [0.0, 0.25, 0.5, 0.75, 1.0]
 [[scalar]]
 name = "cos_large"
 primitive = "cos"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 # Translated through many periods; the reference uses the stored inputs.
 midpoints = [-12345.6, 1000.0, 100000.0]
 widths = [0.1, 1.0, 5.0]
@@ -306,18 +237,13 @@ center_fractions = [0.0, 0.5, 1.0]
 [[scalar]]
 name = "swish"
 primitive = "swish"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [-6.0, -2.0, -1.278464542761141, 0.0, 0.37, 2.0, 6.0]
 widths = [0.0, 0.01, 2.0]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "swish_wide"
 primitive = "swish"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [-2.0, 0.0, 2.0]
 widths = [4.0, 40.0]
@@ -326,9 +252,7 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 [[scalar]]
 name = "swish_secant"
 primitive = "swish"
-dtypes = ["float32", "float64"]
 degrees = [1]
-backends = ["jax_jit", "warp"]
 # Degree-1 rule: interior secant extrema need the region to reach past
 # +/- a = 2.3994 (zeros of f''), on the side the sign pattern of f'' allows.
 midpoints = [-3.5, -2.3993572805154675, 0.0, 2.3993572805154675, 3.5]
@@ -338,9 +262,7 @@ center_fractions = [0.0, 0.25, 0.5, 0.75, 1.0]
 [[scalar]]
 name = "swish_hessian_window"
 primitive = "swish"
-dtypes = ["float32", "float64"]
 degrees = [2]
-backends = ["jax_jit", "warp"]
 # Theorem 2 about 0 holds inside [-b, b], b = 3.4358 (zeros of f'''); these
 # regions end just inside or just outside it.
 midpoints = [-1.5, 0.0, 1.5]
@@ -350,9 +272,7 @@ center_fractions = [0.0, 0.25, 0.5, 0.75, 1.0]
 [[scalar]]
 name = "swish_turning_points"
 primitive = "swish"
-dtypes = ["float32", "float64"]
 degrees = [2]
-backends = ["jax_jit", "warp"]
 # +/- b: zeros of f'''.
 midpoints = [-3.435840993535111, 3.435840993535111]
 widths = [0.02]
@@ -361,9 +281,7 @@ center_fractions = [0.25, 0.5, 0.75]
 [[scalar]]
 name = "swish_cubic_turning_points"
 primitive = "swish"
-dtypes = ["float32", "float64"]
 degrees = [3]
-backends = ["jax_jit", "warp"]
 # Zeros of f''''.
 midpoints = [-4.429235100557228, -1.0319582417807491, 1.0319582417807491, 4.429235100557228]
 widths = [0.02]
@@ -372,9 +290,6 @@ center_fractions = [0.25, 0.5, 0.75]
 [[scalar]]
 name = "swish_tails"
 primitive = "swish"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [-50.0, 50.0]
 widths = [100.0]
 center_fractions = [0.0, 1.0]
@@ -385,12 +300,9 @@ center_fractions = [0.0, 1.0]
 [[scalar]]
 name = "pow"
 primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "reciprocal", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [0.37, 1.0, 2.0, 5.0, 100.0]
 widths = [0.0, 0.0001, 0.01, 0.5]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "pow_wide"
@@ -399,8 +311,6 @@ primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "recipro
 # coefficients. For float32 x**3, degree 3, center 19950 on [50, 19950],
 # exact evaluation of the stored polynomial at 50 is -914208 versus native
 # 125000. Keep the containment failure visible; this is not a ratio error.
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 # Endpoint ratios b/a of 3 and 39; endpoint centers use the center limit.
 midpoints = [1.0]
@@ -410,9 +320,6 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 [[scalar]]
 name = "pow_wider"
 primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "reciprocal", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 # b/a = 399.
 midpoints = [10.0]
 widths = [19.9]
@@ -421,9 +328,6 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 [[scalar]]
 name = "pow_near_zero"
 primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "reciprocal", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [0.001]
 widths = [0.0, 0.00001, 0.0019]
 center_fractions = [0.0, 0.5, 1.0]
@@ -431,9 +335,6 @@ center_fractions = [0.0, 0.5, 1.0]
 [[scalar]]
 name = "pow_tails"
 primitives = ["sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m1", "reciprocal", "pow_m5_2", "pow_2", "pow_3", "pow_third"]
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [10000.0]
 widths = [19900.0]
 center_fractions = [0.0, 1.0]
@@ -441,8 +342,6 @@ center_fractions = [0.0, 1.0]
 [[scalar]]
 name = "pow_zero_endpoint"
 primitives = ["sqrt", "pow_half"]
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 # Square roots admit a = 0 for c > 0: the quotients extend continuously.
 midpoints = [0.5]
@@ -452,9 +351,6 @@ center_fractions = [0.25, 0.5, 1.0]
 [[scalar]]
 name = "pow_zero_endpoint_wide"
 primitives = ["sqrt", "pow_half"]
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [2.0]
 widths = [4.0]
 center_fractions = [0.0001, 0.5, 1.0]
@@ -462,8 +358,6 @@ center_fractions = [0.0001, 0.5, 1.0]
 [[scalar]]
 name = "pow_negative"
 primitives = ["cbrt", "pow_m1", "reciprocal", "pow_2", "pow_3"]
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 # The real cube root (odd) and integer powers on strictly negative regions.
 midpoints = [-100.0, -2.0, -0.37]
@@ -473,9 +367,6 @@ center_fractions = [0.0, 0.5, 1.0]
 [[scalar]]
 name = "pow_negative_wide"
 primitives = ["cbrt", "pow_m1", "reciprocal", "pow_2", "pow_3"]
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [-10.0]
 widths = [19.9]
 center_fractions = [0.0, 0.5, 1.0]
@@ -483,8 +374,6 @@ center_fractions = [0.0, 0.5, 1.0]
 [[scalar]]
 name = "pow_crossing"
 primitive = "pow_2"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 # x**2: f'' = 2 keeps one sign, so every region qualifies, including zero.
 midpoints = [-1.0, 0.0, 0.5]
@@ -494,7 +383,6 @@ center_fractions = [0.0, 0.5, 1.0]
 [[scalar]]
 name = "pow_crossing_cubic"
 primitive = "pow_3"
-dtypes = ["float32", "float64"]
 degrees = [2, 3]
 backends = ["jax", "jax_jit", "warp"]
 # x**3 from degree 2: f''' = 6 keeps one sign; degree 3 is exact.
@@ -505,18 +393,13 @@ center_fractions = [0.0, 0.5, 1.0]
 [[scalar]]
 name = "log"
 primitive = "log"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [0.37, 1.0, 2.0, 10.0, 1000.0]
 widths = [0.0, 0.01, 0.5]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "log_wide"
 primitive = "log"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 # Lower endpoints far below the center: t = (x - x0)/x0 approaches -1 (down to
 # -0.999995), and the far ratio arms beyond the series window t in [-2/3, 2].
@@ -532,9 +415,6 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 [[scalar]]
 name = "log_wide_large"
 primitive = "log"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [10000.0]
 widths = [19999.0, 19999.98]
 center_fractions = [0.0, 0.25, 0.5, 1.0]
@@ -542,9 +422,6 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 [[scalar]]
 name = "log_series_window"
 primitive = "log"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 # Centers near 3 with endpoints just inside, at and just outside t = -2/3 and
 # t = 2, where the ratio switches between the series and the closed forms.
 midpoints = [5.0]
@@ -555,8 +432,6 @@ center_fractions = [0.25]
 name = "log_near_zero_f32"
 primitive = "log"
 dtypes = ["float32"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 # Small scales keep x0**-3 representable; lower endpoints reach 1e-8.
 midpoints = [0.000001]
 widths = [0.0000000001, 0.0000001, 0.00000198]
@@ -566,8 +441,6 @@ center_fractions = [0.0, 0.5, 1.0]
 name = "log_near_zero_f64"
 primitive = "log"
 dtypes = ["float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [1e-90]
 widths = [1e-92, 1e-91, 1.98e-90]
 center_fractions = [0.0, 0.5, 1.0]
@@ -575,9 +448,6 @@ center_fractions = [0.0, 0.5, 1.0]
 [[scalar]]
 name = "log_large"
 primitive = "log"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 # At 1e9 every fixed coefficient and x0**-3 stay normal in float32. Near 1e12
 # x0**-3 approaches the smallest normal and the absolute underflow guard
 # (8*tiny) dominates the cubic top width; that is a width limit, not tested here.
@@ -589,8 +459,6 @@ center_fractions = [0.0, 0.5, 1.0]
 name = "log_large_f64"
 primitive = "log"
 dtypes = ["float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [1e100]
 widths = [1e95, 1.98e100]
 center_fractions = [0.0, 0.5, 1.0]
@@ -598,8 +466,6 @@ center_fractions = [0.0, 0.5, 1.0]
 [[scalar]]
 name = "gelu"
 primitive = "gelu"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 # The enclosure target is the function jax.jit computes, not the real GELU.
 # Known failure (kept deliberately): m=-6 w=0.01, all degrees and dtypes, misses
@@ -615,13 +481,10 @@ backends = ["jax", "jax_jit", "warp"]
 # jit-native f' is 0.0; jit is the reference.
 midpoints = [-6.0, -2.0, -0.7517915246935645, 0.0, 0.37, 2.0, 6.0]
 widths = [0.0, 0.01, 2.0]
-center_fractions = [0.5]
 
 [[scalar]]
 name = "gelu_wide"
 primitive = "gelu"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
 backends = ["jax", "jax_jit", "warp"]
 midpoints = [-2.0, 0.0, 2.0]
 widths = [4.0, 40.0]
@@ -630,9 +493,7 @@ center_fractions = [0.0, 0.25, 0.5, 1.0]
 [[scalar]]
 name = "gelu_secant"
 primitive = "gelu"
-dtypes = ["float32", "float64"]
 degrees = [1]
-backends = ["jax_jit", "warp"]
 # Degree-1 rule: interior secant extrema need the region to reach past
 # +/- sqrt(2) (zeros of f''), on the side the sign pattern of f'' allows.
 # Known failure (kept deliberately): float32 near m=-3 and m=-sqrt(2) misses
@@ -645,9 +506,7 @@ center_fractions = [0.0, 0.25, 0.5, 0.75, 1.0]
 [[scalar]]
 name = "gelu_hessian_window"
 primitive = "gelu"
-dtypes = ["float32", "float64"]
 degrees = [2]
-backends = ["jax_jit", "warp"]
 # Theorem 2 about 0 holds inside [-2, 2] (zeros of f'''); these regions end
 # just inside or just outside it.
 midpoints = [-0.9, 0.0, 0.9]
@@ -657,9 +516,7 @@ center_fractions = [0.0, 0.25, 0.5, 0.75, 1.0]
 [[scalar]]
 name = "gelu_turning_points"
 primitive = "gelu"
-dtypes = ["float32", "float64"]
 degrees = [2]
-backends = ["jax_jit", "warp"]
 # +/- 2: zeros of f'''.
 midpoints = [-2.0, 2.0]
 widths = [0.02]
@@ -668,9 +525,7 @@ center_fractions = [0.25, 0.5, 0.75]
 [[scalar]]
 name = "gelu_cubic_turning_points"
 primitive = "gelu"
-dtypes = ["float32", "float64"]
 degrees = [3]
-backends = ["jax_jit", "warp"]
 # Zeros of f''''.
 midpoints = [-2.5243377989621387, -0.7922869913932613, 0.7922869913932613, 2.5243377989621387]
 widths = [0.02]
@@ -679,9 +534,6 @@ center_fractions = [0.25, 0.5, 0.75]
 [[scalar]]
 name = "gelu_tails"
 primitive = "gelu"
-dtypes = ["float32", "float64"]
-degrees = [1, 2, 3]
-backends = ["jax_jit", "warp"]
 midpoints = [-50.0, 50.0]
 widths = [100.0]
 center_fractions = [0.0, 1.0]
@@ -782,9 +634,7 @@ ratio_points = [[1.0, 0.0], [1.0, -1.0], [0.0, 1.0], [0.0, 0.0], [-1.0, -2.0], [
 # Degree-2 composition quotients against the mathematical reference.
 # Compare explicit generic composition with the registered specializations.
 [quadratic_composition]
-algorithms = { softplus = ["generic", "specialized"], tanh = ["generic", "specialized"], sigmoid = ["generic", "specialized"], sin = ["generic", "specialized"], cos = ["generic", "specialized"], swish = ["generic", "specialized"], gelu = ["generic", "specialized"], exp = ["generic", "specialized"], log = ["generic", "specialized"], reciprocal = ["specialized"], pow_m1 = ["specialized"], sqrt = ["specialized"], rsqrt = ["specialized"], cbrt = ["specialized"], pow_half = ["specialized"], pow_5_2 = ["specialized"], pow_m5_2 = ["specialized"], pow_third = ["specialized"], pow_2 = ["specialized"], pow_3 = ["specialized"], ipow_2 = ["specialized"], ipow_7 = ["specialized"], ipow_m2 = ["specialized"] }
-dimensions = [1, 2, 3]
-dtypes = ["float32", "float64"]
+cases = ["softplus", "tanh", "sigmoid", "sin", "cos", "swish", "gelu", "exp", "log", "reciprocal", "pow_m1", "sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m5_2", "pow_third", "pow_2", "pow_3", "ipow_2", "ipow_7", "ipow_m2"]
 centers = [-120.0, -100.0, -40.0, -2.0, 0.0, 2.0, 40.0, 100.0, 120.0]
 # Each state is (linear coefficient, quadratic lower coefficient, quadratic width).
 states = [[0.0, 0.0, 0.0], [0.0, -2.0, 4.0], [1.0, 512.0, 1.0], [-2.0, -8.0, 0.5], [1.0, -1.0, 0.0], [1.0, 0.000000000001, 0.0]]

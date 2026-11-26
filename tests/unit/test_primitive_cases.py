@@ -9,7 +9,7 @@ from tests._primitive_cases import ScalarCase, scalar_groups, settings
 
 
 def test_width_and_expansion_center_are_separate():
-    case = ScalarCase("exp", "float32", 2, 2.0, 1.0, 0.25)
+    case = ScalarCase("float32", 2.0, 1.0, 0.25)
     assert case.inputs() == (1.75, 1.5, 2.5)
     assert replace(case, width=0).inputs() == (2, 2, 2)
 
@@ -17,7 +17,7 @@ def test_width_and_expansion_center_are_separate():
 @pytest.mark.parametrize("width,fraction", [(-1, 0.5), (1, -0.1), (1, 1.1), (1e-20, 0.5)])
 def test_bad_geometry_is_not_silently_skipped(width, fraction):
     with pytest.raises(ValueError):
-        ScalarCase("exp", "float32", 2, 80.0, width, fraction).inputs()
+        ScalarCase("float32", 80.0, width, fraction).inputs()
 
 
 def test_profiles_expand_to_unique_explicit_groups():

@@ -1471,25 +1471,21 @@ def test_append_axis_one_2d(representation):
 
 
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
-# ─── arbitrary_product_bilinear: ValueError shape guard ──────────────
-
-
-def test_arbitrary_product_bilinear_shape_guard_raises(representation):
-    """Production lines 198-206: two interval operands with shapes that
-    cannot broadcast together raise ValueError. This is the soundness
-    guard against accidentally routing a contracting bilinear (dot,
-    matmul) through `assume_product=True` — the 4-corner enumeration
-    would under-approximate. Use shape (3,) vs (4,)."""
-    a = ia.from_endpoints(jnp.zeros((3,)), jnp.ones((3,)), like=representation)
-    b = ia.from_endpoints(jnp.zeros((4,)), jnp.ones((4,)), like=representation)
-    with pytest.raises(ValueError, match="broadcast-compatible interval shapes"):
-        ia.arbitrary_product_bilinear(a, b, lambda x, y: x * y)
+def test_arbitrary_product_bilinear_outer_product(representation):
+    """Independent free axes need no broadcasting between operands."""
+    a = ia.from_endpoints(jnp.array([-1.0, 2.0]), jnp.array([3.0, 4.0]), like=representation)
+    b = ia.from_endpoints(jnp.array([-2.0, 0.0, 1.0]), jnp.array([-1.0, 3.0, 2.0]), like=representation)
+    result = ia.arbitrary_product_bilinear(a, b, jnp.outer)
+    lower, upper = ia.endpoints(result)
+    for x in ia.endpoints(a):
+        for y in ia.endpoints(b):
+            corner = jnp.outer(x, y)
+            assert jnp.all(lower <= corner) and jnp.all(corner <= upper)
 
 
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_arbitrary_product_bilinear_compatible_shapes_no_raise(representation):
-    """Negative case — broadcast-compatible shapes (3,1) and (1,3) tile
-    to (3,3) without contraction; the guard must NOT fire. Result is
+    """Broadcast-compatible shapes (3,1) and (1,3) tile to (3,3). Result is
     the 4-corner outer-product."""
     a = ia.from_endpoints(jnp.zeros((3, 1)), jnp.ones((3, 1)), like=representation)
     b = ia.from_endpoints(jnp.zeros((1, 3)), jnp.ones((1, 3)), like=representation)
@@ -1839,15 +1835,7 @@ def test_arbitrary_bilinear_dot_general_vector_vector_validity(dtype, representa
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_arbitrary_bilinear_assume_product_true_scalar_mul_brackets_truth(dtype, representation):
-    """`assume_product=True` enumerates 4 corner products and takes
-    min/max. This is exact for **scalar × scalar** with bilinear=mul,
-    which is the case the dispatcher actually selects this path for
-    (when rhs's data_shape is a scalar fiber: (1, N) or (N, 1)).
-
-    For K-vector dot product with both operands as full intervals, the
-    contract is NOT met (there are 2^K independent corner choices, not 4)
-    and the output may under-approximate the true range. So we test the
-    contract on its actual use case: scalar × scalar."""
+    """Compare the single-product route against the four scalar endpoint products."""
     np_dtype = _np_dtype_for(dtype)
     rng = np.random.default_rng(2)
     for _trial in range(8):

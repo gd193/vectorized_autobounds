@@ -1,13 +1,7 @@
-"""Shared scalar-provider checks at the points configured in primitive_cases.toml.
-
-Each pytest item is one ScalarGroup: every case of a profile for one dtype,
-degree, backend and interval representation, evaluated with a single batched
-call. Failures name the worst case. Mathematical reference values are cached
-per point, so backends and representations share them.
-"""
+"""Scalar enclosure and remainder-ratio checks against independent references."""
 
 import functools
-from dataclasses import dataclass
+from collections import defaultdict
 from functools import cache
 from itertools import product
 from math import factorial
@@ -23,7 +17,7 @@ from jnp_bounds.primitives import catalog
 from jnp_bounds.types import Interval, MidpointRadius
 from tests._containment import ContainmentCheck
 from tests._helpers import warp_plan
-from tests._primitive_cases import ScalarGroup, group_params, scalar_groups, settings
+from tests._primitive_cases import ScalarGroup, scalar_groups, settings
 from tests._primitive_references import (
     PRIMITIVES,
     critical_points,
@@ -35,6 +29,7 @@ jax.config.update("jax_enable_x64", True)
 REPRESENTATIONS = {"endpoints": Interval, "midpoint_radius": MidpointRadius}
 DPS = 160
 GROUPS = scalar_groups()
+_COMPOSITION = settings()["quadratic_composition"]
 
 
 @cache
@@ -63,17 +58,6 @@ def exact_endpoints(interval) -> list[tuple[mp.mpf, mp.mpf]]:
                 return list(zip(lo, hi, strict=True))
 
 
-@dataclass(frozen=True)
-class Evaluated:
-    """One group's enclosures: inputs, fixed coefficients and exact interval endpoints."""
-
-    group: ScalarGroup
-    centers: np.ndarray
-    regions: list
-    fixed: np.ndarray
-    tops: list
-
-
 def jax_scalar(primitive: str, degree: int, dtype: str):
     spec = PRIMITIVES[primitive]
     return catalog.jax_enclosure(catalog.get(spec.primitive), degree, np.dtype(dtype), spec.params)
@@ -99,22 +83,29 @@ def warp_batch(group: ScalarGroup, centers, lower, upper):
     return fixed.T, Interval(lo.reshape(-1), hi.reshape(-1))
 
 
-def _execution(group: ScalarGroup) -> tuple:
-    return (group.primitive, group.degree, group.dtype, group.backend, group.representation)
+def scalar_executions(cases=GROUPS):
+    groups = defaultdict(list)
+    for group in cases:
+        key = (group.primitive, group.degree, group.dtype, group.backend, group.representation)
+        groups[key].append(group)
+    for (name, degree, dtype, backend, storage), profiles in groups.items():
+        yield pytest.param(
+            profiles,
+            id=f"{name}-d{degree}-{dtype}-{backend}-{storage}",
+            marks=pytest.mark.warp if backend == "warp" else (),
+        )
 
 
-@cache
-def _evaluate_execution(execution: tuple) -> dict:
-    """Evaluate every group sharing one execution in a single batched call.
+def grouped_inputs(groups):
+    columns = zip(*(g.inputs() for g in groups), strict=True)
+    return tuple(np.concatenate(column) for column in columns)
 
-    One eager dispatch sequence, JIT compilation or Warp launch per execution
-    instead of per profile; results are sliced back into groups.
-    """
-    groups = [g for g in GROUPS if _execution(g) == execution]
-    primitive, degree, dtype, backend, representation = execution
-    centers, lower, upper = (
-        np.concatenate(column) for column in zip(*(g.inputs() for g in groups), strict=True)
-    )
+
+def scalar_batch(groups):
+    group = groups[0]
+    primitive, degree, dtype = group.primitive, group.degree, group.dtype
+    backend, representation = group.backend, group.representation
+    centers, lower, upper = grouped_inputs(groups)
     # Pad to a power-of-two bucket by repeating the last valid case: eager JAX ops
     # compile per shape, so shared shapes reuse compilations across executions.
     n = len(centers)
@@ -137,39 +128,14 @@ def _evaluate_execution(execution: tuple) -> dict:
         fixed = np.asarray(enclosure.real_coeffs).reshape(len(centers), degree)
     assert fixed.shape == (size, degree) and fixed.dtype == np.dtype(dtype)
     assert all(x.dtype == np.dtype(dtype) for x in jax.tree.leaves(top))
-    regions, tops = exact_endpoints(region)[:n], exact_endpoints(top)[:n]
-    results, start = {}, 0
-    for g in groups:
-        stop = start + len(g.cases)
-        results[g] = Evaluated(
-            g, centers[start:stop], regions[start:stop], fixed[start:stop], tops[start:stop]
-        )
-        start = stop
-    return results
-
-
-@cache
-def evaluate(group: ScalarGroup) -> Evaluated:
-    result = _evaluate_execution(_execution(group))[group]
-    # Check eligibility independently of the provider: exp overflow cannot pass
-    # the finite suite merely because both its reference and bounds are infinite.
-    limit = float(np.finfo(group.dtype).max)
-    for label, c, (lo, hi) in zip(group.labels(), result.centers, result.regions, strict=True):
-        for x in (lo, hi, mp.mpf(float(c))):
-            truth = math_value(group.primitive, x)
-            assert mp.isfinite(truth) and abs(truth) <= limit, (
-                f"{label}: use a native range case for unrepresentable values"
-            )
-    return result
-
-
-def native_values(primitive: str, dtype: str, points: list[mp.mpf]) -> list[mp.mpf]:
-    """The enclosed function: native JAX, compiled on the default JAX backend.
-
-    Points must be representable in dtype; outputs are exact stored values.
-    """
-    x = jnp.asarray(np.asarray([float(v) for v in points], dtype=dtype))
-    return [mp.mpf(float(v)) for v in np.asarray(jax.jit(PRIMITIVES[primitive].native)(x))]
+    native = native_coefficients(primitive, degree)(jnp.asarray(centers))
+    return (
+        centers[:n],
+        fixed[:n],
+        np.asarray(native)[:n],
+        exact_endpoints(region)[:n],
+        exact_endpoints(top)[:n],
+    )
 
 
 def stored_samples(group: ScalarGroup, c, lo, hi) -> list[mp.mpf]:
@@ -183,61 +149,77 @@ def stored_samples(group: ScalarGroup, c, lo, hi) -> list[mp.mpf]:
     return [mp.mpf(float(np.asarray(float(x), dtype=group.dtype))) for x in points]
 
 
-@pytest.mark.parametrize("group", group_params(GROUPS))
-def test_scalar_contains_native_function(group, subtests):
-    """The enclosure contains native JAX f at stored inputs, evaluated exactly in mpmath."""
-    result = evaluate(group)
-    degree = group.degree
-    for label, c, row, (lo, hi), (a, b) in zip(
-        group.labels(), result.centers, result.fixed, result.regions, result.tops, strict=True
-    ):
-        with subtests.test(msg=label), mp.workdps(DPS):
-            c = mp.mpf(float(c))
-            samples = stored_samples(group, c, lo, hi)
-            coefficients = [mp.mpf(float(v)) for v in row]
-            polynomial = [
-                sum(v * (x - c) ** i for i, v in enumerate(coefficients)) for x in samples
-            ]
-            remainder = [(a * (x - c) ** degree, b * (x - c) ** degree) for x in samples]
-            check = ContainmentCheck(dtype=group.dtype, ulp_tolerance=4)
-            check.observe(
-                np.array([p + min(r) for p, r in zip(polynomial, remainder)], dtype=object),
-                np.array([p + max(r) for p, r in zip(polynomial, remainder)], dtype=object),
-                np.array(native_values(group.primitive, group.dtype, samples), dtype=object),
-                msg=f"{group.id} {label}: vs native",
-            )
-            check.finish()
+@pytest.mark.parametrize("groups", scalar_executions())
+def test_scalar_enclosure(groups, subtests):
+    centers, fixed, native, regions, tops = scalar_batch(groups)
+    group = groups[0]
+    spec = PRIMITIVES[group.primitive]
+    dtype, degree = group.dtype, group.degree
+    labels = [(g.profile, label) for g in groups for label in g.labels()]
+    with mp.workdps(DPS):
+        centers = [mp.mpf(float(c)) for c in centers]
+        samples = [stored_samples(group, c, *box) for c, box in zip(centers, regions, strict=True)]
+        points = np.asarray([float(x) for xs in samples for x in xs], dtype=dtype)
+        truth = np.asarray(jax.jit(spec.native)(jnp.asarray(points)))
+        targets = np.split(truth, np.cumsum([len(xs) for xs in samples[:-1]]))
+        for i, (profile, label) in enumerate(labels):
+            c, (lo, hi), (a, b) = centers[i], regions[i], tops[i]
+            case = {"profile": profile, "case": label}
+            with subtests.test(check="containment", **case):
+                for x in (lo, hi, c):
+                    value = math_value(group.primitive, x)
+                    assert mp.isfinite(value) and abs(value) <= float(np.finfo(dtype).max)
+                coefficients = [mp.mpf(float(v)) for v in fixed[i]]
+                corners = []
+                for x in samples[i]:
+                    z = x - c
+                    base = sum(v * z**order for order, v in enumerate(coefficients))
+                    corners.append(sorted((base + a * z**degree, base + b * z**degree)))
+                lower, upper = np.asarray(corners, dtype=object).T
+                check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+                check.observe(
+                    lower, upper, targets[i].astype(object), msg="sampled native function"
+                )
+                check.finish()
+            with subtests.test(check="fixed coefficients", **case):
+                expected = {("exp", 0): (1, 1, 0.5), ("log", 1): (0, 1, -0.5)}.get(
+                    (group.primitive, c)
+                )
+                if expected is not None:
+                    np.testing.assert_array_equal(fixed[i, :3], expected[:degree])
+                check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+                check.observe(fixed[i], fixed[i], native[i], msg="native forward/JVP")
+                check.finish()
+            if degree in settings()["sharpness"]["degrees"].get(group.primitive, ()):
+                with subtests.test(check="width", **case):
+                    check_width(group, c, lo, hi, a, b)
 
 
-@pytest.mark.parametrize(
-    "group",
-    group_params(
-        [
-            g
-            for g in GROUPS
-            if g.degree == 1
-            and catalog.get(PRIMITIVES[g.primitive].primitive).jax.value_range is not None
-        ]
-    ),
-)
-def test_actual_value_image_contains_native(group, subtests):
+@pytest.mark.parametrize("groups", scalar_executions(g for g in GROUPS if g.degree == 1))
+def test_actual_value_image_contains_native(groups, subtests):
     """Audit independent range construction using the existing scalar input profiles."""
-    centers, lower, upper = (jnp.asarray(x) for x in group.inputs())
+    group = groups[0]
+    centers, lower, upper = map(jnp.asarray, grouped_inputs(groups))
     region = ia.from_endpoints(lower, upper, like=REPRESENTATIONS[group.representation])
     spec = PRIMITIVES[group.primitive]
     params = dict(spec.params)
-    if spec.primitive == "pow" and params["exponent"] < 0 and params["exponent"] != -1:
-        pytest.skip("Independent negative-power images are implemented for reciprocal only")
-    image = functools.partial(catalog.get(spec.primitive).jax.value_range, **params)
-    run = jax.jit(image) if group.backend == "jax_jit" else image
+    provider = catalog.get(spec.primitive)
     if group.backend == "warp":
-        from jnp_bounds.types import Interval, MixedIntervalPolynomial
+        import warp as wp
+
+        from jnp_bounds.types import MixedIntervalPolynomial
         from jnp_bounds.warp_kernels.api import compose_enclosure
+
+        image = catalog.warp_implementation(provider).value_range
+        if image is None or image(wp.dtype_from_jax(region.dtype), **params) is None:
+            pytest.skip("Provider has no independent image for these parameters")
 
         @jax.jit
         def run(value):
-            zero = jnp.zeros((1, *value.shape), value.dtype)
-            inner = MixedIntervalPolynomial.create(jnp.ones_like(zero), Interval(zero, zero), dim=1)
+            # P(z) = lower + (upper - lower) * z over [0, 1] covers the test interval.
+            lower, upper = ia.endpoints(value)
+            slope = ia.subtract(ia.from_point(upper[None]), ia.from_point(lower[None]))
+            inner = MixedIntervalPolynomial(lower[None], slope, dim=1)
             return compose_enclosure(
                 warp_plan(
                     inner,
@@ -245,72 +227,63 @@ def test_actual_value_image_contains_native(group, subtests):
                     primitive=spec.primitive,
                     params=spec.params,
                     algorithm="generic",
-                    fused=True,
                 ),
                 inner,
-                Interval(jnp.array([0], value.dtype), jnp.array([0], value.dtype)),
+                Interval(jnp.array([0], value.dtype), jnp.array([1], value.dtype)),
                 supplied_range=value,
                 return_value_range=True,
             )[1]
 
+    else:
+        if provider.jax.value_range is None:
+            pytest.skip("Provider has no independent image")
+        image = functools.partial(provider.jax.value_range, **params)
+        run = jax.jit(image) if group.backend == "jax_jit" else image
+
     points = jnp.stack((ia.lower(region), centers, ia.upper(region)))
     box = run(region)
+    if box is None:
+        pytest.skip("Provider has no independent image for these parameters")
     point_images = run(ia.from_point(points, like=REPRESENTATIONS[group.representation]))
     reference = np.asarray(jax.jit(PRIMITIVES[group.primitive].native)(points))
     box_lo, box_hi = (np.asarray(x) for x in ia.endpoints(box))
     point_lo, point_hi = (np.asarray(x) for x in ia.endpoints(point_images))
-    for i, label in enumerate(group.labels()):
+    labels = (f"{g.id} {label}" for g in groups for label in g.labels())
+    for i, label in enumerate(labels):
         with subtests.test(msg=label):
             check = ContainmentCheck(dtype=group.dtype, ulp_tolerance=4)
             check.observe(
                 np.full(3, box_lo[i]),
                 np.full(3, box_hi[i]),
                 reference[:, i],
-                msg=f"{group.id} {label}: interval image",
+                msg=f"{label}: interval image",
             )
             check.observe(
                 point_lo[:, i],
                 point_hi[:, i],
                 reference[:, i],
-                msg=f"{group.id} {label}: point images",
+                msg=f"{label}: point images",
             )
             check.finish()
 
 
-def _width_contract(group: ScalarGroup) -> bool:
-    return group.degree in settings()["sharpness"]["degrees"].get(group.primitive, [])
-
-
-@pytest.mark.parametrize("group", group_params([g for g in GROUPS if _width_contract(g)]))
-def test_scalar_top_coefficient_width(group, subtests):
-    """Containment alone accepts [-1, 1]; bound the top coefficient from outside too.
-
-    Reference: top_coefficient_reference, sharp where Streeter & Dillon give a
-    closed form (Theorem 1 on monotone pieces, Theorem 2 for even Hessians) and
-    the exact derivative range elsewhere (Corollary 1). Excess width W enters the
-    bound as W*|z|**d, largest at the far endpoint; see [sharpness] for the limit.
-    """
-    result = evaluate(group)
+def check_width(group, c, lo, hi, a, b):
+    """Maximum permitted top-coefficient excess at the far endpoint."""
     config = settings()["sharpness"]
-    for label, c, (lo, hi), (a, b) in zip(
-        group.labels(), result.centers, result.regions, result.tops, strict=True
-    ):
-        with subtests.test(msg=label), mp.workdps(DPS):
-            c = mp.mpf(float(c))
-            inner_lo, inner_hi, rule = top_coefficient_reference(
-                PRIMITIVES[group.primitive], group.degree, c, lo, hi
-            )
-            reach = max(abs(lo - c), abs(hi - c)) ** group.degree
-            excess = max(inner_lo - a, b - inner_hi, 0)
-            magnitude = max(abs(math_value(group.primitive, x)) for x in (lo, hi, c))
-            ulp = mp.mpf(float(np.spacing(np.asarray(float(magnitude), dtype=group.dtype))))
-            effect, own = excess * reach, (inner_hi - inner_lo) * reach
-            assert effect <= config["output_ulps"] * ulp + config["width_fraction"] * own, (
-                f"top [{mp.nstr(a, 17)}, {mp.nstr(b, 17)}] exceeds {rule} "
-                f"[{mp.nstr(inner_lo, 17)}, {mp.nstr(inner_hi, 17)}] by "
-                f"{float(effect / ulp):.3g} output ulp, "
-                f"{float(effect / own) if own else float('inf'):.3g} of its width"
-            )
+    inner_lo, inner_hi, rule = top_coefficient_reference(
+        PRIMITIVES[group.primitive], group.degree, c, lo, hi
+    )
+    reach = max(abs(lo - c), abs(hi - c)) ** group.degree
+    excess = max(inner_lo - a, b - inner_hi, 0)
+    magnitude = max(abs(math_value(group.primitive, x)) for x in (lo, hi, c))
+    ulp = mp.mpf(float(np.spacing(np.asarray(float(magnitude), dtype=group.dtype))))
+    effect, own = excess * reach, (inner_hi - inner_lo) * reach
+    assert effect <= config["output_ulps"] * ulp + config["width_fraction"] * own, (
+        f"top [{mp.nstr(a, 17)}, {mp.nstr(b, 17)}] exceeds {rule} "
+        f"[{mp.nstr(inner_lo, 17)}, {mp.nstr(inner_hi, 17)}] by "
+        f"{float(effect / ulp):.3g} output ulp, "
+        f"{float(effect / own) if own else float('inf'):.3g} of its width"
+    )
 
 
 @cache
@@ -326,25 +299,6 @@ def native_coefficients(primitive: str, degree: int):
         return jnp.stack(values, axis=-1)
 
     return jax.jit(evaluate)
-
-
-@pytest.mark.parametrize("group", group_params(GROUPS))
-def test_scalar_native_forward_jvp_coefficients(group, subtests):
-    result = evaluate(group)
-    reference = np.asarray(
-        native_coefficients(group.primitive, group.degree)(jnp.asarray(result.centers))
-    )
-    exact = {("exp", 0.0): (1.0, 1.0, 0.5), ("log", 1.0): (0.0, 1.0, -0.5)}
-    for label, center, fixed, native in zip(
-        group.labels(), result.centers, result.fixed, reference, strict=True
-    ):
-        with subtests.test(msg=label):
-            # Exactly representable constants must not fall through to ULP xfails.
-            if (expected := exact.get((group.primitive, center))) is not None:
-                np.testing.assert_array_equal(fixed[:3], expected[: group.degree])
-            check = ContainmentCheck(dtype=group.dtype, ulp_tolerance=4)
-            check.observe(fixed, fixed, native, msg=f"{group.id} {label}: fixed vs native JVP")
-            check.finish()
 
 
 @pytest.mark.parametrize(
@@ -624,3 +578,155 @@ def test_invalid_domain_lanes_are_nan(case, dtype, degree, backend, representati
             "warp" if backend == "warp" else "jax", case["primitive"], degree, c, x
         )
         assert np.all(np.isnan(ratio)), f"ratio bounds off the domain: {ratio}"
+
+
+@pytest.mark.parametrize("primitive", _COMPOSITION["cases"])
+@pytest.mark.parametrize(
+    "dtype,dim,implementation,storage",
+    [
+        (jnp.float64, 1, "jax", None),
+        (jnp.float32, 2, "jax", MidpointRadius),
+        pytest.param(jnp.float64, 2, "warp", Interval, marks=pytest.mark.warp),
+    ],
+)
+def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, storage):
+    """Exact mathematical quotient of stored inputs, not the rounded native function."""
+
+    from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
+    from jnp_bounds.types import MixedIntervalPolynomial
+    from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
+
+    spec = PRIMITIVES[primitive]
+    profiles = _COMPOSITION["primitives"]
+    profile = _COMPOSITION | profiles.get(spec.primitive, {}) | profiles.get(primitive, {})
+
+    if storage is not None and profile.get("restrict_storage", True):
+        profile = profile | {"states": [[0.1, -4.0, 8.0]], "boxes": [[-1.0, 1.0]]}
+    if implementation != "jax" and jax.default_backend() != "gpu":
+        pytest.skip("Warp JAX FFI requires CUDA")
+    exponents = np.asarray(dim_degree_to_exponents_cache.static[dim, 2][0])
+    directions = [np.ones(dim)]
+    if dim > 1:
+        directions.append((-1.0) ** np.arange(dim))
+    states = np.array(
+        [[c, g, a, a + width] for c in profile["centers"] for g, a, width in profile["states"]]
+    )
+
+    def compose(inner, region, actual):
+        arithmetic = TaylorEnclosureArithmetic(
+            2,
+            region,
+            composition_algorithm="specialized",
+            composition_implementation=implementation,
+        )
+        return arithmetic.get_elementwise_fun(spec.primitive, params=spec.params)(inner, actual)
+
+    @jax.jit
+    def native_fixed_terms(c):
+        # Compile the value and standalone tangent as one coefficient vector.
+        # Keeping the joint JVP primal live can change the lowered sqrt tangent.
+        tangent = jax.jvp(spec.native, (c,), (jnp.ones_like(c),))[1]
+        return jnp.stack((spec.native(c), tangent))
+
+    # Box endpoints are runtime inputs: compile once, not once per box.
+    f = jax.jit(compose)
+    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+    failures = []
+    data = jnp.asarray(states, dtype)
+    linear = data[:, 1][None] * jnp.arange(1, dim + 1, dtype=dtype)[:, None] / dim
+    factors = ((-1.0) ** np.arange(dim * (dim + 1) // 2))[:, None]
+    endpoints = jnp.asarray(factors, dtype) * data[:, 2:4].T[:, None, :]
+    inner = MixedIntervalPolynomial(
+        jnp.concatenate((data[:, 0][None], linear)),
+        ia.from_endpoints(
+            jnp.min(endpoints, axis=0), jnp.max(endpoints, axis=0), like=storage or Interval
+        ),
+        dim=dim,
+    )
+    actual = None
+    if storage is not None:
+        radius = jnp.linspace(0.2, 0.4, len(states), dtype=dtype)
+        actual = Interval(data[:, 0] - radius, data[:, 0] + radius)
+    linear_host = np.asarray(linear)
+    al_host, ah_host = map(np.asarray, ia.endpoints(inner.interval_coeffs))
+    admitted = (
+        tuple(np.asarray(v).tolist() for v in ia.endpoints(actual)) if actual is not None else None
+    )
+    for zl, zh in profile["boxes"]:
+        region = ia.from_endpoints(
+            jnp.full(dim, zl, dtype), jnp.full(dim, zh, dtype), like=storage or Interval
+        )
+        z_min, z_max = (float(side[0]) for side in ia.endpoints(region))
+        grid = np.linspace(z_min, z_max, _COMPOSITION["samples"])
+        out = f(inner, region, actual)
+        assert out.dtype == dtype
+        assert type(out.interval_coeffs) is type(inner.interval_coeffs)
+        out_lo, out_hi = map(np.asarray, ia.endpoints(out.interval_coeffs))
+        assert out.num_real_coeffs == dim + 1 and out.num_interval_coeffs == dim * (dim + 1) // 2
+        assert np.all(np.isfinite(ia.lower(out.interval_coeffs)))
+        native_value, native_slope = native_fixed_terms(inner.real_coeffs[0])
+        expected_fixed = jnp.concatenate((native_value[None], native_slope * inner.real_coeffs[1:]))
+        check.observe(
+            out.real_coeffs,
+            out.real_coeffs,
+            expected_fixed,
+            msg=f"{primitive} {implementation} fixed vs native JVP",
+        )
+        lows, highs, truths = [], [], []
+        with mp.workdps(140):
+            for direction in directions:
+                # Signed rays only fit the symmetric box; asymmetric boxes retain
+                # the positive ray. All terms (including mixed ones) participate.
+                if np.any(direction < 0) and zl != -zh:
+                    continue
+                linear_weights = np.prod(direction ** exponents[1 : dim + 1], axis=1)
+                weights = np.prod(direction ** exponents[dim + 1 :], axis=1)
+                for i, row in enumerate(np.asarray(data).tolist()):
+                    c = mp.mpf(row[0])
+                    _, slope, curvature = spec.coefficients(c)[:3]
+                    g = sum(
+                        mp.mpf(float(v)) * int(w) for v, w in zip(linear_host[:, i], linear_weights)
+                    )
+
+                    def project(lo, hi, upper):
+                        return sum(
+                            mp.mpf(float(h if (w > 0) == upper else l)) * int(w)
+                            for l, h, w in zip(lo, hi, weights)
+                        )
+
+                    al = project(al_host[:, i], ah_host[:, i], False)
+                    ah = project(al_host[:, i], ah_host[:, i], True)
+                    low = project(out_lo[:, i], out_hi[:, i], False)
+                    high = project(out_lo[:, i], out_hi[:, i], True)
+                    for a in (al, ah):
+                        for z in grid:
+                            z = mp.mpf(float(z))
+                            v = z * (g + a * z)
+                            # Only P(z) intersect Y represents the actual target.
+                            if (
+                                admitted is not None
+                                and not admitted[0][i] <= c + v <= admitted[1][i]
+                            ):
+                                continue
+                            psi = (
+                                (spec.difference(c, c + v) - slope * v) / z**2
+                                if z
+                                else curvature * g * g
+                            )
+                            lows.append(low)
+                            highs.append(high)
+                            truths.append(slope * a + psi)
+            try:
+                # Check the whole region before raising: one earlier <=4-ULP
+                # miss cannot hide a larger miss later in the batch.
+                check.observe(
+                    lows,
+                    highs,
+                    truths,
+                    msg=f"{primitive} {implementation} quotient dim={dim} {dtype} Z=({zl},{zh}); "
+                    f"index=(ray*states+state)*{2 * _COMPOSITION['samples']}+a_endpoint*{_COMPOSITION['samples']}+z_index",
+                )
+            except AssertionError as exc:
+                failures.append(str(exc))
+    assert not failures, "\n".join(failures)
+    check.finish()

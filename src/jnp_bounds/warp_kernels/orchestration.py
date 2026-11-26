@@ -2,15 +2,13 @@
 
 import linecache
 from functools import cache
-from typing import Any, cast
+from typing import Any
 
 import warp as wp
 
 from jnp_bounds.primitives.composition import (
-    supports_coefficient_layout,
     working_coefficient_layout,
 )
-from jnp_bounds.primitives.dispatch import supports_warp_launch
 from jnp_bounds.types import Interval
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 from jnp_bounds.warp_kernels.common.ffi import wrap_ffi
@@ -28,15 +26,6 @@ from jnp_bounds.warp_kernels.common.types import (
 
 from .common.io.intervals import interval_codec
 from .protocols import RegisterStage, as_warp_dtype
-
-
-def supports_affine_epilogue(dtype, representation, *, compute_dtype=None, prepare_matmul=0):
-    """Bias works for every codec; prepared dot output requires independent radii."""
-    return (
-        (compute_dtype is None or as_warp_dtype(compute_dtype) == as_warp_dtype(dtype))
-        and prepare_matmul >= 0
-        and (not prepare_matmul or interval_codec(representation).prepared_matmul)
-    )
 
 
 def shared_columns(batch: int, name: str, features: int) -> int:
@@ -92,28 +81,67 @@ def allocated_kernel(kernel, batch: int, shapes: dict, return_jax_ffi_flag: bool
     return wrap_ffi(kernel, (batch,), list(shapes), return_jax_ffi_flag, output_only_shapes=shapes)
 
 
-def _group_kernel(name: str, argnames: list[str], group: Any, arr: Any, bias_arr: Any) -> wp.Kernel:
-    """Expose only the buffers used by this specialization at launch."""
-    parameters = ", ".join(f"{arg}: {'bias_arr' if arg == 'bias' else 'arr'}" for arg in argnames)
-    *buffers, _ = group.input_types
-    # Compose uses distinct names for the fixed input and output even when
-    # they alias. Statically pruned array arguments can reuse the region array.
-    aliases = {"in_r": "r", "out_r": "r"} if "r" in argnames else {}
-    operands = [arg if arg in argnames else aliases.get(arg, "zl") for arg in buffers]
-    source = f"def {name}({parameters}):\n    group({', '.join(operands)}, wp.tid())\n"
-    # Warp reads the Python source for codegen and hashing. The name depends
-    # on the signature only, so specializations share linecache entries.
-    filename = f"<{__name__}.{name}({','.join(argnames)})>"
+def _group_kernel(
+    name,
+    thread,
+    argnames,
+    aliases=None,
+    *,
+    features=1,
+    unroll_features=True,
+    radius_output=None,
+    radius_type=None,
+    maximum=None,
+    store_radius=None,
+):
+    """Generate the active launch signature and optional compact-radius reduction.
+
+    Aliases supply existing buffers for statically unused reader arguments and
+    identify in-place composition inputs/outputs. A compact thread returns its
+    radii, which the launch reduces over the features sharing an output column.
+    """
+    aliases = aliases or {}
+    buffers = list(thread.input_types)[:-1]
+    operands = [aliases.get(arg, arg) for arg in buffers]
+    parameters = ", ".join(f"{arg}: type_{arg}" for arg in argnames)
+    call = f"thread({', '.join(operands)}, tid)"
+    body = f"    tid = wp.tid()\n    {call}\n"
+    if radius_output:
+        bound = "wp.static(features)" if unroll_features else "wp.int32(wp.static(features))"
+        body = (
+            "    group = wp.tid()\n"
+            "    radius = radius_type()\n"
+            f"    for feature in range({bound}):\n"
+            "        tid = group * wp.int32(wp.static(features)) + feature\n"
+            f"        radius = maximum(radius, {call})\n"
+            f"    store_radius({radius_output}, radius, group)\n"
+        )
+    source = f"def {name}({parameters}):\n{body}"
+    filename = f"<{__name__}.{name}({','.join(argnames)})/{radius_output}>"
     linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
-    namespace: dict[str, Any] = {
+    namespace = {
         "__name__": __name__,
         "wp": wp,
-        "group": group,
-        "arr": arr,
-        "bias_arr": bias_arr,
+        "thread": thread,
+        "features": features,
+        "radius_type": radius_type,
+        "maximum": maximum,
+        "store_radius": store_radius,
     }
+    for formal, actual in zip(buffers, operands, strict=True):
+        namespace[f"type_{actual}"] = thread.input_types[formal]
     exec(compile(source, filename, "exec", dont_inherit=True), namespace)
     return wp.kernel(enable_backward=False, module="unique", grid_stride=False)(namespace[name])
+
+
+def _compact_output(dtype, count, features, output, store_radius):
+    return {
+        "features": features,
+        "radius_output": output,
+        "radius_type": wp.types.vector(length=count, dtype=dtype),
+        "maximum": radius_maximum(dtype, count),
+        "store_radius": store_radius,
+    }
 
 
 def build_composition_kernel(
@@ -121,52 +149,41 @@ def build_composition_kernel(
     batch: int,
     *,
     return_jax_ffi_flag: bool = True,
-    compute_dtype=None,
     region_features: int = 1,
-    interval_representation: str | type = Interval,
     bias_size: int = 0,
-    prepare_matmul: int = 0,
     vector_features: int = 1,
     region_representation: str | type | None = None,
     region_radius_dim: int | None = None,
     region_radius_features: int = 1,
-    supplied_range: bool = False,
+    range_layout: tuple[tuple[int, int], ...] | None = None,
     return_value_range: bool = False,
 ):
     """Build a register composition with its coefficient and region I/O."""
-    if not supports_warp_launch(plan.dim):
-        raise ValueError(f"Warp composition does not support dimension {plan.dim}")
-    dtype = as_warp_dtype(plan.dtype)
-    if compute_dtype is not None and as_warp_dtype(compute_dtype) != dtype:
-        raise ValueError("Warp composition has not been audited for mixed precision")
-    codec = interval_codec(interval_representation)
+    if plan.backend != "warp":
+        raise ValueError("Warp kernel requires a Warp plan")
+    composition = plan.composition
+    dtype = as_warp_dtype(composition.dtype)
+    codec = interval_codec(plan.representation)
     region_codec = codec if region_representation is None else interval_codec(region_representation)
-    layout = working_coefficient_layout(plan.dim, plan.degree)
-    if not supports_coefficient_layout(plan.stored, layout):
-        raise ValueError(f"Stored coefficient layout {plan.stored} does not fit {layout}")
-    if bool(bias_size or prepare_matmul) != (plan.epilogue == "affine"):
-        raise ValueError("Plan epilogue must match the affine kernel arguments")
-    if plan.epilogue == "affine" and not supports_affine_epilogue(
-        dtype, codec.representation, prepare_matmul=prepare_matmul
-    ):
-        raise ValueError("Prepared matmul output requires midpoint/radius storage")
+    if bool(bias_size) != plan.has_bias:
+        raise ValueError("Bias buffer must match the composition plan")
     return _build_composition_kernel(
         plan.composition.warp,
-        plan.dim,
-        plan.degree,
-        plan.stored,
+        composition.dim,
+        composition.degree,
+        composition.stored,
         int(batch),
         dtype,
         return_jax_ffi_flag,
         region_features,
         codec.representation,
         bias_size,
-        prepare_matmul,
+        plan.prepare_matmul,
         vector_features if codec.compact else 1,
         region_codec.representation,
-        region_radius_dim if region_codec.compact and region_radius_dim != plan.dim else None,
+        region_radius_dim if region_codec.compact and region_radius_dim != composition.dim else None,
         region_radius_features if region_codec.compact else 1,
-        supplied_range,
+        range_layout,
         return_value_range,
     )
 
@@ -188,7 +205,7 @@ def _build_composition_kernel(
     region_representation,
     region_radius_dim,
     region_radius_features,
-    supplied_range,
+    range_layout,
     return_value_range,
 ):
     from .composition.nodes import layout as register_layout
@@ -227,8 +244,8 @@ def _build_composition_kernel(
             contiguous=contiguous,
         )
         read_range = (
-            value_range_reader(dtype, batch, contiguous=contiguous)
-            if supplied_range
+            value_range_reader(dtype, batch, range_layout, contiguous=contiguous)
+            if range_layout is not None
             else None
         )
 
@@ -261,7 +278,7 @@ def _build_composition_kernel(
     shared = ["zl", "zu"]
     if bias_size:
         shared.append("bias")
-    if supplied_range:
+    if range_layout is not None:
         shared.extend(("actual_l", "actual_u"))
 
     prepared_factors = None
@@ -278,12 +295,8 @@ def _build_composition_kernel(
         prepared_matmul=prepared_factors,
     )
     store_range = interval_writer(dtype, batch, contiguous=contiguous) if return_value_range else None
-    radii_t = wp.types.vector(length=n, dtype=dtype)
-    max_radius = radius_maximum(dtype, n) if codec.compact else None
-    store_radius = array_writer(n, dtype, groups, contiguous=contiguous) if codec.compact else None
-
     @wp.func
-    def compose_group(
+    def compose_one(
         zl: arr,
         zu: arr,
         bias: bias_arr,
@@ -295,22 +308,13 @@ def _build_composition_kernel(
         au: arr,
         out_y_l: arr,
         out_y_u: arr,
-        group: wp.int32,
+        tid: wp.int32,
     ):
-        radius = radii_t()
-        for feature in range(wp.static(features)):
-            tid = group * wp.int32(wp.static(features)) + feature
-            real, top, lo, hi, admitted = load(
-                zl, zu, in_r, al, au, bias, actual_l, actual_u, tid
-            )
-            output, value_range = compose_thread(enclosure(real, top), box(lo, hi), admitted)
-            if wp.static(return_value_range):
-                store_range(out_y_l, out_y_u, value_range, tid)
-            current = store(out_r, al, au, output.fixed, output.remainder, tid)
-            if wp.static(codec.compact):
-                radius = max_radius(radius, current)
-        if wp.static(codec.compact):
-            store_radius(au, radius, group)
+        real, top, lo, hi, admitted = load(zl, zu, in_r, al, au, bias, actual_l, actual_u, tid)
+        output, value_range = compose_thread(enclosure(real, top), box(lo, hi), admitted)
+        if wp.static(return_value_range):
+            store_range(out_y_l, out_y_u, value_range, tid)
+        return store(out_r, al, au, output.fixed, output.remainder, tid)
 
     separate_real = stored[0] != num_real
     argnames = shared
@@ -324,7 +328,16 @@ def _build_composition_kernel(
         outputs += ["out_y_l", "out_y_u"]
         argnames += ["out_y_l", "out_y_u"]
         shapes.update(out_y_l=(1, batch), out_y_u=(1, batch))
-    kernel = _group_kernel("compose_kernel", argnames, compose_group, arr, bias_arr)
+    aliases = {
+        k: "zl" for k in ("bias", "actual_l", "actual_u", "out_y_l", "out_y_u") if k not in argnames
+    }
+    if not separate_real:
+        aliases.update(in_r="r", out_r="r")
+    reduction = {}
+    if codec.compact:
+        writer = array_writer(n, dtype, groups, contiguous=contiguous)
+        reduction = _compact_output(dtype, n, features, "au", writer)
+    kernel = _group_kernel("compose_kernel", compose_one, argnames, aliases, **reduction)
     launch = wrap_ffi(kernel, (groups,), outputs, contiguous, output_only_shapes=shapes or None)
     return launch
 
@@ -366,18 +379,22 @@ def build_stage_kernel(
     codec = interval_codec(interval_representation)
     region_codec = codec if region_representation is None else interval_codec(region_representation)
     radius_dim = region_radius_dim if region_codec.compact and region_radius_dim != dim else None
+    features = vector_features if codec.compact else 1
+    widths = operand_features if codec.compact and operand_features else (features,) * len(stored)
     return _build_stage_kernel(
         stage,
         as_warp_dtype(dtype),
         dim,
-        batch,
+        int(batch),
         stored,
         columns,
         region_columns,
         interval_representation=codec.representation,
         return_jax_ffi_flag=return_jax_ffi_flag,
-        features=vector_features if codec.compact else 1,
-        operand_features=operand_features if codec.compact else (),
+        features=features,
+        operand_features=tuple(
+            w if layout[1] else 1 for w, layout in zip(widths, stored, strict=True)
+        ),
         region_representation=region_codec.representation,
         region_radius_dim=radius_dim,
         region_radius_features=region_radius_features if region_codec.compact else 1,
@@ -429,7 +446,7 @@ def _build_stage_kernel(
                 layout,
                 target,
                 count,
-                vector_features=operand_features[i] if operand_features else features,
+                vector_features=operand_features[i],
                 **storage,
             )
         )
@@ -447,52 +464,36 @@ def _build_stage_kernel(
     apply = stage.function
     arr = wp.array2d(dtype=dtype)
     read_a, column_a = reads[0], maps[0]
-    # Kernel signatures are fixed, so each operand count/output kind needs a
-    # template; add one when a stage needs it.
+    args = ["zl", "zu"]
+    aliases = {}
+    for prefix, (_, num_intervals) in zip("ab", stored, strict=False):
+        fixed_name, lower, upper = (prefix + suffix for suffix in "rlu")
+        args.append(fixed_name)
+        if num_intervals:
+            args.extend((lower, upper))
+        else:
+            aliases.update({lower: fixed_name, upper: fixed_name})
     if stage.output is None:
         write = interval_writer(dtype, batch, **storage)
+        count, radius_output = 1, "upper"
         shapes = {"lower": (1, batch), "upper": (1, groups)}
-        radii_t: Any = None
-        max_radius: Any = None
-        write_radius: Any = None
-        if codec.compact:
-            radii_t = wp.types.vector(length=1, dtype=dtype)
-            max_radius = radius_maximum(dtype, 1)
-            write_radius = array_writer(1, dtype, groups, contiguous=return_jax_ffi_flag)
 
-        @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-        def unary_interval_stage(
-            zl: arr, zu: arr, ar: arr, al: arr, au: arr, lower: arr, upper: arr
+        @wp.func
+        def stage_one(
+            zl: arr, zu: arr, ar: arr, al: arr, au: arr, lower: arr, upper: arr, tid: wp.int32
         ):
-            group = wp.tid()
-            if wp.static(codec.compact):
-                radius = radii_t()
-            for feature in range(wp.static(features)):
-                tid = group * wp.int32(wp.static(features)) + feature
-                r1, a1 = read_a(ar, al, au, column_a(tid))
-                lo, hi = read_region(zl, zu, region_column(tid))
-                current = write(lower, upper, apply(r1, a1, lo, hi), tid)
-                if wp.static(codec.compact):
-                    radius = max_radius(radius, current)
-            if wp.static(codec.compact):
-                write_radius(upper, radius, group)
-
-        kernel = unary_interval_stage
+            r1, a1 = read_a(ar, al, au, column_a(tid))
+            lo, hi = read_region(zl, zu, region_column(tid))
+            return write(lower, upper, apply(r1, a1, lo, hi), tid)
     else:
         read_b, column_b = reads[1], maps[1]
         write = coefficient_writer(dtype, stage.output, batch, **storage)
         fixed, count = stage.output
+        radius_output = "out_u"
         shapes = {"out_r": (fixed, batch), "out_l": (count, batch), "out_u": (count, groups)}
-        radii_t = None
-        max_radius = None
-        write_radius = None
-        if codec.compact:
-            radii_t = wp.types.vector(length=count, dtype=dtype)
-            max_radius = radius_maximum(dtype, count)
-            write_radius = array_writer(count, dtype, groups, contiguous=return_jax_ffi_flag)
 
-        @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-        def binary_enclosure_stage(
+        @wp.func
+        def stage_one(
             zl: arr,
             zu: arr,
             ar: arr,
@@ -504,23 +505,25 @@ def _build_stage_kernel(
             out_r: arr,
             out_l: arr,
             out_u: arr,
+            tid: wp.int32,
         ):
-            group = wp.tid()
-            if wp.static(codec.compact):
-                radius = radii_t()
-            for feature in range(wp.static(features)):
-                tid = group * wp.int32(wp.static(features)) + feature
-                r1, a1 = read_a(ar, al, au, column_a(tid))
-                r2, a2 = read_b(br, bl, bu, column_b(tid))
-                lo, hi = read_region(zl, zu, region_column(tid))
-                real, top = apply(r1, a1, r2, a2, lo, hi)
-                current = write(out_r, out_l, out_u, real, top, tid)
-                if wp.static(codec.compact):
-                    radius = max_radius(radius, current)
-            if wp.static(codec.compact):
-                write_radius(out_u, radius, group)
+            r1, a1 = read_a(ar, al, au, column_a(tid))
+            r2, a2 = read_b(br, bl, bu, column_b(tid))
+            lo, hi = read_region(zl, zu, region_column(tid))
+            real, top = apply(r1, a1, r2, a2, lo, hi)
+            return write(out_r, out_l, out_u, real, top, tid)
 
-        kernel = binary_enclosure_stage
+    reduction = {}
+    if codec.compact:
+        writer = array_writer(count, dtype, groups, contiguous=return_jax_ffi_flag)
+        reduction = _compact_output(dtype, count, features, radius_output, writer)
+    # Unrolling a binary stage replicates the entire reduced product per feature.
+    # Keep a loop in CUDA so the compiler can reuse its coefficient registers.
+    unary = stage.output is None
+    name = "unary_interval_stage" if unary else "binary_enclosure_stage"
+    kernel = _group_kernel(
+        name, stage_one, args + list(shapes), aliases, unroll_features=unary, **reduction
+    )
     return allocated_kernel(kernel, groups, shapes, return_jax_ffi_flag)
 
 
@@ -546,71 +549,75 @@ def build_enclosure_kernel(
     features = vector_features if codec.compact else 1
     if features < 1:
         raise ValueError("vector_features must be positive")
+    from .registry import get_enclosure
+
+    dtype = as_warp_dtype(dtype)
+    enclose = get_enclosure(primitive, dtype, degree, provider, params)
     return _build_enclosure_kernel(
-        primitive, as_warp_dtype(dtype), degree, provider, params, codec.representation, features
+        enclose, dtype, degree, codec.representation, features
     )
 
 
 @cache
 def _build_enclosure_kernel(
-    primitive: str,
+    enclose: wp.Function,
     dtype: type,
     degree: int,
-    provider: str | None,
-    params: tuple[tuple[str, Any], ...],
     interval_representation: type,
     features: int,
 ) -> wp.Kernel:
-    from .registry import get_enclosure
-
-    enclose = get_enclosure(primitive, dtype, degree, provider, params)
     codec = interval_codec(interval_representation)
     converted = codec.requires_conversion
     pack: Any
     unpack: Any
     pack, unpack = codec.device_functions(dtype) if converted else (None, None)
     radii_t = wp.types.vector(length=1, dtype=dtype)
-    max_radius: Any = radius_maximum(dtype, 1) if codec.compact else None
     interval = dtype_to_vec2_map[dtype]
     arr = wp.array(dtype=dtype)
     matrix = wp.array2d(dtype=dtype)
 
-    @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
-    def enclosure_kernel(
+    @wp.func
+    def enclose_one(
         center: arr,
         lower: arr,
         upper: arr,
         real: matrix,
         top_lower: matrix,
         top_upper: matrix,
+        tid: wp.int32,
     ):
-        group = wp.tid()
-        radius = radii_t()
-        for feature in range(wp.static(features)):
-            tid = group * wp.int32(wp.static(features)) + feature
-            radius_column = tid
-            if wp.static(codec.compact):
-                radius_column = group
-            bounds = interval(lower[tid], upper[radius_column])
-            if wp.static(converted):
-                bounds = unpack(bounds)
-            outer = enclose(center[tid], bounds[0], bounds[1])
-            # Struct fields are references; take top by value, since it is rebound
-            # below and each feature of the loop binds a new enclosure.
-            top = interval(outer.top[0], outer.top[1])
-            if wp.static(converted):
-                top = pack(top)
-            for i in range(wp.static(degree)):
-                real[i, tid] = outer.fixed[i]
-            top_lower[0, tid] = top[0]
-            if wp.static(codec.compact):
-                radius = max_radius(radius, radii_t(top[1]))
-            else:
-                top_upper[0, tid] = top[1]
+        radius_column = tid
         if wp.static(codec.compact):
-            top_upper[0, group] = radius[0]
+            radius_column = tid / wp.int32(wp.static(features))
+        bounds = interval(lower[tid], upper[radius_column])
+        if wp.static(converted):
+            bounds = unpack(bounds)
+        outer = enclose(center[tid], bounds[0], bounds[1])
+        # Struct fields are references; take top by value, since it is rebound
+        # below and each feature of the loop binds a new enclosure.
+        top = interval(outer.top[0], outer.top[1])
+        if wp.static(converted):
+            top = pack(top)
+        for i in range(wp.static(degree)):
+            real[i, tid] = outer.fixed[i]
+        top_lower[0, tid] = top[0]
+        if wp.static(codec.compact):
+            return radii_t(top[1])
+        else:
+            top_upper[0, tid] = top[1]
+            return 0
 
-    return cast(wp.Kernel, enclosure_kernel)
+    reduction = {}
+    if codec.compact:
+
+        @wp.func
+        def store_radius(output: matrix, radius: radii_t, group: wp.int32):
+            output[0, group] = radius[0]
+
+        reduction = _compact_output(dtype, 1, features, "top_upper", store_radius)
+    return _group_kernel(
+        "enclosure_kernel", enclose_one, list(enclose_one.input_types)[:-1], **reduction
+    )
 
 
 def build_ray_roots_kernel(
@@ -632,7 +639,7 @@ def build_ray_roots_kernel(
         as_warp_dtype(dtype),
         dim,
         degree,
-        batch,
+        int(batch),
         stored,
         direction_features,
         codec.representation,
@@ -690,7 +697,7 @@ def _build_ray_roots_kernel(
     arr = wp.array2d(dtype=dtype)
     invalid_status = int(RootStatus.INVALID_INPUT)
 
-    @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
+    @wp.func
     def ray_roots(
         real: arr,
         lower: arr,
@@ -699,8 +706,8 @@ def _build_ray_roots_kernel(
         queries: arr,
         roots: arr,
         status: wp.array2d(dtype=wp.int32),
+        tid: wp.int32,
     ):
-        tid = wp.tid()
         r, top = read(real, lower, upper, tid)
         direction = read_direction(directions, direction_t(), direction_column(tid))
         query = read_query(queries, query_t(), tid)
@@ -720,8 +727,11 @@ def _build_ray_roots_kernel(
         write_roots(roots, result, tid)
         write_status(status, status_t(code), tid)
 
+    aliases = {} if stored[1] else {"lower": "real", "upper": "real"}
+    args = [arg for arg in list(ray_roots.input_types)[:-1] if arg not in aliases]
+    kernel = _group_kernel("ray_roots_kernel", ray_roots, args, aliases)
     return allocated_kernel(
-        ray_roots, batch, {"roots": (3, batch), "status": (1, batch)}, return_jax_ffi_flag
+        kernel, batch, {"roots": (3, batch), "status": (1, batch)}, return_jax_ffi_flag
     )
 
 
@@ -731,7 +741,7 @@ def build_cubic_bound_kernel(
     """Build the register-local cubic bound solver for a flattened batch."""
     return _build_cubic_bound_kernel(
         as_warp_dtype(dtype),
-        batch,
+        int(batch),
         steps,
         return_jax_ffi_flag=return_jax_ffi_flag,
     )
@@ -767,7 +777,7 @@ def build_quadratic_distance_kernel(
     return _build_quadratic_distance_kernel(
         as_warp_dtype(dtype),
         dim,
-        batch,
+        int(batch),
         steps,
         return_jax_ffi_flag=return_jax_ffi_flag,
     )

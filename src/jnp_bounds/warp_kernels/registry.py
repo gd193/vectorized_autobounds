@@ -31,4 +31,4 @@ def get_enclosure(
     provider: str | None = None,
     params: catalog.Params = (),
 ) -> wp.Function:
-    return _bind_enclosure(catalog.get(primitive, provider), dtype, degree, params)
+    return _bind_enclosure(catalog.get(primitive, provider), dtype, degree, tuple(sorted(params)))

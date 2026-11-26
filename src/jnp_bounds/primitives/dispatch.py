@@ -19,9 +19,9 @@ from jnp_bounds.primitives.composition import (
 from jnp_bounds.types import MixedIntervalPolynomial
 
 Algorithm = Literal["generic", "specialized"]
-Backend = Literal["jax", "warp", "warp_fused"]
+Backend = Literal["jax", "warp"]
 ALGORITHMS = ("generic", "specialized")
-BACKENDS = ("jax", "warp", "warp_fused")
+BACKENDS = ("jax", "warp")
 
 
 @dataclass(frozen=True)
@@ -48,22 +48,13 @@ def supports_warp_launch(dim: int) -> bool:
     return 1 <= dim <= 3
 
 
-def supports_warp_enclosure(primitive: str, selection: Selection, params: catalog.Params) -> bool:
-    """Check scalar provider support when only a graph binding is available."""
-    provider = catalog.select(primitive, selection.providers)
-    if not supports_warp_launch(selection.dim) or provider.warp is None:
-        return False
-    spec = catalog.warp_implementation(provider).spec(selection.degree)
-    return spec is not None and set(spec.params) == catalog.param_names(params)
-
-
 def plan(
     primitive: str,
     inner: MixedIntervalPolynomial,
     selection: Selection,
     params: catalog.Params = (),
     *,
-    epilogue: Literal["affine"] | None = None,
+    has_bias: bool = False,
     compute_dtype=None,
     prepare_matmul: int = 0,
 ) -> CompositionPlan:
@@ -90,16 +81,22 @@ def plan(
     params = tuple(sorted(params))
     dtype = np.dtype(inner.dtype)
     normalizes = inner.basis == "monomial" and supports_coefficient_layout(stored, target)
-    if prepare_matmul and epilogue != "affine":
-        raise ValueError("Preparing a dot operand requires the affine epilogue")
     if selection.backend == "jax":
-        if epilogue is not None:
+        if has_bias or prepare_matmul:
             raise NotImplementedError("Affine epilogues require Warp")
-        catalog.jax_enclosure(provider, degree, dtype, params)
     else:
         from jnp_bounds.warp_kernels.protocols import as_warp_dtype
 
         wp_dtype = as_warp_dtype(dtype)
+        if compute_dtype is not None and as_warp_dtype(compute_dtype) != wp_dtype:
+            raise ValueError("Warp composition has not been audited for mixed precision")
+        if prepare_matmul < 0:
+            raise ValueError("Negative matmul contraction size")
+        if prepare_matmul:
+            from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
+
+            if not interval_codec(type(inner.interval_coeffs)).prepared_matmul:
+                raise NotImplementedError("Unsupported Warp affine epilogue for prepared matmul")
         implementation = (
             catalog.warp_implementation(provider) if provider.warp is not None else None
         )
@@ -117,21 +114,17 @@ def plan(
                 f"{degree}, dimension {dim}, coefficient layout {stored} "
                 f"and parameters {sorted(names)}"
             )
-        if epilogue == "affine":
-            from jnp_bounds.warp_kernels.orchestration import supports_affine_epilogue
-
-            if not supports_affine_epilogue(
-                dtype,
-                type(inner.interval_coeffs),
-                compute_dtype=compute_dtype,
-                prepare_matmul=prepare_matmul,
-            ):
-                raise NotImplementedError("Unsupported Warp affine epilogue")
     composition = catalog.select_composition(
-        provider, selection.algorithm, params, degree, dim, dtype, stored, normalizes
+        provider,
+        selection.algorithm,
+        params,
+        degree,
+        dim,
+        dtype,
+        stored,
+        normalizes,
+        backend=selection.backend,
     )
     return CompositionPlan(
-        composition,
-        epilogue=epilogue,
-        launch="fused" if selection.backend == "warp_fused" else "unfused",
+        composition, selection.backend, type(inner.interval_coeffs), has_bias, prepare_matmul
     )

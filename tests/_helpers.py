@@ -135,19 +135,33 @@ def warp_plan(
     primitive,
     algorithm,
     degree=2,
-    fused=True,
     params=(),
     bias=None,
+    prepare_matmul=0,
+    compute_dtype=None,
 ):
     """Resolve a plan for direct Warp adapter tests."""
     from jnp_bounds.primitives import dispatch
 
-    backend = "warp_fused" if fused else "warp"
-    selection = dispatch.Selection(degree, inner.dim, algorithm, backend)
+    selection = dispatch.Selection(degree, inner.dim, algorithm, "warp")
     return dispatch.plan(
         primitive,
         inner,
         selection,
         params,
-        epilogue="affine" if bias is not None else None,
+        has_bias=bias is not None,
+        prepare_matmul=prepare_matmul,
+        compute_dtype=compute_dtype,
+    )
+
+
+def polynomial(real, lower, upper, dim):
+    import jax.numpy as jnp
+
+    from jnp_bounds.types import Interval, MixedIntervalPolynomial
+
+    return MixedIntervalPolynomial(
+        jnp.asarray(real, jnp.float64),
+        Interval(jnp.asarray(lower, jnp.float64), jnp.asarray(upper, jnp.float64)),
+        dim=dim,
     )

@@ -8,7 +8,6 @@ from jnp_bounds.jax_enclosures.primitives._scalar import native_coefficients
 from jnp_bounds.jax_enclosures.primitives.softplus.candidates import (
     PATH,
     softplus_convex,
-    softplus_cubic,
     softplus_scalar,
 )
 from jnp_bounds.jax_enclosures.primitives.softplus.enclosures import (
@@ -26,7 +25,6 @@ IMPLEMENTATION = JaxImplementation(
     hooks=CompositionHooks(
         partial(native_coefficients, jax.nn.softplus),
         path=PATH,
-        cubic=softplus_cubic,
         candidates=(("softplus_scalar", softplus_scalar), ("softplus_convex", softplus_convex)),
     ),
 )

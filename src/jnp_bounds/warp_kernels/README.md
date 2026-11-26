@@ -74,7 +74,9 @@ slicing and broadcasting stay out of the JAX adapter.
 Builders canonicalize the flattened batch count, Warp dtype, interval codec,
 stored layout and active compact-storage arguments before caching. The
 builder binds only active FFI buffers, including optional bias, supplied range
-and image buffers. Fixed-only inputs have no interval input buffers.
+and image buffers. The range reader maps broadcast dimensions to stored
+columns, so a scalar or per-feature range crosses FFI at its stored size.
+Fixed-only inputs have no interval input buffers.
 
 Results follow the input interval representation. For vector `ScalarRadius`
 storage, midpoints retain the feature axis while radii keep a singleton feature
@@ -96,7 +98,7 @@ equation cannot call a register function. Input columns are `("shared", f)`
 for many boxes).
 
 - `product_stage` (`reduced_product_function`): `multiply_enclosures`, used by
-  both Warp implementations for `mul` of two non-point enclosures in degrees
+  the Warp backend for `mul` of two non-point enclosures in degrees
   1–2, dimensions 1–3. Point operands scale in JAX and matmuls use JAX; other
   products the kernel does not support raise.
 - `range_stage` (`polynomial_range_function`, the algorithm of JAX `eval`):
@@ -155,11 +157,9 @@ For scalar-radius ray inputs, `vector_features=H` reads coefficient midpoints
 with `B*H` columns and independent compact radius rows with `B` columns. This
 applies to both FFI and raw strided launches, including cubic polynomials.
 
-Composition's existing fused/unfused choice controls its enclosure and transfer
-launches. Roots can consume either mode's stored result. A standalone root query
-adds a terminal launch; it does not automatically merge with an earlier FFI call.
+A standalone root query reads the stored composition result in a separate launch.
 For a single composition-to-roots kernel, use `plan.composition.warp` with the ray-restriction and root functions directly in registers.
-The integration regression compares both stored composition modes with this
+The integration regression compares the stored composition result with this
 embedding on 3D quadratic and 1D cubic layouts, including cubic radius solving,
 both dtypes and interval formats. The root suite covers degrees/dimensions 1–3.
 
@@ -219,5 +219,7 @@ store. Additional storage buffers require an orchestration change. Primitive
 formulas operate on register endpoints and never inspect storage fields.
 
 Registration and factory caches run during Python construction/tracing. GPU work
-uses concrete calls, with one FFI call per fused activation and two per unfused
-activation. Use offline PTX and register checks when modifying kernels.
+uses concrete calls, with one FFI call per composition, including eligible affine
+epilogues. The graph requests the image endpoints for downstream operations and
+trace hooks. Terminal TaylorBounds outputs omit those buffers.
+Use offline PTX and register checks when modifying kernels.

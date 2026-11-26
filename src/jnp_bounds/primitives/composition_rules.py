@@ -1,39 +1,26 @@
 """Composition registrations and capability predicates for built-in providers."""
 
-from functools import partial
-
-from jnp_bounds.primitive_constants.pow import inverse_parameters
+from jnp_bounds.jax_enclosures import composition as jax_math
+from jnp_bounds.primitive_constants.pow import inverse_parameters, validate
 from jnp_bounds.primitives.composition import CompositionFactory, Rule
 
-
-def _jax(binding, name):
-    from jnp_bounds.jax_enclosures import composition
-
-    return composition.bind(binding, getattr(composition, name))
-
-
-def _warp(binding, name):
-    from jnp_bounds.warp_kernels import composition
-
-    return composition.bind(binding, getattr(composition, name))
-
-
-def _composition(name):
-    return CompositionFactory(
-        partial(_jax, name=name),
-        partial(_warp, name=name),
-    )
-
-
-GENERIC = _composition("generic")
-PATH = _composition("path")
+GENERIC = CompositionFactory(jax_math.generic)
+PATH = CompositionFactory(jax_math.path, hook="path")
 QUADRATIC_PATH = (Rule(2, PATH),)
-LOG = (Rule(2, _composition("log")),)
+LOG = (Rule(2, CompositionFactory(jax_math.log, hook="path", candidates=("centered",))),)
 SOFTPLUS = (
-    Rule(2, _composition("softplus_scalar"), (1,)),
-    Rule(2, _composition("softplus_convex"), (2, 3)),
+    Rule(
+        2,
+        CompositionFactory(jax_math.softplus_scalar, hook="path", candidates=("softplus_scalar",)),
+        (1,),
+    ),
+    Rule(
+        2,
+        CompositionFactory(jax_math.softplus_convex, hook="path", candidates=("softplus_convex",)),
+        (2, 3),
+    ),
     Rule(2, PATH),
-    Rule(3, _composition("softplus_cubic"), (1,)),
+    Rule(3, CompositionFactory(jax_math.cubic), (1,)),
 )
 
 
@@ -52,17 +39,49 @@ def _positive_noninteger(dtype, items):
 
 
 _RECIPROCAL = (
-    Rule(2, _composition("reciprocal_extrema"), (1,), when=_reciprocal),
-    Rule(2, _composition("reciprocal"), when=_reciprocal),
+    Rule(
+        2,
+        CompositionFactory(
+            jax_math.reciprocal_extrema, hook="reciprocal_valid", candidates=("reciprocal_extrema",)
+        ),
+        (1,),
+        when=_reciprocal,
+    ),
+    Rule(2, CompositionFactory(jax_math.reciprocal, hook="reciprocal_valid"), when=_reciprocal),
 )
-_CENTERED = Rule(2, _composition("centered"))
+_CENTERED = Rule(2, CompositionFactory(jax_math.centered, hook="centered"))
 POWER = (
     *_RECIPROCAL,
     Rule(
         2,
-        _composition("positive_power"),
+        CompositionFactory(
+            jax_math.positive_power,
+            hook="centered",
+            candidates=("inverse_map", "endpoint_curvature"),
+        ),
         when=_positive_noninteger,
     ),
     _CENTERED,
 )
-INTEGER_POWER = (*_RECIPROCAL, _CENTERED)
+
+
+def _nonnegative_integer(dtype, items):
+    if len(items) != 1 or items[0][0] != "exponent":
+        return False
+    return validate(items[0][1], "ipow", dtype) >= 0
+
+
+INTEGER_POWER = (
+    *_RECIPROCAL,
+    _CENTERED,
+    Rule(
+        lambda degree: degree > 3,
+        CompositionFactory(
+            jax_math.integer_power,
+            has_warp=False,
+            requires_scalar=False,
+            needs_working_layout=False,
+        ),
+        when=_nonnegative_integer,
+    ),
+)

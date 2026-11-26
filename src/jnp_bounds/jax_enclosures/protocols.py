@@ -58,7 +58,6 @@ class CompositionHooks:
     path: PathHooks | None = None
     centered: Callable | None = None
     reciprocal_valid: Callable | None = None
-    cubic: Callable | None = None
     candidates: tuple[tuple[str, Callable], ...] = ()
 
 

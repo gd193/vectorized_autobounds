@@ -31,8 +31,8 @@ from jnp_bounds import (
 )
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.primitives import bindings, catalog, dispatch
+from jnp_bounds.primitives.composition import supports_warp_register_degree
 from jnp_bounds.types import (
-    DtypePolicy,
     IntermediateEnclosure,
     Interval,
     IntervalInput,
@@ -158,7 +158,7 @@ def taylor_bounds(
         Missing specializations use generic composition where supported.
         Warp never falls back to JAX for an unsupported provider or layout.
       composition_implementation: backend for the selected algorithm:
-        ``"jax"``, ``"warp"``, or ``"warp_fused"``.
+        ``"jax"`` or ``"warp"``.
       batched: interpret independent queries with centers shaped ``[B, D]``.
         Coefficients stay ``[C, B, *output_shape]`` throughout the walk; parameters
         are shared. Regions match centers; widths may be scalar, ``[B, 1]``,
@@ -203,8 +203,8 @@ def taylor_bounds(
 
     if (
         batched
-        and composition_implementation in ("warp", "warp_fused")
-        and max_degree not in (1, 2, 3)
+        and composition_implementation == "warp"
+        and not supports_warp_register_degree(max_degree)
     ):
         raise ValueError("Coefficient-major Warp batching requires degree 1, 2, or 3")
     providers = catalog.providers(providers)
@@ -266,18 +266,12 @@ def taylor_bounds(
         else:
             raise ValueError("Either x_trust_region or trust_region_size must be provided")
 
-        # Build a single dtype policy at the bound-walk entry; arithmetic
-        # carries it on .policy for allocation sites downstream to use
-        # instead of bare `jnp.array([])` / `jnp.zeros(...)` calls. Closes
-        # the dtype-leak class (fp64 leak under x64=True with fp32 input).
-        policy = DtypePolicy.from_x0(x0, precision_mode=precision_mode)
-
         def make_arithmetic(region: IntervalRep) -> enclosure_arithmetic.TaylorEnclosureArithmetic:
             return enclosure_arithmetic.TaylorEnclosureArithmetic(
                 max_degree,
                 region,
                 precision_mode=precision_mode,
-                policy=policy,
+                input_dtype=x0.dtype,
                 composition_algorithm=composition_algorithm,
                 composition_implementation=composition_implementation,
                 providers=providers,
@@ -315,7 +309,7 @@ def taylor_bounds(
             if batched:
                 identity = jnp.broadcast_to(identity[:, None, :], (dim, *center.shape))
             empty = jnp.empty((0, *center.shape), dtype=center.dtype)
-            return MixedIntervalPolynomial.create(
+            return MixedIntervalPolynomial(
                 real_coeffs=jnp.concatenate((center[None], identity), axis=0),
                 interval_coeffs=interval_arithmetic.from_point(empty, like=trust_region),
                 dim=dim,
@@ -347,6 +341,7 @@ def taylor_bounds(
                 ),
             ),
             context,
+            range_outputs=(),
         )
 
         def output_bound(value: interpreter.Value) -> TaylorBounds:

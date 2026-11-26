@@ -215,7 +215,7 @@ def test_storage_independent_protocol_and_structural_operations(representation):
 
     from jnp_bounds.enclosure_arithmetic import map_over_enclosure
 
-    poly = MixedIntervalPolynomial.create(lower[:1], reference, dim=1)
+    poly = MixedIntervalPolynomial(lower[:1], reference, dim=1)
     mapped = jax.jit(lambda p: map_over_enclosure(p, jnp.transpose))(poly)
     assert isinstance(mapped.interval_coeffs, representation)
     np.testing.assert_array_equal(ia.lower(mapped.interval_coeffs), lower.transpose(0, 2, 1))

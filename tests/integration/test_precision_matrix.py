@@ -67,7 +67,7 @@ if WORKER_FLAG in sys.argv:
         "use_warp": use_warp,
     }
     try:
-        implementation = "warp_fused" if use_warp else "jax"
+        implementation = "warp" if use_warp else "jax"
         bound_fn = ab.taylor_bounds(
             f,
             2,

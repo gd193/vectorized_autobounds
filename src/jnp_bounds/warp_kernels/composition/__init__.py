@@ -228,7 +228,7 @@ def reciprocal_extrema(math):
     return evaluate
 
 
-def softplus_cubic(math):
+def cubic(math):
     prepared = math.types.prepared
     native, fixed, centered_curve = math.native, math.fixed, math.centered_curve
     cubic = nodes.cubic(math.dtype, math.dim)
@@ -265,11 +265,10 @@ def _compose(provider, params, dtype, dim, degree, implementation):
         def output_range(output: enclosure, X: box, admitted: interval) -> interval:
             return range_parts(output.fixed, output.remainder, X.lower, X.upper, interval()).U
     else:
-        propagate = nodes.image(dtype, image)
 
         @wp.func
         def output_range(output: enclosure, X: box, admitted: interval) -> interval:
-            return propagate(admitted)
+            return image(admitted)
 
     @wp.func(module="unique")
     def compose(P: enclosure, X: box, Y: interval):

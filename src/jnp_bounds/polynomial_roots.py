@@ -89,7 +89,8 @@ def real_roots(
     Return three sorted slots per data column, NaN in invalid slots, and status.
     Leading coefficients equal to zero reduce degree exactly; no absolute degree
     cutoff is imposed. Domain endpoints are inclusive unless lower_open=True.
-    Internal overflow or unresolved cubic candidates report numerical failure.
+    Normalization underflow, internal overflow, or unresolved cubic candidates
+    report numerical failure.
     """
     coefficients = jnp.asarray(coefficients)
     if coefficients.ndim < 1 or not 1 <= coefficients.shape[0] <= 4:
@@ -111,8 +112,10 @@ def real_roots(
     else:
         bits = lax.bitcast_convert_type(scale, jnp.uint64)
         power = lax.bitcast_convert_type(bits & jnp.uint64(0x7FF0000000000000), jnp.float64)
-    c = _safe_divide(c, power)
-    d, e, b, a = c
+    # Compare before division: an inexact subnormal can round up to tiny.
+    threshold = power * jnp.finfo(c.dtype).tiny
+    normalization_failed = jnp.any((c != 0) & (jnp.abs(c) < threshold), axis=0)
+    d, e, b, a = _safe_divide(c, power)
     linear = _safe_divide(-d, e)
     quadratic, disc = _quadratic_roots(d, e, b)
     infinity = jnp.full_like(a, jnp.inf)
@@ -174,9 +177,9 @@ def real_roots(
     lo, hi = (jnp.asarray(x, coefficients.dtype) for x in domain)
     finite_input = jnp.all(jnp.isfinite(coefficients), axis=0) & (lo <= hi)
     zero = scale == 0
-    failure = jnp.zeros_like(a, dtype=jnp.bool_)
+    failure = normalization_failed
     if coefficients.shape[0] == 4:
-        failure = (a != 0) & (
+        failure |= (a != 0) & (
             ((d != 0) & (~jnp.isfinite(p) | ~jnp.isfinite(q3) | ~jnp.isfinite(delta)))
             | ~jnp.isfinite(root)
             | ~jnp.isfinite(factor_disc)
@@ -270,19 +273,30 @@ def solve_3rd_order_bound(
         return warp_bound(K0, K1, K2, K3, steps=steps)
     if implementation != "jax":
         raise ValueError(f"Unknown cubic bound implementation {implementation!r}")
-    guesses = [
-        jnp.where(K1 > 0, _safe_divide(K0, K1), jnp.inf),
-        jnp.where(K2 > 0, jnp.sqrt(_safe_divide(K0, K2)), jnp.inf),
-        jnp.where(K3 > 0, jnp.cbrt(_safe_divide(K0, K3)), jnp.inf),
-    ]
-    active = (K1 > 0) | (K2 > 0) | (K3 > 0)
-    r = jnp.where(active, jnp.minimum(jnp.minimum(*guesses[:2]), guesses[2]), 0)
+    # Write r = 2**shift * t and divide the equation by 2**e0.
+    # For each active term i, ei + i*shift <= e0, with equality to
+    # within i-1 for the limiting term. Thus Newton works at unit scale.
+    dtype = jnp.result_type(K0, K1, K2, K3, 0.0)
+    m0, e0 = jnp.frexp(K0.astype(dtype))
+    terms = tuple(k.astype(dtype) for k in (K1, K2, K3))
+    # A finite sentinel larger than any difference of two float exponents.
+    s1, s2, s3 = (
+        jnp.where(k > 0, (e0 - jnp.frexp(k)[1]) // i, 4096) for i, k in enumerate(terms, 1)
+    )
+    shift = jnp.minimum(s1, jnp.minimum(s2, s3))
+    # Normalize the bounded coefficients by m0 so the right-hand side is one.
+    a, b, c = (_safe_divide(jnp.ldexp(k, i * shift - e0), m0) for i, k in enumerate(terms, 1))
+    # The first monomial to reach one supplies the starting upper bound.
+    inverse = jnp.maximum(a, jnp.maximum(jnp.sqrt(b), jnp.cbrt(c)))
+    t = _safe_divide(1, inverse)
     for _ in range(steps):
-        value = r * (K1 + r * (K2 + r * K3))
-        derivative = K1 + r * (2 * K2 + r * 3 * K3)
-        r = jnp.maximum(0, r - _safe_divide(value - K0, derivative))
-    value = r * (K1 + r * (K2 + r * K3))
-    r = r * jnp.minimum(1, _safe_divide(K0, value))
+        value = t * (a + t * (b + t * c))
+        derivative = a + t * (2 * b + t * 3 * c)
+        t = jnp.maximum(0, t - _safe_divide(value - 1, derivative))
+    value = t * (a + t * (b + t * c))
+    t = t * jnp.minimum(1, _safe_divide(1, value))
+    r = jnp.ldexp(t, shift)
+    active = (K1 > 0) | (K2 > 0) | (K3 > 0)
     valid = (
         jnp.isfinite(K0)
         & jnp.isfinite(K1)

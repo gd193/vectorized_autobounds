@@ -81,37 +81,32 @@ def quadratic_range(c, g, a, z):
     # remains finite. Use the checked termwise enclosure on unresolved lanes.
     vertex_range = Interval(lo[0], hi[1])
 
-    def recover(_):
-        z = Interval(zl.lower, zu.upper)
-        box = ia.add(
-            c,
-            ia.add(
-                ia.multiply_interval_by_point(z, g.lower),
-                ia.multiply(Interval(al, au), ia.power(z, 2)),
-            ),
-        )
-        return Interval(
-            jnp.where(resolved, vertex_range.lower, box.lower),
-            jnp.where(resolved, vertex_range.upper, box.upper),
-        )
-
-    return jax.lax.cond(jnp.all(resolved), lambda _: vertex_range, recover, operand=None)
+    z = Interval(zl.lower, zu.upper)
+    box = ia.add(
+        c,
+        ia.add(
+            ia.multiply_interval_by_point(z, g.lower),
+            ia.multiply(Interval(al, au), ia.power(z, 2)),
+        ),
+    )
+    return Interval(
+        jnp.where(resolved, vertex_range.lower, box.lower),
+        jnp.where(resolved, vertex_range.upper, box.upper),
+    )
 
 
-def _normalize(inner, degree, representation):
+def _normalize(inner, target, representation):
     """Read the canonical fixed and interval blocks from stored coefficients."""
-    dim = inner.dim
-    fixed, count = working_coefficient_layout(dim, degree)
-    stored = inner.num_real_coeffs, inner.num_interval_coeffs
-    if not supports_coefficient_layout(stored, (fixed, count)):
-        raise ValueError("Unsupported stored coefficient layout")
+    fixed, count = target
     real, top = inner.real_coeffs, inner.interval_coeffs
-    if not stored[1]:
-        real = jnp.pad(real, ((0, fixed + count - stored[0]),) + ((0, 0),) * len(inner.data_shape))
+    if not inner.num_interval_coeffs:
+        real = jnp.pad(
+            real, ((0, fixed + count - inner.num_real_coeffs),) + ((0, 0),) * len(inner.data_shape)
+        )
         real, top = real[:fixed], _point(real[fixed:], like=top)
     if representation is not None:
         top = ia.convert(top, representation)
-    return MixedIntervalPolynomial.create(real, top, dim=dim)
+    return MixedIntervalPolynomial(real, top, dim=inner.dim)
 
 
 def restore_storage(top, storage):
@@ -130,6 +125,7 @@ def restore_storage(top, storage):
 
 @dataclass(frozen=True)
 class Parts:
+    normalized: bool
     inner: MixedIntervalPolynomial
     region: IntervalRep
     c: jax.Array
@@ -187,7 +183,7 @@ def parts(inner, region, supplied_range, *, degree, specialized=False, represent
     if not normalized and specialized:
         raise ValueError("Unsupported stored coefficient layout")
     if normalized:
-        inner = _normalize(inner, degree, representation if specialized else None)
+        inner = _normalize(inner, target, representation if specialized else None)
     if not specialized:
         storage = inner.interval_coeffs
         if isinstance(storage, ScalarRadius):
@@ -201,8 +197,7 @@ def parts(inner, region, supplied_range, *, degree, specialized=False, represent
             region = ia.scalar_radius_expand(region)
         if isinstance(supplied_range, ScalarRadius):
             supplied_range = ia.scalar_radius_expand(supplied_range)
-    elif representation is not None:
-        region = ia.convert(region, representation)
+    region = ia.convert(region, type(inner.interval_coeffs))
 
     c = inner.real_coeffs[0]
     a = inner.interval_coeffs
@@ -238,4 +233,4 @@ def parts(inner, region, supplied_range, *, degree, specialized=False, represent
         if supplied_range is None
         else ia.intersect(natural, ia.convert(supplied_range, type(natural)))
     )
-    return Parts(inner, region, c, g, a, V, U, natural, offset, i, j, diagonal, weights)
+    return Parts(normalized, inner, region, c, g, a, V, U, natural, offset, i, j, diagonal, weights)

@@ -106,8 +106,8 @@ are tracers and must not be retained outside the trace.
 
 ## Composition backends
 
-`composition_implementation` selects `"jax"` (default), `"warp"`, or
-`"warp_fused"`. `composition_algorithm` is required: `"generic"` uses generic
+`composition_implementation` selects `"jax"` (default) or `"warp"`.
+`composition_algorithm` is required: `"generic"` uses generic
 composition for every primitive. `composition_algorithm="specialized"` opts into specialized
 Softplus composition, registered activation transfers,
 and degree-two exp/log and power composition. Other supported cases use the provider's
@@ -125,7 +125,7 @@ Select storage at construction/trace time:
 ```python
 build = ab.taylor_bounds(
     f, 2, batched=True, interval_representation="midpoint_radius",
-    composition_algorithm="specialized", composition_implementation="warp_fused",
+    composition_algorithm="specialized", composition_implementation="warp",
 )
 # bounds = build(params, centers, trust_region_size=...)
 from jnp_bounds import interval_arithmetic as ia
@@ -148,11 +148,11 @@ shared across those axes. A scalar output retains one radius per query.
 ```python
 build = ab.taylor_bounds(
     f, 2, batched=True, interval_representation="scalar_radius",
-    composition_algorithm="specialized", composition_implementation="warp_fused",
+    composition_algorithm="specialized", composition_implementation="warp",
 )
 ```
 
-This option works with JAX and both Warp composition modes. Converting a
+This option works with JAX and Warp. Converting a
 nonuniform box takes the maximum component radius within each feature vector,
 so it can widen the box. Affine and nonlinear operations keep this compact
 storage between operations, including Warp launches. Equal-width storage
@@ -222,6 +222,3 @@ For enclosure registration and Warp storage/composition protocols, see
   are the only leaves. Arithmetic derives the dimension from the polynomial and
   rejects mismatched domains. Scalar elemental enclosures have `dim=1`; composing
   them preserves the inner polynomial's dimension. The supported basis is `"monomial"`.
-  Allocations inside the bound walk use
-  `arithmetic.policy.{empty,zeros,array}`. This `DtypePolicy` pins storage dtype,
-  including empty coefficient buffers when JAX x64 is enabled.

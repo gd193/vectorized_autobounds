@@ -90,10 +90,14 @@ def _boundary(operation, outputs, mapped, context, *, compact=True):
         ):
             raise TypeError("Coefficient blocks must share the output dtype")
         context.arithmetic._validate_taylor_enclosure(polynomial)
-        if compact and isinstance(polynomial.interval_coeffs, ScalarRadius):
+        stored = polynomial.interval_coeffs
+        axis = -1 if var.aval.shape else None
+        if compact and isinstance(stored, ScalarRadius) and (
+            stored.vector_axis != axis
+            or stored.radius.shape != (stored.shape if axis is None else (*stored.shape[:-1], 1))
+        ):
             top = interval_arithmetic.scalar_radius_compact(
-                interval_arithmetic.scalar_radius_expand(polynomial.interval_coeffs),
-                vector_axis=-1 if var.aval.shape else None,
+                interval_arithmetic.scalar_radius_expand(stored), vector_axis=axis,
             )
             output = IntermediateEnclosure(
                 MixedIntervalPolynomial(
@@ -106,9 +110,48 @@ def _boundary(operation, outputs, mapped, context, *, compact=True):
 
 
 def evaluate(
-    graph: tracing.Graph, inputs: tuple[Value, ...], context: Context
+    graph: tracing.Graph,
+    inputs: tuple[Value, ...],
+    context: Context,
+    *,
+    range_outputs: tuple[int, ...] | None = None,
 ) -> tuple[Value, ...]:
     """Evaluate original graph variables; no backend or primitive semantics live here."""
+    ranges: dict[tuple[str, ...], set[jex.core.Var]] = {}
+
+    def collect(body: tracing.Graph, requested):
+        """Propagate range demand from graph outputs and composition inputs."""
+        needed = {var for var in requested if isinstance(var, jex.core.Var)}
+        for op in reversed(body.operations):
+            if op.body is not None:
+                child = op.body.closed.jaxpr
+                outputs = zip(child.outvars, op.outvars, strict=True)
+                inner = collect(op.body, (v for v, out in outputs if out in needed))
+                inputs = zip(op.invars, child.invars, strict=True)
+                operands = (arg for arg, v in inputs if v in inner)
+            elif op.is_elementwise(context.registry):
+                # Composition always consumes its input range to refine the enclosure.
+                operands = op.invars[:1]
+            elif any(var in needed for var in op.outvars):
+                operands = op.invars
+            else:
+                continue
+            needed.update(v for v in operands if isinstance(v, jex.core.Var))
+        ranges[body.path] = needed
+        return needed
+
+    outputs = graph.closed.jaxpr.outvars
+    if context.trace_hook is None:
+        collect(graph, outputs if range_outputs is None else (outputs[i] for i in range_outputs))
+    return _evaluate(graph, inputs, context, ranges)
+
+
+def _evaluate(
+    graph: tracing.Graph,
+    inputs: tuple[Value, ...],
+    context: Context,
+    ranges: dict[tuple[str, ...], set[jex.core.Var]],
+) -> tuple[Value, ...]:
     jaxpr = graph.closed.jaxpr
     if len(inputs) != len(jaxpr.invars):
         raise ValueError(f"{graph.path}: expected {len(jaxpr.invars)} inputs, got {len(inputs)}")
@@ -140,6 +183,9 @@ def evaluate(
             if not isinstance(var, jex.core.DropVar):
                 env[var] = value
 
+    def needs_range(var):
+        return context.trace_hook is not None or var in ranges[graph.path]
+
     fusions = graph_optimizations.candidates(graph, context) if context.optimize else {}
     index = 0
     while index < len(graph.operations):
@@ -148,7 +194,7 @@ def evaluate(
         for fusion in fusions.get(index, ()):
             external = tuple(read(var) for var in fusion.operation.invars)
             try:
-                results = fusion.apply(external)
+                results = fusion.apply(external, any(map(needs_range, fusion.operation.outvars)))
                 if results is None:
                     continue
                 mapped = any(value.mapped for value in external)
@@ -177,7 +223,7 @@ def evaluate(
         try:
             if operation.body is not None:
                 # Metadata follows argument binding across arbitrary transparent calls.
-                outputs = evaluate(operation.body, values, context)
+                outputs = _evaluate(operation.body, values, context, ranges)
                 results = _boundary(
                     operation,
                     tuple(value.intermediate for value in outputs),
@@ -190,6 +236,7 @@ def evaluate(
                     for value, result in zip(outputs, results, strict=True)
                 )
             else:
+                need_range = any(map(needs_range, operation.outvars))
                 binding = operation.binding
                 if (
                     binding is None
@@ -207,6 +254,7 @@ def evaluate(
                     mapped=mapped,
                     values=values,
                     binding=binding,
+                    need_range=need_range,
                 ):
                     if all(_point(value) for value in intermediates):
                         native = tracing.eval_operation(
@@ -223,7 +271,9 @@ def evaluate(
                         replace(value, intermediate=intermediate)
                         for value, intermediate in zip(values, intermediates, strict=True)
                     )
-                    return rules.apply(operation, local_values, arithmetic, binding)
+                    return rules.apply(
+                        operation, local_values, arithmetic, binding, need_range=need_range
+                    )
 
                 intermediates = tuple(value.intermediate for value in values)
                 if (
@@ -232,7 +282,12 @@ def evaluate(
                     and rules.supports_batched(binding, context.arithmetic)
                 ):
                     results = rules.apply(
-                        operation, values, context.arithmetic, binding, query_region=context.region
+                        operation,
+                        values,
+                        context.arithmetic,
+                        binding,
+                        query_region=context.region,
+                        need_range=need_range,
                     )
                 elif mapped:
                     results = jax.vmap(

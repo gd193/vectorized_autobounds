@@ -171,7 +171,7 @@ def make_eval_at_delta(dim, max_degree, dtype):
 
 def build_batched_bound_fn(f, max_degree, use_warp):
     """Returns jit'd batched bound: (x0_b, tr_size_scalar) -> TaylorBounds."""
-    implementation = "warp_fused" if use_warp else "jax"
+    implementation = "warp" if use_warp else "jax"
     per_sample = ab.taylor_bounds(
         f,
         max_degree,

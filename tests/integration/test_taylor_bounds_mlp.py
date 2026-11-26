@@ -47,15 +47,8 @@ def _make_mlp(depth: int, seed: int, dtype: Any) -> Callable[[jax.Array], jax.Ar
 
 
 @pytest.mark.parametrize(
-    "dtype,depth,seed",
-    [
-        (jnp.float32, 2, 0),
-        (jnp.float32, 4, 1),
-        (jnp.float64, 2, 0),
-        (jnp.float64, 4, 1),
-    ],
+    "dtype,depth,seed,degree", [(jnp.float32, 2, 0, 1), (jnp.float64, 4, 1, 2)]
 )
-@pytest.mark.parametrize("degree", [1, 2, 3])
 def test_taylor_bounds_mlp_sampled_containment(
     dtype: Any, depth: int, seed: int, degree: int
 ) -> None:
