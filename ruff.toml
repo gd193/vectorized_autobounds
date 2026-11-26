@@ -57,11 +57,10 @@ ignore = [
 "src/jnp_bounds/interval_arithmetic.py" = ["F403", "F405"]
 "src/jnp_bounds/mixed_polynomials_arithmetic.py" = ["F403", "F405"]
 "src/jnp_bounds/intermediate_enclosures.py" = ["F403", "F405"]
-# Tests/benches: env + jax config set before imports; unused fixtures on purpose.
+# Tests: env + jax config set before imports; unused fixtures on purpose.
 "tests/**" = ["F841", "RUF059", "B023", "E402", "B905"]
-# B023: bench/test closures are invoked inside the same loop iteration that
+# B023: test closures are invoked inside the same loop iteration that
 # defines them, so late binding never occurs. Verified per site, not blanket.
-"benchmarks/**" = ["F841", "RUF059", "PLW1510", "BLE001", "E402", "E702", "B905", "B023"]
 "tools/**" = ["PLW1510", "BLE001"]
 
 [lint.isort]

@@ -1,4 +1,4 @@
-# vectorized_autobounds — test/bench/diagnostic targets.
+# vectorized_autobounds — test and development targets.
 #
 # Layered test invocation:
 #
@@ -6,9 +6,6 @@
 #                          fast enough for the pre-commit / iteration loop).
 #   make test            — fast tier + integration (target: ~10 min).
 #   make test-all        — adds the e2e tier (bunny suites, ~10-20 min more).
-#
-# Benchmarks and diagnostics are NOT run by any test target — they're
-# tools, not gates.
 
 PY ?= $(or $(wildcard /system/apps/userenv/$(USER)/jax_env/bin/python),python3.14)
 PYTEST ?= $(PY) -m pytest
@@ -34,7 +31,6 @@ help:
 	@echo "  format-check — ruff format --check (no writes)"
 	@echo "  typecheck    — pyright (config: pyrightconfig.json)"
 	@echo "  check        — lint + format-check + typecheck"
-	@echo "  benchmarks/  — Warp composition and polynomial layout benchmarks"
 	@echo "  tools/       — test coverage and parameter-axis audits"
 	@echo "  diagnostics/ — diagnostic scripts"
 
