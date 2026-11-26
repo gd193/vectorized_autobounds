@@ -17,7 +17,7 @@ Run:
     python tests/e2e/test_bunny_softplus_bounds.py            # full
     python tests/e2e/test_bunny_softplus_bounds.py --quick    # small grid
 
-The shipped weights are loaded from the repository root. Centers default to
+The shipped weights are loaded from asset/bunny_softplus.eqx. Centers default to
 deterministic samples in the bunny AABB; set BUNNY_MESH_PATH to an OBJ mesh
 to sample vertices instead (requires trimesh).
 """
@@ -60,7 +60,7 @@ if _WORKER_DTYPE is not None:
     _DT = jnp.float32 if _WORKER_DTYPE == "fp32" else jnp.float64
 
 
-EQX_PATH = REPO_ROOT / "bunny_softplus.eqx"
+EQX_PATH = REPO_ROOT / "asset" / "bunny_softplus.eqx"
 MESH_PATH = os.environ.get("BUNNY_MESH_PATH")
 
 

@@ -18,7 +18,7 @@ PYRIGHT ?= pyright
 PYTHONPATH := $(CURDIR)/src
 export PYTHONPATH
 
-.PHONY: test-fast test test-jax test-warp test-mlp test-all benchmarks diagnostics lint lint-fix format format-check typecheck check clean help
+.PHONY: test-fast test test-jax test-warp test-mlp test-all lint lint-fix format format-check typecheck check clean help
 
 help:
 	@echo "Targets:"
@@ -34,8 +34,9 @@ help:
 	@echo "  format-check — ruff format --check (no writes)"
 	@echo "  typecheck    — pyright (config: pyrightconfig.json)"
 	@echo "  check        — lint + format-check + typecheck"
-	@echo "  benchmarks/  — directory with bench scripts (not a make target)"
-	@echo "  diagnostics/ — directory with diagnostic scripts (not a make target)"
+	@echo "  benchmarks/  — Warp composition and polynomial layout benchmarks"
+	@echo "  tools/       — test coverage and parameter-axis audits"
+	@echo "  diagnostics/ — diagnostic scripts"
 
 test-fast:
 	$(PYTEST) tests/unit tests/property $(PYTEST_ARGS)
