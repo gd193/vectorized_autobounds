@@ -137,18 +137,16 @@ lo, hi = ia.endpoints(bounds(points))
 required and an explicit region must match it. Use
 `ia.convert(interval, RepresentationClass)` to convert a region.
 
-Midpoint/radius has native addition, multiplication, reductions and
-interval–point matrix multiplication. The affine path uses three optimized
-JAX contractions directly on m/r. Opt-in Warp Softplus loads/stores m/r
-and converts to endpoint formulas only in thread-local registers; it does not
-materialize endpoint arrays between affine and Softplus layers.
+Both affine paths use two JAX contractions. The endpoint path packs the
+lower and upper components with outward rounding padding. The midpoint/radius
+path contracts the midpoint and a corrected radius. Warp writes the prepared
+operands directly and carries supplied ranges and images in the active codec.
 
-Power, intersection and opaque bilinear algorithms explicitly use the existing
-endpoint implementations. Native m/r multiplication recenters to the exact
-product hull in real arithmetic; downward shift and upward radius corrections
-cover floating-point rounding. Endpoint and m/r paths can still differ by
-rounding and conversion, rather than the earlier unshifted-product widening.
-This is an opt-in representation, not an accuracy upgrade.
+Midpoint/radius addition, multiplication, padding, segment and window sums,
+and static nonnegative powers work on their native components. The single
+product recenters to its exact hull in real arithmetic. General nonnegative
+bilinear forms use a symmetric Rump radius, which can be wider than the
+endpoint sign-split enclosure.
 
 Conversions account for rounding using the existing interval corrections.
 Native midpoint/radius addition and multiplication require finite inputs and

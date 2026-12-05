@@ -197,19 +197,19 @@ def _pass_thru_pushforward_fun(primitive, *, need_range=True):
     def fun(intermediate, *, outvars: list[jex.core.Var] | None = None, **params):
         array_fun = functools.partial(primitive.bind, **params)
         interval_fun = None
-        if primitive in (
-            jax.lax.reduce_sum_p,
-            jax.lax.reduce_window_sum_p,
-        ):
-            # Native dispatch preserves the endpoint primitive's rounding order;
-            # ia.sum uses different, outward-rounded arithmetic.
-            interval_fun = functools.partial(interval_arithmetic.apply_elementwise_fn, fn=array_fun)
+        if primitive is jax.lax.reduce_sum_p:
+            interval_fun = functools.partial(interval_arithmetic.sum, axis=params["axes"])
+        elif primitive is jax.lax.reduce_window_sum_p:
+            interval_fun = functools.partial(
+                interval_arithmetic.sum_window,
+                fn=array_fun,
+                terms=math.prod(params["window_dimensions"]),
+            )
         value_range = intermediate.trust_region if need_range else None
         if value_range is not None:
             value_range = (
-                interval_arithmetic.sum(value_range, axis=params["axes"])
-                if primitive is jax.lax.reduce_sum_p
-                else interval_arithmetic.apply_elementwise_fn(value_range, fn=array_fun)
+                interval_fun(value_range) if interval_fun is not None
+                else interval_arithmetic.map_structure(array_fun, value_range)
             )
         return (
             IntermediateEnclosure(
@@ -248,10 +248,6 @@ def pushforward_funs(
 
     primitive_to_enclosure_fun = {
         jax.lax.add_p: wrap(arithmetic.add, interval_arithmetic.add),
-        jax.lax.div_p: wrap(
-            arithmetic.divide,
-            lambda a, b: interval_arithmetic.multiply(a, interval_arithmetic.reciprocal(b)),
-        ),
         jax.lax.mul_p: wrap(arithmetic.multiply, interval_arithmetic.multiply),
         jax.lax.neg_p: wrap(arithmetic.negative, interval_arithmetic.negative),
         jax.lax.sub_p: wrap(arithmetic.subtract, interval_arithmetic.subtract),

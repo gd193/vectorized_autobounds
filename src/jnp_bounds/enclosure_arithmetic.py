@@ -194,9 +194,6 @@ class TaylorEnclosureArithmetic:
         )
         return self._truncate_if_necessary(bil_result_polynomial)
 
-    def divide(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
-        raise NotImplementedError("Division is not yet implemented.")
-
     def compute_dtype(self, storage_dtype):
         """Resolve arithmetic precision for the operand being planned."""
         if self.precision_mode is None or self.selection.backend == "jax":

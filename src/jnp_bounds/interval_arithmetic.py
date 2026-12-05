@@ -255,13 +255,9 @@ class ConservativeBilinearWarning(UserWarning):
     """Emitted when ``arbitrary_bilinear(assume_product=False)`` is called
     with two interval operands.
 
-    The result implements Theorem 3 of `autobounds.pdf` (§3.2.1) — a
-    sign-split bilinear extension that is sound but **strictly looser**
-    than the 4-corner truth when entries of both operands straddle zero.
-    For separable bilinears (matmul, dot, tensordot, conv), a tight
-    per-element 4-corner alternative exists at K× memory + ~10×
-    throughput cost (custom kernel; see the cost analysis in commit
-    history). The current path is the documented portable choice.
+    Endpoint storage uses the sign-split extension in AutoBound §3.2.1.
+    Midpoint/radius storage uses a center product and a Rump radius.
+    Both can be wider than the collection of exact componentwise products.
 
     Set the env var ``JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=1``
     to silence, or use ``warnings.filterwarnings`` /
@@ -272,6 +268,17 @@ class ConservativeBilinearWarning(UserWarning):
 _SUPPRESS_CONSERVATIVE_BILINEAR_WARNING = bool(
     int(os.environ.get("JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING", "0"))
 )
+
+
+def _warn_conservative_bilinear():
+    if not _SUPPRESS_CONSERVATIVE_BILINEAR_WARNING:
+        warnings.warn(
+            "arbitrary_bilinear(assume_product=False) can widen an interval product. "
+            "For a single product per output, specify assume_product=True. "
+            "Set JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=1 to silence.",
+            category=ConservativeBilinearWarning,
+            stacklevel=3,
+        )
 
 
 def unary_interval_operator(unary_op: Callable[..., jax_NDArray], interval_arg: int = 0):
@@ -392,6 +399,12 @@ def subtract(a: IntervalInput, b: IntervalInput) -> IntervalInput:
     a = cast(Interval, a)
     b = cast(Interval, b)
     return add(a, negative(b))
+
+
+@_dispatch
+def sum_window(a: IntervalRep, fn: Callable, terms: int) -> IntervalRep:
+    """Apply a positive unit-weight window sum to an interval."""
+    return Interval(fn(a.lower), fn(a.upper))
 
 
 @_dispatch
@@ -609,24 +622,8 @@ def arbitrary_bilinear(
         # path actually fires. (Mixed array/interval routes through the
         # `binary_interval_operator` decorator's tighter path; arrays-only
         # is exact via direct bilinear application.)
-        if (
-            not _SUPPRESS_CONSERVATIVE_BILINEAR_WARNING
-            and isinstance(a, Interval)
-            and isinstance(b, Interval)
-        ):
-            warnings.warn(
-                "arbitrary_bilinear(assume_product=False) on two "
-                "interval operands uses the Theorem-3 sign-split bound "
-                "(autobounds.pdf §3.2.1). Result is conservative when "
-                "entries straddle zero — strictly looser than 4-corner "
-                "truth in that regime. If each output is a single "
-                "product of operand entries, pass "
-                "assume_product=True for an exact bound. Set "
-                "JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=1 "
-                "to silence.",
-                category=ConservativeBilinearWarning,
-                stacklevel=2,
-            )
+        if isinstance(a, Interval) and isinstance(b, Interval):
+            _warn_conservative_bilinear()
 
         def positive_and_negative_parts(x: jax_NDArray) -> Interval:
             return Interval(jnp.where(x > 0, x, 0.0), jnp.where(x < 0, x, 0.0))
@@ -1318,6 +1315,99 @@ def _midrad_endpoint_operation(operation, *args, **kwargs):
     return _midrad_from_endpoints(*endpoints(result)) if is_interval(result) else result
 
 
+def _midrad_pad(a, pad_width, mode="constant", **kwargs):
+    """Pad aligned midpoint and radius components."""
+    midpoint = jnp.pad(a.midpoint, pad_width, mode, **kwargs)
+    radius_options = dict(kwargs)
+    if mode == "constant":
+        radius_options["constant_values"] = 0
+    elif mode == "linear_ramp":
+        radius_options["end_values"] = 0
+    elif mode in ("maximum", "minimum", "median"):
+        # The statistic is 1-Lipschitz in the maximum component error.
+        mode = "maximum"
+    radius = jnp.pad(a.radius, pad_width, mode, **radius_options)
+    return MidpointRadius(midpoint, radius)
+
+
+def _midrad_segment_sum(a, segment_ids, num_segments, indices_are_sorted=False, unique_indices=False):
+    """Accumulate each segment with the same corrected addition as interval sum."""
+    initial = _midrad_point(jnp.zeros((num_segments, *a.shape[1:]), dtype=a.dtype))
+
+    def accumulate(total, item):
+        index, value = item
+        # segment_sum drops indices outside [0, num_segments).
+        if num_segments:
+            total = jax.lax.cond(
+                (0 <= index) & (index < num_segments),
+                lambda x: _MidpointRadiusBackend.at_set(x, index, _midrad_add(x[index], value)),
+                lambda x: x,
+                total,
+            )
+        return total, None
+
+    return jax.lax.scan(accumulate, initial, (segment_ids, a))[0]
+
+
+@functools.partial(jax.jit, static_argnames=("bilinear", "assume_product"))
+def _midrad_bilinear(a, b, bilinear, assume_product):
+    """Midpoint/radius extension for a bilinear form with nonnegative weights.
+
+    The radius uses B(abs(Ma), Rb) + B(Ra, abs(Mb)) + B(Ra, Rb), as in
+    S. M. Rump, Fast Interval Matrix Multiplication, Numer. Algorithms 61
+    (2012), §4. A single-product map can also recenter its hull. For a dot,
+    use the full-precision RN dot error bound and upward-rounded constants.
+    The opaque multi-term API retains its existing assumption that the
+    caller handles the rounding of its own bilinear evaluation.
+    """
+    lhs_is_interval, rhs_is_interval = isinstance(a, MidpointRadius), isinstance(b, MidpointRadius)
+    if lhs_is_interval and rhs_is_interval and not assume_product:
+        _warn_conservative_bilinear()
+    traced = jax.make_jaxpr(bilinear)(
+        a.midpoint if lhs_is_interval else a, b.midpoint if rhs_is_interval else b
+    ).jaxpr
+    while len(traced.eqns) == 1 and traced.eqns[0].primitive.name == "jit":
+        eqn = traced.eqns[0]
+        if list(eqn.invars) != list(traced.invars) or list(eqn.outvars) != list(traced.outvars):
+            break
+        traced = eqn.params["jaxpr"].jaxpr
+    n = None
+    if len(traced.eqns) == 1:
+        eqn = traced.eqns[0]
+        if list(eqn.invars) == list(traced.invars) and list(eqn.outvars) == list(traced.outvars):
+            if eqn.primitive is jax.lax.mul_p and (assume_product or not (lhs_is_interval and rhs_is_interval)):
+                return _midrad_multiply(a, b)
+            if eqn.primitive is jax.lax.dot_general_p:
+                if not (lhs_is_interval and rhs_is_interval):
+                    return _midrad_matmul(a, b, **eqn.params)
+                n = math.prod(a.shape[axis] for axis in eqn.params["dimension_numbers"][0][0])
+
+    a, b = _midrad_point(a), _midrad_point(b)
+    am, ar, bm, br = a.midpoint, a.radius, b.midpoint, b.radius
+    center = bilinear(am, bm)
+    p = bilinear(jnp.abs(am), br)
+    q = bilinear(ar, jnp.abs(bm))
+    t = bilinear(ar, br)
+    if assume_product:
+        # A nonnegative one-product map preserves the sign of the central
+        # product. Use adjacent floats to bound the shift and each radius term.
+        plo, qlo, tlo = (_step_endpoint(v, v > 0, False) for v in (p, q, t))
+        phi, qhi, thi = (_step_endpoint(v, v > 0, True) for v in (p, q, t))
+        shift = jnp.copysign(jnp.minimum(jnp.minimum(plo, qlo), tlo), center)
+        center_error = _step_endpoint(jnp.abs(center), center != 0, True) - jnp.abs(center)
+        radius = _add_endpoint(
+            _add_endpoint(phi, qhi, True), _add_endpoint(thi, -jnp.abs(shift), True), True
+        )
+        return _midrad_add(MidpointRadius(center, _add_endpoint(radius, center_error, True)), shift)
+
+    radius = _add_endpoint(_add_endpoint(p, q, True), t, True)
+    if n is not None:
+        alpha, beta = midpoint_radius_matmul_factors(n, center.dtype)
+        center_error = _multiply_bounds(alpha, bilinear(jnp.abs(am), jnp.abs(bm))).upper
+        radius = _add_endpoint(_multiply_bounds(beta, radius).upper, center_error, True)
+    return MidpointRadius(center, radius)
+
+
 class _MidpointRadiusBackend:
     prepare_point = staticmethod(jnp.abs)
 
@@ -1407,12 +1497,41 @@ class _MidpointRadiusBackend:
 
     @staticmethod
     def power(a, exponent):
-        if isinstance(exponent, Integral):
-            if exponent == 0:
-                return _midrad_point(jnp.ones_like(a.midpoint))
-            if exponent == 1:
-                return a
-        return _midrad_endpoint_operation(power, a, exponent)
+        if not isinstance(exponent, Integral) or exponent < 0:
+            return _midrad_endpoint_operation(power, a, exponent)
+        if exponent == 0:
+            return _midrad_point(jnp.ones_like(a.midpoint))
+        if exponent == 1:
+            return a
+
+        # For t=abs(m), split (t+r)^n into even and odd powers of r.
+        # Multiplying two such splits preserves this parity algebra. Their
+        # sum and difference are the endpoint powers before sign restoration.
+        def combine(left, right):
+            c, r = left
+            d, s = right
+            return (
+                _midrad_add(_midrad_multiply(c, d), _midrad_multiply(r, s)),
+                _midrad_add(_midrad_multiply(c, s), _midrad_multiply(r, d)),
+            )
+
+        base = _midrad_point(jnp.abs(a.midpoint)), _midrad_point(a.radius)
+        terms = base
+        for bit in bin(exponent)[3:]:
+            terms = combine(terms, terms)
+            if bit == "1":
+                terms = combine(terms, base)
+        center, radius = terms
+        radius_hi = _add_endpoint(radius.midpoint, radius.radius, True)
+        spread = _add_endpoint(radius_hi, center.radius, True)
+        if exponent % 2:
+            return MidpointRadius(jnp.copysign(center.midpoint, a.midpoint), spread)
+        crosses_zero = jnp.abs(a.midpoint) <= a.radius
+        half_upper = _add_endpoint(center.midpoint, spread, True) * 0.5
+        return MidpointRadius(
+            jnp.where(crosses_zero, half_upper, center.midpoint),
+            jnp.where(crosses_zero, half_upper, spread),
+        )
 
     reciprocal = staticmethod(functools.partial(_midrad_endpoint_operation, reciprocal))
 
@@ -1431,18 +1550,25 @@ class _MidpointRadiusBackend:
             lambda x, y, z: jnp.where(a_inside, x, jnp.where(b_inside, y, z)), a, b, result
         )
 
-    # These algorithms inherently use endpoints or an opaque caller function.
-    pad = staticmethod(functools.partial(_midrad_endpoint_operation, pad))
-    segment_sum = staticmethod(functools.partial(_midrad_endpoint_operation, segment_sum))
+    @staticmethod
+    def sum_window(a, fn, terms):
+        midpoint = fn(a.midpoint)
+        if terms <= 1:
+            return MidpointRadius(midpoint, fn(a.radius))
+        alpha, beta = midpoint_radius_matmul_factors(terms - 1, midpoint.dtype)
+        error = _multiply_bounds(alpha, fn(jnp.abs(a.midpoint))).upper
+        radius = _multiply_bounds(beta, fn(a.radius)).upper
+        return MidpointRadius(midpoint, _add_endpoint(radius, error, True))
+
+    pad = staticmethod(_midrad_pad)
+    segment_sum = staticmethod(_midrad_segment_sum)
     apply_elementwise_fn = staticmethod(
         functools.partial(_midrad_endpoint_operation, apply_elementwise_fn)
     )
     arbitrary_product_bilinear = staticmethod(
-        functools.partial(_midrad_endpoint_operation, arbitrary_product_bilinear)
+        functools.partial(_midrad_bilinear, assume_product=True)
     )
-    arbitrary_bilinear = staticmethod(
-        functools.partial(_midrad_endpoint_operation, arbitrary_bilinear)
-    )
+    arbitrary_bilinear = staticmethod(_midrad_bilinear)
 
 
 register_interval_backend(MidpointRadius, _MidpointRadiusBackend())

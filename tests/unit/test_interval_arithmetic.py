@@ -217,7 +217,7 @@ def test_arbitrary_bilinear_interval_interval(representation):
     b = _iv([-2.0], [4.0], representation=representation)
     bilinear = lambda x, y: x * y
     r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
-    assert_close(ia.lower(r), np.float32([-6.0]), n_ulp=4)
+    assert_close(ia.lower(r), np.float32([-8.0 if representation is MidpointRadius else -6.0]), n_ulp=4)
     assert_close(ia.upper(r), np.float32([12.0]), n_ulp=4)
 
 
@@ -798,8 +798,14 @@ def test_arbitrary_bilinear_tensordot_array_interval(representation):
     b = ia.from_endpoints(_arr(np.zeros(3)), _arr(np.ones(3)), like=representation)
     bilinear = lambda x, y: jnp.tensordot(x, y, axes=1)
     r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
-    assert_close(ia.lower(r), np.float32([0.0]), n_ulp=4)
-    assert_close(ia.upper(r), np.float32([3.0]), n_ulp=4)
+    if representation is MidpointRadius:
+        np.testing.assert_array_equal(ia.lower(r), ia.lower(ia.matrix_multiplication(
+            a, b, dimension_numbers=(((1,), (0,)), ((), ())),
+        )))
+        assert np.all(ia.lower(r) <= 0) and np.all(ia.upper(r) >= 3)
+    else:
+        assert_close(ia.lower(r), np.float32([0.0]), n_ulp=4)
+        assert_close(ia.upper(r), np.float32([3.0]), n_ulp=4)
 
 
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
@@ -809,8 +815,14 @@ def test_arbitrary_bilinear_tensordot_interval_array(representation):
     b = _arr(np.ones(3))
     bilinear = lambda x, y: jnp.tensordot(x, y, axes=1)
     r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
-    assert_close(ia.lower(r), np.float32([0.0]), n_ulp=4)
-    assert_close(ia.upper(r), np.float32([3.0]), n_ulp=4)
+    if representation is MidpointRadius:
+        np.testing.assert_array_equal(ia.lower(r), ia.lower(ia.matrix_multiplication(
+            a, b, dimension_numbers=(((1,), (0,)), ((), ())),
+        )))
+        assert np.all(ia.lower(r) <= 0) and np.all(ia.upper(r) >= 3)
+    else:
+        assert_close(ia.lower(r), np.float32([0.0]), n_ulp=4)
+        assert_close(ia.upper(r), np.float32([3.0]), n_ulp=4)
 
 
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
@@ -1640,8 +1652,12 @@ def test_arbitrary_bilinear_dot_intervals_value_correct(dtype, representation):
     r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
     assert_dtype(ia.lower(r), dtype)
     assert_dtype(ia.upper(r), dtype)
-    assert_close(ia.lower(r), np.asarray(61.0, np_dt), n_ulp=6)
-    assert_close(ia.upper(r), np.asarray(218.0, np_dt), n_ulp=6)
+    if representation is MidpointRadius:
+        # Exact midpoint 129 and Rump radius 89 before rounding correction.
+        assert ia.lower(r) <= 40 and ia.upper(r) >= 218
+    else:
+        assert_close(ia.lower(r), np.asarray(61.0, np_dt), n_ulp=6)
+        assert_close(ia.upper(r), np.asarray(218.0, np_dt), n_ulp=6)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -1663,8 +1679,12 @@ def test_arbitrary_bilinear_matmul_diag_intervals_value_correct(dtype, represent
     )
     assert_dtype(ia.lower(r), dtype)
     assert_dtype(ia.upper(r), dtype)
-    assert_close(ia.lower(r), np.asarray([22, 39], np_dt), n_ulp=4)
-    assert_close(ia.upper(r), np.asarray([85, 133], np_dt), n_ulp=4)
+    if representation is MidpointRadius:
+        assert np.all(np.asarray(ia.lower(r)) <= [13, 27])
+        assert np.all(np.asarray(ia.upper(r)) >= [85, 133])
+    else:
+        assert_close(ia.lower(r), np.asarray([22, 39], np_dt), n_ulp=4)
+        assert_close(ia.upper(r), np.asarray([85, 133], np_dt), n_ulp=4)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -1849,8 +1869,12 @@ def test_arbitrary_bilinear_assume_product_true_scalar_mul_brackets_truth(dtype,
         bl, bu = _exact_interval_endpoints(b)
         corners = [al * bl, al * bu, au * bl, au * bu]
         truth_lo, truth_hi = min(corners), max(corners)
-        assert_close(ia.lower(r), np.asarray(truth_lo, np_dtype), n_ulp=4, dtype=dtype)
-        assert_close(ia.upper(r), np.asarray(truth_hi, np_dtype), n_ulp=4, dtype=dtype)
+        if representation is MidpointRadius:
+            actual_lo, actual_hi = _exact_interval_endpoints(r)
+            assert actual_lo <= truth_lo <= truth_hi <= actual_hi
+        else:
+            assert_close(ia.lower(r), np.asarray(truth_lo, np_dtype), n_ulp=4, dtype=dtype)
+            assert_close(ia.upper(r), np.asarray(truth_hi, np_dtype), n_ulp=4, dtype=dtype)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -1870,9 +1894,10 @@ def test_arbitrary_bilinear_assume_product_true_tighter_than_false_for_scalar_mu
     tight_hi = np.asarray(ia.upper(r_tight))
     loose_lo = np.asarray(ia.lower(r_loose))
     loose_hi = np.asarray(ia.upper(r_loose))
-    # tight ⊂ loose: per-element tight.lower >= loose.lower, etc.
-    assert np.all(tight_lo >= loose_lo - 4 * eps), f"tight={tight_lo}, loose={loose_lo}"
-    assert np.all(tight_hi <= loose_hi + 4 * eps), f"tight={tight_hi}, loose={loose_hi}"
+    # Compare widths independently of the direction of endpoint rounding.
+    assert np.all(tight_hi - tight_lo <= loose_hi - loose_lo + 4 * eps)
+    for lower, upper in ((tight_lo, tight_hi), (loose_lo, loose_hi)):
+        assert np.all(lower <= -8) and np.all(upper >= 12)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
