@@ -41,69 +41,56 @@ def stationary(dtype, dim):
         e: dtype
 
     @wp.func
-    def jet(p: Branch, t: dtype):
+    def stationary_sign(p: Branch, t: dtype) -> dtype:
+        """A sign-equivalent residual for R' on the maximum's arm."""
         h = fma(p.a, t, p.g)
-        d = t * h
-        f, df, ddf = dtype(0), dtype(0), dtype(0)
+        q_prime = fma(p.a, t, h)
+        reflect = wp.where(p.c > dtype(0), dtype(-1), dtype(1))
+        d = t * (reflect * h)
+        inv_c = dtype(1) / (dtype(1) + p.e)
         if wp.abs(d) <= dtype(0.125):
-            # On the monotone arm, |q(ut)-c| <= |q(t)-c|. Differentiate
-            # R' = integral u*(1-u)*phi'''(ut) du for the local jet.
-            for i in range(4):
-                outside = i == 0 or i == 3
-                u = dtype(0.33000947820757187)
-                weight = dtype(0.32607257743127307)
-                if outside:
-                    u, weight = dtype(0.06943184420297371), dtype(0.17392742256872693)
-                if i >= 2:
-                    u = dtype(1) - u
-                offset = u * t
-                local_h = fma(p.a, offset, p.g)
-                b = fma(p.a, offset, local_h)
-                y = fma(offset, local_h, p.c)
-                e = wp.exp(-wp.abs(y))
-                inv = dtype(1) / (dtype(1) + e)
-                k = e * inv * inv
-                skew = wp.copysign((dtype(1) - e) * inv, -y)
-                a, b2 = dtype(p.a), b * b
-                b_k = b * k
-                aa_k = a * (a * k)
-                fourth = fma(dtype(-6), k, dtype(1))
-                fifth = skew * fma(dtype(-12), k, dtype(1))
-                v3 = b_k * fma(b2, skew, dtype(6) * a)
-                v4 = fma(b_k * b, fma(b2, fourth, (dtype(12) * a) * skew), dtype(12) * aa_k)
-                v5 = b * fma(
-                    b_k * b, fma(b2, fifth, (dtype(20) * a) * fourth),
-                    (dtype(60) * aa_k) * skew,
-                )
-                w = weight * u * (dtype(1) - u)
-                f += w * v3
-                df += (w * u) * v4
-                ddf += (w * u * u) * v5
-        else:
-            # Away from the center use (N,N',N'')/t. Reflection adds
-            # an exact quadratic to phi, which cancels from all three.
-            sign = wp.where(p.c > dtype(0), dtype(-1), dtype(1))
-            center, g, a = -wp.abs(p.c), sign * p.g, sign * p.a
-            b = fma(a, t, h * sign)
-            y = fma(t, h * sign, center)
-            e = wp.exp(-wp.abs(y))
-            inv = dtype(1) / (dtype(1) + e)
-            inv_c = dtype(1) / (dtype(1) + p.e)
-            k = e * inv * inv
-            small = e * inv
-            correction = log1p((e - p.e) * inv_c)
-            inv_t = dtype(1) / t
-            s_c = p.e * inv_c
-            change = (p.e - e) * inv_c * inv
-            f = fma(g, s_c, fma(b, small, -dtype(2) * correction * inv_t))
-            if y >= dtype(0):
-                # Cancel the positive-tail affine term symbolically.
-                change = fma(e, p.e, dtype(-1)) * inv_c * inv
-                f = fma(-g, inv_c, fma(-b, small, -dtype(2) * (center + correction) * inv_t))
-            df = fma(b * k, b, (g * inv_t) * change)
-            skew = wp.copysign((dtype(1) - e) * inv, -y)
-            ddf = fma((b * k) * b, b * skew, (dtype(6) * a) * (b * k))
-        return f, df, ddf
+            # Taylor-expand b and b' through the eighth derivative at the
+            # reflected center. Cancel the common positive S''(c) before
+            # evaluating H, so even the deep tail preserves the sign.
+            k = (p.e * inv_c) * inv_c
+            skew = (dtype(1) - p.e) * inv_c
+            p4 = fma(dtype(-6), k, dtype(1))
+            p5 = skew * fma(dtype(-12), k, dtype(1))
+            p6 = fma(k, fma(dtype(120), k, dtype(-30)), dtype(1))
+            p7 = skew * fma(k, fma(dtype(360), k, dtype(-60)), dtype(1))
+            p8 = fma(k, fma(k, fma(dtype(-5040), k, dtype(1680)), dtype(-126)), dtype(1))
+            b = fma(d, p8 / dtype(40320), p7 / dtype(5040))
+            b = fma(d, b, p6 / dtype(720))
+            b = fma(d, b, p5 / dtype(120))
+            b = fma(d, b, p4 / dtype(24))
+            b = fma(d, b, skew / dtype(6))
+            b = fma(d, b, dtype(0.5))
+            db = fma(d, p8 / dtype(6720), p7 / dtype(1008))
+            db = fma(d, db, p6 / dtype(180))
+            db = fma(d, db, p5 / dtype(40))
+            db = fma(d, db, p4 / dtype(12))
+            db = fma(d, db, skew / dtype(6))
+            H = fma(h * (reflect * db), q_prime, p.a * (dtype(2) * b))
+            return wp.copysign(dtype(1), h) * H
+
+        # Substitute b' = ((S'(q)-S'(c))/d - 2*b)/d into H and
+        # evaluate t²*R' = q'*(S'(q)-S'(c)) - 2*h*d*b. After
+        # canceling the symbolic linear tails this needs one exponential
+        # and shares its result between the log increment and the slope.
+        # Forming b and b' separately here would repeat that work and lose
+        # the cancellation in the positive-tail affine term.
+        center = -wp.abs(p.c)
+        y = fma(t, reflect * h, center)
+        e = wp.exp(-wp.abs(y))
+        tail = e / (dtype(1) + e)
+        correction = log1p((e - p.e) * inv_c)
+        if y >= dtype(0):
+            return fma(-reflect * p.g, inv_c, fma(
+                -reflect * q_prime, tail, -dtype(2) * ((center + correction) / t),
+            ))
+        return fma(reflect * p.g, p.e * inv_c, fma(
+            reflect * q_prime, tail, -dtype(2) * (correction / t),
+        ))
 
     @wp.func
     def preimage(g: dtype, a: dtype, delta: wp.float64, near: bool):
@@ -149,14 +136,14 @@ def stationary(dtype, dim):
         twice_a = dtype(2) * p.a
         bmax = wp.max(wp.abs(fma(twice_a, lo, p.g)), wp.abs(fma(twice_a, hi, p.g)))
         if lo < hi and bmax * bmax > dtype(6) * wp.abs(p.a):
-            fl, _, _ = jet(p, lo)
-            fr, _, _ = jet(p, hi)
+            fl = stationary_sign(p, lo)
+            fr = stationary_sign(p, hi)
             if fl > dtype(0) and fr < dtype(0):
                 l, u = lo, hi
                 steps = wp.static(_BISECTION_STEPS)
                 for _iteration in range(steps):
                     mid = dtype(0.5) * l + dtype(0.5) * u
-                    fm, _, _ = jet(p, mid)
+                    fm = stationary_sign(p, mid)
                     l = wp.where(fm > dtype(0), mid, l)
                     u = wp.where(fm < dtype(0), mid, u)
                 t = dtype(0.5) * l + dtype(0.5) * u
