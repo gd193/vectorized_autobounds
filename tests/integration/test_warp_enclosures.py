@@ -966,10 +966,18 @@ def test_softplus_odd_warp_batched_layout(dtype, degree, dim, representation, mo
     check.finish()
 
 
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def _winning_formula_cases(*cases):
+    return [
+        pytest.param(dtype, *case.values, id=f"{case.id}-{dtype.__name__}")
+        for case in cases
+        for dtype in (jnp.float32, jnp.float64)
+        if dtype == jnp.float64 or not case.id.startswith("softplus_scalar-")
+    ]
+
+
 @pytest.mark.parametrize(
-    "primitive,params,winner,real,lower,upper,left,right,admitted",
-    [
+    "dtype,primitive,params,winner,real,lower,upper,left,right,admitted",
+    _winning_formula_cases(
         pytest.param(
             "log",
             (),
@@ -1102,7 +1110,7 @@ def test_softplus_odd_warp_batched_layout(dtype, degree, dim, representation, mo
             (0.021302, 4.40264),
             id="pow-endpoint_curvature",
         ),
-    ],
+    ),
 )
 def test_winning_composition_formula(
     dtype, primitive, params, winner, real, lower, upper, left, right, admitted, monkeypatch
@@ -1143,9 +1151,73 @@ def test_winning_composition_formula(
     assert int(jnp.argmin(scores)) == winner
     reference = jax.jit(plan.composition.jax)(inner, region, supplied)
     jax.tree.map(np.testing.assert_array_equal, observed, reference)
-    actual = jax.jit(
-        lambda p, x, y: compose_enclosure(plan, p, x, supplied_range=y, return_value_range=True)
-    )(inner, region, supplied)
-    jax.tree.map(
-        lambda got, want: assert_close(got, want, n_ulp=32, abs_floor=1), actual, reference
+    actual, _ = jax.jit(lambda p, x, y: compose_enclosure(plan, p, x, supplied_range=y))(
+        inner, region, supplied
     )
+    jax.tree.map(
+        lambda got, want: assert_close(got, want, n_ulp=32, abs_floor=1), actual, reference[0]
+    )
+
+
+@pytest.mark.parametrize("case", ["maximum", "clipped", "singleton-clip"])
+def test_sharp_softplus_float32_scalar_stationary(case):
+    import mpmath as mp
+
+    real = jnp.array([0, 1], jnp.float32)
+    coefficient = -1 if case == "singleton-clip" else 1
+    top = jnp.full((1,), coefficient, real.dtype)
+    inner = MixedIntervalPolynomial(real, Interval(top, top), dim=1)
+    region = Interval(jnp.array([-1.5], real.dtype), jnp.array([4.0], real.dtype))
+    supplied = None
+    if case == "clipped":
+        supplied = Interval(jnp.float32(-0.5), jnp.float32(1.5))
+    elif case == "singleton-clip":
+        region = Interval(jnp.array([-1.0], real.dtype), jnp.array([1.0], real.dtype))
+        supplied = Interval(jnp.float32(-0.3043478), jnp.float32(0.3043478))
+    plan = warp_plan(inner, **SOFTPLUS)
+    polynomial, _ = jax.jit(plan.launch)(inner, region, supplied)
+    actual_lower, actual_upper = map(np.asarray, ia.endpoints(polynomial.interval_coeffs))
+
+    with mp.workdps(55):
+        def remainder(t):
+            return (mp.log1p(mp.exp(t + coefficient * t * t)) - mp.log(2) - t / 2) / (t * t)
+
+        # Without clipping, the endpoint branches coincide and have two
+        # stationary points. The active upper clip removes the maximum.
+        if case == "maximum":
+            upper_offset = mp.findroot(
+                lambda t: mp.diff(remainder, t), (mp.mpf("2.7"), mp.mpf("2.9"))
+            )
+        elif case == "clipped":
+            upper_offset = (mp.sqrt(7) - 1) / 2
+        else:
+            # At the active lower clip q(t)=yl, the singleton remains
+            # feasible. Direct substitution avoids fragile equality tests.
+            upper_offset = (1 - mp.sqrt(1 - 4 * mp.mpf(float(supplied.lower)))) / 2
+        reference = np.array([0.5 * coefficient, float(remainder(upper_offset))])
+    check = ContainmentCheck(dtype=real.dtype, ulp_tolerance=4)
+    check.observe(
+        np.broadcast_to(actual_lower, (2,)), np.broadcast_to(actual_upper, (2,)), reference
+    )
+    check.finish()
+    # The retained ratio budget is at most 512 eps before geometry padding.
+    # This rejects a bound that passes containment by using a coarser transfer.
+    assert 0.0 <= actual_upper[0] - reference[1] <= (
+        520 * np.finfo(np.float32).eps * abs(reference[1])
+    )
+
+
+def test_sharp_softplus_float32_scalar_stationary_large_scale():
+    real = jnp.array([0, 1e12], jnp.float32)
+    lower = jnp.array([2e12], real.dtype)
+    upper = jnp.array([3e12], real.dtype)
+    inner = MixedIntervalPolynomial(real, Interval(lower, upper), dim=1)
+    region = Interval(jnp.array([-2.0], real.dtype), jnp.array([2.0], real.dtype))
+    plan = warp_plan(inner, **SOFTPLUS)
+    polynomial, _ = jax.jit(plan.launch)(inner, region, None)
+    actual_lower, actual_upper = map(np.asarray, ia.endpoints(polynomial.interval_coeffs))
+    # The upper root is close to the center on this scale. A universal
+    # curvature cap bounds its maximum by g**2/8 + upper.
+    peak = float(real[1]) ** 2 / 8
+    assert 0 <= actual_lower[0] <= float(lower[0]) / 2
+    assert peak + float(upper[0]) / 2 <= actual_upper[0] <= (peak + float(upper[0])) * 1.00001

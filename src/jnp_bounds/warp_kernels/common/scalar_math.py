@@ -10,6 +10,64 @@ from typing import Any
 import warp as wp
 
 
+@cache
+def fused_multiply_add(dtype: type):
+    """Round a scalar multiply-add once on CUDA and the host."""
+    cuda, host = ("__fmaf_rn", "fmaf") if dtype == wp.float32 else ("__fma_rn", "fma")
+
+    @wp.func_native(f"""
+        #ifdef __CUDA_ARCH__
+        return {cuda}(a, b, c);
+        #else
+        return {host}(a, b, c);
+        #endif
+    """)
+    def multiply_add(a: dtype, b: dtype, c: dtype) -> dtype: ...
+
+    return multiply_add
+
+
+@wp.func_native("""
+    // Clip geometry uses binary64 products of binary32 inputs. The
+    // nonzero input and the reciprocal scale are normal doubles.
+    #ifdef __CUDA_ARCH__
+    const auto exponent = (__double_as_longlong(value) >> 52) & 2047;
+    const double scale = __longlong_as_double((2045LL - exponent) << 52);
+    const float reciprocal = __frcp_rn(static_cast<float>(value * scale));
+    #else
+    int exponent;
+    frexp(value, &exponent);
+    const double scale = ldexp(1.0, -exponent);
+    const float reciprocal = 1.0f / static_cast<float>(value * scale);
+    #endif
+    return static_cast<double>(reciprocal) * scale;
+""")
+def reciprocal_f32_scaled(value: wp.float64) -> wp.float64: ...
+
+
+@wp.func_native("""
+    // Keep the exponent of the wide discriminant outside the binary32
+    // square root. Nonzero discriminants are normal in binary64.
+    if (value == 0.0) return 0.0;
+    #ifdef __CUDA_ARCH__
+    const auto exponent = (__double_as_longlong(value) >> 52) & 2047;
+    const auto half = (exponent - 1023LL) >> 1;
+    const double scale = __longlong_as_double((1023LL - 2 * half) << 52);
+    const double restore = __longlong_as_double((1023LL + half) << 52);
+    const float root = __fsqrt_rn(static_cast<float>(value * scale));
+    #else
+    int exponent;
+    frexp(value, &exponent);
+    const int half = (exponent - 1) >> 1;
+    const double scale = ldexp(1.0, -2 * half);
+    const double restore = ldexp(1.0, half);
+    const float root = sqrtf(static_cast<float>(value * scale));
+    #endif
+    return static_cast<double>(root) * restore;
+""")
+def sqrt_f32_scaled(value: wp.float64) -> wp.float64: ...
+
+
 def horner_function(dtype: type, table) -> wp.Function:
     """p(t) = sum_j table[j]*t**j by Horner's rule, coefficients rounded to dtype.
 

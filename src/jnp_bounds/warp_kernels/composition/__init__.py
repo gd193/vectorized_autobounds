@@ -102,6 +102,19 @@ def log(math):
     return evaluate
 
 
+def sharp_scalar(math):
+    prepared = math.types.prepared
+    native, fixed = math.native, math.fixed
+    extrema = math.hooks.stationary(math.dtype, math.dim, **math.params)
+
+    @wp.func
+    def evaluate(p: prepared):
+        f, s, k = native(p.r[0])
+        return fixed(p.r, f, s, k), extrema(p)
+
+    return evaluate
+
+
 def softplus_scalar(math):
     prepared = math.types.prepared
     native, fixed = math.native, math.fixed

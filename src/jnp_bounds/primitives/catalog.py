@@ -123,7 +123,9 @@ def select_composition(
                 continue
             if candidate.requires_scalar and not scalar_available:
                 continue
-            if (is_jax and provider.jax is None) or (not is_jax and candidate.warp is None):
+            if is_jax and provider.jax is None:
+                continue
+            if not is_jax and not candidate.supports_warp(dtype):
                 continue
             if rule.supports(degree, dim, dtype, params):
                 factory = candidate
