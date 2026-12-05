@@ -9,6 +9,7 @@ from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.jax_enclosures.composition import nodes
 from jnp_bounds.jax_enclosures.composition.parts import parts, restore_storage
+from jnp_bounds.jax_enclosures.composition.sharp_scalar import sharp_scalar as sharp_scalar
 from jnp_bounds.types import (
     Interval,
     IntervalRep,

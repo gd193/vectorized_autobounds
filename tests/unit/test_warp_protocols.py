@@ -189,6 +189,38 @@ def test_registered_composition_signatures(case, backend, verified_compositions)
             verified_compositions.add(key)
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["softplus", "exp", "log", "sqrt", "pow_5_2", "reciprocal", "sigmoid", "tanh", "gelu", "swish"],
+)
+def test_sharp_scalar_uses_uniform_jax_signature_and_skips_warp(case):
+    from jnp_bounds.jax_enclosures.composition import sharp_scalar
+
+    ref = PRIMITIVES[case]
+    inner = _layout_polynomial(2, 1, jnp.float32)
+    region = ia.from_point(jnp.zeros(1, inner.dtype))
+    admitted = ia.from_point(jnp.ones(inner.data_shape, inner.dtype))
+
+    jax_plan = dispatch.plan(
+        ref.primitive, inner, dispatch.Selection(2, 1, "specialized"), ref.params
+    )
+    selected = jax_plan.composition
+    assert selected.factory.jax is sharp_scalar
+    assert selected.factory.hook == "stationary" and selected.factory.warp is None
+    assert tuple(inspect.signature(selected.jax).parameters) == ("P", "X", "Y")
+    for supplied in (None, admitted):
+        poly, image = jax.eval_shape(selected.jax, inner, region, supplied)
+        assert isinstance(poly, MixedIntervalPolynomial) and poly.dim == 1
+        assert (poly.num_real_coeffs, poly.num_interval_coeffs) == (2, 1)
+        assert isinstance(image, Interval) and image.shape == inner.data_shape
+
+    warp = dispatch.Selection(2, 1, "specialized", "warp")
+    assert (
+        dispatch.plan(ref.primitive, inner, warp, ref.params).composition.factory
+        is not selected.factory
+    )
+
+
 @pytest.mark.parametrize("representation", [Interval, MidpointRadius])
 def test_storage_codec_uses_interval_backend(representation):
     codec = interval_codec(representation)

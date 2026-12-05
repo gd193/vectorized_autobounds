@@ -1,5 +1,6 @@
 """Composition strategy and implementation configuration tests."""
 
+from itertools import pairwise
 from typing import Any
 
 import jax
@@ -552,8 +553,8 @@ def test_specialized_elemental_evaluation_count(dim, affine, monkeypatch):
     # An optional full-path range must not replace the linear-path domain.
     supplied = Interval(jnp.array([-100.0]), jnp.array([100.0]))
     result = arithmetic.get_elementwise_fun("softplus")(inner, supplied)
-    # Both affine and mixed scalar layouts evaluate the path and scalar candidate.
-    assert calls == (2 if dim == 1 else 1)
+    # Sharp scalar composition uses pointwise ratios without an elemental enclosure.
+    assert calls == (0 if dim == 1 else 1)
     if dim > 1:
         without_hint = arithmetic.get_elementwise_fun("softplus")(inner)
         jax.tree.map(np.testing.assert_array_equal, result, without_hint)
@@ -965,18 +966,109 @@ def test_softplus_scalar_supplied_range_width(dtype):
     inner = MixedIntervalPolynomial(
         jnp.array([3, 5], dtype), Interval(jnp.array([8], dtype), jnp.array([8], dtype)), dim=1
     )
-    supplied = Interval(jnp.array(71 / 32, dtype), jnp.array(16, dtype))
+    supplied = Interval(jnp.array(2.5, dtype), jnp.array(12, dtype))
     arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm="specialized")
     top = arithmetic.get_elementwise_fun("softplus")(inner, supplied).interval_coeffs
-    width = np.asarray(top.upper - top.lower)
-    # Fused Warp endpoint reference for the same stored polynomial and range.
-    endpoints = (
-        (7.620593070983887, 8.72048282623291)
-        if dtype == jnp.float32
-        else (7.620593014579466, 8.72048187622033)
+    # The supplied range removes the middle and the right end of the offset box.
+    # Independently solve the mathematical quotient on the two admitted pieces.
+    with mp.workdps(90):
+        ref = PRIMITIVES["softplus"]
+        _, slope, curvature = ref.coefficients(mp.mpf(3))[:3]
+
+        def q(t):
+            return 3 + t * (5 + 8 * t)
+
+        def ratio(t):
+            if t:
+                return (ref.difference(3, q(t)) - 5 * slope * t) / t**2
+            return 8 * slope + 25 * curvature
+
+        def stationary(t):
+            y = q(t)
+            dy = ref.coefficients(y)[1]
+            return t * (dy * (5 + 16 * t) - 5 * slope) - 2 * t**2 * ratio(t)
+
+        left, right = (-5 - mp.sqrt(9)) / 16, (-5 + mp.sqrt(313)) / 16
+        cuts = (mp.mpf(-1), left, (-5 + mp.sqrt(9)) / 16, mp.mpf(0), right)
+        values = [ratio(t) for t in cuts]
+        for lo, hi in ((cuts[0], left), (cuts[2], 0), (0, right)):
+            grid = [lo + (hi - lo) * i / 32 for i in range(33)]
+            values.extend(ratio(t) for t in grid)
+            for a, b in pairwise(grid):
+                if stationary(a) * stationary(b) < 0:
+                    root = mp.findroot(stationary, (a, b), solver="bisect", tol=mp.mpf("1e-30"))
+                    values.append(ratio(root))
+        hull = [min(values), max(values)]
+        check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+        check.observe(
+            np.repeat(top.lower, 2), np.repeat(top.upper, 2), hull, msg="clipped softplus"
+        )
+        check.finish()
+        np.testing.assert_allclose(
+            [top.lower[0], top.upper[0]],
+            np.asarray(hull, float),
+            rtol=1024 * np.finfo(np.dtype(dtype)).eps,
+        )
+
+
+def test_sharp_scalar_tanh_contains_tail_with_rounded_quadratic_arguments():
+    cases = np.array(
+        [
+            [
+                46.46525557662669,
+                -11.889333167356384,
+                -16.551748534554463,
+                0.25089776584930235,
+                -1.4311361743094777,
+                1.0678169156616917,
+            ],
+            [
+                -33.57969253905768,
+                8.743068624171862,
+                -22.379022975034935,
+                49.606699475666275,
+                -0.8312734981045788,
+                0.6502962011151336,
+            ],
+        ]
     )
-    reference = np.diff(np.asarray(endpoints, dtype=width.dtype))
-    np.testing.assert_array_max_ulp(width, reference, maxulp=4)
+    c, g, lower, upper, lo, hi = jnp.asarray(cases.T)
+    inner = MixedIntervalPolynomial(jnp.stack((c, g)), Interval(lower[None], upper[None]), dim=1)
+    region = Interval(lo[None], hi[None])
+    arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm="specialized")
+    out = jax.jit(arithmetic.get_elementwise_fun("tanh"))(inner)
+    check = ContainmentCheck(dtype=jnp.float64, ulp_tolerance=4)
+    ref = PRIMITIVES["tanh"]
+    with mp.workdps(100):
+        for lane, row in enumerate(cases):
+            c, g, lower, upper, lo, hi = (mp.mpf(float(x)) for x in row)
+            slope = ref.coefficients(c)[1]
+            targets = [
+                (ref.difference(c, c + t * (g + a * t)) - slope * g * t) / t**2
+                for t in (lo, hi)
+                for a in (lower, upper)
+            ]
+            check.observe(
+                np.repeat(out.interval_coeffs.lower[0, lane], len(targets)),
+                np.repeat(out.interval_coeffs.upper[0, lane], len(targets)),
+                targets,
+                msg=f"tanh tail lane {lane}",
+            )
+    check.finish()
+
+
+def test_sharp_scalar_exp_preserves_overflow_mask_under_clipping():
+    c, g = jnp.array([[0, 0], [89, 0.25]], jnp.float32)
+    inner = MixedIntervalPolynomial(
+        jnp.stack((c, g)), ia.from_point(jnp.zeros((1, 2), c.dtype)), dim=1
+    )
+    region = Interval(jnp.array([-1], c.dtype), jnp.array([1], c.dtype))
+    admitted = Interval(jnp.array(-0.5, c.dtype), jnp.array(0.5, c.dtype))
+    arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm="specialized")
+    compose = jax.jit(arithmetic.get_elementwise_fun("exp"))
+    for supplied in (None, admitted):
+        bounds = compose(inner, supplied).interval_coeffs
+        np.testing.assert_array_equal(nodes.finite(bounds), [[False, True]])
 
 
 @pytest.mark.parametrize("specialized", [False, True])
@@ -1081,7 +1173,14 @@ def test_power_candidates_respect_centered_curvature_guard(monkeypatch):
         centered=centered,
         candidates=tuple((name, candidate) for name, _ in source.jax.hooks.candidates),
     )
-    provider = replace(source, id="test/pow-curve", jax=replace(source.jax, hooks=hooks))
+    provider = replace(
+        source,
+        id="test/pow-curve",
+        jax=replace(source.jax, hooks=hooks),
+        compositions=tuple(
+            row for row in source.compositions if row.composition.hook == "centered"
+        ),
+    )
     monkeypatch.setattr(catalog, "_providers", dict(catalog._providers))
     catalog.register(provider)
     inner = polynomial([2, 0.2], [0.01], [0.02], 1)
