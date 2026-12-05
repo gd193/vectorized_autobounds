@@ -114,7 +114,7 @@ class CompositionPlan:
     has_bias: bool
     prepare_matmul: int
 
-    def launch(self, P, X, Y, *, batched=False, bias=None, return_value_range=False):
+    def launch(self, P, X, Y, *, batched=False, bias=None, return_value_range=False, contraction_axes=()):
         """Apply backend layout and output-buffer conventions around compose(P, X, Y)."""
         if self.backend == "warp":
             from jnp_bounds.warp_kernels.api import compose_enclosure
@@ -127,6 +127,7 @@ class CompositionPlan:
                 bias=bias,
                 supplied_range=Y,
                 return_value_range=return_value_range,
+                contraction_axes=contraction_axes,
             )
         if bias is not None:
             raise ValueError("Bias buffer must match the composition plan")

@@ -390,7 +390,7 @@ def test_prepared_parameters(representation, batched, right, wrapped):
             )(jnp.stack((x, -x)))
             jax.tree.map(np.testing.assert_array_equal, mapped, direct)
     traced = jax.make_jaxpr(bound)(prepared, x, trust_region_size=jnp.float32(0.04))
-    assert sum(v.aval.shape == w.shape for v in traced.jaxpr.invars) == 2
+    assert sum(v.aval.shape == w.shape for v in traced.jaxpr.invars) == (4 if representation == "endpoints" else 2)
     assert not any(v.shape == w.shape for v in traced.consts)
     assert not any(
         eq.primitive.name == "abs" and eq.invars[0].aval.shape == w.shape

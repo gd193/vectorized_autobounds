@@ -114,6 +114,7 @@ def _candidate(
             return None
 
         prepare_size = 0
+        axes = ()
         contract = None
         image_contract: Callable[[Interval], Interval] | None = None
         if dot is not None:
@@ -148,7 +149,7 @@ def _candidate(
                 lhs, rhs = (image, point) if point_index == 1 else (point, image)
                 return cast(
                     Interval,
-                    ia.matrix_multiplication(lhs, rhs, point_weights=weight.point_weights, **params),
+                    ia.matrix_multiplication(lhs, rhs, **params),
                 )
 
             image_contract = contract_image
@@ -170,7 +171,7 @@ def _candidate(
             return None
         result, image = selected.launch(
             inner, context.region, supplied_range, bias=bias, batched=mapped,
-            return_value_range=need_range,
+            return_value_range=need_range, contraction_axes=axes,
         )
         if contract is not None:
             result = (

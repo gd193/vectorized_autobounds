@@ -137,7 +137,7 @@ def test_matmul_layouts(dtype, a_shape, b_shape, axes, representation, prepared)
         )
     )
     source = ia.from_endpoints(jnp.asarray(lo), jnp.asarray(hi), like=representation)
-    out = fn(source, jnp.asarray(b), jnp.abs(jnp.asarray(b)) if prepared else None)
+    out = fn(source, jnp.asarray(b), ia.get_interval_backend(representation).prepare_point(jnp.asarray(b)) if prepared else None)
     _assert_exact(out, lo, hi, b, axes, source=source)
 
 
@@ -173,7 +173,7 @@ def test_matmul_native_dots_without_endpoint_stepping(dtype, representation):
     b = jnp.ones((32, 4), dtype)
     fn = lambda a, b: ia.matrix_multiplication(a, b, dimension_numbers=_DIMS)
     names = [eq.primitive.name for eq in jax.make_jaxpr(fn)(a, b).jaxpr.eqns]
-    assert names.count("dot_general") == (2 if representation is MidpointRadius else 3)
+    assert names.count("dot_general") == 2
     assert not {"nextafter", "bitcast_convert_type", "select_n", "custom_jvp_call"}.intersection(
         names
     )

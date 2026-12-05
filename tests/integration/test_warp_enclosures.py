@@ -289,9 +289,8 @@ def test_softplus_affine_graph_fusion(dtype, representation, batched, consumer, 
     }
     optimized = taylor_bounds(
         network, 2, precision_mode="fp32" if dtype == jnp.float32 else "fp64", **options,
-        interval_representation="endpoints",
     )
-    observed = taylor_bounds(network, 2, optimize=False, **options, interval_representation="endpoints")
+    observed = taylor_bounds(network, 2, optimize=False, **options)
     kwargs = {"trust_region_size": jnp.asarray(0.04, dtype)}
     got = jax.jit(optimized)(w, b, x, **kwargs)
     want = jax.jit(observed)(w, b, x, **kwargs)
@@ -319,7 +318,7 @@ def test_softplus_affine_graph_fusion(dtype, representation, batched, consumer, 
 
     ffi = list(calls(program.jaxpr))
     assert len(ffi) == 2
-    eligible = representation == "midpoint_radius" and consumer not in (
+    eligible = consumer not in (
         "shared-activation",
         "late-point",
     )
@@ -334,7 +333,7 @@ def test_softplus_affine_graph_fusion(dtype, representation, batched, consumer, 
         if has_bias:
             assert inputs[2].aval.shape == (2,)
     if not batched and consumer == "single":
-        hooked = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options, interval_representation="endpoints")
+        hooked = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options)
         jax.tree.map(np.testing.assert_array_equal, jax.jit(hooked)(w, b, x, **kwargs), got)
         hooked_ffi = list(calls(jax.make_jaxpr(hooked)(w, b, x, **kwargs).jaxpr))
         assert [tuple(v.aval.shape for v in eq.invars) for eq in hooked_ffi] == [
@@ -353,7 +352,7 @@ def test_softplus_affine_graph_fusion(dtype, representation, batched, consumer, 
         return build(*args, **kwargs)
 
     monkeypatch.setattr(softplus, "build_composition_kernel", record)
-    fresh = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options, interval_representation="endpoints")
+    fresh = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options)
     jax.make_jaxpr(fresh)(w, b, x, **kwargs)
     assert (2 in sizes) == eligible
 
@@ -363,6 +362,7 @@ def test_softplus_affine_graph_fusion(dtype, representation, batched, consumer, 
     "degree,dim,dtype,representation,activation",
     [
         (2, 1, jnp.float64, "midpoint_radius", jax.nn.softplus),
+        (2, 1, jnp.float64, "endpoints", jax.nn.softplus),
         (2, 2, jnp.float32, "midpoint_radius", jnp.exp),
         (3, 1, jnp.float32, "midpoint_radius", jax.nn.softplus),
         (3, 2, jnp.float64, "midpoint_radius", jax.nn.softplus),
@@ -409,7 +409,7 @@ def test_mlp_affine_epilogue_matches_separate_operations(
     monkeypatch.setattr(api, "build_composition_kernel", record)
     inputs = (w, projection, bias, center)
     radius = jnp.asarray(0.035, dtype)
-    fused = jax.jit(taylor_bounds(network, degree, **options, interval_representation="endpoints"))(*inputs, trust_region_size=radius)
+    fused = jax.jit(taylor_bounds(network, degree, **options))(*inputs, trust_region_size=radius)
     assert requests == [
         (
             degree,
@@ -417,10 +417,10 @@ def test_mlp_affine_epilogue_matches_separate_operations(
             True,
             False,  # The terminal projection consumes only coefficients.
             dtype,
-            2 if representation == "midpoint_radius" else 0,
+            2,
         )
     ]
-    separate = jax.jit(taylor_bounds(network, degree, optimize=False, **options, interval_representation="endpoints"))(
+    separate = jax.jit(taylor_bounds(network, degree, optimize=False, **options))(
         *inputs, trust_region_size=radius
     )
     for got, want in zip(jax.tree.leaves(fused), jax.tree.leaves(separate), strict=True):
@@ -714,7 +714,7 @@ def test_generalized_activation_graph_fusion(
 
     def execute(poly, actual, w, b, *, optimize):
         values = (
-            Value(constant_intermediate_enclosure(w, dim=dim, like=box), point_weights=jnp.abs(w)),
+            Value(constant_intermediate_enclosure(w, dim=dim, like=box), point_weights=ia.get_interval_backend(type(box)).prepare_point(w)),
             Value(constant_intermediate_enclosure(b, dim=dim, like=box)),
             Value(IntermediateEnclosure(poly, actual), mapped=batched),
         )

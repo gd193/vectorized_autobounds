@@ -102,6 +102,7 @@ def build_composition_kernel(
     region_representation: str | type | None = None,
     range_layout: tuple[tuple[int, int], ...] | None = None,
     return_value_range: bool = False,
+    prepared_addressing: tuple = (),
 ):
     """Build a register composition with its coefficient and region I/O."""
     if plan.backend != "warp":
@@ -127,6 +128,7 @@ def build_composition_kernel(
         region_codec.representation,
         range_layout,
         return_value_range,
+        prepared_addressing if plan.prepare_matmul and codec.packed_prepared else (),
     )
 
 
@@ -146,6 +148,7 @@ def _build_composition_kernel(
     region_representation,
     range_layout,
     return_value_range,
+    prepared_addressing,
 ):
     from .composition.nodes import layout as register_layout
 
@@ -215,6 +218,8 @@ def _build_composition_kernel(
     if range_layout is not None:
         shared.extend(("actual_l", "actual_u"))
 
+    codec = interval_codec(interval_representation)
+    packed_output = bool(prepare_matmul and codec.packed_prepared)
     store = coefficient_writer(
         dtype,
         layout,
@@ -222,6 +227,7 @@ def _build_composition_kernel(
         interval_representation=interval_representation,
         contiguous=contiguous,
         prepare_matmul=prepare_matmul,
+        addressing=prepared_addressing,
     )
     store_range = (
         interval_writer(dtype, batch, interval_representation=Interval, contiguous=contiguous)
@@ -238,6 +244,8 @@ def _build_composition_kernel(
         out_r: arr,
         al: arr,
         au: arr,
+        out_top_a: arr,
+        out_top_b: arr,
         out_y_l: arr,
         out_y_u: arr,
         tid: wp.int32,
@@ -246,16 +254,24 @@ def _build_composition_kernel(
         output, value_range = compose_thread(enclosure(real, top), box(lo, hi), admitted)
         if wp.static(return_value_range):
             store_range(out_y_l, out_y_u, value_range, tid)
-        store(out_r, al, au, output.fixed, output.remainder, tid)
+        store(out_r, out_top_a, out_top_b, output.fixed, output.remainder, tid)
 
     separate_real = stored[0] != num_real
     argnames = shared
     argnames += ["in_r", "out_r"] if separate_real else ["r"]
-    argnames += ["al", "au"]
-    outputs = ["out_r" if separate_real else "r", "al", "au"]
+    outputs = ["out_r" if separate_real else "r"]
     shapes = {"out_r": (num_real, batch)} if separate_real else {}
-    if not stored[1]:
-        shapes.update(al=(n, batch), au=(n, batch))
+    if packed_output:
+        if stored[1]:
+            argnames += ["al", "au"]
+        argnames.append("packed")
+        outputs.append("packed")
+        shapes["packed"] = (n, codec.prepared_components * batch)
+    else:
+        argnames += ["al", "au"]
+        outputs += ["al", "au"]
+        if not stored[1]:
+            shapes.update(al=(n, batch), au=(n, batch))
     if return_value_range:
         outputs += ["out_y_l", "out_y_u"]
         argnames += ["out_y_l", "out_y_u"]
@@ -263,6 +279,12 @@ def _build_composition_kernel(
     aliases = {
         k: "zl" for k in ("bias", "actual_l", "actual_u", "out_y_l", "out_y_u") if k not in argnames
     }
+    if packed_output:
+        aliases.update(out_top_a="packed", out_top_b="zl")
+        if not stored[1]:
+            aliases.update(al="zl", au="zl")
+    else:
+        aliases.update(out_top_a="al", out_top_b="au")
     if not separate_real:
         aliases.update(in_r="r", out_r="r")
     kernel = _group_kernel("compose_kernel", compose_one, argnames, aliases)

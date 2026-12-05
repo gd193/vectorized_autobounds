@@ -60,8 +60,9 @@ candidate selection and interval arithmetic.
 Composition launches support monomial inputs in dimensions 1–3. One builder
 reads the inputs into registers, applies an affine epilogue when requested,
 calls the composition, and writes the enclosure. The caller can request the
-range output buffer. Bias fusion supports all composition codecs. Prepared
-dot output requires MidpointRadius storage.
+range output buffer. Bias fusion and prepared dot output support both
+composition codecs. The endpoint writer stores the lower, upper and rounding
+padding blocks together, with the contraction axis innermost.
 
 ## Composition I/O
 
@@ -204,7 +205,7 @@ fixed-coefficient rounding limitations.
 `common/io/intervals.py` obtains codecs from the interval backend registry. A new
 representation supplies `warp_codec()` with two-buffer component extraction,
 reconstruction and register pack/unpack functions. `requires_conversion` selects
-conversion, while `prepared_matmul` declares support for the audited producer
+conversion, while `prepared_components` declares support for the audited producer
 store. Additional storage buffers require an orchestration change. Primitive
 formulas operate on register endpoints and never inspect storage fields.
 

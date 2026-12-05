@@ -489,60 +489,93 @@ def matrix_multiplication(
     point_weights: jax_NDArray | None = None,
     **params: Any,
 ) -> IntervalInput:
-    """Point/interval contraction: three endpoint dots or two midpoint/radius dots.
-
-    Uses |fl(AB)-AB| <= gamma_n |A||B| (Rump, Fast Interval Matrix
-    Multiplication, section 2). Assumes full-precision round-to-nearest
-    products/accumulation and no underflow/overflow; reduced precision and
-    backend FTZ are not covered. Encloses the real product of stored inputs,
-    not every rounded implementation of that product.
-
-    The endpoint path below converts to midpoint/radius internally; native
-    midpoint/radius inputs dispatch to _midrad_matmul without that conversion.
-    With h=1-u, g=gamma_n, the raw radius r=max(fl(m-L),fl(U-m))
-    can underestimate by h. Thus R0 <= g*S/(1-g)+T/((1-g)*h).
-    Final endpoint rounding needs R >= (R0+u*abs(C))/h. Three positive
-    products and two additions lose at most h**3 on each expression path;
-    absorb all these factors into upward-rounded tracing-time constants.
-    FMA contraction only removes roundings. No runtime endpoint stepping.
-    """
+    """Contract point operands or use a native interval affine step."""
     if not isinstance(a, Interval) and not isinstance(b, Interval):
-        return jax.lax.dot_general(a, b, **params)  # type: ignore
+        return jax.lax.dot_general(a, b, **params)
     if isinstance(a, Interval) and isinstance(b, Interval):
         raise TypeError("matrix_multiplication requires at least one point operand")
-    interval_on_left = isinstance(a, Interval)
-    contract_axes = params["dimension_numbers"][0][0 if interval_on_left else 1]
-    # Normalize only the Python variables; preserve dot operand order, axes,
-    # precision and result layout. Both orientations share the error accounting.
-    dot = functools.partial(jax.lax.dot_general, **params)
-    if not interval_on_left:
-        a, b = b, a
-        dot = lambda x, y: jax.lax.dot_general(y, x, **params)
-    a = cast(Interval, a)
-    n = math.prod(a.lower.shape[d] for d in contract_axes)
-    dtype = np.dtype(a.lower.dtype)
+    left = isinstance(a, Interval)
+    interval, point = (a, b) if left else (b, a)
+    axes = params["dimension_numbers"][0][0 if left else 1]
+    operand = _prepare_endpoints(interval, axes)
+    return _prepared_endpoint_matmul(
+        operand, point, prepared_on_left=left, point_weights=point_weights, **params
+    )
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class EndpointMatmulOperand:
+    components: jax_NDArray
+
+
+def endpoint_matmul_padding(n: int, dtype: Any) -> float:
+    """Upward-rounded κ/h for a full-precision 3n-term dot."""
     u = Fraction(float(np.finfo(dtype).eps)) / 2
-    if 2 * n * u >= 1:
+    if n < 0 or 6 * n * u >= 1:
         raise ValueError("Contraction too long for the rounding-error bound")
-    g, h = n * u / (1 - n * u), 1 - u
+    return float(_upper_scalar(3 * n * u / ((1 - 6 * n * u) * (1 - u)), dtype))
 
-    def upper_constant(value):
-        rounded = dtype.type(float(value))
-        if Fraction(float(rounded)) < value:
-            rounded = np.nextafter(rounded, dtype.type(np.inf))
-        return jnp.asarray(rounded)
 
-    alpha = upper_constant(g / ((1 - g) * h**4))
-    beta = upper_constant(1 / ((1 - g) * h**5))
-    eta = upper_constant(u / h**4)
-    m = a.lower * 0.5 + a.upper * 0.5
-    r = jnp.maximum(m - a.lower, a.upper - m)
-    c = dot(m, b)
-    magnitude = _point_magnitude(b, point_weights)
-    s = dot(jnp.abs(m), magnitude)
-    t = dot(r, magnitude)
-    radius = (alpha * s + beta * t) + eta * jnp.abs(c)
-    return Interval(c - radius, c + radius)
+def contraction_layout(shape, axes):
+    """Move the contraction dimensions to the end in their dot order."""
+    remaining = tuple(i for i in range(len(shape)) if i not in axes)
+    return remaining + tuple(axes), tuple(shape[i] for i in remaining), math.prod(shape[i] for i in axes)
+
+
+def _collapse_contraction(array, axes):
+    order, shape, n = contraction_layout(array.shape, axes)
+    return jnp.transpose(array, order).reshape(*shape, n)
+
+
+def _prepare_endpoints(interval, axes):
+    lo = _collapse_contraction(interval.lower, axes)
+    hi = _collapse_contraction(interval.upper, axes)
+    padding = endpoint_matmul_padding(lo.shape[-1], lo.dtype)
+    q = jnp.asarray(padding, lo.dtype) * jnp.maximum(jnp.abs(lo), jnp.abs(hi))
+    return EndpointMatmulOperand(jnp.concatenate((lo, hi, q), axis=-1))
+
+
+def _endpoint_point_weights(point):
+    return jnp.maximum(point, 0), jnp.minimum(point, 0), jnp.abs(point)
+
+
+def _prepared_endpoint_matmul(operand, point, *, prepared_on_left, point_weights=None, **params):
+    """Enclose the exact dot of stored endpoints and point weights.
+
+    Let a=max(|lo|,|hi|), g=gamma_(3n), and h=1-u. Round κ/h upward
+    with κ=g/(1-g), giving q=fl((κ/h)*a)>=κ*a. For either sign-split
+    dot, disjoint supports of W+ and W- give sum(abs(terms)) <=
+    (a+q) @ abs(W). Hence the dot error is bounded by
+    g*(a+q) @ abs(W) <= q @ abs(W). The signed padding therefore
+    encloses both exact endpoints. This assumes full-precision
+    round-to-nearest products and accumulation without underflow
+    or overflow. FMA is permitted.
+    """
+    contract, batch = params["dimension_numbers"]
+    i = 0 if prepared_on_left else 1
+    j = 1 - i
+    if point_weights is None:
+        point_weights = _endpoint_point_weights(point)
+    plus, minus, magnitude = (_collapse_contraction(w, contract[j]) for w in point_weights)
+    n = magnitude.shape[-1]
+    if operand.components.shape[-1] != 3 * n:
+        raise ValueError("Prepared operand contraction length does not match consumer")
+    batch_axes = tuple(
+        tuple(axis - sum(c < axis for c in contract[k]) for axis in batch[k])
+        for k in (0, 1)
+    )
+    axes = [0, 0]
+    axes[i] = operand.components.ndim - 1
+    axes[j] = plus.ndim - 1
+    params = dict(params, dimension_numbers=((tuple(axes[:1]), tuple(axes[1:])), batch_axes))
+
+    def dot(first, second, padding):
+        weights = jnp.concatenate((first, second, padding), axis=-1)
+        args = (operand.components, weights) if prepared_on_left else (weights, operand.components)
+        return jax.lax.dot_general(*args, **params)
+
+    return Interval(dot(plus, minus, -magnitude), dot(minus, plus, magnitude))
 
 
 @_dispatch
@@ -1043,7 +1076,10 @@ def at_add(a: IntervalInput, indices: IndexInput, values: Numeric | IntervalInpu
 class _EndpointBackend:
     """Existing endpoint kernels; all floating-point formulas are unchanged."""
 
-    prepare_point = staticmethod(jnp.abs)
+    prepare_point = staticmethod(_endpoint_point_weights)
+    prepared_operand_type = EndpointMatmulOperand
+    prepare = staticmethod(_prepare_endpoints)
+    prepared_matmul = staticmethod(_prepared_endpoint_matmul)
 
     @staticmethod
     def warp_codec():

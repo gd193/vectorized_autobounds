@@ -147,7 +147,7 @@ def _dot_general_pushforward_fun(
                     else _value_range(rhs_intermediate, arithmetic)
                 )
                 value_range = interval_arithmetic.matrix_multiplication(
-                    lhs_range, rhs_range, point_weights=point_weights, **params
+                    lhs_range, rhs_range, **params
                 )
             return (IntermediateEnclosure(arithmetic._truncate_if_necessary(result), value_range),)
 

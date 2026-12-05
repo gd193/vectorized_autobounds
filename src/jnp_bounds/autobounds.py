@@ -231,8 +231,9 @@ def taylor_bounds(
                 else [None] * len(leaves)
             )
             for value, magnitude in zip(leaves, magnitudes, strict=True):
-                if magnitude is not None and (
-                    magnitude.shape != value.shape or magnitude.dtype != value.dtype
+                if any(
+                    weight.shape != value.shape or weight.dtype != value.dtype
+                    for weight in jax.tree.leaves(magnitude)
                 ):
                     raise ValueError("Prepared matrix must match parameter shape and dtype")
             flat_magnitudes.extend(magnitudes)

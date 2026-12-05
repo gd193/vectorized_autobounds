@@ -11,7 +11,7 @@ from jnp_bounds.primitives.composition import (
 )
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
-from .common.io.enclosures import value_range_layout
+from .common.io.enclosures import prepared_output_layout, value_range_layout
 from .common.io.intervals import interval_codec
 from .orchestration import build_composition_kernel as build_composition_kernel
 from .orchestration import build_cubic_bound_kernel as build_cubic_bound_kernel
@@ -123,7 +123,6 @@ def multiply_enclosures(a, b, region, *, degree):
     if region.dtype != a.dtype:
         raise TypeError("Coefficients and region must share a dtype")
     shape = jnp.broadcast_shapes(a.data_shape, b.data_shape)
-    like = a.interval_coeffs if a.data_shape == shape else b.interval_coeffs
     batch = prod(shape)
     codec = interval_codec(type(a.interval_coeffs))
     region_features, zl, zu = _region_storage(codec, region, shape)
@@ -212,6 +211,7 @@ def compose_enclosure(
     bias=None,
     supplied_range=None,
     return_value_range=False,
+    contraction_axes=(),
 ):
     """Launch the plan using coefficient-major input buffers and the input codec."""
     from jnp_bounds import interval_arithmetic as ia
@@ -285,6 +285,13 @@ def compose_enclosure(
             lower.reshape(stored[1], batch),
             upper.reshape(stored[1], batch),
         )
+    packed = bool(prepare_matmul and codec.packed_prepared)
+    addressing = ()
+    if packed:
+        axes = tuple(axis + int(batched) for axis in contraction_axes)
+        addressing, outer, length = prepared_output_layout(shape, axes)
+        if length != prepare_matmul:
+            raise ValueError("Packed output contraction length must match the plan")
     launch = build_composition_kernel(
         plan,
         batch,
@@ -292,23 +299,28 @@ def compose_enclosure(
         bias_size=bias_size,
         range_layout=range_layout,
         return_value_range=return_value_range,
+        prepared_addressing=addressing,
     )
     result = launch(*shared_inputs, *coeff_inputs)
-    r, lo, hi = result[:3]
-    image = Interval(*(x.reshape(shape) for x in result[3:])) if return_value_range else None
+    r = result[0]
+    output_count = 2 if packed else 3
+    image = Interval(*(x.reshape(shape) for x in result[output_count:])) if return_value_range else None
     if prepare_matmul:
+        backend = ia.get_interval_backend(codec.representation)
+        if packed:
+            components = (result[1].reshape(n, *outer, codec.prepared_components * length),)
+        else:
+            components = (*(x.reshape(n, *shape) for x in result[1:3]), prepare_matmul)
         output = PreparedMatmulPolynomial(
             r.reshape(num_real, *shape),
-            ia.get_interval_backend(codec.representation).prepared_operand_type(
-                lo.reshape(n, *shape), hi.reshape(n, *shape), prepare_matmul
-            ),
+            backend.prepared_operand_type(*components),
             dim=inner.dim,
             representation=codec.representation,
         )
     else:
         output = MixedIntervalPolynomial(
             r.reshape(num_real, *shape),
-            codec.rebuild(lo.reshape(n, *shape), hi.reshape(n, *shape)),
+            codec.rebuild(*(x.reshape(n, *shape) for x in result[1:3])),
             dim=dim,
         )
     return output, image

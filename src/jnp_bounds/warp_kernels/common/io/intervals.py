@@ -41,6 +41,20 @@ def _prepare_midpoint_radius(dtype, n):
     return prepare
 
 
+@cache
+def _prepare_endpoints(dtype, n):
+    interval = dtype_to_vec2_map[dtype]
+    components = wp.types.vector(length=3, dtype=dtype)
+    padding = ia.endpoint_matmul_padding(n, wp.dtype_to_jax(dtype))
+
+    @wp.func
+    def prepare(value: interval) -> components:
+        lo, hi = value[0], value[1]
+        return components(lo, hi, dtype(wp.static(padding)) * wp.max(wp.abs(lo), wp.abs(hi)))
+
+    return prepare
+
+
 @dataclass(frozen=True)
 class IntervalCodec:
     representation: type
@@ -51,6 +65,7 @@ class IntervalCodec:
     prepare_device: Callable | None = None
 
     device_functions: Callable = midpoint_radius_functions
+    packed_prepared: bool = False
 
 
     def coefficient_pack(self, dtype, n):
@@ -59,7 +74,10 @@ class IntervalCodec:
         return self.device_functions(dtype)[0] if self.requires_conversion else _identity_pack(dtype)
 
 
-ENDPOINT_CODEC = IntervalCodec(Interval, ia.endpoints, Interval)
+ENDPOINT_CODEC = IntervalCodec(
+    Interval, ia.endpoints, Interval, prepared_components=3,
+    prepare_device=_prepare_endpoints, packed_prepared=True,
+)
 MIDPOINT_RADIUS_CODEC = IntervalCodec(
     MidpointRadius,
     lambda value: (value.midpoint, value.radius),
