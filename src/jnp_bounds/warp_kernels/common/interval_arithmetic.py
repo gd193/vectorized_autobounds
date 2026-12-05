@@ -6,26 +6,6 @@ from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
 
 
 @cache
-def upper_fma(dtype):
-    """Outward upper endpoint of a scalar multiply-add."""
-    cuda, host, suffix = ("__fmaf_ru", "fmaf", "f") if dtype == wp.float32 else (
-        "__fma_ru", "fma", ""
-    )
-
-    @wp.func_native(f"""
-        #ifdef __CUDA_ARCH__
-        return {cuda}(a, b, c);
-        #else
-        auto value = {host}(a, b, c);
-        return a == 0 || b == 0 ? c : __builtin_nextafter{suffix}(value, INFINITY);
-        #endif
-    """)
-    def endpoint(a: dtype, b: dtype, c: dtype) -> dtype: ...
-
-    return endpoint
-
-
-@cache
 def interval_negative_function(dtype):
     interval = dtype_to_vec2_map[dtype]
 

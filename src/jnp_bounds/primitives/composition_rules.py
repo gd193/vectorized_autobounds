@@ -20,7 +20,9 @@ LOG = (
 SOFTPLUS = (
     Rule(
         2,
-        CompositionFactory(jax_math.sharp_scalar, hook="stationary", warp_dtypes=(np.float32,)),
+        CompositionFactory(
+            jax_math.sharp_scalar, hook="stationary", warp_dtypes=(np.float32,), warp_fast_math=True
+        ),
         (1,),
     ),
     Rule(
