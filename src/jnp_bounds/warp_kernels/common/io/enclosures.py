@@ -209,7 +209,6 @@ def prepared_output_layout(shape, axes):
 @cache
 def _packed_coefficient_writer(dtype, layout, batch, n, addressing, pack, contiguous):
     fixed, count = layout
-    real_t = wp.types.vector(length=fixed, dtype=dtype)
     top_t = wp.types.vector(length=2 * count, dtype=dtype)
     interval = dtype_to_vec2_map[dtype]
     arr = wp.array2d(dtype=dtype)
@@ -217,8 +216,7 @@ def _packed_coefficient_writer(dtype, layout, batch, n, addressing, pack, contig
     put = _contiguous_2d_store(dtype)
 
     @wp.func
-    def write(r: arr, packed: arr, unused: arr, real: real_t, top: top_t, tid: wp.int32):
-        wr(r, real, tid)
+    def write(packed: arr, unused: arr, top: top_t, tid: wp.int32):
         query = tid / wp.int32(wp.static(batch))
         idx = tid % wp.int32(wp.static(batch))
         if wp.static(len(addressing) > 0):
@@ -236,12 +234,15 @@ def _packed_coefficient_writer(dtype, layout, batch, n, addressing, pack, contig
             for i in range(wp.static(3)):
                 offset = column + wp.int32(wp.static(i*n))
                 if wp.static(contiguous):
-                    pos = wp.int64(row) * wp.int64(wp.static(3*batch)) + wp.int64(offset)
+                    # The column offset is nonnegative. Widen it without sign
+                    # extension; the row stride still uses a 64-bit index.
+                    pos = wp.int64(row) * wp.int64(wp.static(3 * batch))
+                    pos += wp.int64(wp.uint32(offset))
                     put(packed, pos, value[i])
                 else:
                     packed[row, offset] = value[i]
 
-    return write
+    return wr, write
 
 
 def coefficient_writer(
@@ -254,7 +255,7 @@ def coefficient_writer(
     prepare_matmul: int = 0,
     addressing: tuple = (),
 ) -> Any:
-    """Write register-local coefficients through the storage codec."""
+    """Return separate writers for fixed and codec-packed coefficients."""
     return _coefficient_writer(
         as_warp_dtype(dtype),
         layout,
@@ -276,7 +277,7 @@ def _coefficient_writer(
     prepare_matmul: int = 0,
     addressing: tuple = (),
 ) -> Any:
-    """Write coefficients using the codec's selected register packing function."""
+    """Specialize both stores to the layout and the selected register packing."""
     num_real, count = layout
     codec = interval_codec(interval_representation)
     pack = codec.coefficient_pack(dtype, prepare_matmul)
@@ -286,20 +287,18 @@ def _coefficient_writer(
     wr = array_writer(num_real, dtype, batch, contiguous=contiguous)
     wa = array_writer(count, dtype, batch, stride=2, contiguous=contiguous)
     wb = array_writer(count, dtype, batch, stride=2, offset=1, contiguous=contiguous)
-    real_t = wp.types.vector(length=num_real, dtype=dtype)
     top_t = wp.types.vector(length=2 * count, dtype=dtype)
     arr = wp.array2d(dtype=dtype)
 
     @wp.func
-    def write(r: arr, al: arr, au: arr, real: real_t, top: top_t, tid: wp.int32):
-        wr(r, real, tid)
+    def write(al: arr, au: arr, top: top_t, tid: wp.int32):
         for k in range(wp.static(count)):
             value = pack(interval(top[2 * k], top[2 * k + 1]))
             top[2 * k] = value[0]
             top[2 * k + 1] = value[1]
         wa(al, top, tid)
         wb(au, top, tid)
-    return write
+    return wr, write
 
 
 def interval_writer(

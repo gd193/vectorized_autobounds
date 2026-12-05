@@ -201,3 +201,18 @@ def test_prepared_matmul_contract(dtype):
     g, h = n * u / (1 - n * u), 1 - u
     assert (1 - g) * h * h * F(float(alpha)) >= g
     assert (1 - g) * h * h * F(float(beta)) >= 1
+
+
+@pytest.mark.no_required_axes
+def test_endpoint_matmul_with_dot_batch_axis():
+    """The packed contraction preserves the dot's batch and free axes."""
+    dtype = np.float32
+    lo = jnp.arange(12, dtype=dtype).reshape(2, 3, 2) * dtype(0.25) - dtype(1.5)
+    hi = lo + dtype(0.5)
+    w = jnp.arange(16, dtype=dtype).reshape(2, 2, 4) * dtype(0.125) - dtype(1)
+    dims = (((2,), (1,)), ((0,), (0,)))
+    result = jax.jit(lambda a, b: ia.matrix_multiplication(a, b, dimension_numbers=dims))(
+        ia.from_endpoints(lo, hi), w
+    )
+    for batch in range(2):
+        _assert_exact(result[batch], lo[batch], hi[batch], w[batch])

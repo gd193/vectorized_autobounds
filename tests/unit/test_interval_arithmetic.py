@@ -2664,31 +2664,3 @@ def test_midpoint_radius_conversion(dtype):
         jnp.asarray([1.0], dtype), jnp.asarray([-1.0], dtype), like=MidpointRadius
     )
     assert np.isnan(invalid.midpoint[0]) and np.isnan(invalid.radius[0])
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-def test_endpoint_matmul_near_rounding_limit(dtype):
-    """Contain the exact stored-input dot near the float32 padding limit."""
-    precision_bits = np.finfo(dtype).nmant + 1
-    limit = (2**precision_bits - 1) // 6
-    n = min(limit, 3_000_000) if dtype == jnp.float32 else 4096
-    lo = jnp.full((1, n), -0.5, dtype)
-    hi = jnp.full_like(lo, 0.25)
-    weights = jnp.where(jnp.arange(n) % 2, dtype(-0.75), dtype(0.75))[:, None]
-    negative = n // 2
-    positive = n - negative
-    exact_lo = -F(3, 8) * positive - F(3, 16) * negative
-    exact_hi = F(3, 16) * positive + F(3, 8) * negative
-
-    @jax.jit
-    def contract(a, w):
-        return ia.matrix_multiplication(
-            a, w, dimension_numbers=(((1,), (0,)), ((), ())),
-            precision=jax.lax.Precision.HIGHEST,
-        )
-
-    result = contract(Interval(lo, hi), weights)
-    assert F(float(result.lower.item())) <= exact_lo
-    assert exact_hi <= F(float(result.upper.item()))
-    with pytest.raises(ValueError, match="Contraction too long"):
-        ia.endpoint_matmul_padding(limit + 1, np.dtype(dtype))

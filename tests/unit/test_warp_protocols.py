@@ -256,12 +256,8 @@ def test_warp_plan_owns_affine_eligibility(dtype, degree, dim):
         bias_plan = dispatch.plan("softplus", packed, selection, has_bias=True)
         assert bias_plan.has_bias
         options = {"has_bias": True, "prepare_matmul": 2, "compute_dtype": dtype}
-        if codec is MidpointRadius:
-            dot_plan = dispatch.plan("softplus", packed, selection, **options)
-            build_composition_kernel(dot_plan, 4, bias_size=1)
-        else:
-            with pytest.raises(NotImplementedError, match="affine epilogue"):
-                dispatch.plan("softplus", packed, selection, **options)
+        dot_plan = dispatch.plan("softplus", packed, selection, **options)
+        build_composition_kernel(dot_plan, 4, bias_size=1)
         other = jnp.float64 if dtype == jnp.float32 else jnp.float32
         with pytest.raises(ValueError, match="mixed precision"):
             dispatch.plan("softplus", packed, selection, has_bias=True, compute_dtype=other)

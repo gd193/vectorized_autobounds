@@ -223,7 +223,7 @@ def _build_composition_kernel(
 
     codec = interval_codec(interval_representation)
     packed_output = bool(prepare_matmul and codec.packed_prepared)
-    store = coefficient_writer(
+    store_fixed, store_top = coefficient_writer(
         dtype,
         layout,
         batch,
@@ -255,9 +255,10 @@ def _build_composition_kernel(
     ):
         real, top, lo, hi, admitted = load(zl, zu, in_r, al, au, bias, actual_l, actual_u, tid)
         output, value_range = compose_thread(enclosure(real, top), box(lo, hi), admitted)
+        store_fixed(out_r, output.fixed, tid)
         if wp.static(return_value_range):
             store_range(out_y_l, out_y_u, value_range, tid)
-        store(out_r, out_top_a, out_top_b, output.fixed, output.remainder, tid)
+        store_top(out_top_a, out_top_b, output.remainder, tid)
 
     separate_real = stored[0] != num_real
     argnames = shared
@@ -415,7 +416,7 @@ def _build_stage_kernel(
             write(lower, upper, apply(r1, a1, lo, hi), tid)
     else:
         read_b, column_b = reads[1], maps[1]
-        write = coefficient_writer(dtype, stage.output, batch, **storage)
+        write_fixed, write_top = coefficient_writer(dtype, stage.output, batch, **storage)
         fixed, count = stage.output
         shapes = {"out_r": (fixed, batch), "out_l": (count, batch), "out_u": (count, batch)}
 
@@ -438,7 +439,8 @@ def _build_stage_kernel(
             r2, a2 = read_b(br, bl, bu, column_b(tid))
             lo, hi = read_region(zl, zu, region_column(tid))
             real, top = apply(r1, a1, r2, a2, lo, hi)
-            write(out_r, out_l, out_u, real, top, tid)
+            write_fixed(out_r, real, tid)
+            write_top(out_l, out_u, top, tid)
 
     unary = stage.output is None
     name = "unary_interval_stage" if unary else "binary_enclosure_stage"

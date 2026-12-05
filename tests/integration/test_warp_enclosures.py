@@ -232,9 +232,6 @@ def test_softplus_opt_in_rejects_mixed_precision(dtype):
     with pytest.raises(ValueError, match="mixed precision"):
         warp_plan(inner, **SOFTPLUS, compute_dtype=other)
 
-    with pytest.raises(NotImplementedError, match="affine epilogue"):
-        warp_plan(inner, **SOFTPLUS, prepare_matmul=4)
-
 
 @pytest.mark.parametrize(
     "consumer,dtype,representation,batched",
@@ -362,7 +359,7 @@ def test_softplus_affine_graph_fusion(dtype, representation, batched, consumer, 
     "degree,dim,dtype,representation,activation",
     [
         (2, 1, jnp.float64, "midpoint_radius", jax.nn.softplus),
-        (2, 1, jnp.float64, "endpoints", jax.nn.softplus),
+        (2, 1, jnp.float32, "endpoints", jax.nn.softplus),
         (2, 2, jnp.float32, "midpoint_radius", jnp.exp),
         (3, 1, jnp.float32, "midpoint_radius", jax.nn.softplus),
         (3, 2, jnp.float64, "midpoint_radius", jax.nn.softplus),

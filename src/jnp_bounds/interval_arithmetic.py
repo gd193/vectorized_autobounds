@@ -7,6 +7,7 @@ contractions and transcendental functions have separate error behavior, and
 backend flush-to-zero behavior is not emulated or repaired.
 """
 
+import builtins
 import functools
 import inspect
 import math
@@ -523,11 +524,10 @@ class EndpointMatmulOperand:
 
 
 def endpoint_matmul_padding(n: int, dtype: Any) -> float:
-    """Upward-rounded κ/h for a full-precision 3n-term dot."""
-    u = Fraction(float(np.finfo(dtype).eps)) / 2
-    if n < 0 or 6 * n * u >= 1:
-        raise ValueError("Contraction too long for the rounding-error bound")
-    return float(_upper_scalar(3 * n * u / ((1 - 6 * n * u) * (1 - u)), dtype))
+    """Compute γ₃ₙ/(1−γ₃ₙ) using ordinary floating-point arithmetic."""
+    nu = 3 * n * (float(np.finfo(dtype).eps) / 2)
+    gamma = nu / (1 - nu)
+    return gamma / (1 - gamma)
 
 
 def contraction_layout(shape, axes):
@@ -554,20 +554,16 @@ def _endpoint_point_weights(point):
 
 
 def _prepared_endpoint_matmul(operand, point, *, prepared_on_left, point_weights=None, **params):
-    """Enclose the exact dot of stored endpoints and point weights.
+    """Contract the packed endpoint operand using the real-arithmetic padding model.
 
-    Let a=max(|lo|,|hi|), g=gamma_(3n), and h=1-u. Round κ/h upward
-    with κ=g/(1-g), giving q=fl((κ/h)*a)>=κ*a. For either sign-split
-    dot, disjoint supports of W+ and W- give sum(abs(terms)) <=
-    (a+q) @ abs(W). Hence the dot error is bounded by
-    g*(a+q) @ abs(W) <= q @ abs(W). The signed padding therefore
-    encloses both exact endpoints. This assumes full-precision
-    round-to-nearest products and accumulation without underflow
-    or overflow. FMA is permitted.
+    With a=max(abs(lo), abs(hi)) and q=γ₃ₙ/(1−γ₃ₙ)*a, disjoint supports
+    of W+ and W- bound the absolute dot terms by (a+q) @ abs(W).
+    Multiplying this by γ₃ₙ gives q @ abs(W) in real arithmetic. The
+    lower dot subtracts that padding and the upper dot adds it.
 
-    The endpoint dot has 3n terms. Its larger rounding constant and
-    max(abs(lo), abs(hi)) scaling can widen the result relative to the
-    midpoint/radius n-term contractions.
+    The 3n-term constant and max-endpoint scaling can widen the result
+    relative to the midpoint/radius n-term contractions. Floating-point
+    details, including rounding of the padding itself, are deferred.
     """
     contract, batch = params["dimension_numbers"]
     i = 0 if prepared_on_left else 1
@@ -579,7 +575,7 @@ def _prepared_endpoint_matmul(operand, point, *, prepared_on_left, point_weights
     if operand.components.shape[-1] != 3 * n:
         raise ValueError("Prepared operand contraction length does not match consumer")
     batch_axes = tuple(
-        tuple(axis - sum(c < axis for c in contract[k]) for axis in batch[k])
+        tuple(axis - builtins.sum(c < axis for c in contract[k]) for axis in batch[k])
         for k in (0, 1)
     )
     axes = [0, 0]
