@@ -87,7 +87,6 @@ def _group_kernel(
     argnames,
     aliases=None,
     *,
-    module_options=None,
     features=1,
     unroll_features=True,
     radius_output=None,
@@ -132,9 +131,7 @@ def _group_kernel(
     for formal, actual in zip(buffers, operands, strict=True):
         namespace[f"type_{actual}"] = thread.input_types[formal]
     exec(compile(source, filename, "exec", dont_inherit=True), namespace)
-    return wp.kernel(
-        enable_backward=False, module="unique", grid_stride=False, module_options=module_options
-    )(namespace[name])
+    return wp.kernel(enable_backward=False, module="unique", grid_stride=False)(namespace[name])
 
 
 def _compact_output(dtype, count, features, output, store_radius):
@@ -188,7 +185,6 @@ def build_composition_kernel(
         region_radius_features if region_codec.compact else 1,
         range_layout,
         return_value_range,
-        composition.factory.warp_fast_math,
     )
 
 
@@ -211,7 +207,6 @@ def _build_composition_kernel(
     region_radius_features,
     range_layout,
     return_value_range,
-    fast_math,
 ):
     from .composition.nodes import layout as register_layout
 
@@ -342,10 +337,7 @@ def _build_composition_kernel(
     if codec.compact:
         writer = array_writer(n, dtype, groups, contiguous=contiguous)
         reduction = _compact_output(dtype, n, features, "au", writer)
-    kernel = _group_kernel(
-        "compose_kernel", compose_one, argnames, aliases,
-        module_options={"fast_math": fast_math}, **reduction,
-    )
+    kernel = _group_kernel("compose_kernel", compose_one, argnames, aliases, **reduction)
     launch = wrap_ffi(kernel, (groups,), outputs, contiguous, output_only_shapes=shapes or None)
     return launch
 

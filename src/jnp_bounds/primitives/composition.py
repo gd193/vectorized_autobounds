@@ -49,7 +49,6 @@ class CompositionFactory:
     candidates: tuple[str, ...] = ()
     # An empty tuple inherits the provider's scalar Warp dtype capabilities.
     warp_dtypes: tuple[type, ...] = ()
-    warp_fast_math: bool = False
 
     def supports_warp(self, dtype) -> bool:
         return self.has_warp and (

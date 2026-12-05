@@ -1,13 +1,19 @@
-"""Small device functions shared by the scalar primitive enclosures.
-
-Each is the exact expression the primitives wrote inline, so using it changes
-no rounding: Warp inlines device functions and the arithmetic is unchanged.
-"""
+"""Small device functions shared by the scalar primitive enclosures."""
 
 from functools import cache
 from typing import Any
 
 import warp as wp
+
+
+@wp.func_native("""
+    #ifdef __CUDA_ARCH__
+    return __fdividef(a, b);
+    #else
+    return a / b;
+    #endif
+""")
+def fast_divide_f32(a: wp.float32, b: wp.float32) -> wp.float32: ...
 
 
 @cache

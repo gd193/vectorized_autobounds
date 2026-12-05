@@ -6,13 +6,14 @@ import numpy as np
 import warp as wp
 
 from jnp_bounds.primitive_constants import softplus as source
-from jnp_bounds.warp_kernels.common.scalar_math import horner_function
+from jnp_bounds.warp_kernels.common.scalar_math import fast_divide_f32, horner_function
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 
 
 @cache
-def _softplus_quadratic_core(dtype: type) -> wp.Function:
+def _softplus_quadratic_core(dtype: type, *, fast_division: bool = False) -> wp.Function:
     log1p, _ = transcendentals(dtype)
+    divide = fast_divide_f32 if fast_division else wp.div
     info = np.finfo(np.float32 if dtype == wp.float32 else np.float64)
     ac, bc = source._coeffs(np.dtype(info.dtype))
     a_series, b_series = horner_function(dtype, ac), horner_function(dtype, bc)
@@ -29,7 +30,7 @@ def _softplus_quadratic_core(dtype: type) -> wp.Function:
             if z >= dtype(0):
                 v = (dtype(1) - s) * ez
             delta = wp.max(z, dtype(0)) + log1p(v)
-            value = (delta / t - s) / t
+            value = divide(divide(delta, t) - s, t)
             k = dtype(source._K_DIRECT)
         else:
             a = a_series(t)
@@ -40,7 +41,7 @@ def _softplus_quadratic_core(dtype: type) -> wp.Function:
             b = b_series(v)
             ltail = v * b
             w = (dtype(1) - s) - s * t * (dtype(0.5) + atail) * (dtype(1) + u)
-            value = s * w / dtype(2) + s * atail + g * g * ltail
+            value = divide(s * w, dtype(2)) + s * atail + g * g * ltail
         return value, k
 
     return q_on_form
