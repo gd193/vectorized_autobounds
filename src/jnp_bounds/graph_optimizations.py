@@ -18,7 +18,7 @@ from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.primitives import bindings, dispatch
 from jnp_bounds.tracing import Graph, Operation
-from jnp_bounds.types import IntermediateEnclosure, Interval
+from jnp_bounds.types import IntermediateEnclosure, IntervalRep
 
 if TYPE_CHECKING:
     from jnp_bounds.interpreter import Context, Value
@@ -116,7 +116,7 @@ def _candidate(
         prepare_size = 0
         axes = ()
         contract = None
-        image_contract: Callable[[Interval], Interval] | None = None
+        image_contract: Callable[[IntervalRep], IntervalRep] | None = None
         if dot is not None:
             assert point_index is not None
             weight = values[-1]
@@ -145,18 +145,18 @@ def _candidate(
                 **params,
             )
 
-            def contract_image(image: Interval) -> Interval:
+            def contract_image(image: IntervalRep) -> IntervalRep:
                 lhs, rhs = (image, point) if point_index == 1 else (point, image)
                 return cast(
-                    Interval,
-                    ia.matrix_multiplication(lhs, rhs, **params),
+                    IntervalRep,
+                    ia.matrix_multiplication(lhs, rhs, point_weights=weight.point_weights, **params),
                 )
 
             image_contract = contract_image
 
         supplied_range = inner_value.intermediate.trust_region
         if bias is not None and supplied_range is not None:
-            supplied_range = ia.add(Interval(*ia.endpoints(supplied_range)), Interval(bias, bias))
+            supplied_range = ia.add(supplied_range, bias)
         try:
             selected = dispatch.plan(
                 binding.primitive,

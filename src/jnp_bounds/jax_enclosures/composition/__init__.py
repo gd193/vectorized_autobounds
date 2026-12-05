@@ -178,6 +178,6 @@ def bind(binding, implementation):
         )
         if output_range is None:
             output_range = parts(poly, X, None, degree=binding.degree).U
-        return poly, output_range
+        return poly, restore_storage(output_range, storage)
 
     return compose

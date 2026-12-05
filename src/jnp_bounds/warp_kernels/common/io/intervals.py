@@ -68,6 +68,9 @@ class IntervalCodec:
     packed_prepared: bool = False
 
 
+    def unpack(self, dtype):
+        return self.device_functions(dtype)[1] if self.requires_conversion else _identity_pack(dtype)
+
     def coefficient_pack(self, dtype, n):
         if n:
             return self.prepare_device(dtype, n)

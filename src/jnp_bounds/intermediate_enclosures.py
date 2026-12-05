@@ -80,7 +80,7 @@ def constant_intermediate_enclosure(
         enclosure=MixedIntervalPolynomial(
             jnp.expand_dims(val, axis=0), interval_arithmetic.from_point(empty, like=like), dim=dim
         ),
-        trust_region=Interval(val, val),
+        trust_region=interval_arithmetic.from_point(val, like=like),
     )
 
 
@@ -134,7 +134,9 @@ def _dot_general_pushforward_fun(
             value_range = None
             varying = rhs_intermediate if lhs_is_point else lhs_intermediate
             if need_range and lhs_is_point and rhs.num_coeffs == rhs.num_real_coeffs == 1:
-                value_range = Interval(result.real_coeffs[0], result.real_coeffs[0])
+                value_range = interval_arithmetic.from_point(
+                    result.real_coeffs[0], like=result.interval_coeffs
+                )
             elif need_range and varying.trust_region is not None:
                 lhs_range = (
                     lhs.real_coeffs[0]
@@ -147,7 +149,7 @@ def _dot_general_pushforward_fun(
                     else _value_range(rhs_intermediate, arithmetic)
                 )
                 value_range = interval_arithmetic.matrix_multiplication(
-                    lhs_range, rhs_range, **params
+                    lhs_range, rhs_range, point_weights=point_weights, **params
                 )
             return (IntermediateEnclosure(arithmetic._truncate_if_necessary(result), value_range),)
 
@@ -171,7 +173,7 @@ def _value_range(intermediate, arithmetic):
     value = intermediate.trust_region
     if value is None:
         return arithmetic.value_range(intermediate.enclosure)
-    return Interval(*interval_arithmetic.endpoints(value))
+    return value
 
 
 def _elementwise_pushforward_fun(

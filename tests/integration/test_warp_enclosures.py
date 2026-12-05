@@ -684,7 +684,7 @@ def test_generalized_activation_graph_fusion(
     polynomial = MixedIntervalPolynomial(real, interval, dim=dim)
     center = jnp.broadcast_to(center, features)
     # Independent range information survives the bias and reaches composition.
-    supplied = Interval(center - dtype(0.11), center + dtype(0.11))
+    supplied = ia.from_endpoints(center - dtype(0.11), center + dtype(0.11), like=box)
 
     def network(w, b, x):
         activated = activation(b + x if with_bias else x)

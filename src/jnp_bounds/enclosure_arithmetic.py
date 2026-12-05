@@ -212,7 +212,7 @@ class TaylorEnclosureArithmetic:
     def value_range(self, enclosure):
         """Polynomial-derived value range when no independent interval is available."""
         result = ipoly.enclose_in_trust_region(enclosure, self.trust_region, 0).interval_coeffs[0]
-        return interval_arithmetic.from_endpoints(*interval_arithmetic.endpoints(result))
+        return result
 
     def get_elementwise_fun(
         self,

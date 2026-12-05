@@ -216,7 +216,7 @@ def compose_enclosure(
     """Launch the plan using coefficient-major input buffers and the input codec."""
     from jnp_bounds import interval_arithmetic as ia
     from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
-    from jnp_bounds.types import Interval, MixedIntervalPolynomial
+    from jnp_bounds.types import MixedIntervalPolynomial
 
     composition = plan.composition
     degree = composition.degree
@@ -276,7 +276,9 @@ def compose_enclosure(
         if supplied_range.dtype != dtype:
             raise TypeError("Supplied value range must have the coefficient dtype")
         range_layout = value_range_layout(supplied_range.shape, shape)
-        shared_inputs += tuple(endpoint.reshape(1, -1) for endpoint in ia.endpoints(supplied_range))
+        if type(supplied_range) is not codec.representation:
+            raise TypeError("Supplied range must use the coefficient interval representation")
+        shared_inputs += tuple(component.reshape(1, -1) for component in codec.components(supplied_range))
     real = inner.real_coeffs.reshape(stored[0], batch)
     coeff_inputs = (real,)
     if stored[1]:
@@ -304,7 +306,7 @@ def compose_enclosure(
     result = launch(*shared_inputs, *coeff_inputs)
     r = result[0]
     output_count = 2 if packed else 3
-    image = Interval(*(x.reshape(shape) for x in result[output_count:])) if return_value_range else None
+    image = codec.rebuild(*(x.reshape(shape) for x in result[output_count:])) if return_value_range else None
     if prepare_matmul:
         backend = ia.get_interval_backend(codec.representation)
         if packed:

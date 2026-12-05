@@ -211,6 +211,6 @@ formulas operate on register endpoints and never inspect storage fields.
 
 Registration and factory caches run during Python construction/tracing. GPU work
 uses concrete calls, with one FFI call per composition, including eligible affine
-epilogues. The graph requests the image endpoints for downstream operations and
+epilogues. The graph requests the primitive image in the active codec for downstream operations and
 trace hooks. Terminal TaylorBounds outputs omit those buffers.
 Use offline PTX and register checks when modifying kernels.

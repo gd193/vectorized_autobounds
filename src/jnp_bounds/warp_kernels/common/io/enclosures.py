@@ -167,17 +167,21 @@ def value_range_layout(shape, target):
     return tuple(reversed(axes))
 
 
-def value_range_reader(dtype, batch, layout, *, contiguous=False):
-    return _value_range_reader(as_warp_dtype(dtype), int(batch), layout, contiguous)
+def value_range_reader(dtype, batch, layout, *, interval_representation, contiguous=False):
+    return _value_range_reader(
+        as_warp_dtype(dtype), int(batch), layout,
+        interval_codec(interval_representation).representation, contiguous,
+    )
 
 
 @cache
-def _value_range_reader(dtype, batch, layout, contiguous):
+def _value_range_reader(dtype, batch, layout, representation, contiguous):
     columns = prod(size for _, size in layout)
     read_one = array_reader(1, dtype, columns, contiguous=contiguous)
     one_t = wp.types.vector(length=1, dtype=dtype)
     interval = dtype_to_vec2_map[dtype]
     arr = wp.array2d(dtype=dtype)
+    unpack = interval_codec(representation).unpack(dtype)
 
     @wp.func
     def read(lower: arr, upper: arr, tid: wp.int32) -> interval:
@@ -188,7 +192,7 @@ def _value_range_reader(dtype, batch, layout, contiguous):
                 stride, size = wp.static(layout[axis][0]), wp.static(layout[axis][1])
                 index = index * size + (tid / stride) % size
         lo, hi = read_one(lower, one_t(), index), read_one(upper, one_t(), index)
-        return interval(lo[0], hi[0])
+        return unpack(interval(lo[0], hi[0]))
 
     return read
 

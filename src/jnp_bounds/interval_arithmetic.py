@@ -551,6 +551,10 @@ def _prepared_endpoint_matmul(operand, point, *, prepared_on_left, point_weights
     encloses both exact endpoints. This assumes full-precision
     round-to-nearest products and accumulation without underflow
     or overflow. FMA is permitted.
+
+    The endpoint dot has 3n terms. Its larger rounding constant and
+    max(abs(lo), abs(hi)) scaling can widen the result relative to the
+    midpoint/radius n-term contractions.
     """
     contract, batch = params["dimension_numbers"]
     i = 0 if prepared_on_left else 1

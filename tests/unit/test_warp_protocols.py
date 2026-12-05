@@ -980,7 +980,9 @@ def test_enclosure_io_cache_keys_are_canonical():
         read_or_write = factory(jnp.float32, *args, interval_representation="midpoint_radius")
         assert read_or_write is factory(wp.float32, *args, interval_representation=MidpointRadius)
         assert read_or_write is not factory(wp.float32, *args, interval_representation=Interval)
-    assert value_range_reader(jnp.float32, 6, ()) is value_range_reader(wp.float32, 6, ())
+    assert value_range_reader(
+        jnp.float32, 6, (), interval_representation=Interval
+    ) is value_range_reader(wp.float32, 6, (), interval_representation=Interval)
 
 
 @pytest.mark.parametrize("contiguous", [False, True])

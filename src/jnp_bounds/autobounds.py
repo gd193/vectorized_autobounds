@@ -329,10 +329,10 @@ def taylor_bounds(
                 interpreter.Value(
                     IntermediateEnclosure(
                         identity_enclosure(x0),
-                        Interval(*interval_arithmetic.endpoints(x_trust_region))
+                        x_trust_region
                         if x_trust_region is not None
                         else interval_arithmetic.add(
-                            Interval(*interval_arithmetic.endpoints(trust_region)), x0
+                            trust_region, x0
                         ),
                     ),
                     mapped=batched,

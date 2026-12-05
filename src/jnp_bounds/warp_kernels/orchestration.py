@@ -181,7 +181,10 @@ def _build_composition_kernel(
             contiguous=contiguous,
         )
         read_range = (
-            value_range_reader(dtype, batch, range_layout, contiguous=contiguous)
+            value_range_reader(
+                dtype, batch, range_layout, interval_representation=interval_representation,
+                contiguous=contiguous,
+            )
             if range_layout is not None
             else None
         )
@@ -230,7 +233,7 @@ def _build_composition_kernel(
         addressing=prepared_addressing,
     )
     store_range = (
-        interval_writer(dtype, batch, interval_representation=Interval, contiguous=contiguous)
+        interval_writer(dtype, batch, interval_representation=interval_representation, contiguous=contiguous)
         if return_value_range else None
     )
     @wp.func
