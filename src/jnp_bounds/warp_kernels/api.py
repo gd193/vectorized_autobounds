@@ -9,9 +9,10 @@ from jnp_bounds.primitives.composition import (
     supports_coefficient_layout,
     working_coefficient_layout,
 )
+from jnp_bounds.types import Interval
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
-from .common.io.enclosures import prepared_output_layout, value_range_layout
+from .common.io.enclosures import value_range_layout
 from .common.io.intervals import interval_codec
 from .orchestration import build_composition_kernel as build_composition_kernel
 from .orchestration import build_cubic_bound_kernel as build_cubic_bound_kernel
@@ -77,9 +78,9 @@ def _operand(poly, codec, width: int):
 
 
 def _region_components(codec, region):
-    from jnp_bounds import interval_arithmetic as ia
-
-    return codec.components(ia.convert(region, codec.representation))
+    if type(region) is not codec.representation:
+        raise TypeError("Region must use the coefficient interval representation")
+    return codec.components(region)
 
 
 def _region_storage(codec, region, shape, *, batched=False):
@@ -160,8 +161,6 @@ def polynomial_range(poly, lower, upper, *, batched=False):
     [B, D] with batched=True: every column over every box, [B, *data_shape],
     without broadcasting the polynomial.
     """
-    from jnp_bounds.types import Interval
-
     from .common.degree_reduction import range_stage
 
     if lower.shape != upper.shape or lower.ndim < 1 or (batched and lower.ndim != 2):
@@ -175,16 +174,15 @@ def polynomial_range(poly, lower, upper, *, batched=False):
         raise TypeError("Coefficients and box must share a dtype")
     shape, columns = poly.data_shape, prod(poly.data_shape)
     codec = interval_codec(type(poly.interval_coeffs))
-    zl, zu = _region_components(codec, Interval(lower, upper))
     if batched:
         batch, poly_columns, region = (
             lower.shape[0] * columns,
             ("tiled", columns),
             ("shared", columns),
         )
-        zl, zu = zl.T, zu.T
+        zl, zu = lower.T, upper.T
     else:
-        region_features, zl, zu = _region_columns(zl, zu, shape)
+        region_features, zl, zu = _region_columns(lower, upper, shape)
         batch, poly_columns, region = columns, ("shared", 1), ("shared", region_features)
     arrays, layout = _operand(poly, codec, columns)
     kernel = build_stage_kernel(
@@ -196,6 +194,7 @@ def polynomial_range(poly, lower, upper, *, batched=False):
         (poly_columns,),
         region,
         interval_representation=codec.representation,
+        region_representation=Interval,
     )
     lo, hi = kernel(zl, zu, *arrays)
     out_shape = (lower.shape[0], *shape) if batched else shape
@@ -211,7 +210,6 @@ def compose_enclosure(
     bias=None,
     supplied_range=None,
     return_value_range=False,
-    contraction_axes=(),
 ):
     """Launch the plan using coefficient-major input buffers and the input codec."""
     from jnp_bounds import interval_arithmetic as ia
@@ -220,7 +218,6 @@ def compose_enclosure(
 
     composition = plan.composition
     degree = composition.degree
-    prepare_matmul = plan.prepare_matmul
     # Metadata-only checks run while constructing/tracing the call. No validation
     # kernels or device-side dispatch are introduced at the FFI boundary.
     if inner.basis != "monomial":
@@ -287,13 +284,11 @@ def compose_enclosure(
             lower.reshape(stored[1], batch),
             upper.reshape(stored[1], batch),
         )
-    packed = bool(prepare_matmul and codec.packed_prepared)
-    addressing = ()
-    if packed:
-        axes = tuple(axis + int(batched) for axis in contraction_axes)
-        addressing, outer, length = prepared_output_layout(shape, axes)
-        if length != prepare_matmul:
-            raise ValueError("Packed output contraction length must match the plan")
+    contraction = plan.contraction
+    query_shape = shape[:1] if batched else ()
+    if contraction is not None and contraction.data_shape != shape[len(query_shape):]:
+        raise ValueError("Prepared contraction shape must match the polynomial data")
+    packed = contraction is not None and codec.packed_prepared
     launch = build_composition_kernel(
         plan,
         batch,
@@ -301,18 +296,24 @@ def compose_enclosure(
         bias_size=bias_size,
         range_layout=range_layout,
         return_value_range=return_value_range,
-        prepared_addressing=addressing,
     )
     result = launch(*shared_inputs, *coeff_inputs)
     r = result[0]
     output_count = 2 if packed else 3
     image = codec.rebuild(*(x.reshape(shape) for x in result[output_count:])) if return_value_range else None
-    if prepare_matmul:
+    if contraction is not None:
         backend = ia.get_interval_backend(codec.representation)
         if packed:
-            components = (result[1].reshape(n, *outer, codec.prepared_components * length),)
+            width = codec.prepared_components * contraction.size
+            coefficient_contraction = ia.ContractionSpec(
+                (n, *contraction.data_shape), tuple(axis + 1 for axis in contraction.axes)
+            )
+            components = (
+                result[1].reshape(n, *query_shape, *contraction.outer_shape, width),
+                coefficient_contraction,
+            )
         else:
-            components = (*(x.reshape(n, *shape) for x in result[1:3]), prepare_matmul)
+            components = (*(x.reshape(n, *shape) for x in result[1:3]), contraction.size)
         output = PreparedMatmulPolynomial(
             r.reshape(num_real, *shape),
             backend.prepared_operand_type(*components),

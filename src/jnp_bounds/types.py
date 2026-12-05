@@ -44,10 +44,8 @@ class IntervalRep(Protocol):
     Native arithmetic and endpoint conversion belong to its registered backend
     in ``interval_arithmetic``. No endpoint storage is required by this contract.
 
-    Dynamic leaves share the logical dtype. Aligned representations also share
-    the logical shape; compact representations document their storage axes and
-    validate them in their backend. Leading query/coefficient vmaps preserve
-    those axes; mapping a compressed vector axis requires an aligned view.
+    Dynamic leaves share the logical shape and dtype. Query and coefficient
+    axes are mapped identically across leaves.
     """
 
     @property

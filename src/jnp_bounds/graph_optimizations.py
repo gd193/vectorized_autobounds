@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -113,8 +112,7 @@ def _candidate(
         except NotImplementedError:
             return None
 
-        prepare_size = 0
-        axes = ()
+        contraction = None
         contract = None
         image_contract: Callable[[IntervalRep], IntervalRep] | None = None
         if dot is not None:
@@ -131,8 +129,8 @@ def _candidate(
             params = dot.eqns[0].params
             axes = params["dimension_numbers"][0][1 - point_index]
             input_shape = cast(ShapedArray, activation.outvars[0].aval).shape
-            prepare_size = math.prod(input_shape[axis] for axis in axes)
-            if not prepare_size:
+            contraction = ia.ContractionSpec(input_shape, axes)
+            if not contraction.size:
                 return None
             point = point_poly.real_coeffs[0]
             contract = partial(
@@ -165,13 +163,13 @@ def _candidate(
                 binding.params,
                 has_bias=bias is not None,
                 compute_dtype=arithmetic.compute_dtype(inner.dtype),
-                prepare_matmul=prepare_size,
+                contraction=contraction,
             )
         except NotImplementedError:
             return None
         result, image = selected.launch(
             inner, context.region, supplied_range, bias=bias, batched=mapped,
-            return_value_range=need_range, contraction_axes=axes,
+            return_value_range=need_range,
         )
         if contract is not None:
             result = (

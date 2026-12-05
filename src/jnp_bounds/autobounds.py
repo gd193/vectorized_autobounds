@@ -136,8 +136,9 @@ def taylor_bounds(
 
         ``params`` may be any pytree; it is flattened to leaves before being
         handed to the bound walk. For repeated queries, pass
-        ``prepare_parameters(params, interval_representation=...)`` in place of ``params`` to reuse absolute
-        matrices. Prepare outside JIT and rebuild when parameters change.
+        ``prepare_parameters(params, interval_representation=...)`` in place of
+        ``params`` to reuse the representation's point-weight operands. Prepare
+        outside JIT and rebuild when parameters change.
       max_degree: the maximum degree TaylorEnclosure for the returned function
       precision_mode: only meaningful for Warp implementations. One of:
 

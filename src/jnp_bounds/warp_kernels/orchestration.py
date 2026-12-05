@@ -2,6 +2,7 @@
 
 import linecache
 from functools import cache
+from math import prod
 from typing import Any
 
 import warp as wp
@@ -17,6 +18,7 @@ from jnp_bounds.warp_kernels.common.io.enclosures import (
     coefficient_reader,
     coefficient_writer,
     interval_writer,
+    prepared_output_addressing,
     region_reader,
     value_range_reader,
 )
@@ -64,14 +66,7 @@ def allocated_kernel(kernel, batch: int, shapes: dict, return_jax_ffi_flag: bool
     return wrap_ffi(kernel, (batch,), list(shapes), return_jax_ffi_flag, output_only_shapes=shapes)
 
 
-def _group_kernel(
-    name,
-    thread,
-    argnames,
-    aliases=None,
-    *,
-    features=1,
-):
+def _group_kernel(name, thread, argnames, aliases=None):
     """Generate the active launch signature."""
     aliases = aliases or {}
     buffers = list(thread.input_types)[:-1]
@@ -102,7 +97,6 @@ def build_composition_kernel(
     region_representation: str | type | None = None,
     range_layout: tuple[tuple[int, int], ...] | None = None,
     return_value_range: bool = False,
-    prepared_addressing: tuple = (),
 ):
     """Build a register composition with its coefficient and region I/O."""
     if plan.backend != "warp":
@@ -113,22 +107,32 @@ def build_composition_kernel(
     region_codec = codec if region_representation is None else interval_codec(region_representation)
     if bool(bias_size) != plan.has_bias:
         raise ValueError("Bias buffer must match the composition plan")
+    batch = int(batch)
+    contraction = plan.contraction
+    contraction_size, addressing = 0, ()
+    if contraction is not None:
+        data_size = prod(contraction.data_shape)
+        if not data_size or batch % data_size:
+            raise ValueError("Prepared contraction shape must divide the output count")
+        contraction_size = contraction.size
+        if codec.packed_prepared:
+            addressing = prepared_output_addressing(contraction, batch // data_size)
     return _build_composition_kernel(
         plan.composition.warp,
         composition.dim,
         composition.degree,
         composition.stored,
-        int(batch),
+        batch,
         dtype,
         return_jax_ffi_flag,
-        region_features,
+        int(region_features),
         codec.representation,
-        bias_size,
-        plan.prepare_matmul,
+        int(bias_size),
+        contraction_size,
         region_codec.representation,
         range_layout,
         return_value_range,
-        prepared_addressing if plan.prepare_matmul and codec.packed_prepared else (),
+        addressing,
     )
 
 
@@ -144,7 +148,7 @@ def _build_composition_kernel(
     region_features,
     interval_representation,
     bias_size,
-    prepare_matmul,
+    contraction_size,
     region_representation,
     range_layout,
     return_value_range,
@@ -222,14 +226,14 @@ def _build_composition_kernel(
         shared.extend(("actual_l", "actual_u"))
 
     codec = interval_codec(interval_representation)
-    packed_output = bool(prepare_matmul and codec.packed_prepared)
+    packed_output = bool(contraction_size and codec.packed_prepared)
     store_fixed, store_top = coefficient_writer(
         dtype,
         layout,
         batch,
         interval_representation=interval_representation,
         contiguous=contiguous,
-        prepare_matmul=prepare_matmul,
+        contraction_size=contraction_size,
         addressing=prepared_addressing,
     )
     store_range = (

@@ -216,3 +216,13 @@ def test_endpoint_matmul_with_dot_batch_axis():
     )
     for batch in range(2):
         _assert_exact(result[batch], lo[batch], hi[batch], w[batch])
+
+
+@pytest.mark.no_required_axes
+def test_endpoint_matmul_rejects_mismatched_contracted_extents():
+    a = jnp.ones((2, 3), jnp.float32)
+    b = jnp.ones((3, 2), jnp.float32)
+    dims = (((0, 1), (0, 1)), ((), ()))
+    for lhs, rhs in ((ia.from_point(a), b), (a, ia.from_point(b))):
+        with pytest.raises(TypeError, match="contracting dimensions to have the same shape"):
+            ia.matrix_multiplication(lhs, rhs, dimension_numbers=dims)

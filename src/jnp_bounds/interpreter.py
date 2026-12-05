@@ -7,14 +7,13 @@ from typing import Any, cast
 import jax
 import jax.extend as jex
 
-from jnp_bounds import graph_optimizations, interval_arithmetic, tracing
+from jnp_bounds import graph_optimizations, tracing
 from jnp_bounds import intermediate_enclosures as rules
 from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
 from jnp_bounds.primitives import bindings
 from jnp_bounds.types import (
     IntermediateEnclosure,
     IntervalRep,
-    MixedIntervalPolynomial,
 )
 
 

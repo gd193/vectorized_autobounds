@@ -60,9 +60,10 @@ candidate selection and interval arithmetic.
 Composition launches support monomial inputs in dimensions 1–3. One builder
 reads the inputs into registers, applies an affine epilogue when requested,
 calls the composition, and writes the enclosure. The caller can request the
-range output buffer. Bias fusion and prepared dot output support both
-composition codecs. The endpoint writer stores the lower, upper and rounding
-padding blocks together, with the contraction axis innermost.
+range output buffer. The plan carries the operand shape and ordered axes for a
+prepared dot. Both codecs use the resulting contraction size. The packed writer
+also uses the axis order to store the three endpoint blocks with the contraction
+axis innermost.
 
 ## Composition I/O
 
@@ -99,7 +100,8 @@ for many boxes).
 - `range_stage` (`polynomial_range_function`, the algorithm of JAX `eval`):
   `polynomial_range`, degrees 1–3, dimensions 1–3, optionally [B, D] boxes.
   Selected through `mixed_polynomials_arithmetic.range_over_box`, which raises
-  for unsupported polynomials under a Warp implementation.
+  for unsupported polynomials under a Warp implementation. The range stage
+  accepts the box endpoints with either coefficient codec.
 
 ## Adding an enclosure or embedding a thread
 

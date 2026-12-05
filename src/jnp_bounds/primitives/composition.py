@@ -3,11 +3,15 @@
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
+
+if TYPE_CHECKING:
+    from jnp_bounds.interval_arithmetic import ContractionSpec
+
 
 Params = tuple[tuple[str, Hashable], ...]
 
@@ -112,9 +116,9 @@ class CompositionPlan:
     backend: Literal["jax", "warp"]
     representation: type
     has_bias: bool
-    prepare_matmul: int
+    contraction: "ContractionSpec | None"
 
-    def launch(self, P, X, Y, *, batched=False, bias=None, return_value_range=False, contraction_axes=()):
+    def launch(self, P, X, Y, *, batched=False, bias=None, return_value_range=False):
         """Apply backend layout and output-buffer conventions around compose(P, X, Y)."""
         if self.backend == "warp":
             from jnp_bounds.warp_kernels.api import compose_enclosure
@@ -127,7 +131,6 @@ class CompositionPlan:
                 bias=bias,
                 supplied_range=Y,
                 return_value_range=return_value_range,
-                contraction_axes=contraction_axes,
             )
         if bias is not None:
             raise ValueError("Bias buffer must match the composition plan")

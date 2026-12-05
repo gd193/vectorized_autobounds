@@ -255,8 +255,19 @@ def test_warp_plan_owns_affine_eligibility(dtype, degree, dim):
         )
         bias_plan = dispatch.plan("softplus", packed, selection, has_bias=True)
         assert bias_plan.has_bias
-        options = {"has_bias": True, "prepare_matmul": 2, "compute_dtype": dtype}
-        dot_plan = dispatch.plan("softplus", packed, selection, **options)
+        features = (2,)
+        wide = MixedIntervalPolynomial(
+            jnp.broadcast_to(packed.real_coeffs[:, None], (packed.num_real_coeffs, *features)),
+            ia.map_structure(
+                lambda x: jnp.broadcast_to(x[:, None], (packed.num_interval_coeffs, *features)),
+                packed.interval_coeffs,
+            ),
+            dim=dim,
+        )
+        contraction = ia.ContractionSpec(features, (0,))
+        dot_plan = dispatch.plan(
+            "softplus", wide, selection, has_bias=True, contraction=contraction, compute_dtype=dtype
+        )
         build_composition_kernel(dot_plan, 4, bias_size=1)
         other = jnp.float64 if dtype == jnp.float32 else jnp.float32
         with pytest.raises(ValueError, match="mixed precision"):
@@ -291,7 +302,7 @@ def test_graph_fusion_delegates_eligibility_to_plan():
         and node.func.attr == "plan"
     ]
     forwarded = {kw.arg for kw in affine_plan.keywords}
-    assert {"has_bias", "compute_dtype", "prepare_matmul"} <= forwarded
+    assert {"has_bias", "compute_dtype", "contraction"} <= forwarded
 
 
 def test_unsupported_warp_composition_raises():
@@ -412,7 +423,10 @@ def test_registered_storage_composes_without_primitive_changes(dtype):
         dim=1,
     )
     options = {"primitive": "softplus", "algorithm": "specialized"}
-    actual = jax.jit(lambda p: compose_enclosure(warp_plan(p, **options), p, region)[0])(encoded)
+    encoded_region = ia.convert(region, ReflectedStorage)
+    actual = jax.jit(
+        lambda p: compose_enclosure(warp_plan(p, **options), p, encoded_region)[0]
+    )(encoded)
     expected = jax.jit(lambda p: compose_enclosure(warp_plan(p, **options), p, region)[0])(endpoint)
     assert type(actual.interval_coeffs) is ReflectedStorage
     np.testing.assert_array_equal(actual.real_coeffs, expected.real_coeffs)
@@ -702,7 +716,7 @@ def test_composition_routing_treats_compositions_as_opaque():
             if isinstance(node, ast.Attribute):
                 if isinstance(node.value, ast.Name) and node.value.id in {"plan", "selected"}:
                     allowed = {"launch"} if module in graph else {
-                        "backend", "composition", "representation", "has_bias", "prepare_matmul"
+                        "backend", "composition", "representation", "has_bias", "contraction"
                     }
                     assert node.attr in allowed, (module.__name__, node.attr)
                 if isinstance(node.value, ast.Name) and node.value.id == "composition":
@@ -804,15 +818,12 @@ def test_composition_has_no_static_forks_on_optional_helpers():
         for file in (root / directory).rglob("*.py")
     ):
         tree = ast.parse(source.read_text())
-        # Prepared matmul factors are numeric storage metadata. Optional
-        # mathematical helpers and window policies belong in factory selection.
         flags = {
             target.id
             for assignment in ast.walk(tree)
             if isinstance(assignment, ast.Assign)
             and checks_none(assignment.value)
             and isinstance(assignment.value, ast.Compare)
-            and ast.unparse(assignment.value.left) != "prepared_matmul"
             for target in assignment.targets
             if isinstance(target, ast.Name)
         }

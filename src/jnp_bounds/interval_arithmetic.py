@@ -17,6 +17,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from numbers import Integral
+from operator import index
 from typing import Any, ParamSpec, Protocol, TypeVar, cast, overload
 
 import jax
@@ -456,7 +457,7 @@ def arbitrary_product_bilinear(
 ) -> IntervalInput:
     """4-corner enumeration of `bilinear(a, b)`.
 
-    Each output entry must equal one product `x[I] * y[J]`. This includes
+    Each output entry must equal a fixed multiple of one product `x[I] * y[J]`. This includes
     outer products and contractions with total contracted extent one.
     For multi-term contractions use `arbitrary_bilinear(..., assume_product=False)`.
     Four joint corners can underestimate a sum of independently varying products.
@@ -510,17 +511,60 @@ def matrix_multiplication(
         raise TypeError("matrix_multiplication requires at least one point operand")
     left = isinstance(a, Interval)
     interval, point = (a, b) if left else (b, a)
-    axes = params["dimension_numbers"][0][0 if left else 1]
-    operand = _prepare_endpoints(interval, axes)
+    axes = params["dimension_numbers"][0]
+    contraction = ContractionSpec(interval.shape, axes[0 if left else 1])
+    contraction.match(ContractionSpec(point.shape, axes[1 if left else 0]))
+    operand = _prepare_endpoints(interval, contraction)
     return _prepared_endpoint_matmul(
         operand, point, prepared_on_left=left, point_weights=point_weights, **params
     )
 
 
-@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class ContractionSpec:
+    """Static operand shape and contracted axes in dot order."""
+
+    data_shape: tuple[int, ...]
+    axes: tuple[int, ...]
+
+    def __post_init__(self):
+        shape, axes = tuple(map(index, self.data_shape)), tuple(map(index, self.axes))
+        if len(set(axes)) != len(axes) or any(not 0 <= axis < len(shape) for axis in axes):
+            raise TypeError("Contracting dimensions must be distinct axes of the operand")
+        object.__setattr__(self, "data_shape", shape)
+        object.__setattr__(self, "axes", axes)
+
+    @property
+    def extents(self) -> tuple[int, ...]:
+        return tuple(self.data_shape[axis] for axis in self.axes)
+
+    @property
+    def size(self) -> int:
+        return math.prod(self.extents)
+
+    @property
+    def remaining_axes(self) -> tuple[int, ...]:
+        return tuple(axis for axis in range(len(self.data_shape)) if axis not in self.axes)
+
+    @property
+    def outer_shape(self) -> tuple[int, ...]:
+        return tuple(self.data_shape[axis] for axis in self.remaining_axes)
+
+    def match(self, other: "ContractionSpec") -> None:
+        if self.extents != other.extents:
+            raise TypeError(
+                "dot_general requires contracting dimensions to have the same shape, "
+                f"got {self.extents} and {other.extents}."
+            )
+
+
+@functools.partial(
+    jax.tree_util.register_dataclass, data_fields=("components",), meta_fields=("contraction",)
+)
 @dataclass(frozen=True)
 class EndpointMatmulOperand:
     components: jax_NDArray
+    contraction: ContractionSpec
 
 
 def endpoint_matmul_padding(n: int, dtype: Any) -> float:
@@ -530,23 +574,17 @@ def endpoint_matmul_padding(n: int, dtype: Any) -> float:
     return gamma / (1 - gamma)
 
 
-def contraction_layout(shape, axes):
-    """Move the contraction dimensions to the end in their dot order."""
-    remaining = tuple(i for i in range(len(shape)) if i not in axes)
-    return remaining + tuple(axes), tuple(shape[i] for i in remaining), math.prod(shape[i] for i in axes)
+def _collapse_contraction(array, contraction):
+    order = contraction.remaining_axes + contraction.axes
+    return jnp.transpose(array, order).reshape(*contraction.outer_shape, contraction.size)
 
 
-def _collapse_contraction(array, axes):
-    order, shape, n = contraction_layout(array.shape, axes)
-    return jnp.transpose(array, order).reshape(*shape, n)
-
-
-def _prepare_endpoints(interval, axes):
-    lo = _collapse_contraction(interval.lower, axes)
-    hi = _collapse_contraction(interval.upper, axes)
-    padding = endpoint_matmul_padding(lo.shape[-1], lo.dtype)
+def _prepare_endpoints(interval, contraction):
+    lo = _collapse_contraction(interval.lower, contraction)
+    hi = _collapse_contraction(interval.upper, contraction)
+    padding = endpoint_matmul_padding(contraction.size, lo.dtype)
     q = jnp.asarray(padding, lo.dtype) * jnp.maximum(jnp.abs(lo), jnp.abs(hi))
-    return EndpointMatmulOperand(jnp.concatenate((lo, hi, q), axis=-1))
+    return EndpointMatmulOperand(jnp.concatenate((lo, hi, q), axis=-1), contraction)
 
 
 def _endpoint_point_weights(point):
@@ -568,12 +606,13 @@ def _prepared_endpoint_matmul(operand, point, *, prepared_on_left, point_weights
     contract, batch = params["dimension_numbers"]
     i = 0 if prepared_on_left else 1
     j = 1 - i
+    if operand.contraction.axes != tuple(contract[i]):
+        raise ValueError("Prepared operand contraction axes must match the consumer")
+    point_contraction = ContractionSpec(point.shape, contract[j])
+    operand.contraction.match(point_contraction)
     if point_weights is None:
         point_weights = _endpoint_point_weights(point)
-    plus, minus, magnitude = (_collapse_contraction(w, contract[j]) for w in point_weights)
-    n = magnitude.shape[-1]
-    if operand.components.shape[-1] != 3 * n:
-        raise ValueError("Prepared operand contraction length does not match consumer")
+    plus, minus, magnitude = (_collapse_contraction(w, point_contraction) for w in point_weights)
     batch_axes = tuple(
         tuple(axis - builtins.sum(c < axis for c in contract[k]) for axis in batch[k])
         for k in (0, 1)
@@ -591,6 +630,83 @@ def _prepared_endpoint_matmul(operand, point, *, prepared_on_left, point_weights
     return Interval(dot(plus, minus, -magnitude), dot(minus, plus, magnitude))
 
 
+def _direct_bilinear(bilinear, a, b):
+    """Recognize a bare multiply or dot, including its standard JIT wrappers."""
+    jaxpr = jax.make_jaxpr(bilinear)(a, b).jaxpr
+    while len(jaxpr.eqns) == 1:
+        eqn = jaxpr.eqns[0]
+        if eqn.invars != jaxpr.invars or eqn.outvars != jaxpr.outvars:
+            break
+        if eqn.primitive in (jax.lax.mul_p, jax.lax.dot_general_p):
+            return eqn
+        if eqn.primitive.name != "jit":
+            break
+        jaxpr = eqn.params["jaxpr"].jaxpr
+    return None
+
+
+def _sign_split_bilinear(a, b, bilinear):
+    """Theorem 3 of autobounds.pdf, §3.2.1, for nonnegative bilinear weights."""
+    al, au = endpoints(a)
+    bl, bu = endpoints(b)
+    a_pos_lo, a_pos_hi = jnp.maximum(al, 0), jnp.maximum(au, 0)
+    a_neg_lo, a_neg_hi = jnp.minimum(al, 0), jnp.minimum(au, 0)
+    b_pos_lo, b_pos_hi = jnp.maximum(bl, 0), jnp.maximum(bu, 0)
+    b_neg_lo, b_neg_hi = jnp.minimum(bl, 0), jnp.minimum(bu, 0)
+    lower_terms = (
+        bilinear(a_pos_lo, b_pos_lo), bilinear(a_pos_hi, b_neg_lo),
+        bilinear(a_neg_lo, b_pos_hi), bilinear(a_neg_hi, b_neg_hi),
+    )
+    upper_terms = (
+        bilinear(a_pos_hi, b_pos_hi), bilinear(a_neg_hi, b_pos_lo),
+        bilinear(a_pos_lo, b_neg_hi), bilinear(a_neg_lo, b_neg_lo),
+    )
+    return Interval(jnp.stack(lower_terms).sum(axis=0), jnp.stack(upper_terms).sum(axis=0))
+
+
+def _bilinear_basis(x):
+    return jnp.eye(x.size, dtype=x.dtype).reshape(x.size, *x.shape)
+
+
+def _signed_bilinear(a, b, bilinear):
+    """Separate the terms of an opaque bilinear with potentially signed weights.
+
+    Applying the map to coordinate basis pairs gives the coefficient of each
+    scalar product. Four corners per product enclose it regardless of the sign
+    of that coefficient. Summing those bounds allows independent variation of
+    the products. With a point operand, only the varying coordinates need a
+    basis. The rounding accuracy of the opaque map itself is caller-dependent.
+    """
+    al, au = endpoints(a)
+    bl, bu = endpoints(b)
+    if not isinstance(a, Interval):
+        terms = jax.vmap(lambda y: bilinear(a, y))(_bilinear_basis(bl))
+        shape = (bl.size,) + (1,) * (terms.ndim - 1)
+        varying = Interval(bl.reshape(shape), bu.reshape(shape))
+        bounds = arbitrary_product_bilinear(varying, terms, jnp.multiply)
+        return Interval(bounds.lower.sum(axis=0), bounds.upper.sum(axis=0))
+    if not isinstance(b, Interval):
+        return _signed_bilinear(b, a, lambda x, y: bilinear(y, x))
+
+    terms = jax.vmap(jax.vmap(bilinear, in_axes=(None, 0)), in_axes=(0, None))(
+        _bilinear_basis(al), _bilinear_basis(bl)
+    )
+    trailing = (1,) * (terms.ndim - 2)
+    lhs = Interval(al.reshape(-1, 1, *trailing), au.reshape(-1, 1, *trailing))
+    rhs = Interval(bl.reshape(1, -1, *trailing), bu.reshape(1, -1, *trailing))
+    products = arbitrary_product_bilinear(lhs, rhs, jnp.multiply)
+    bounds = arbitrary_product_bilinear(products, terms, jnp.multiply)
+    return Interval(bounds.lower.sum(axis=(0, 1)), bounds.upper.sum(axis=(0, 1)))
+
+
+def _endpoint_bilinear(a, b, bilinear, *, nonnegative):
+    if isinstance(a, Interval) and isinstance(b, Interval):
+        _warn_conservative_bilinear()
+    if nonnegative:
+        return _sign_split_bilinear(a, b, bilinear)
+    return _signed_bilinear(a, b, bilinear)
+
+
 @_dispatch
 @functools.partial(jax.jit, static_argnames=("bilinear", "assume_product"))
 def arbitrary_bilinear(
@@ -599,63 +715,20 @@ def arbitrary_bilinear(
     bilinear: Callable[[jax_NDArray, jax_NDArray], jax_NDArray],
     assume_product: bool,
 ) -> IntervalInput:
-    """Arbitrary bilinear operation.
+    """Enclose a bilinear map over point or interval operands.
 
-    With ``assume_product=False`` AND both operands as intervals, this
-    runs the Theorem-3 sign-split bilinear extension (autobounds.pdf
-    §3.2.1) — a sound but **conservative** bound that may be strictly
-    looser than 4-corner truth when entries straddle zero. A
-    `ConservativeBilinearWarning` is emitted at trace time (once per
-    JIT specialization) so accidental routing through this path is
-    visible. Suppress via the env var
-    ``JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=1`` or
-    `warnings.filterwarnings` if intentional.
+    Single-product outputs use four endpoint corners. For multi-term maps,
+    known nonnegative weights permit the sign-split extension. Opaque maps
+    use four corners for each individual term before summing the bounds.
+    With two interval operands, multi-term bounds can be conservative and
+    emit `ConservativeBilinearWarning` once per trace.
     """
     if assume_product:
         return arbitrary_product_bilinear(a, b, bilinear)
-    else:
-        # Warn at trace time when the conservative interval×interval
-        # path actually fires. (Mixed array/interval routes through the
-        # `binary_interval_operator` decorator's tighter path; arrays-only
-        # is exact via direct bilinear application.)
-        if isinstance(a, Interval) and isinstance(b, Interval):
-            _warn_conservative_bilinear()
-
-        def positive_and_negative_parts(x: jax_NDArray) -> Interval:
-            return Interval(jnp.where(x > 0, x, 0.0), jnp.where(x < 0, x, 0.0))
-
-        @binary_interval_operator(binary_op=bilinear)
-        def bilinear_fn(a: IntervalInput, b: IntervalInput) -> IntervalInput:
-            """Bilinear function."""
-            a = cast(Interval, a)
-            b = cast(Interval, b)
-            u_pos_neg = positive_and_negative_parts(a.lower)
-            v_pos_neg = positive_and_negative_parts(a.upper)
-            w_pos_neg = positive_and_negative_parts(b.lower)
-            x_pos_neg = positive_and_negative_parts(b.upper)
-
-            # didn't come up with a nicer way to write this...
-            min_val = jnp.array(
-                [
-                    bilinear(u_pos_neg.lower, w_pos_neg.lower),
-                    bilinear(v_pos_neg.lower, w_pos_neg.upper),
-                    bilinear(u_pos_neg.upper, x_pos_neg.lower),
-                    bilinear(v_pos_neg.upper, x_pos_neg.upper),
-                ]
-            ).sum(axis=0)
-
-            max_val = jnp.array(
-                [
-                    bilinear(v_pos_neg.lower, x_pos_neg.lower),
-                    bilinear(v_pos_neg.upper, w_pos_neg.lower),
-                    bilinear(u_pos_neg.lower, x_pos_neg.upper),
-                    bilinear(u_pos_neg.upper, w_pos_neg.upper),
-                ]
-            ).sum(axis=0)
-
-            return Interval(min_val, max_val)
-
-        return bilinear_fn(a, b)
+    if not isinstance(a, Interval) and not isinstance(b, Interval):
+        return bilinear(a, b)
+    direct = _direct_bilinear(bilinear, lower(a), lower(b))
+    return _endpoint_bilinear(a, b, bilinear, nonnegative=direct is not None)
 
 
 @overload
@@ -750,13 +823,55 @@ def zeros_like_interval(a: IntervalInput) -> IntervalRep:
     return Interval(jnp.zeros(a.shape), jnp.zeros(a.shape))
 
 
+def _odd_reflection_pad(a, pad_width, mode):
+    """Apply odd reflection to endpoints using 2*edge minus the reflected interval."""
+    widths = np.broadcast_to(np.asarray(pad_width), (a.ndim, 2))
+    if not np.issubdtype(widths.dtype, np.integer) or np.any(widths < 0):
+        raise ValueError("pad_width must contain nonnegative integers")
+
+    for axis, pair in enumerate(widths):
+        size = a.shape[axis]
+        if not any(pair):
+            continue
+        if size == 0:
+            raise ValueError(f"Cannot apply {mode!r} padding to empty axis")
+        if size == 1:
+            edge_width = tuple(tuple(pair) if i == axis else (0, 0) for i in range(a.ndim))
+            a = map_structure(lambda x: jnp.pad(x, edge_width, "edge"), a)
+            continue
+
+        def flip(x):
+            return map_structure(lambda endpoint: jnp.flip(endpoint, axis), x)
+
+        offset = int(mode == "reflect")
+        axis_prefix = (slice(None),) * axis
+        edge_index = axis_prefix + (slice(1),)
+        for after, remaining in enumerate(pair):
+            if not remaining:
+                continue
+            if after:
+                a = flip(a)
+            while remaining:
+                count = min(remaining, size - offset)
+                edge = a[edge_index]
+                mirror_index = axis_prefix + (slice(offset, offset + count),)
+                reflected = subtract(add(edge, edge), flip(a[mirror_index]))
+                a = concatenate((reflected, a), axis=axis)
+                remaining -= count
+            if after:
+                a = flip(a)
+    return a
+
+
 @_dispatch
 @unary_interval_operator(unary_op=jnp.pad)
 def pad(
     a: IntervalInput, pad_width: Sequence[int], mode: str = "constant", **kwargs: Any
 ) -> IntervalInput:
-    """Interval pad."""
+    """Interval pad. A callable mode must preserve endpoint order."""
     a = cast(Interval, a)
+    if mode in ("reflect", "symmetric") and kwargs == {"reflect_type": "odd"}:
+        return _odd_reflection_pad(a, pad_width, mode)
     lower_padded = jnp.pad(a.lower, pad_width, mode, **kwargs)
     upper_padded = jnp.pad(a.upper, pad_width, mode, **kwargs)
     return Interval(lower_padded, upper_padded)
@@ -1071,11 +1186,10 @@ def at_add(a: IntervalInput, indices: IndexInput, values: Numeric | IntervalInpu
 
 
 class _EndpointBackend:
-    """Existing endpoint kernels; all floating-point formulas are unchanged."""
+    """Interval arithmetic with explicit lower and upper storage."""
 
     prepare_point = staticmethod(_endpoint_point_weights)
     prepared_operand_type = EndpointMatmulOperand
-    prepare = staticmethod(_prepare_endpoints)
     prepared_matmul = staticmethod(_prepared_endpoint_matmul)
 
     @staticmethod
@@ -1312,18 +1426,17 @@ def _midrad_endpoint_operation(operation, *args, **kwargs):
 
 
 def _midrad_pad(a, pad_width, mode="constant", **kwargs):
-    """Pad aligned midpoint and radius components."""
-    midpoint = jnp.pad(a.midpoint, pad_width, mode, **kwargs)
-    radius_options = dict(kwargs)
+    """Keep the radius in native storage when padding copies elements."""
     if mode == "constant":
-        radius_options["constant_values"] = 0
-    elif mode == "linear_ramp":
-        radius_options["end_values"] = 0
-    elif mode in ("maximum", "minimum", "median"):
-        # The statistic is 1-Lipschitz in the maximum component error.
-        mode = "maximum"
-    radius = jnp.pad(a.radius, pad_width, mode, **radius_options)
-    return MidpointRadius(midpoint, radius)
+        return MidpointRadius(
+            jnp.pad(a.midpoint, pad_width, mode, **kwargs),
+            jnp.pad(a.radius, pad_width, mode),
+        )
+    if mode in ("edge", "wrap", "empty") or (
+        mode in ("reflect", "symmetric") and kwargs.get("reflect_type", "even") == "even"
+    ):
+        return map_structure(lambda x: jnp.pad(x, pad_width, mode, **kwargs), a)
+    return _midrad_endpoint_operation(pad, a, pad_width, mode, **kwargs)
 
 
 def _midrad_segment_sum(a, segment_ids, num_segments, indices_are_sorted=False, unique_indices=False):
@@ -1347,68 +1460,26 @@ def _midrad_segment_sum(a, segment_ids, num_segments, indices_are_sorted=False, 
 
 @functools.partial(jax.jit, static_argnames=("bilinear", "assume_product"))
 def _midrad_bilinear(a, b, bilinear, assume_product):
-    """Midpoint/radius extension for a bilinear form with nonnegative weights.
-
-    The radius uses B(abs(Ma), Rb) + B(Ra, abs(Mb)) + B(Ra, Rb), as in
-    S. M. Rump, Fast Interval Matrix Multiplication, Numer. Algorithms 61
-    (2012), §4. A single-product map can also recenter its hull. For a dot,
-    use the full-precision RN dot error bound and upward-rounded constants.
-    The opaque multi-term API retains its existing assumption that the
-    caller handles the rounding of its own bilinear evaluation.
-    """
-    lhs_is_interval, rhs_is_interval = isinstance(a, MidpointRadius), isinstance(b, MidpointRadius)
-    if lhs_is_interval and rhs_is_interval and not assume_product:
-        _warn_conservative_bilinear()
-    traced = jax.make_jaxpr(bilinear)(
-        a.midpoint if lhs_is_interval else a, b.midpoint if rhs_is_interval else b
-    ).jaxpr
-    while len(traced.eqns) == 1 and traced.eqns[0].primitive.name == "jit":
-        eqn = traced.eqns[0]
-        if list(eqn.invars) != list(traced.invars) or list(eqn.outvars) != list(traced.outvars):
-            break
-        traced = eqn.params["jaxpr"].jaxpr
-    n = None
-    if len(traced.eqns) == 1:
-        eqn = traced.eqns[0]
-        if list(eqn.invars) == list(traced.invars) and list(eqn.outvars) == list(traced.outvars):
-            if eqn.primitive is jax.lax.mul_p and (assume_product or not (lhs_is_interval and rhs_is_interval)):
-                return _midrad_multiply(a, b)
-            if eqn.primitive is jax.lax.dot_general_p:
-                if not (lhs_is_interval and rhs_is_interval):
-                    return _midrad_matmul(a, b, **eqn.params)
-                n = math.prod(a.shape[axis] for axis in eqn.params["dimension_numbers"][0][0])
-
-    a, b = _midrad_point(a), _midrad_point(b)
-    am, ar, bm, br = a.midpoint, a.radius, b.midpoint, b.radius
-    center = bilinear(am, bm)
-    p = bilinear(jnp.abs(am), br)
-    q = bilinear(ar, jnp.abs(bm))
-    t = bilinear(ar, br)
+    a_interval, b_interval = isinstance(a, MidpointRadius), isinstance(b, MidpointRadius)
+    direct = _direct_bilinear(
+        bilinear, a.midpoint if a_interval else a, b.midpoint if b_interval else b
+    )
+    if direct is not None:
+        if direct.primitive is jax.lax.mul_p and (assume_product or a_interval != b_interval):
+            return _midrad_multiply(a, b)
+        if direct.primitive is jax.lax.dot_general_p and a_interval != b_interval:
+            return _midrad_matmul(a, b, **direct.params)
     if assume_product:
-        # A nonnegative one-product map preserves the sign of the central
-        # product. Use adjacent floats to bound the shift and each radius term.
-        plo, qlo, tlo = (_step_endpoint(v, v > 0, False) for v in (p, q, t))
-        phi, qhi, thi = (_step_endpoint(v, v > 0, True) for v in (p, q, t))
-        shift = jnp.copysign(jnp.minimum(jnp.minimum(plo, qlo), tlo), center)
-        center_error = _step_endpoint(jnp.abs(center), center != 0, True) - jnp.abs(center)
-        radius = _add_endpoint(
-            _add_endpoint(phi, qhi, True), _add_endpoint(thi, -jnp.abs(shift), True), True
-        )
-        return _midrad_add(MidpointRadius(center, _add_endpoint(radius, center_error, True)), shift)
-
-    radius = _add_endpoint(_add_endpoint(p, q, True), t, True)
-    if n is not None:
-        alpha, beta = midpoint_radius_matmul_factors(n, center.dtype)
-        center_error = _multiply_bounds(alpha, bilinear(jnp.abs(am), jnp.abs(bm))).upper
-        radius = _add_endpoint(_multiply_bounds(beta, radius).upper, center_error, True)
-    return MidpointRadius(center, radius)
+        return _midrad_endpoint_operation(arbitrary_product_bilinear, a, b, bilinear)
+    return _midrad_endpoint_operation(
+        _endpoint_bilinear, a, b, bilinear, nonnegative=direct is not None
+    )
 
 
 class _MidpointRadiusBackend:
     prepare_point = staticmethod(jnp.abs)
 
     prepared_operand_type = MidpointRadiusMatmulOperand
-    prepare = staticmethod(_prepare_midrad)
     prepared_matmul = staticmethod(_prepared_midrad_matmul)
 
     @staticmethod

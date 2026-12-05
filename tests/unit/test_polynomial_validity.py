@@ -1848,6 +1848,19 @@ def test_polynomial_derivative_is_not_a_function_derivative_bound():
 
 
 @pytest.mark.no_required_axes
+def test_degree_zero_reduction_preserves_native_radius():
+    midpoint = jnp.array([1.0], jnp.float32)
+    radius = jnp.array([2**-26], jnp.float32)
+    poly = MixedIntervalPolynomial(midpoint[:0], MidpointRadius(midpoint, radius), dim=1)
+    box = MidpointRadius(jnp.array([0], jnp.float32), jnp.array([0.5], jnp.float32))
+    result = ipoly.enclose_in_trust_region(poly, box, 0).interval_coeffs[0]
+    expected = ipoly.eval(poly, box)
+    assert isinstance(result, MidpointRadius)
+    assert 0 < expected.radius < jnp.spacing(expected.midpoint)
+    jax.tree.map(np.testing.assert_array_equal, result, expected)
+
+
+@pytest.mark.no_required_axes
 @pytest.mark.parametrize("representation", [Interval, MidpointRadius])
 @pytest.mark.parametrize("batched", [False, True])
 def test_range_over_box_uses_coefficient_representation(representation, batched):

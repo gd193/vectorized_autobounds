@@ -16,7 +16,6 @@ from jnp_bounds.primitives.composition import (
 from jnp_bounds.types import (
     Interval,
     IntervalRep,
-    MidpointRadius,
     MixedIntervalPolynomial,
 )
 

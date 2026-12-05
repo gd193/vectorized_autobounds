@@ -746,16 +746,14 @@ def enclose_in_trust_region(
 
     if max_degree == 0:
         intv = cast(IntervalRep, eval(poly, trust_region))
-        lower, upper = interval_arithmetic.endpoints(intv)
-        lower = jnp.asarray(lower, dtype=poly.dtype)
-        upper = jnp.asarray(upper, dtype=poly.dtype)
         # ``eval`` can promote through interval ``prod`` when x64 is enabled.
         # A narrowing cast can move an endpoint inward, so widen one target-
         # dtype ULP in each direction to preserve containment.
         if intv.dtype != poly.dtype:
-            lower = jnp.nextafter(lower, jnp.asarray(-jnp.inf, dtype=poly.dtype))
-            upper = jnp.nextafter(upper, jnp.asarray(jnp.inf, dtype=poly.dtype))
-        intv = interval_arithmetic.from_endpoints(lower, upper, like=intv)
+            lower, upper = interval_arithmetic.endpoints(intv)
+            lower = jnp.nextafter(jnp.asarray(lower, poly.dtype), jnp.asarray(-jnp.inf, poly.dtype))
+            upper = jnp.nextafter(jnp.asarray(upper, poly.dtype), jnp.asarray(jnp.inf, poly.dtype))
+            intv = interval_arithmetic.from_endpoints(lower, upper, like=intv)
         intv = interval_arithmetic.map_structure(lambda x: x.reshape((1, *x.shape)), intv)
         return MixedIntervalPolynomial(
             real_coeffs=jnp.empty((0, *intv.shape[1:]), dtype=poly.dtype),

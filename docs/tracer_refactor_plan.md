@@ -77,9 +77,9 @@ Keep three facts distinct:
 - Point-valued polynomial: fixed over the bounded input, possibly a dynamic model parameter.
 - Query-mapped value: carries a query axis, even if a polynomial collapses to a point as in x**0.
 
-Use explicit metadata for static provenance/query axes; retain existing polynomial and interval payload types. Static resolvers use a small whitelist of pure constant-preserving operations. No NumPy conversion or compile-time evaluation of runtime parameters/tracers. Carry prepared-matrix magnitudes as runtime metadata through call argument binding.
+Use explicit metadata for static provenance/query axes; retain existing polynomial and interval payload types. Static resolvers use a small whitelist of pure constant-preserving operations. No NumPy conversion or compile-time evaluation of runtime parameters/tracers. Carry prepared point weights as runtime metadata through call argument binding.
 
-Single-query semantics are authoritative. Batch execution centrally selects the existing coefficient-major rule or a vmap adapter, preserving [C,B,...] layout. A new scalar provider inherits batching automatically. Keep interval compaction/validation centralized at rule boundaries.
+Single-query semantics are authoritative. Batch execution centrally selects the existing coefficient-major rule or a vmap adapter, preserving [C,B,...] layout. A new scalar provider inherits batching automatically. Keep interval storage validation centralized at rule boundaries.
 
 ## Registration workflow
 

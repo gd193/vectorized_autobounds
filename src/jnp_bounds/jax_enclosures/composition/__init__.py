@@ -17,7 +17,7 @@ from jnp_bounds.types import (
 )
 
 
-def query_region(enclosure: TaylorEnclosure, region: IntervalRep) -> Interval:
+def query_region(enclosure: TaylorEnclosure, region: IntervalRep) -> IntervalRep:
     """Change query boxes [B,D] to coordinate-first [D,B,1,...]."""
     if (
         region.ndim != 2
@@ -25,9 +25,8 @@ def query_region(enclosure: TaylorEnclosure, region: IntervalRep) -> Interval:
         or region.shape != (enclosure.data_shape[0], enclosure.dim)
     ):
         raise ValueError("Query regions must be [B,D] for coefficients [C,B,...]")
-    lo, hi = ia.endpoints(region)
     shape = (enclosure.dim, region.shape[0]) + (1,) * (len(enclosure.data_shape) - 1)
-    return Interval(jnp.moveaxis(lo, 1, 0).reshape(shape), jnp.moveaxis(hi, 1, 0).reshape(shape))
+    return ia.map_structure(lambda x: x.T.reshape(shape), region)
 
 
 def generic(math, P, X, Y):

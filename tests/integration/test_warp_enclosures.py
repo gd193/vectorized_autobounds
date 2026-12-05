@@ -345,7 +345,8 @@ def test_softplus_affine_graph_fusion(dtype, representation, batched, consumer, 
     sizes = []
 
     def record(*args, **kwargs):
-        sizes.append(args[0].prepare_matmul)
+        contraction = args[0].contraction
+        sizes.append(contraction.size if contraction is not None else 0)
         return build(*args, **kwargs)
 
     monkeypatch.setattr(softplus, "build_composition_kernel", record)
@@ -398,7 +399,7 @@ def test_mlp_affine_epilogue_matches_separate_operations(
                 kwargs["range_layout"] is not None,
                 kwargs["return_value_range"],
                 plan.composition.dtype,
-                plan.prepare_matmul,
+                plan.contraction.size if plan.contraction is not None else 0,
             )
         )
         return build(plan, *args, **kwargs)

@@ -137,7 +137,6 @@ def warp_plan(
     degree=2,
     params=(),
     bias=None,
-    prepare_matmul=0,
     compute_dtype=None,
 ):
     """Resolve a plan for direct Warp adapter tests."""
@@ -150,7 +149,6 @@ def warp_plan(
         selection,
         params,
         has_bias=bias is not None,
-        prepare_matmul=prepare_matmul,
         compute_dtype=compute_dtype,
     )
 

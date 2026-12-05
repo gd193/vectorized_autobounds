@@ -1103,6 +1103,21 @@ def test_generic_composition_batches_query_regions_and_features():
     jax.tree.map(np.testing.assert_array_equal, result, expected)
 
 
+def test_batched_query_boxes_preserve_native_midpoint_radius():
+    from jnp_bounds.jax_enclosures.composition import query_region
+
+    real = jnp.zeros((2, 2, 3), jnp.float32)
+    top = MidpointRadius(jnp.zeros((1, 2, 3), jnp.float32), jnp.ones((1, 2, 3), jnp.float32))
+    inner = MixedIntervalPolynomial(real, top, dim=1)
+    center = jnp.array([[1.0], [2.0]], jnp.float32)
+    radius = jnp.full_like(center, 2**-26)
+    box = MidpointRadius(center, radius)
+    result = jax.jit(query_region)(inner, box)
+    assert isinstance(result, MidpointRadius)
+    np.testing.assert_array_equal(result.midpoint, center.T[..., None])
+    np.testing.assert_array_equal(result.radius, radius.T[..., None])
+
+
 def test_affine_cube_mixed_coefficients(monkeypatch):
     """Cubic Taylor terms about 2 composed with 2 + z1/4 - z0/2, in grlex order."""
     inner = polynomial([2, 0.25, -0.5], [], [], 2)
