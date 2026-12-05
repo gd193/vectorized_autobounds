@@ -64,8 +64,8 @@ def test_polynomial_dimension_is_static_pytree_metadata(representation):
     real = jnp.arange(3, dtype=jnp.float32)[:, None]
     empty = jnp.empty((0, 1), jnp.float32)
     if representation is PreparedMatmulPolynomial:
-        top = ia.PreparedMatmulOperand(empty, empty, 1)
-        polys = [PreparedMatmulPolynomial(real, top, dim=dim) for dim in (1, 2)]
+        top = ia.MidpointRadiusMatmulOperand(empty, empty, 1)
+        polys = [PreparedMatmulPolynomial(real, top, dim=dim, representation=MidpointRadius) for dim in (1, 2)]
     else:
         top = ia.from_point(empty, like=representation)
         polys = [MixedIntervalPolynomial(real, top, dim=dim) for dim in (1, 2)]

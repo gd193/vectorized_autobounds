@@ -133,7 +133,7 @@ def test_matmul_layouts(dtype, a_shape, b_shape, axes, representation, prepared)
     dims = (((axes[0],), (axes[1],)), ((), ()))
     fn = jax.jit(
         lambda a, b, magnitude: ia.matrix_multiplication(
-            a, b, point_abs=magnitude, dimension_numbers=dims
+            a, b, point_weights=magnitude, dimension_numbers=dims
         )
     )
     source = ia.from_endpoints(jnp.asarray(lo), jnp.asarray(hi), like=representation)
@@ -189,9 +189,9 @@ def test_prepared_matmul_contract(dtype):
     r = jnp.full_like(m, 0.01)
     w = jnp.full((n, 3), -0.23, dtype)
     alpha, beta = ia.midpoint_radius_matmul_factors(n, dtype)
-    prepared = ia.PreparedMatmulOperand(m, alpha * jnp.abs(m) + beta * r, n)
+    prepared = ia.MidpointRadiusMatmulOperand(m, alpha * jnp.abs(m) + beta * r, n)
     assert not ia.is_interval(prepared)
-    fn = jax.jit(lambda a, b: ia.prepared_matmul(a, b, dimension_numbers=_DIMS))
+    fn = jax.jit(lambda a, b: ia.get_interval_backend(MidpointRadius).prepared_matmul(a, b, dimension_numbers=_DIMS))
     out = fn(prepared, w)
     source = MidpointRadius(m, r)
     _assert_exact(out, np.asarray(m - r), np.asarray(m + r), np.asarray(w), source=source)

@@ -48,23 +48,29 @@ from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cac
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class PreparedParameters:
-    """Parameter snapshot and matching absolute matrices; use prepare_parameters."""
+    """Parameter snapshot and the point weights for its interval backend."""
 
     values: Any
-    absolute_matrices: Any
+    point_weights: Any
+    interval_representation: str = dataclasses.field(metadata={"static": True})
 
 
-def prepare_parameters(parameters: Any) -> PreparedParameters:
-    """Prepare shared matrix operands outside the query JIT.
-
-    Pass the result in place of a parameter argument to a taylor_bounds function.
-    Both trees are runtime operands, not embedded XLA constants. Rebuild this
-    snapshot whenever parameters change. Only direct matrix parameter operands
-    reuse these magnitudes; matrices computed inside f retain ordinary arithmetic.
-    """
+def prepare_parameters(
+    parameters: Any, *, interval_representation: Literal["endpoints", "midpoint_radius"]
+) -> PreparedParameters:
+    """Prepare shared point weights outside the query JIT."""
+    backend = interval_arithmetic.get_interval_backend(_interval_type(interval_representation))
     values = jax.tree.map(jnp.asarray, parameters)
-    magnitudes = jax.tree.map(lambda v: jnp.abs(v) if v.ndim >= 2 else None, values)
-    return PreparedParameters(values, magnitudes)
+    weights = jax.tree.map(lambda value: backend.prepare_point(value) if value.ndim >= 2 else None, values)
+    return PreparedParameters(values, weights, interval_representation)
+
+
+def _interval_type(representation: str) -> type[IntervalRep]:
+    types = {"endpoints": Interval, "midpoint_radius": MidpointRadius}
+    try:
+        return types[representation]
+    except KeyError:
+        raise ValueError(f"Unknown interval representation {representation!r}") from None
 
 
 @dataclasses.dataclass
@@ -130,7 +136,7 @@ def taylor_bounds(
 
         ``params`` may be any pytree; it is flattened to leaves before being
         handed to the bound walk. For repeated queries, pass
-        ``prepare_parameters(params)`` in place of ``params`` to reuse absolute
+        ``prepare_parameters(params, interval_representation=...)`` in place of ``params`` to reuse absolute
         matrices. Prepare outside JIT and rebuild when parameters change.
       max_degree: the maximum degree TaylorEnclosure for the returned function
       precision_mode: only meaningful for Warp implementations. One of:
@@ -186,13 +192,7 @@ def taylor_bounds(
       ``jax.config.update('jax_default_matmul_precision', 'highest')``
       when comparing the two parameter-passing forms.
     """
-    representations = {
-        "endpoints": Interval,
-        "midpoint_radius": MidpointRadius,
-    }
-    if interval_representation not in representations:
-        raise ValueError(f"Unknown interval representation {interval_representation!r}")
-    interval_type = representations[interval_representation]
+    interval_type = _interval_type(interval_representation)
     if max_degree < 0:
         raise ValueError(max_degree)
 
@@ -221,10 +221,12 @@ def taylor_bounds(
         )
         flat_magnitudes = []
         for p in supplied_params:
+            if isinstance(p, PreparedParameters) and p.interval_representation != interval_representation:
+                raise ValueError("Prepared parameters must use the chosen interval representation")
             values = p.values if isinstance(p, PreparedParameters) else p
             leaves, structure = jax.tree.flatten(values)
             magnitudes = (
-                structure.flatten_up_to(p.absolute_matrices)
+                structure.flatten_up_to(p.point_weights)
                 if isinstance(p, PreparedParameters)
                 else [None] * len(leaves)
             )
@@ -289,7 +291,7 @@ def taylor_bounds(
                 intermediate_enclosures.constant_intermediate_enclosure(
                     jnp.asarray(value), dim=base_arithmetic.dim, like=trust_region
                 ),
-                magnitude=magnitude,
+                point_weights=magnitude,
             )
             for value, magnitude in zip(flat_param_leaves, flat_magnitudes, strict=True)
         )

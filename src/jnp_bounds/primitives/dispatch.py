@@ -95,7 +95,7 @@ def plan(
         if prepare_matmul:
             from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
 
-            if not interval_codec(type(inner.interval_coeffs)).prepared_matmul:
+            if interval_codec(type(inner.interval_coeffs)).prepared_components is None:
                 raise NotImplementedError("Unsupported Warp affine epilogue for prepared matmul")
         implementation = (
             catalog.warp_implementation(provider) if provider.warp is not None else None

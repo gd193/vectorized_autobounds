@@ -486,7 +486,7 @@ def matrix_multiplication(
     a: IntervalInput,
     b: IntervalInput,
     *,
-    point_abs: jax_NDArray | None = None,
+    point_weights: jax_NDArray | None = None,
     **params: Any,
 ) -> IntervalInput:
     """Point/interval contraction: three endpoint dots or two midpoint/radius dots.
@@ -538,7 +538,7 @@ def matrix_multiplication(
     m = a.lower * 0.5 + a.upper * 0.5
     r = jnp.maximum(m - a.lower, a.upper - m)
     c = dot(m, b)
-    magnitude = _point_magnitude(b, point_abs)
+    magnitude = _point_magnitude(b, point_weights)
     s = dot(jnp.abs(m), magnitude)
     t = dot(r, magnitude)
     radius = (alpha * s + beta * t) + eta * jnp.abs(c)
@@ -1043,6 +1043,8 @@ def at_add(a: IntervalInput, indices: IndexInput, values: Numeric | IntervalInpu
 class _EndpointBackend:
     """Existing endpoint kernels; all floating-point formulas are unchanged."""
 
+    prepare_point = staticmethod(jnp.abs)
+
     @staticmethod
     def warp_codec():
         from .warp_kernels.common.io.intervals import ENDPOINT_CODEC
@@ -1184,7 +1186,7 @@ def _midrad_multiply(a, b):
     meta_fields=("contraction_size",),
 )
 @dataclass(frozen=True)
-class PreparedMatmulOperand:
+class MidpointRadiusMatmulOperand:
     """M and Q=alpha*abs(M)+beta*R for one contraction; NOT an interval."""
 
     midpoint: jax_NDArray
@@ -1213,12 +1215,12 @@ def _point_magnitude(point, magnitude):
     return magnitude
 
 
-def prepared_matmul(
-    a: PreparedMatmulOperand,
+def _prepared_midrad_matmul(
+    a: MidpointRadiusMatmulOperand,
     b: jax_NDArray,
     *,
     prepared_on_left: bool = True,
-    point_abs: jax_NDArray | None = None,
+    point_weights: jax_NDArray | None = None,
     **params: Any,
 ) -> MidpointRadius:
     """Consume a prepared operand with native dot_general, returning a completed interval.
@@ -1241,10 +1243,10 @@ def prepared_matmul(
             else jax.lax.dot_general(y, x, **params)
         )
 
-    return MidpointRadius(dot(a.midpoint, b), dot(a.radius_operand, _point_magnitude(b, point_abs)))
+    return MidpointRadius(dot(a.midpoint, b), dot(a.radius_operand, _point_magnitude(b, point_weights)))
 
 
-def _midrad_matmul(a, b, *, point_abs=None, **params):
+def _midrad_matmul(a, b, *, point_weights=None, **params):
     if isinstance(a, MidpointRadius) and isinstance(b, MidpointRadius):
         raise TypeError("matrix_multiplication requires at least one point operand")
     left = isinstance(a, MidpointRadius)
@@ -1252,9 +1254,13 @@ def _midrad_matmul(a, b, *, point_abs=None, **params):
         a, b = b, a
     axes = params["dimension_numbers"][0][0 if left else 1]
     n = math.prod(a.shape[d] for d in axes)
+    prepared = _prepare_midrad(a, n)
+    return _prepared_midrad_matmul(prepared, b, prepared_on_left=left, point_weights=point_weights, **params)
+
+
+def _prepare_midrad(a: MidpointRadius, n: int) -> MidpointRadiusMatmulOperand:
     alpha, beta = midpoint_radius_matmul_factors(n, a.dtype)
-    prepared = PreparedMatmulOperand(a.midpoint, alpha * jnp.abs(a.midpoint) + beta * a.radius, n)
-    return prepared_matmul(prepared, b, prepared_on_left=left, point_abs=point_abs, **params)
+    return MidpointRadiusMatmulOperand(a.midpoint, alpha * jnp.abs(a.midpoint) + beta * a.radius, n)
 
 
 def _midrad_endpoint_operation(operation, *args, **kwargs):
@@ -1273,6 +1279,12 @@ def _midrad_endpoint_operation(operation, *args, **kwargs):
 
 
 class _MidpointRadiusBackend:
+    prepare_point = staticmethod(jnp.abs)
+
+    prepared_operand_type = MidpointRadiusMatmulOperand
+    prepare = staticmethod(_prepare_midrad)
+    prepared_matmul = staticmethod(_prepared_midrad_matmul)
+
     @staticmethod
     def warp_codec():
         from .warp_kernels.common.io.intervals import MIDPOINT_RADIUS_CODEC

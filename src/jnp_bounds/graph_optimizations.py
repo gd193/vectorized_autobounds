@@ -137,7 +137,7 @@ def _candidate(
             contract = partial(
                 ipoly.matmul_by_point,
                 point=point,
-                point_abs=weight.magnitude,
+                point_weights=weight.point_weights,
                 polynomial_on_left=point_index == 1,
                 output_shape=output.shape,
                 output_dtype=output.dtype,
@@ -148,7 +148,7 @@ def _candidate(
                 lhs, rhs = (image, point) if point_index == 1 else (point, image)
                 return cast(
                     Interval,
-                    ia.matrix_multiplication(lhs, rhs, point_abs=weight.magnitude, **params),
+                    ia.matrix_multiplication(lhs, rhs, point_weights=weight.point_weights, **params),
                 )
 
             image_contract = contract_image

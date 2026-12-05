@@ -198,7 +198,7 @@ def coefficient_writer(
     *,
     interval_representation: str | type,
     contiguous: bool = False,
-    prepared_matmul: tuple[float, float] | None = None,
+    prepare_matmul: int = 0,
 ) -> Any:
     """Write register-local coefficients through the storage codec."""
     return _coefficient_writer(
@@ -207,7 +207,7 @@ def coefficient_writer(
         int(batch),
         interval_codec(interval_representation).representation,
         contiguous,
-        prepared_matmul,
+        prepare_matmul,
     )
 
 
@@ -218,20 +218,13 @@ def _coefficient_writer(
     batch: int,
     interval_representation: str | type,
     contiguous: bool = False,
-    prepared_matmul: tuple[float, float] | None = None,
+    prepare_matmul: int = 0,
 ) -> Any:
-    """write(r, al, au, real, top, tid) through the storage codec.
-
-    prepared_matmul=(alpha, beta) stores Q=alpha*abs(midpoint)+beta*radius as
-    the upper buffer: a prepared matmul operand, NOT an interval coefficient.
-    """
+    """Write coefficients using the codec's selected register packing function."""
     num_real, count = layout
     codec = interval_codec(interval_representation)
-    converted = codec.requires_conversion
-    pack: Any = codec.device_functions(dtype)[0] if converted else None
+    pack = codec.coefficient_pack(dtype, prepare_matmul)
     interval = dtype_to_vec2_map[dtype]
-    prepared = prepared_matmul is not None
-    alpha, beta = prepared_matmul or (0.0, 1.0)
     wr = array_writer(num_real, dtype, batch, contiguous=contiguous)
     wa = array_writer(count, dtype, batch, stride=2, contiguous=contiguous)
     wb = array_writer(count, dtype, batch, stride=2, offset=1, contiguous=contiguous)
@@ -242,17 +235,10 @@ def _coefficient_writer(
     @wp.func
     def write(r: arr, al: arr, au: arr, real: real_t, top: top_t, tid: wp.int32):
         wr(r, real, tid)
-        if wp.static(converted or prepared):
-            for k in range(wp.static(count)):
-                if wp.static(converted):
-                    value = pack(interval(top[2 * k], top[2 * k + 1]))
-                    top[2 * k] = value[0]
-                    top[2 * k + 1] = value[1]
-                if wp.static(prepared):
-                    top[2 * k + 1] = (
-                        dtype(wp.static(alpha)) * wp.abs(top[2 * k])
-                        + dtype(wp.static(beta)) * top[2 * k + 1]
-                    )
+        for k in range(wp.static(count)):
+            value = pack(interval(top[2 * k], top[2 * k + 1]))
+            top[2 * k] = value[0]
+            top[2 * k + 1] = value[1]
         wa(al, top, tid)
         wb(au, top, tid)
     return write

@@ -23,7 +23,7 @@ class Value:
     intermediate: IntermediateEnclosure
     mapped: bool = False
     static: Any = None
-    magnitude: Any = None
+    point_weights: Any = None
 
 
 @dataclass(frozen=True)

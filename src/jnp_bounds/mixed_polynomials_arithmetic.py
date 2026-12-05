@@ -488,15 +488,16 @@ def integer_power(
 @functools.partial(
     jax.tree_util.register_dataclass,
     data_fields=("real_coeffs", "top"),
-    meta_fields=("dim",),
+    meta_fields=("dim", "representation"),
 )
 @dataclass(frozen=True)
 class PreparedMatmulPolynomial:
     """Fixed coefficients and a prepared top block; not a polynomial enclosure."""
 
     real_coeffs: jax_NDArray
-    top: interval_arithmetic.PreparedMatmulOperand
+    top: Any
     dim: int
+    representation: type[IntervalRep]
 
 
 def matmul_by_point(
@@ -506,7 +507,7 @@ def matmul_by_point(
     polynomial_on_left: bool,
     output_shape: tuple[int, ...],
     output_dtype: Any,
-    point_abs: jax_NDArray | None = None,
+    point_weights: jax_NDArray | None = None,
     **params: Any,
 ) -> MixedIntervalPolynomial:
     """Apply a point-operand dot to whole coefficient blocks, keeping C first.
@@ -515,9 +516,11 @@ def matmul_by_point(
     a runtime input, not an IR constant. Axis/sharding changes are trace-time metadata. Both fixed and interval
     blocks use the same contraction; interval arithmetic owns endpoint rounding.
     """
-    if isinstance(poly, PreparedMatmulPolynomial):
+    prepared = isinstance(poly, PreparedMatmulPolynomial)
+    if prepared:
         top = poly.top
-        num_top = top.midpoint.shape[0]
+        num_top = jax.tree.leaves(top)[0].shape[0]
+        backend = interval_arithmetic.get_interval_backend(poly.representation)
         basis = "monomial"
     else:
         top = poly.interval_coeffs
@@ -554,20 +557,21 @@ def matmul_by_point(
     )
 
     def contract(
-        block: IntervalInput | interval_arithmetic.PreparedMatmulOperand,
+        block: Any,
         *,
+        prepared_block: bool = False,
         left: bool = polynomial_on_left,
         dot_params: dict[str, Any] = block_params,
         axis: int = coefficient_axis,
     ) -> IntervalInput:
-        if isinstance(block, interval_arithmetic.PreparedMatmulOperand):
-            result = interval_arithmetic.prepared_matmul(
-                block, point, prepared_on_left=left, point_abs=point_abs, **dot_params
+        if prepared_block:
+            result = backend.prepared_matmul(
+                block, point, prepared_on_left=left, point_weights=point_weights, **dot_params
             )
         else:
             lhs, rhs = (block, point) if left else (point, block)
             result = interval_arithmetic.matrix_multiplication(
-                lhs, rhs, point_abs=point_abs, **dot_params
+                lhs, rhs, point_weights=point_weights, **dot_params
             )
 
         def coefficient_first(x: jax_NDArray) -> jax_NDArray:
@@ -608,8 +612,8 @@ def matmul_by_point(
     empty = jnp.empty((0, *output_shape), dtype=output_dtype, out_sharding=output_sharding)
     real = cast(jax_NDArray, contract(poly.real_coeffs)) if poly.real_coeffs.shape[0] else empty
     interval = (
-        cast(IntervalRep, contract(top))
-        if num_top or isinstance(top, interval_arithmetic.PreparedMatmulOperand)
+        cast(IntervalRep, contract(top, prepared_block=prepared))
+        if num_top or prepared
         else interval_arithmetic.from_point(empty, like=top)
     )
     return MixedIntervalPolynomial(real, interval, dim=poly.dim, basis=basis)

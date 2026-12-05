@@ -299,8 +299,11 @@ def compose_enclosure(
     if prepare_matmul:
         output = PreparedMatmulPolynomial(
             r.reshape(num_real, *shape),
-            ia.PreparedMatmulOperand(lo.reshape(n, *shape), hi.reshape(n, *shape), prepare_matmul),
+            ia.get_interval_backend(codec.representation).prepared_operand_type(
+                lo.reshape(n, *shape), hi.reshape(n, *shape), prepare_matmul
+            ),
             dim=inner.dim,
+            representation=codec.representation,
         )
     else:
         output = MixedIntervalPolynomial(

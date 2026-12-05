@@ -215,18 +215,13 @@ def _build_composition_kernel(
     if range_layout is not None:
         shared.extend(("actual_l", "actual_u"))
 
-    prepared_factors = None
-    if prepare_matmul:
-        from jnp_bounds.interval_arithmetic import midpoint_radius_matmul_factors
-
-        prepared_factors = midpoint_radius_matmul_factors(prepare_matmul, wp.dtype_to_jax(dtype))
     store = coefficient_writer(
         dtype,
         layout,
         batch,
         interval_representation=interval_representation,
         contiguous=contiguous,
-        prepared_matmul=prepared_factors,
+        prepare_matmul=prepare_matmul,
     )
     store_range = (
         interval_writer(dtype, batch, interval_representation=Interval, contiguous=contiguous)

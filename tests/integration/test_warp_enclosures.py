@@ -467,7 +467,7 @@ def test_softplus_prepared_parameters(dtype, degree, dim, nested, representation
     )
     for scale in (1.0, -2.0):
         current = jax.tree.map(lambda w: w * scale, params)
-        prepared = prepare_parameters(current)
+        prepared = prepare_parameters(current, interval_representation=representation)
         center = x * scale
         got = bound(prepared, center, trust_region_size=dtype(0.04))
         want = bound(current, center, trust_region_size=dtype(0.04))
@@ -714,7 +714,7 @@ def test_generalized_activation_graph_fusion(
 
     def execute(poly, actual, w, b, *, optimize):
         values = (
-            Value(constant_intermediate_enclosure(w, dim=dim, like=box), magnitude=jnp.abs(w)),
+            Value(constant_intermediate_enclosure(w, dim=dim, like=box), point_weights=jnp.abs(w)),
             Value(constant_intermediate_enclosure(b, dim=dim, like=box)),
             Value(IntermediateEnclosure(poly, actual), mapped=batched),
         )

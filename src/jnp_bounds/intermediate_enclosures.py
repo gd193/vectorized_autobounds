@@ -102,7 +102,7 @@ def _dot_general_pushforward_fun(
         lhs_intermediate: IntermediateEnclosure,
         rhs_intermediate: IntermediateEnclosure,
         outvars: list[jex.core.Var],
-        point_abs=None,
+        point_weights=None,
         **params,
     ):
         if len(outvars) != 1:
@@ -128,7 +128,7 @@ def _dot_general_pushforward_fun(
                 polynomial_on_left=not lhs_is_point,
                 output_shape=output.shape,
                 output_dtype=output.dtype,
-                point_abs=point_abs,
+                point_weights=point_weights,
                 **params,
             )
             value_range = None
@@ -147,7 +147,7 @@ def _dot_general_pushforward_fun(
                     else _value_range(rhs_intermediate, arithmetic)
                 )
                 value_range = interval_arithmetic.matrix_multiplication(
-                    lhs_range, rhs_range, point_abs=point_abs, **params
+                    lhs_range, rhs_range, point_weights=point_weights, **params
                 )
             return (IntermediateEnclosure(arithmetic._truncate_if_necessary(result), value_range),)
 
@@ -305,10 +305,10 @@ def apply(
     params = eqn.params
     if eqn.primitive is jax.lax.dot_general_p:
         magnitudes = [
-            value.magnitude
+            value.point_weights
             for value in values
-            if value.magnitude is not None and value.intermediate.is_constant()
+            if value.point_weights is not None and value.intermediate.is_constant()
         ]
         if len(magnitudes) == 1:
-            params = dict(params, point_abs=magnitudes[0])
+            params = dict(params, point_weights=magnitudes[0])
     return rule(*inputs, outvars=operation.outvars, **params)

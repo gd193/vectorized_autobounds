@@ -377,7 +377,7 @@ def test_prepared_parameters(representation, batched, right, wrapped):
     compiled = jax.jit(bound)
     for scale in (1.0, -2.0):
         current = jax.tree.map(lambda v: v * scale, params)
-        prepared = prepare_parameters(current)
+        prepared = prepare_parameters(current, interval_representation=representation)
         got = compiled(prepared, x, trust_region_size=jnp.float32(0.04))
         want = compiled(current, x, trust_region_size=jnp.float32(0.04))
         jax.tree.map(np.testing.assert_array_equal, got, want)
@@ -427,7 +427,7 @@ def test_runtime_updates_reuse_compilation_without_leaking_tracers(batched, prep
     with jax.checking_leaks():
         for shift in (0.0, 0.125):
             current = jax.tree.map(lambda value: value + jnp.float32(shift), parameters)
-            operands = prepare_parameters(current) if prepared else current
+            operands = prepare_parameters(current, interval_representation="endpoints") if prepared else current
             points = centers + jnp.float32(shift)
             actual = compiled(operands, points, trust_region_size=jnp.float32(0.25 + shift))
             reference = (

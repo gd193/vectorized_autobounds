@@ -837,13 +837,13 @@ def test_recursive_call_preserves_static_magnitude_and_shared_outputs(dtype):
     outputs = evaluate(
         graph,
         (
-            Value(ie.constant_intermediate_enclosure(weight, dim=1), magnitude=magnitude),
+            Value(ie.constant_intermediate_enclosure(weight, dim=1), point_weights=magnitude),
             Value(ie.constant_intermediate_enclosure(exponent, dim=1), static=exponent),
             Value(ie.constant_intermediate_enclosure(points, dim=1), mapped=True),
         ),
         context,
     )
-    assert outputs[0].magnitude is magnitude
+    assert outputs[0].point_weights is magnitude
     assert not outputs[0].mapped and not outputs[1].mapped and outputs[2].mapped
     np.testing.assert_array_equal(outputs[1].static, exponent.reshape(1))
     assert outputs[2].intermediate.enclosure.real_coeffs.shape == (1, 2, 1)
