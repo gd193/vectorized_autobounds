@@ -8,7 +8,6 @@ from jnp_bounds.warp_kernels.common.interval_arithmetic import upper_fma
 from jnp_bounds.warp_kernels.common.scalar_math import (
     fused_multiply_add,
     reciprocal_f32_scaled,
-    sqrt_f32_scaled,
 )
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 from jnp_bounds.warp_kernels.composition.nodes import layout
@@ -92,25 +91,60 @@ def stationary(dtype, dim):
             reflect * q_prime, tail, -dtype(2) * (correction / t),
         ))
 
-    @wp.func
-    def preimage(g: dtype, a: dtype, delta: wp.float64, near: bool):
-        """Root on the center's monotone arm, or the other root."""
-        # The discriminant can nearly cancel at a clipping tangency. Binary64
-        # also avoids overflow/underflow of products of binary32 inputs.
-        A, G = wp.float64(a), wp.float64(g)
-        disc = fma64(wp.float64(4) * A, delta, G * G)
-        t = dtype(wp.inf)
-        if disc >= wp.float64(0):
-            q = wp.float64(0.5) * (G + wp.copysign(sqrt_f32_scaled(disc), G))
-            numerator, denominator = -q, A
-            if near and q != wp.float64(0):
-                numerator, denominator = delta, q
-            if denominator != wp.float64(0):
-                t = dtype(numerator * reciprocal_f32_scaled(denominator))
-        return t
+    @wp.func_native("""
+        // Keep level-center as a two-term expansion. Halve first only
+        // when subtracting the finite inputs would overflow binary32.
+        float delta = level - center;
+        int shift = 0;
+        if (fabsf(delta) > 0x1.fffffep127f) {
+            level *= 0.5f;
+            center *= 0.5f;
+            delta = level - center;
+            shift = 1;
+        }
+        const float z = delta - level;
+        const float low = (level - (delta - z)) - (center + z);
+        if (delta == 0.0f)
+            return wp::vec2f(0.0f, a == 0.0f ? INFINITY : -g / a);
+
+        int ed, eg;
+        const float d = frexpf(delta, &ed);
+        const float gm = frexpf(g, &eg);
+        if (a == 0.0f)
+            return wp::vec2f(g != 0.0f ? ldexpf(d / gm, ed + shift - eg) : INFINITY, INFINITY);
+
+        // Compute the discriminant divided by a power of four, so neither
+        // product can overflow, and comparable terms cannot underflow.
+        int ea;
+        const float A = frexpf(a, &ea);
+        const int product_exp = ea + ed + shift + 2;
+        const int half_exp = (product_exp + 1) >> 1;
+        const int e = g != 0.0f && eg > half_exp ? eg : half_exp;
+        const float G = ldexpf(gm, eg - e);
+        const int de = product_exp - 2 * e;
+        const float D = ldexpf(d, de);
+        const float ad = A * D;
+        const float dl = ldexpf(ldexpf(low, -ed), de);
+        const float error = fmaf(A, dl, fmaf(A, D, -ad));
+        const float disc = fmaf(G, G, ad) + error;
+        if (disc < 0.0f)
+            return wp::vec2f(INFINITY);
+
+        // The large numerator uses a sum with equal signs. Recover the
+        // near root from the product of the roots.
+        const float q = 0.5f * (G + copysignf(sqrtf(disc), g));
+        return wp::vec2f(ldexpf(d / q, ed + shift - e), -ldexpf(q / A, e - ea));
+    """)
+    def preimages(g: dtype, a: dtype, center: dtype, level: dtype) -> wp.vec2f: ...
 
     @wp.func
-    def maximum(p: Branch, lo: dtype, hi: dtype, yl: dtype, yu: dtype, clip: bool):
+    def clip_cuts(g: dtype, a: dtype, c: dtype, yl: dtype, yu: dtype):
+        left = preimages(g, a, c, yl)
+        right = preimages(g, a, c, yu)
+        return wp.vec4f(left[0], left[1], right[0], right[1])
+
+    @wp.func
+    def maximum(p: Branch, lo: dtype, hi: dtype, yl: dtype, yu: dtype, clip: bool, cuts: wp.vec4f):
         # The other arm contains the minimum (-g/a). H is nonzero at
         # the vertex and minimum with the same sign at both. The common
         # sign of R' at both tails puts the sole maximum on this arm.
@@ -123,12 +157,11 @@ def stationary(dtype, dim):
             lower, upper = yl, yu
             if p.g < dtype(0):
                 lower, upper = yu, yl
-            d0 = wp.float64(lower) - wp.float64(p.c)
-            d1 = wp.float64(upper) - wp.float64(p.c)
-            if wp.abs(lo * fma(p.a, lo, p.g)) > wp.abs(dtype(d0)):
-                lo = wp.max(lo, preimage(p.g, p.a, d0, True))
-            if wp.abs(hi * fma(p.a, hi, p.g)) > wp.abs(dtype(d1)):
-                hi = wp.min(hi, preimage(p.g, p.a, d1, True))
+            d0, d1 = lower - p.c, upper - p.c
+            if wp.abs(lo * fma(p.a, lo, p.g)) > wp.abs(d0):
+                lo = wp.max(lo, wp.where(p.g < dtype(0), cuts[2], cuts[0]))
+            if wp.abs(hi * fma(p.a, hi, p.g)) > wp.abs(d1):
+                hi = wp.min(hi, wp.where(p.g < dtype(0), cuts[0], cuts[2]))
         t = dtype(wp.inf)
         error = dtype(0)
         # On this arm q' has a fixed sign. If |q'|² <= 6|a| everywhere,
@@ -181,6 +214,8 @@ def stationary(dtype, dim):
         upper: bool,
         peak: dtype,
         peak_error: dtype,
+        cuts: wp.vec4f,
+        opposite_cuts: wp.vec4f,
     ):
         direction = wp.where(upper, dtype(1), dtype(-1))
         best = dtype(-wp.inf)
@@ -251,7 +286,15 @@ def stationary(dtype, dim):
                 else:
                     level = wp.where(upper, yu, yl)
                     a = other
-                t = preimage(p.g, a, wp.float64(level) - wp.float64(p.c), (i & 1) == 0)
+                near = (i & 1) == 0
+                low_cut = i < 6 or (i >= 8 and not upper)
+                selected = cuts
+                if i >= 8:
+                    selected = opposite_cuts
+                if not near:
+                    t = wp.where(low_cut, selected[1], selected[3])
+                else:
+                    t = wp.where(low_cut, selected[0], selected[2])
                 active = t != dtype(0)
                 at_cut = True
             if active and lo <= t and t <= hi:
@@ -311,17 +354,21 @@ def stationary(dtype, dim):
         if not (wp.isfinite(yl) and wp.isfinite(yu)):
             return top(dtype(wp.nan))
         clip = yl > p.natural_range[0] or yu < p.natural_range[1]
+        lc, uc = wp.vec4f(wp.inf), wp.vec4f(wp.inf)
+        if clip:
+            lc = clip_cuts(g, al, c, yl, yu)
+            uc = clip_cuts(g, au, c, yl, yu)
         upper_branch = Branch(c, g, au, e)
         peak, error = dtype(wp.inf), dtype(0)
         if g != dtype(0):
             if au != dtype(0):
-                peak, error = maximum(upper_branch, lo, hi, yl, yu, clip)
+                peak, error = maximum(upper_branch, lo, hi, yl, yu, clip, uc)
             elif yl <= -c and -c <= yu:
                 peak = (-dtype(2) * c) / g
         lower = endpoint(
-            Branch(c, g, al, e), au, lo, hi, yl, yu, clip, False, dtype(wp.inf), dtype(0)
+            Branch(c, g, al, e), au, lo, hi, yl, yu, clip, False, dtype(wp.inf), dtype(0), lc, uc
         )
-        upper = endpoint(upper_branch, al, lo, hi, yl, yu, clip, True, peak, error)
+        upper = endpoint(upper_branch, al, lo, hi, yl, yu, clip, True, peak, error, uc, lc)
         # Independently cap the maximum by splitting off the affine input
         # (S'' <= 1/4) and using the 1-Lipschitz bound on the quadratic
         # increment. This keeps coarse brackets useful at large scales.

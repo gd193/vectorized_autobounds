@@ -45,29 +45,6 @@ def fused_multiply_add(dtype: type):
 def reciprocal_f32_scaled(value: wp.float64) -> wp.float64: ...
 
 
-@wp.func_native("""
-    // Keep the exponent of the wide discriminant outside the binary32
-    // square root. Nonzero discriminants are normal in binary64.
-    if (value == 0.0) return 0.0;
-    #ifdef __CUDA_ARCH__
-    const auto exponent = (__double_as_longlong(value) >> 52) & 2047;
-    const auto half = (exponent - 1023LL) >> 1;
-    const double scale = __longlong_as_double((1023LL - 2 * half) << 52);
-    const double restore = __longlong_as_double((1023LL + half) << 52);
-    const float root = __fsqrt_rn(static_cast<float>(value * scale));
-    #else
-    int exponent;
-    frexp(value, &exponent);
-    const int half = (exponent - 1) >> 1;
-    const double scale = ldexp(1.0, -2 * half);
-    const double restore = ldexp(1.0, half);
-    const float root = sqrtf(static_cast<float>(value * scale));
-    #endif
-    return static_cast<double>(root) * restore;
-""")
-def sqrt_f32_scaled(value: wp.float64) -> wp.float64: ...
-
-
 def horner_function(dtype: type, table) -> wp.Function:
     """p(t) = sum_j table[j]*t**j by Horner's rule, coefficients rounded to dtype.
 
