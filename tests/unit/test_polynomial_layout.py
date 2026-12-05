@@ -13,7 +13,7 @@ from jnp_bounds.polynomial_layout import (
     MonomialLayout,
     layout_from_coeff_len,
 )
-from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial, ScalarRadius
+from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_leq_degree_cache,
     dim_degree_to_coeff_len_cache,
@@ -57,7 +57,7 @@ def test_polynomial_dimension_must_be_a_positive_python_integer(dim):
 
 
 @pytest.mark.parametrize(
-    "representation", [Interval, MidpointRadius, ScalarRadius, PreparedMatmulPolynomial]
+    "representation", [Interval, MidpointRadius, PreparedMatmulPolynomial]
 )
 def test_polynomial_dimension_is_static_pytree_metadata(representation):
     """Same array shapes with different dimensions have distinct static JIT keys."""

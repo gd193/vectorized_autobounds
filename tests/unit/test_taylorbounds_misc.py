@@ -121,7 +121,8 @@ def test_batched_bounds_returns_and_static_pytree(dtype: Any, case: str) -> None
         return jnp.reshape(jnp.sum(x**0), (1,)) + params
 
     build = taylor_bounds(
-        forward, 2, composition_algorithm="generic", batched=True, composition_implementation="jax"
+        forward, 2, composition_algorithm="generic", batched=True, composition_implementation="jax",
+        interval_representation="endpoints",
     )
     for run in (build, jax.jit(build)):
         bounds = run(params, centers, trust_region_size=jnp.asarray(0.5, dtype))
@@ -164,7 +165,7 @@ def test_public_call_structure(batched, case):
 
     function = defaults if case == "defaults" else jax.jit(forward)
     args = (x,) if case == "defaults" else (p, x)
-    build = taylor_bounds(function, 2, composition_algorithm="generic", batched=batched)
+    build = taylor_bounds(function, 2, composition_algorithm="generic", batched=batched, interval_representation="endpoints")
     for run in (build, jax.jit(build)):
         bounds = run(*args, trust_region_size=jnp.float32(0.125))
         got = jax.tree.map(lambda b: b(x), bounds, is_leaf=lambda b: isinstance(b, TaylorBounds))
@@ -200,9 +201,9 @@ def test_batched_bounds_regions_match_single_queries(dtype: Any, region_kind: st
     def forward(x):
         return x**2
 
-    build = taylor_bounds(forward, 1, composition_algorithm="generic", batched=True)
+    build = taylor_bounds(forward, 1, composition_algorithm="generic", batched=True, interval_representation="endpoints")
     bounds = jax.jit(build)(centers, **kwargs)
-    reference_build = taylor_bounds(forward, 1, composition_algorithm="generic")
+    reference_build = taylor_bounds(forward, 1, composition_algorithm="generic", interval_representation="endpoints")
     references = [
         reference_build(centers[i], x_trust_region=Interval(lower[i], upper[i]))
         for i in range(len(centers))
@@ -238,7 +239,7 @@ def test_batched_bounds_regions_match_single_queries(dtype: Any, region_kind: st
     + [("points", s) for s in [(2,), (1, 2), (3, 1), (3, 2, 2)]],
 )
 def test_batched_bounds_rejects_invalid_shapes(argument: str, shape: tuple[int, ...]) -> None:
-    build = taylor_bounds(lambda x: x, 2, composition_algorithm="generic", batched=True)
+    build = taylor_bounds(lambda x: x, 2, composition_algorithm="generic", batched=True, interval_representation="endpoints")
     centers = jnp.zeros((3, 2), dtype=jnp.float32)
     invalid = jnp.zeros(shape, dtype=jnp.float32)
     width = jnp.asarray(0.5, dtype=jnp.float32)
@@ -267,6 +268,7 @@ def test_batched_bounds_rejects_unsupported_warp_degree_at_factory():
             composition_algorithm="generic",
             batched=True,
             composition_implementation="warp",
+            interval_representation="endpoints",
         )
 
 
@@ -284,7 +286,7 @@ def test_bounds_preserves_weak_input_type_when_tracing(batched: bool) -> None:
 
         native = jax.vmap(forward)(centers) if batched else forward(centers)
         np.testing.assert_array_equal(native, jnp.full(native.shape, jnp.finfo(jnp.float32).eps))
-        build = taylor_bounds(forward, 2, composition_algorithm="generic", batched=batched)
+        build = taylor_bounds(forward, 2, composition_algorithm="generic", batched=batched, interval_representation="endpoints")
         for run in (build, jax.jit(build)):
             bounds = run(centers, trust_region_size=jnp.asarray(0.5))
             assert bounds.polynomial_enclosure.real_coeffs.dtype == native.dtype
@@ -306,7 +308,8 @@ def test_bounds_rejects_invalid_settings_for_identity(batched, settings) -> None
     centers = jnp.ones((3, 2) if batched else (2,))
     with pytest.raises(ValueError, match="composition"):
         build = taylor_bounds(
-            lambda x: x, 2, batched=batched, **({"composition_algorithm": "generic"} | settings)
+            lambda x: x, 2, batched=batched, **({"composition_algorithm": "generic"} | settings),
+            interval_representation="endpoints",
         )
         build(centers, trust_region_size=jnp.asarray(0.5))
 
@@ -405,7 +408,7 @@ def test_runtime_updates_reuse_compilation_without_leaking_tracers(batched, prep
     def forward(parameters, x):
         return jnp.sin(x @ parameters["weight"] + parameters["bias"])
 
-    build = taylor_bounds(jax.jit(forward), 2, composition_algorithm="generic", batched=batched)
+    build = taylor_bounds(jax.jit(forward), 2, composition_algorithm="generic", batched=batched, interval_representation="endpoints")
     traces = []
 
     def traced(*args, **kwargs):

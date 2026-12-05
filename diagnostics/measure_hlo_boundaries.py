@@ -246,6 +246,7 @@ def build_jitted_bound_fn(
         max_degree,
         composition_implementation=implementation,
         composition_algorithm="generic",
+        interval_representation="endpoints",
     )
     jitted = jax.jit(
         jax.vmap(lambda center, region: bound_fn(center, x_trust_region=region),

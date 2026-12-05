@@ -7,60 +7,12 @@ import warp as wp
 pytestmark = pytest.mark.warp
 
 
-@pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize("degree", [1, 2, 3])
-@pytest.mark.parametrize("strided", [False, True])
-@pytest.mark.parametrize("primitive", ["softplus", "log"])
-def test_scalar_radius_standalone_compact_buffers(dtype, degree, strided, primitive):
-    """Standalone storage codec agrees with independent midpoint/radius math."""
-    from jnp_bounds.warp_kernels import build_enclosure_kernel
-
-    wd = wp.float32 if dtype == np.float32 else wp.float64
-    queries, features = 2, 4
-    center = np.linspace(-1.5, 1.5, queries * features).astype(dtype)
-    if primitive == "log":
-        # One invalid feature followed by valid features in the same group.
-        center = 2 + np.abs(center)
-        center[0] = -1
-    midpoint = center.copy()
-    radius = np.asarray([0.25, 0.5], dtype)
-
-    def launch(representation, input_radius, group_features):
-        step = 2 if strided and representation == "scalar_radius" else 1
-        inputs = [
-            wp.from_numpy(np.repeat(v, step), dtype=wd)[::step]
-            for v in (center, midpoint, input_radius)
-        ]
-        outputs = [
-            wp.empty((degree, center.size * step), dtype=wd)[:, ::step],
-            wp.empty((1, center.size * step), dtype=wd)[:, ::step],
-            wp.empty((1, center.size // group_features * step), dtype=wd)[:, ::step],
-        ]
-        kernel = build_enclosure_kernel(
-            primitive,
-            wd,
-            degree,
-            interval_representation=representation,
-            vector_features=group_features,
-        )
-        wp.launch(kernel, dim=center.size // group_features, inputs=inputs, outputs=outputs)
-        return tuple(v.numpy() for v in outputs)
-
-    compact = launch("scalar_radius", radius, features)
-    dense = launch("midpoint_radius", np.repeat(radius, features), 1)
-    np.testing.assert_array_equal(compact[0], dense[0])
-    np.testing.assert_array_equal(compact[1], dense[1])
-    dense_radii = dense[2].reshape(1, queries, features)
-    if primitive == "log":
-        np.testing.assert_array_equal(np.isnan(dense[2]), [np.arange(center.size) == 0])
-    np.testing.assert_array_equal(compact[2], dense_radii.max(-1))
-    assert compact[2].nbytes * features == compact[1].nbytes
 
 
 def _build_launcher(wp_dtype, degree):
     from jnp_bounds.warp_kernels import build_enclosure_kernel
 
-    kernel = build_enclosure_kernel("softplus", wp_dtype, degree)
+    kernel = build_enclosure_kernel("softplus", wp_dtype, degree, interval_representation="endpoints")
 
     def launch(n, center, lower, upper):
         inputs = [wp.from_numpy(value, dtype=wp_dtype) for value in (center, lower, upper)]

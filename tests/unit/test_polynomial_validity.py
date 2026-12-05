@@ -35,7 +35,7 @@ import sympy as sp
 jax.config.update("jax_enable_x64", True)
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial, ScalarRadius
+from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from jnp_bounds.utils.dim_degree_coefficients import (
     dim_coeff_len_to_degree_cache,
     dim_degree_to_coeff_len_cache,
@@ -1504,7 +1504,7 @@ def test_eval_with_interval_input_brackets_corners(dim, degree):
     + [
         (1, 3, 2, n, representation)
         for n in range(4)
-        for representation in (Interval, MidpointRadius, ScalarRadius)
+        for representation in (Interval, MidpointRadius)
     ],
 )
 def test_enclose_in_trust_region_with_interval_coeffs_validity(
@@ -1848,7 +1848,7 @@ def test_polynomial_derivative_is_not_a_function_derivative_bound():
 
 
 @pytest.mark.no_required_axes
-@pytest.mark.parametrize("representation", [Interval, MidpointRadius, ScalarRadius])
+@pytest.mark.parametrize("representation", [Interval, MidpointRadius])
 @pytest.mark.parametrize("batched", [False, True])
 def test_range_over_box_uses_coefficient_representation(representation, batched):
     top = ia.from_endpoints(jnp.array([[1.0, -2.0]]), jnp.array([[2.0, -1.0]]), like=representation)

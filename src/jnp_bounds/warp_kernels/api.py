@@ -73,77 +73,21 @@ def _operand(poly, codec, width: int):
     if not layout[1]:
         return (poly.real_coeffs.reshape(layout[0], width),), layout
     arrays = (poly.real_coeffs, *codec.components(poly.interval_coeffs))
-    features = _vector_features(poly.interval_coeffs, poly.data_shape) if codec.compact else 1
-    return tuple(
-        v.reshape(v.shape[0], width // (features if i == 2 else 1)) for i, v in enumerate(arrays)
-    ), layout
-
-
-def _vector_features(value, shape):
-    """Number of features sharing a radius, preserving all query/coefficient axes."""
-    axis = getattr(value, "vector_axis", None)
-    if axis is None:
-        return 1
-    if axis != -1 or not shape:
-        raise ValueError("Warp ScalarRadius requires a final data vector axis, or vector_axis=None")
-    return shape[-1]
-
-
-def _radius_shape(codec, shape, like):
-    return (*shape[:-1], 1) if codec.compact and like.vector_axis is not None else shape
-
-
-def _rebuild(codec, midpoint, radius, like):
-    if codec.compact:
-        return codec.rebuild(midpoint, radius, vector_axis=like.vector_axis)
-    return codec.rebuild(midpoint, radius)
+    return tuple(v.reshape(v.shape[0], width) for v in arrays), layout
 
 
 def _region_components(codec, region):
     from jnp_bounds import interval_arithmetic as ia
 
-    return (
-        ia.endpoints(region)
-        if codec.compact
-        else codec.components(ia.convert(region, codec.representation))
-    )
+    return codec.components(ia.convert(region, codec.representation))
 
 
 def _region_storage(codec, region, shape, *, batched=False):
-    """Region buffers and their radius indexing, without expanding compact axes."""
-    from jnp_bounds.types import Interval, ScalarRadius
-
-    options = {"region_representation": Interval if codec.compact else codec.representation}
-    if not codec.compact or not isinstance(region, ScalarRadius):
-        lo, hi = _region_components(codec, region)
-        if batched:
-            return prod(shape[1:]), lo.T, hi.T, options
-        return (*_region_columns(lo, hi, shape), options)
-    options["region_representation"] = ScalarRadius
-    midpoint, radius, axis = region.midpoint, region.radius, region.vector_axis
+    """Align the region buffers with their query columns."""
+    lo, hi = _region_components(codec, region)
     if batched:
-        if axis not in (-1, None):
-            raise ValueError(
-                "Batched ScalarRadius regions must group coordinates or use vector_axis=None"
-            )
-        options["region_radius_dim"] = 1 if axis is not None else region.shape[1]
-        return prod(shape[1:]), midpoint.T, radius.T, options
-    if axis not in (-region.ndim, -1, None):
-        raise ValueError("Warp regions must group coordinates or the final data vector")
-    rows = 1 if axis == -region.ndim else region.shape[0]
-    options["region_radius_dim"] = rows
-    features, midpoint, _ = _region_columns(midpoint, midpoint, shape)
-    if features == prod(shape):
-        return features, midpoint, radius.reshape(rows, 1), options
-    target = shape
-    if features > 1:
-        target = (*shape[:-1], 1)
-    elif axis == -1:
-        target = (*shape[:-1], 1)
-        options["region_radius_features"] = shape[-1]
-    radius_shape = (rows,) + (1,) * (len(target) + 1 - radius.ndim) + radius.shape[1:]
-    radius = jnp.broadcast_to(radius.reshape(radius_shape), (rows, *target)).reshape(rows, -1)
-    return features, midpoint, radius, options
+        return prod(shape[1:]), lo.T, hi.T
+    return _region_columns(lo, hi, shape)
 
 
 def supported_product(a, b, degree: int) -> bool:
@@ -182,7 +126,7 @@ def multiply_enclosures(a, b, region, *, degree):
     like = a.interval_coeffs if a.data_shape == shape else b.interval_coeffs
     batch = prod(shape)
     codec = interval_codec(type(a.interval_coeffs))
-    region_features, zl, zu, region_options = _region_storage(codec, region, shape)
+    region_features, zl, zu = _region_storage(codec, region, shape)
     (arrays_a, layout_a), (arrays_b, layout_b) = (
         _operand(x, codec, prod(x.data_shape)) for x in (a, b)
     )
@@ -195,22 +139,11 @@ def multiply_enclosures(a, b, region, *, degree):
         (("shared", batch // prod(a.data_shape)), ("shared", batch // prod(b.data_shape))),
         ("shared", region_features),
         interval_representation=codec.representation,
-        vector_features=_vector_features(like, shape) if codec.compact else 1,
-        operand_features=tuple(
-            _vector_features(x.interval_coeffs, x.data_shape) if codec.compact else 1
-            for x in (a, b)
-        ),
-        **region_options,
     )
     r, lo, hi = kernel(zl, zu, *arrays_a, *arrays_b)
     return MixedIntervalPolynomial(
         r.reshape(r.shape[0], *shape),
-        _rebuild(
-            codec,
-            lo.reshape(lo.shape[0], *shape),
-            hi.reshape(hi.shape[0], *_radius_shape(codec, shape, like)),
-            like,
-        ),
+        codec.rebuild(lo.reshape(lo.shape[0], *shape), hi.reshape(hi.shape[0], *shape)),
         dim=dim,
     )
 
@@ -264,17 +197,10 @@ def polynomial_range(poly, lower, upper, *, batched=False):
         (poly_columns,),
         region,
         interval_representation=codec.representation,
-        vector_features=_vector_features(poly.interval_coeffs, shape) if codec.compact else 1,
-        region_representation=Interval if codec.compact else codec.representation,
     )
     lo, hi = kernel(zl, zu, *arrays)
     out_shape = (lower.shape[0], *shape) if batched else shape
-    return _rebuild(
-        codec,
-        lo.reshape(out_shape),
-        hi.reshape(_radius_shape(codec, out_shape, poly.interval_coeffs)),
-        poly.interval_coeffs,
-    )
+    return codec.rebuild(lo.reshape(out_shape), hi.reshape(out_shape))
 
 
 def compose_enclosure(
@@ -332,7 +258,7 @@ def compose_enclosure(
         raise ValueError("Plan must match coefficient representation")
     batch = prod(shape)
     codec = interval_codec(type(inner.interval_coeffs))
-    region_features, zl, zu, region_options = _region_storage(codec, region, shape, batched=batched)
+    region_features, zl, zu = _region_storage(codec, region, shape, batched=batched)
     shared_inputs = (zl, zu)
     bias_size = 0
     # Feature-only bias repeats across queries.
@@ -352,23 +278,20 @@ def compose_enclosure(
         range_layout = value_range_layout(supplied_range.shape, shape)
         shared_inputs += tuple(endpoint.reshape(1, -1) for endpoint in ia.endpoints(supplied_range))
     real = inner.real_coeffs.reshape(stored[0], batch)
-    vector_features = _vector_features(inner.interval_coeffs, shape) if codec.compact else 1
     coeff_inputs = (real,)
     if stored[1]:
         lower, upper = codec.components(inner.interval_coeffs)
         coeff_inputs += (
             lower.reshape(stored[1], batch),
-            upper.reshape(stored[1], batch // vector_features),
+            upper.reshape(stored[1], batch),
         )
     launch = build_composition_kernel(
         plan,
         batch,
         region_features=region_features,
         bias_size=bias_size,
-        vector_features=vector_features,
         range_layout=range_layout,
         return_value_range=return_value_range,
-        **region_options,
     )
     result = launch(*shared_inputs, *coeff_inputs)
     r, lo, hi = result[:3]
@@ -382,12 +305,7 @@ def compose_enclosure(
     else:
         output = MixedIntervalPolynomial(
             r.reshape(num_real, *shape),
-            _rebuild(
-                codec,
-                lo.reshape(n, *shape),
-                hi.reshape(n, *_radius_shape(codec, shape, inner.interval_coeffs)),
-                inner.interval_coeffs,
-            ),
+            codec.rebuild(lo.reshape(n, *shape), hi.reshape(n, *shape)),
             dim=dim,
         )
     return output, image
@@ -424,7 +342,6 @@ def ray_envelope_roots(poly, direction, *, side, domain, lower_open, level):
         features,
         codec.representation,
         lower_open,
-        vector_features=_vector_features(poly.interval_coeffs, shape) if codec.compact else 1,
     )
     roots, status = kernel(*arrays, directions, queries)
     roots = roots.reshape(3, *shape)

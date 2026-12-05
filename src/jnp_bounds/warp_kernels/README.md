@@ -72,19 +72,13 @@ axes of coefficient-major buffers for the launch. Coefficient padding,
 slicing and broadcasting stay out of the JAX adapter.
 
 Builders canonicalize the flattened batch count, Warp dtype, interval codec,
-stored layout and active compact-storage arguments before caching. The
+stored layout before caching. The
 builder binds only active FFI buffers, including optional bias, supplied range
 and image buffers. The range reader maps broadcast dimensions to stored
 columns, so a scalar or per-feature range crosses FFI at its stored size.
 Fixed-only inputs have no interval input buffers.
 
-Results follow the input interval representation. For vector `ScalarRadius`
-storage, midpoints retain the feature axis while radii keep a singleton feature
-axis. A thread reduces output radii over the feature vector at the final store,
-and the codec reads compact radii directly. Scalar outputs use aligned radii.
-Standalone `build_enclosure_kernel` accepts
-`interval_representation="scalar_radius", vector_features=H`; launch `N/H`
-threads for `N` centers.
+Results follow the input interval representation.
 
 ## Register stages: products and box ranges
 
@@ -130,7 +124,7 @@ interleaved top endpoints and the box from its lower and upper vectors.
 and `real_root_function(dtype, degree, lower_open)` fuse ray restriction and
 degree 1/2/3 real-root candidates through
 `jnp_bounds.polynomial_roots.ray_envelope_roots(..., implementation="warp")`.
-Dimensions 1–3, f32/f64, endpoint/midpoint-radius/scalar-radius storage, all-fixed polynomials
+Dimensions 1–3, f32/f64, endpoint and midpoint/radius storage, all-fixed polynomials
 and outer vmap are supported. Only the top degree has interval coefficients.
 Cubic solving selects a largest-magnitude Cardano/trigonometric candidate,
 polishes it and deflates to recover small roots. Repeated roots, exact degree
@@ -153,10 +147,6 @@ external kernels. The `build_ray_roots_kernel`, `build_cubic_bound_kernel` and
 FFI-allocated outputs; `False` returns a raw Warp kernel using stride-aware I/O.
 Ray polynomial inputs use `coefficient_reader` and the registered interval codec;
 scalar, vector and result buffers use `array_reader` and `array_writer`.
-For scalar-radius ray inputs, `vector_features=H` reads coefficient midpoints
-with `B*H` columns and independent compact radius rows with `B` columns. This
-applies to both FFI and raw strided launches, including cubic polynomials.
-
 A standalone root query reads the stored composition result in a separate launch.
 For a single composition-to-roots kernel, use `plan.composition.warp` with the ray-restriction and root functions directly in registers.
 The integration regression compares the stored composition result with this

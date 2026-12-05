@@ -23,40 +23,6 @@ pytestmark = pytest.mark.warp
 jax.config.update("jax_enable_x64", True)
 
 
-@pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize("dim,degree", [(1, 1), (2, 2), (3, 2)])
-def test_scalar_radius_product_compact_storage(dtype, dim, degree):
-    """Compact query/feature IO encloses exact products of stored parameters."""
-    from jnp_bounds.types import ScalarRadius
-
-    a, b = (
-        operand(layouts(dim, degree)["top"], dtype, ScalarRadius, seed, shape=(2, 4), dim=dim)
-        for seed in (0, 1)
-    )
-    box = region(dim, dtype, Interval)
-    out = jax.jit(lambda a, b: multiply_enclosures(a, b, box, degree=degree))(a, b)
-    assert out.interval_coeffs.radius.shape == (out.num_interval_coeffs, 2, 1)
-    assert out.interval_coeffs.radius.size * 4 == out.interval_coeffs.midpoint.size
-    # Compare the same register math with independent radii, before compacting.
-    dense = lambda p: MixedIntervalPolynomial(
-        p.real_coeffs, ia.scalar_radius_expand(p.interval_coeffs), dim=dim
-    )
-    reference = multiply_enclosures(dense(a), dense(b), box, degree=degree)
-    np.testing.assert_array_equal(out.real_coeffs, reference.real_coeffs)
-    np.testing.assert_array_equal(out.interval_coeffs.midpoint, reference.interval_coeffs.midpoint)
-    np.testing.assert_array_equal(
-        out.interval_coeffs.radius,
-        jnp.max(reference.interval_coeffs.radius, axis=-1, keepdims=True),
-    )
-    exponents = dim_degree_to_exponents_cache.static[dim, degree][0]
-    with mp.workdps(60):
-        for column in range(8):
-            for z in product(*[[LOW, 0.0, HIGH]] * dim):
-                la, ua = exact_range(a, column, exponents, z)
-                lb, ub = exact_range(b, column, exponents, z)
-                lo, hi = exact_range(out, column, exponents, z)
-                corners = (la * lb, la * ub, ua * lb, ua * ub)
-                assert lo <= min(corners) and hi >= max(corners)
 
 
 CASES = [
@@ -238,7 +204,8 @@ def test_taylor_bounds_routes_products_to_warp():
     results = {}
     for impl in ("jax", "warp"):
         tb = jb.taylor_bounds(
-            field, composition_algorithm="generic", max_degree=2, composition_implementation=impl
+            field, composition_algorithm="generic", max_degree=2, composition_implementation=impl,
+            interval_representation="endpoints",
         )
         f = jax.jit(
             lambda x, r: tb(x, x_trust_region=None, trust_region_size=r).polynomial_enclosure

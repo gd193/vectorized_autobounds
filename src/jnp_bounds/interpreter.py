@@ -15,7 +15,6 @@ from jnp_bounds.types import (
     IntermediateEnclosure,
     IntervalRep,
     MixedIntervalPolynomial,
-    ScalarRadius,
 )
 
 
@@ -59,14 +58,14 @@ def _location(graph, operation, context) -> str:
     )
 
 
-def _boundary(operation, outputs, mapped, context, *, compact=True):
-    """Check arity, coefficient/query layout and dtype, then compact storage."""
+def _boundary(operation, outputs, mapped, context):
+    """Check arity, coefficient/query layout and dtype."""
     if not isinstance(outputs, tuple) or len(outputs) != len(operation.outvars):
         raise ValueError(
             f"Expected {len(operation.outvars)} enclosure outputs, got "
             f"{len(outputs) if isinstance(outputs, tuple) else type(outputs).__name__}"
         )
-    compacted = []
+    validated = []
     mapped_outputs = mapped if isinstance(mapped, tuple) else (mapped,) * len(outputs)
     for var, output, output_mapped in zip(operation.outvars, outputs, mapped_outputs, strict=True):
         if not isinstance(output, IntermediateEnclosure):
@@ -90,23 +89,8 @@ def _boundary(operation, outputs, mapped, context, *, compact=True):
         ):
             raise TypeError("Coefficient blocks must share the output dtype")
         context.arithmetic._validate_taylor_enclosure(polynomial)
-        stored = polynomial.interval_coeffs
-        axis = -1 if var.aval.shape else None
-        if compact and isinstance(stored, ScalarRadius) and (
-            stored.vector_axis != axis
-            or stored.radius.shape != (stored.shape if axis is None else (*stored.shape[:-1], 1))
-        ):
-            top = interval_arithmetic.scalar_radius_compact(
-                interval_arithmetic.scalar_radius_expand(stored), vector_axis=axis,
-            )
-            output = IntermediateEnclosure(
-                MixedIntervalPolynomial(
-                    polynomial.real_coeffs, top, dim=polynomial.dim, basis=polynomial.basis
-                ),
-                output.trust_region,
-            )
-        compacted.append(output)
-    return tuple(compacted)
+        validated.append(output)
+    return tuple(validated)
 
 
 def evaluate(
@@ -229,7 +213,6 @@ def _evaluate(
                     tuple(value.intermediate for value in outputs),
                     tuple(value.mapped for value in outputs),
                     context,
-                    compact=False,
                 )
                 outputs = tuple(
                     replace(value, intermediate=result)

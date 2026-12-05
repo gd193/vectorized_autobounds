@@ -18,7 +18,6 @@ from jnp_bounds.types import (
     IntervalRep,
     MidpointRadius,
     MixedIntervalPolynomial,
-    ScalarRadius,
 )
 
 
@@ -110,16 +109,7 @@ def _normalize(inner, target, representation):
 
 
 def restore_storage(top, storage):
-    """Restore compact radii using the original vector axis exactly once."""
-    if isinstance(storage, ScalarRadius):
-        if isinstance(top, ScalarRadius) and top.vector_axis == storage.vector_axis:
-            return top
-        aligned = (
-            ia.scalar_radius_expand(top)
-            if isinstance(top, ScalarRadius)
-            else ia.convert(top, MidpointRadius)
-        )
-        return ia.scalar_radius_compact(aligned, vector_axis=storage.vector_axis)
+    """Restore the input representation."""
     return ia.convert(top, type(storage))
 
 
@@ -184,19 +174,6 @@ def parts(inner, region, supplied_range, *, degree, specialized=False, represent
         raise ValueError("Unsupported stored coefficient layout")
     if normalized:
         inner = _normalize(inner, target, representation if specialized else None)
-    if not specialized:
-        storage = inner.interval_coeffs
-        if isinstance(storage, ScalarRadius):
-            inner = MixedIntervalPolynomial(
-                inner.real_coeffs,
-                ia.scalar_radius_expand(storage),
-                dim=dim,
-                basis=inner.basis,
-            )
-        if isinstance(region, ScalarRadius):
-            region = ia.scalar_radius_expand(region)
-        if isinstance(supplied_range, ScalarRadius):
-            supplied_range = ia.scalar_radius_expand(supplied_range)
     region = ia.convert(region, type(inner.interval_coeffs))
 
     c = inner.real_coeffs[0]

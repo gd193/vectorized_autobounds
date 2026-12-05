@@ -39,7 +39,6 @@ from jnp_bounds.types import (
     IntervalRep,
     MidpointRadius,
     MixedIntervalPolynomial,
-    ScalarRadius,
     TaylorEnclosure,
     jax_NDArray,
 )
@@ -111,7 +110,7 @@ def taylor_bounds(
     trace_hook: Callable[..., None] | None = None,
     composition_implementation: enclosure_arithmetic.CompositionImplementation | None = None,
     batched: bool = False,
-    interval_representation: Literal["endpoints", "midpoint_radius", "scalar_radius"] | None = None,
+    interval_representation: Literal["endpoints", "midpoint_radius"],
     providers: Mapping[str, str] | None = None,
     optimize: bool = True,
 ) -> Callable[..., Any]:
@@ -165,11 +164,8 @@ def taylor_bounds(
         or ``[B, D]``. The returned bound evaluates one point per query.
         Supported by JAX and optimized Warp Softplus composition.
 
-      interval_representation: Static storage choice, "endpoints",
-        "midpoint_radius", or "scalar_radius". Scalar-radius boxes share one
-        radius across each output vector, retaining independent queries and
-        coefficients. None preserves an explicit region's representation,
-        or uses endpoints when constructing a region from its width.
+      interval_representation: Required storage choice, "endpoints" or "midpoint_radius".
+        An explicit trust region must use the chosen representation.
       providers: primitive -> provider id for every primitive in this bound;
         primitives left out use their default provider (``primitives.catalog``).
       optimize: enable graph fusion independently of diagnostic observation.
@@ -193,11 +189,10 @@ def taylor_bounds(
     representations = {
         "endpoints": Interval,
         "midpoint_radius": MidpointRadius,
-        "scalar_radius": ScalarRadius,
     }
-    if interval_representation is not None and interval_representation not in representations:
+    if interval_representation not in representations:
         raise ValueError(f"Unknown interval representation {interval_representation!r}")
-    interval_type = representations.get(interval_representation)
+    interval_type = representations[interval_representation]
     if max_degree < 0:
         raise ValueError(max_degree)
 
@@ -260,8 +255,8 @@ def taylor_bounds(
             interval_arithmetic.validate(x_trust_region)
             if x_trust_region.shape != x0.shape:
                 raise ValueError("x_trust_region must match x0.shape")
-            if interval_type is not None:
-                x_trust_region = interval_arithmetic.convert(x_trust_region, interval_type)
+            if type(x_trust_region) is not interval_type:
+                raise TypeError(f"x_trust_region must use {interval_representation} storage")
             trust_region = interval_arithmetic.subtract(x_trust_region, x0)
         else:
             raise ValueError("Either x_trust_region or trust_region_size must be provided")

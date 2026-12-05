@@ -20,9 +20,8 @@ def coefficient_reader(
     target: tuple[int, int],
     batch: int,
     *,
-    interval_representation: str | type = "endpoints",
+    interval_representation: str | type,
     contiguous: bool = False,
-    vector_features: int = 1,
 ) -> Any:
     """Read stored fixed and interval coefficients into the target register layout."""
     codec = interval_codec(interval_representation)
@@ -33,7 +32,6 @@ def coefficient_reader(
         int(batch),
         codec.representation,
         contiguous,
-        vector_features if codec.compact and stored[1] else 1,
     )
 
 
@@ -43,9 +41,8 @@ def _coefficient_reader(
     stored: tuple[int, int],
     target: tuple[int, int],
     batch: int,
-    interval_representation: str | type = "endpoints",
+    interval_representation: str | type,
     contiguous: bool = False,
-    vector_features: int = 1,
 ) -> Any:
     """read(r, al, au, tid) -> (fixed, top endpoints) in the target layout.
 
@@ -68,15 +65,9 @@ def _coefficient_reader(
     rr = array_reader(num_real, dtype, batch, **options)
     ra: Any = None
     rb: Any = None
-    read_radius: Any = None
-    radius_t: Any = None
     if num_intv:
         ra = array_reader(num_intv, dtype, batch, stride=2, **options)
-        if codec.compact:
-            read_radius = array_reader(num_intv, dtype, batch // vector_features, **options)
-            radius_t = wp.types.vector(length=num_intv, dtype=dtype)
-        else:
-            rb = array_reader(num_intv, dtype, batch, stride=2, offset=1, **options)
+        rb = array_reader(num_intv, dtype, batch, stride=2, offset=1, **options)
     arr = wp.array2d(dtype=dtype)
 
     @wp.func
@@ -84,12 +75,7 @@ def _coefficient_reader(
         top = top_t()
         if wp.static(num_intv > 0):
             top = ra(al, top, tid)
-            if wp.static(codec.compact):
-                radii = read_radius(au, radius_t(), tid / wp.int32(wp.static(vector_features)))
-                for k in range(wp.static(count)):
-                    top[2 * k + 1] = radii[k]
-            else:
-                top = rb(au, top, tid)
+            top = rb(au, top, tid)
             if wp.static(converted):
                 for k in range(wp.static(count)):
                     value = unpack(interval(top[2 * k], top[2 * k + 1]))
@@ -115,10 +101,8 @@ def region_reader(
     dim: int,
     batch: int,
     *,
-    interval_representation: str | type = "endpoints",
+    interval_representation: str | type,
     contiguous: bool = False,
-    radius_dim: int | None = None,
-    radius_features: int = 1,
 ) -> Any:
     """Read the endpoints of one query region into registers."""
     codec = interval_codec(interval_representation)
@@ -128,8 +112,6 @@ def region_reader(
         int(batch),
         codec.representation,
         contiguous,
-        radius_dim if codec.compact and radius_dim != dim else None,
-        radius_features if codec.compact else 1,
     )
 
 
@@ -138,10 +120,8 @@ def _region_reader(
     dtype: Any,
     dim: int,
     batch: int,
-    interval_representation: str | type = "endpoints",
+    interval_representation: str | type,
     contiguous: bool = False,
-    radius_dim: int | None = None,
-    radius_features: int = 1,
 ) -> Any:
     """read(zl, zu, tid) -> (lo, hi) endpoint vectors of one query region."""
     codec = interval_codec(interval_representation)
@@ -150,29 +130,12 @@ def _region_reader(
     interval = dtype_to_vec2_map[dtype]
     rz = array_reader(dim, dtype, batch, contiguous=contiguous)
     z_t = wp.types.vector(length=dim, dtype=dtype)
-    stored_dim = dim if radius_dim is None else radius_dim
-    read_radius: Any = None
-    radius_t: Any = None
-    if codec.compact:
-        read_radius = array_reader(
-            stored_dim, dtype, batch // radius_features, contiguous=contiguous
-        )
-        radius_t = wp.types.vector(length=stored_dim, dtype=dtype)
     arr = wp.array2d(dtype=dtype)
 
     @wp.func
     def read(zl: arr, zu: arr, tid: wp.int32):
         lo = rz(zl, z_t(), tid)
-        hi = z_t()
-        if wp.static(codec.compact):
-            radius = read_radius(zu, radius_t(), tid / wp.int32(wp.static(radius_features)))
-            for i in range(wp.static(dim)):
-                if wp.static(stored_dim == 1):
-                    hi[i] = radius[0]
-                else:
-                    hi[i] = radius[i]
-        else:
-            hi = rz(zu, z_t(), tid)
+        hi = rz(zu, z_t(), tid)
         if wp.static(converted):
             for i in range(wp.static(dim)):
                 value = unpack(interval(lo[i], hi[i]))
@@ -233,11 +196,11 @@ def coefficient_writer(
     layout: tuple[int, int],
     batch: int,
     *,
-    interval_representation: str | type = "endpoints",
+    interval_representation: str | type,
     contiguous: bool = False,
     prepared_matmul: tuple[float, float] | None = None,
 ) -> Any:
-    """Write register-local coefficients and return radii for compact storage."""
+    """Write register-local coefficients through the storage codec."""
     return _coefficient_writer(
         as_warp_dtype(dtype),
         layout,
@@ -253,7 +216,7 @@ def _coefficient_writer(
     dtype: Any,
     layout: tuple[int, int],
     batch: int,
-    interval_representation: str | type = "endpoints",
+    interval_representation: str | type,
     contiguous: bool = False,
     prepared_matmul: tuple[float, float] | None = None,
 ) -> Any:
@@ -271,12 +234,7 @@ def _coefficient_writer(
     alpha, beta = prepared_matmul or (0.0, 1.0)
     wr = array_writer(num_real, dtype, batch, contiguous=contiguous)
     wa = array_writer(count, dtype, batch, stride=2, contiguous=contiguous)
-    radii_t: Any = None
-    wb: Any = None
-    if codec.compact:
-        radii_t = wp.types.vector(length=count, dtype=dtype)
-    else:
-        wb = array_writer(count, dtype, batch, stride=2, offset=1, contiguous=contiguous)
+    wb = array_writer(count, dtype, batch, stride=2, offset=1, contiguous=contiguous)
     real_t = wp.types.vector(length=num_real, dtype=dtype)
     top_t = wp.types.vector(length=2 * count, dtype=dtype)
     arr = wp.array2d(dtype=dtype)
@@ -284,29 +242,19 @@ def _coefficient_writer(
     @wp.func
     def write(r: arr, al: arr, au: arr, real: real_t, top: top_t, tid: wp.int32):
         wr(r, real, tid)
-        if wp.static(codec.compact):
-            radii = radii_t()
-        if wp.static(converted or codec.compact or prepared):
+        if wp.static(converted or prepared):
             for k in range(wp.static(count)):
                 if wp.static(converted):
                     value = pack(interval(top[2 * k], top[2 * k + 1]))
                     top[2 * k] = value[0]
                     top[2 * k + 1] = value[1]
-                if wp.static(codec.compact):
-                    radii[k] = top[2 * k + 1]
                 if wp.static(prepared):
                     top[2 * k + 1] = (
                         dtype(wp.static(alpha)) * wp.abs(top[2 * k])
                         + dtype(wp.static(beta)) * top[2 * k + 1]
                     )
         wa(al, top, tid)
-        if wp.static(codec.compact):
-            return radii
-        else:
-            wb(au, top, tid)
-            # Warp requires a value at shared call sites that bind the result.
-            return 0
-
+        wb(au, top, tid)
     return write
 
 
@@ -314,7 +262,7 @@ def interval_writer(
     dtype: Any,
     batch: int,
     *,
-    interval_representation: str | type = "endpoints",
+    interval_representation: str | type,
     contiguous: bool = False,
 ) -> Any:
     """Write one register-local interval per column through the storage codec."""
@@ -330,7 +278,7 @@ def interval_writer(
 def _interval_writer(
     dtype: Any,
     batch: int,
-    interval_representation: str | type = "endpoints",
+    interval_representation: str | type,
     contiguous: bool = False,
 ) -> Any:
     """write(lower, upper, value, tid): one interval per column through the codec."""
@@ -347,10 +295,6 @@ def _interval_writer(
         if wp.static(converted):
             value = pack(value)
         write_one(lower, one_t(value[0]), tid)
-        if wp.static(codec.compact):
-            return one_t(value[1])
-        else:
-            write_one(upper, one_t(value[1]), tid)
-            return 0
+        write_one(upper, one_t(value[1]), tid)
 
     return write

@@ -28,7 +28,6 @@ from jnp_bounds.types import (
     IntervalInput,
     IntervalRep,
     MixedIntervalPolynomial,
-    ScalarRadius,
     TaylorEnclosure,
 )
 
@@ -343,11 +342,6 @@ def map_over_enclosure(
         if interval_fun is None
         else jax.vmap(interval_fun)(a.interval_coeffs)
     )
-    if isinstance(new_interval_coeffs, ScalarRadius):
-        new_interval_coeffs = interval_arithmetic.scalar_radius_compact(
-            interval_arithmetic.scalar_radius_expand(new_interval_coeffs),
-            vector_axis=-1 if new_interval_coeffs.ndim > 1 else None,
-        )
     return MixedIntervalPolynomial(
         real_coeffs=mapped_fun(a.real_coeffs),
         interval_coeffs=new_interval_coeffs,

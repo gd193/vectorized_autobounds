@@ -257,7 +257,7 @@ def test_missing_backend_operations_and_mixed_storage_are_explicit_errors():
     np.testing.assert_array_equal(converted.lower, _arr([1]))
 
 
-@pytest.mark.parametrize("representation", [Interval, MidpointRadius, _ReflectedInterval])
+@pytest.mark.parametrize("representation", [Interval, MidpointRadius])
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize(
     "case", ["left_literal", "right_literal", "parameter", "captured", "constant"]
@@ -276,7 +276,7 @@ def test_bound_walk_constants_preserve_active_representation(batched, case, repr
     center = jnp.zeros((3, 1) if batched else (1,), dtype=jnp.float32)
     region = ia.from_endpoints(center - 1, center + 1, like=representation)
     run = jax.jit(
-        taylor_bounds(functions[case], 1, composition_algorithm="generic", batched=batched)
+        taylor_bounds(functions[case], 1, composition_algorithm="generic", batched=batched, interval_representation="endpoints" if representation is Interval else "midpoint_radius")
     )
     result = run(captured, center, x_trust_region=region)
     poly = result.polynomial_enclosure

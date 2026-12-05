@@ -29,7 +29,7 @@ _DTYPES = [jnp.float32, jnp.float64]
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius", "scalar_radius"])
+@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
 def test_repeated_multiplication_preserves_fixed_coefficients(dtype, representation):
     """Fixed products stay fixed until terms above the requested degree are enclosed."""
     from jnp_bounds import interval_arithmetic as ia
@@ -334,7 +334,7 @@ def test_public_sum_squares(dtype, batched, compiled, reduction):
     centers = jnp.asarray([[0.25, -0.5], [1.0, 0.5]], dtype)
     if not batched:
         centers = centers[0]
-    build = taylor_bounds(forward, 2, composition_algorithm="generic", batched=batched)
+    build = taylor_bounds(forward, 2, composition_algorithm="generic", batched=batched, interval_representation="endpoints")
     bounds = (jax.jit(build) if compiled else build)(
         centers, trust_region_size=jnp.asarray(0.5, dtype)
     )
@@ -526,7 +526,7 @@ def test_only_exact_gelu_has_semantic_binding(dtype):
 
     center, width = jnp.asarray([0.3, -1.2], dtype), jnp.asarray(1.0, dtype)
     approximate_gelu = lambda v: jax.nn.gelu(v)
-    build = ab.taylor_bounds(approximate_gelu, 2, composition_algorithm="generic")
+    build = ab.taylor_bounds(approximate_gelu, 2, composition_algorithm="generic", interval_representation="endpoints")
     bound = jax.jit(lambda c: build(c, trust_region_size=width))(center)
     check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
     for t in np.linspace(-0.5, 0.5, 11):
@@ -625,6 +625,7 @@ def test_bounds_rejects_dtype_conversions(dtype, target, compiled, batched):
         2,
         composition_algorithm="generic",
         batched=batched,
+        interval_representation="endpoints",
     )
     build = jax.jit(build) if compiled else build
     centers = jnp.full((2, 1) if batched else (1,), 1.25, dtype)
@@ -704,7 +705,8 @@ def test_pow_binding_rejects_runtime_exponent(dtype):
     from jnp_bounds.autobounds import taylor_bounds
 
     build = taylor_bounds(
-        lambda exponent, x: jax.lax.pow(x, exponent), 2, composition_algorithm="generic"
+        lambda exponent, x: jax.lax.pow(x, exponent), 2, composition_algorithm="generic",
+        interval_representation="endpoints",
     )
     with pytest.raises(NotImplementedError, match="static exponent"):
         jax.jit(
@@ -878,7 +880,7 @@ def test_degree_zero_query_value_stays_mapped_through_nested_call(dtype):
     centers = jnp.asarray([[0.1], [0.4]], dtype)
     forward = jax.jit(lambda x: jax.jit(lambda v: (v**0 + x, jnp.asarray(3.0, dtype)))(x))
     bounds, shared = jax.jit(
-        taylor_bounds(forward, 2, composition_algorithm="generic", batched=True)
+        taylor_bounds(forward, 2, composition_algorithm="generic", batched=True, interval_representation="endpoints")
     )(centers, trust_region_size=dtype(0.25))
     from jnp_bounds import interval_arithmetic as ia
 
@@ -938,7 +940,7 @@ def test_exp_of_multiterm_dot_contains_native_and_reuses_eager_trace(dtype):
         lhs, rhs = (1 + x) * rows, x * signs
         return jnp.exp(jax.lax.dot_general(lhs, rhs, (((1, 2), (0, 1)), ((), ()))))
 
-    build = taylor_bounds(forward, 1, composition_algorithm="generic")
+    build = taylor_bounds(forward, 1, composition_algorithm="generic", interval_representation="endpoints")
     x0 = jnp.zeros(1, dtype)
     bound = build(x0, trust_region_size=dtype(0.5))
     for point in (jnp.array([0.25], dtype), jnp.array([-0.25], dtype)):
@@ -960,7 +962,7 @@ def test_empty_dot_returns_exact_zero(dtype):
         empty = x[:0]
         return empty @ empty
 
-    bound = taylor_bounds(forward, 2, composition_algorithm="generic")(
+    bound = taylor_bounds(forward, 2, composition_algorithm="generic", interval_representation="endpoints")(
         jnp.array([1.0], dtype), trust_region_size=dtype(0.5)
     )
     poly = bound.polynomial_enclosure
@@ -968,34 +970,6 @@ def test_empty_dot_returns_exact_zero(dtype):
     np.testing.assert_array_equal(poly.real_coeffs, [0.0])
 
 
-@pytest.mark.no_required_axes
-@pytest.mark.parametrize("vector", [False, True])
-def test_boundary_reuses_compact_storage_and_regroups_changed_axis(vector):
-    from types import SimpleNamespace
-
-    from jnp_bounds import interpreter
-    from jnp_bounds.types import ScalarRadius
-
-    shape = (3,) if vector else ()
-    region = Interval(-jnp.ones(1), jnp.ones(1))
-    arithmetic = ea.TaylorEnclosureArithmetic(1, region, composition_algorithm="generic")
-    boxes = Interval(jnp.full((2, 1), -1.), jnp.ones((2, 1)))
-    context = SimpleNamespace(arithmetic=arithmetic, region=boxes)
-    eqn = jax.make_jaxpr(jnp.negative)(jnp.ones(shape)).jaxpr.eqns[0]
-    real = jnp.ones((1, 2, *shape))
-    target = -1 if vector else None
-    target_shape = (*real.shape[:-1], 1) if vector else real.shape
-    for axis, radius_shape in (
-        (target, target_shape),
-        (None if vector else -1, real.shape if vector else (*real.shape[:-1], 1)),
-        (target, (1,)),
-    ):
-        top = ScalarRadius(real, jnp.ones(radius_shape), axis)
-        out = ie.IntermediateEnclosure(MixedIntervalPolynomial(real, top, dim=1))
-        (actual,) = interpreter._boundary(eqn, (out,), True, context)
-        assert actual.enclosure.interval_coeffs.vector_axis == target
-        assert actual.enclosure.interval_coeffs.radius.shape == target_shape
-        assert (actual is out) == (axis == target and radius_shape == target_shape)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)

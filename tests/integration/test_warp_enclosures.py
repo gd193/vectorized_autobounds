@@ -30,128 +30,6 @@ pytestmark = pytest.mark.warp
 SOFTPLUS: dict[str, Any] = {"primitive": "softplus", "algorithm": "specialized"}
 
 
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-@pytest.mark.parametrize(
-    "primitive,algorithm,supplied",
-    [
-        ("softplus", "specialized", True),
-        ("exp", "specialized", True),
-        ("exp", "specialized", False),
-        ("log", "specialized", True),
-        ("log", "specialized", False),
-        ("pow", "specialized", True),
-        ("pow", "specialized", False),
-        ("exp", "generic", True),
-        ("log", "generic", False),
-    ],
-)
-def test_scalar_radius_composition_compact_ffi_and_outer_vmap(
-    dtype, primitive, algorithm, supplied
-):
-    """Coefficient/query groups stay independent across compact FFI launches."""
-    from jnp_bounds import interval_arithmetic as ia
-    from jnp_bounds.types import ScalarRadius
-
-    queries, features, dim = 2, 32, 2
-    real = jnp.linspace(-0.3, 0.4, 3 * queries * features, dtype=dtype).reshape(
-        3, queries, features
-    )
-    if primitive in ("log", "pow"):
-        real = real.at[0].add(2)
-    midpoint = real / 8
-    radius = jnp.asarray([0.01, 0.03, 0.02, 0.06, 0.04, 0.09], dtype).reshape(3, queries, 1)
-    poly = MixedIntervalPolynomial(real, ScalarRadius(midpoint, radius), dim=dim)
-    region = ScalarRadius(jnp.zeros((queries, dim), dtype), jnp.asarray([[0.3], [0.4]], dtype))
-    actual = Interval(real[0] - dtype(0.1), real[0] + dtype(0.1)) if supplied else None
-    with_range = primitive in ("exp", "log", "pow")
-
-    def call(p, z, y):
-        from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
-
-        arithmetic = TaylorEnclosureArithmetic(
-            2,
-            Interval(jnp.zeros(dim, dtype), jnp.zeros(dim, dtype)),
-            composition_algorithm=algorithm,
-            composition_implementation="warp",
-        )
-        params = (("exponent", -1.0), ("native", "reciprocal")) if primitive == "pow" else ()
-        value = arithmetic.get_elementwise_fun(
-            primitive, params=params, query_region=z, return_intermediate=with_range
-        )(p, y)
-        return (value.enclosure, value.trust_region) if with_range else value
-
-    full_result = jax.jit(call)(poly, region, actual)
-    result = full_result[0] if with_range else full_result
-    assert np.all(np.isfinite(ia.lower(result.interval_coeffs)))
-    assert np.all(np.isfinite(ia.upper(result.interval_coeffs)))
-    assert result.interval_coeffs.radius.shape == (3, queries, 1)
-    assert result.interval_coeffs.radius.size * features == result.interval_coeffs.midpoint.size
-    # Distinct launches and query values catch both outer FFI and inner query
-    # indexing. No expanded radius buffers cross the FFI boundary.
-    polys = jax.tree.map(lambda x: jnp.stack((x, x * 1.5)), poly)
-    regions = jax.tree.map(lambda x: jnp.stack((x, x * 0.5)), region)
-    actuals = jax.tree.map(lambda x: jnp.stack((x, x * dtype(1.5))), actual)
-    mapped = jax.jit(jax.vmap(call))(polys, regions, actuals)
-    for i in range(2):
-        expected = jax.jit(call)(
-            jax.tree.map(lambda x: x[i], polys),
-            jax.tree.map(lambda x: x[i], regions),
-            jax.tree.map(lambda x: x[i], actuals),
-        )
-        for mapped_leaf, wanted in zip(
-            jax.tree.leaves(mapped), jax.tree.leaves(expected), strict=True
-        ):
-            np.testing.assert_array_equal(mapped_leaf[i], wanted)
-    program = jax.make_jaxpr(call)(poly, region, actual).jaxpr
-    calls = [eq for eq in program.eqns if eq.primitive.name == "ffi_call"]
-    assert len(calls) == 1
-    assert len(calls[-1].outvars) == (5 if with_range else 3)
-    # Last coefficient input is the radius, with one column per query.
-    assert all(eq.invars[-1].aval.shape == (3, queries) for eq in calls)
-    assert all(eq.invars[1].aval.shape == (1, queries) for eq in calls)
-    if with_range:
-
-        def chain(p, z, y):
-            first, image = call(p, z, y)
-            return call(first, z, image)
-
-        # A singleton query makes the input-region transpose a metadata view;
-        # then any loop fusion would expose extra arithmetic around composition.
-        query = (
-            jax.tree.map(lambda x: x[:, :1], poly),
-            jax.tree.map(lambda x: x[:1], region),
-            jax.tree.map(lambda x: x[:1], actual),
-        )
-        program = jax.make_jaxpr(chain)(*query).jaxpr
-        assert sum(eq.primitive.name == "ffi_call" for eq in program.eqns) == 2
-        assert {eq.primitive.name for eq in program.eqns} <= {
-            "ffi_call",
-            "reshape",
-            "broadcast_in_dim",
-            "transpose",
-        }
-        compiled = jax.jit(chain).lower(*query).compile()
-        assert "kind=kLoop" not in compiled.as_text()
-        _, image = compiled(*query)
-        native = {"exp": jnp.exp, "log": jnp.log, "pow": jnp.reciprocal}[primitive]
-        truth = jax.jit(lambda x: native(native(x)))(real[0, :1])
-        assert np.all(image.lower <= truth) and np.all(truth <= image.upper)
-    dense = MixedIntervalPolynomial(real, ia.scalar_radius_expand(poly.interval_coeffs), dim=dim)
-    reference = jax.jit(call)(dense, region, actual)
-    if with_range:
-        reference = reference[0]
-    np.testing.assert_array_equal(result.real_coeffs, reference.real_coeffs)
-    from tests._helpers import assert_close
-
-    # The feature loop changes CUDA arithmetic scheduling: coefficient
-    # agreement is a numerical comparison, independent of the exact/4-ULP
-    # sampled containment checks in test_scalar_radius_bounds.py.
-    assert_close(result.interval_coeffs.midpoint, reference.interval_coeffs.midpoint, n_ulp=4)
-    assert_close(
-        result.interval_coeffs.radius,
-        jnp.max(reference.interval_coeffs.radius, axis=-1, keepdims=True),
-        n_ulp=4,
-    )
 
 
 @pytest.mark.parametrize(
@@ -410,9 +288,10 @@ def test_softplus_affine_graph_fusion(dtype, representation, batched, consumer, 
         "composition_implementation": "warp",
     }
     optimized = taylor_bounds(
-        network, 2, precision_mode="fp32" if dtype == jnp.float32 else "fp64", **options
+        network, 2, precision_mode="fp32" if dtype == jnp.float32 else "fp64", **options,
+        interval_representation="endpoints",
     )
-    observed = taylor_bounds(network, 2, optimize=False, **options)
+    observed = taylor_bounds(network, 2, optimize=False, **options, interval_representation="endpoints")
     kwargs = {"trust_region_size": jnp.asarray(0.04, dtype)}
     got = jax.jit(optimized)(w, b, x, **kwargs)
     want = jax.jit(observed)(w, b, x, **kwargs)
@@ -455,7 +334,7 @@ def test_softplus_affine_graph_fusion(dtype, representation, batched, consumer, 
         if has_bias:
             assert inputs[2].aval.shape == (2,)
     if not batched and consumer == "single":
-        hooked = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options)
+        hooked = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options, interval_representation="endpoints")
         jax.tree.map(np.testing.assert_array_equal, jax.jit(hooked)(w, b, x, **kwargs), got)
         hooked_ffi = list(calls(jax.make_jaxpr(hooked)(w, b, x, **kwargs).jaxpr))
         assert [tuple(v.aval.shape for v in eq.invars) for eq in hooked_ffi] == [
@@ -474,7 +353,7 @@ def test_softplus_affine_graph_fusion(dtype, representation, batched, consumer, 
         return build(*args, **kwargs)
 
     monkeypatch.setattr(softplus, "build_composition_kernel", record)
-    fresh = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options)
+    fresh = taylor_bounds(network, 2, trace_hook=lambda *args: None, **options, interval_representation="endpoints")
     jax.make_jaxpr(fresh)(w, b, x, **kwargs)
     assert (2 in sizes) == eligible
 
@@ -488,7 +367,6 @@ def test_softplus_affine_graph_fusion(dtype, representation, batched, consumer, 
         (3, 1, jnp.float32, "midpoint_radius", jax.nn.softplus),
         (3, 2, jnp.float64, "midpoint_radius", jax.nn.softplus),
         (3, 3, jnp.float32, "endpoints", jax.nn.softplus),
-        (2, 2, jnp.float64, "scalar_radius", jax.nn.softplus),
     ],
 )
 def test_mlp_affine_epilogue_matches_separate_operations(
@@ -531,7 +409,7 @@ def test_mlp_affine_epilogue_matches_separate_operations(
     monkeypatch.setattr(api, "build_composition_kernel", record)
     inputs = (w, projection, bias, center)
     radius = jnp.asarray(0.035, dtype)
-    fused = jax.jit(taylor_bounds(network, degree, **options))(*inputs, trust_region_size=radius)
+    fused = jax.jit(taylor_bounds(network, degree, **options, interval_representation="endpoints"))(*inputs, trust_region_size=radius)
     assert requests == [
         (
             degree,
@@ -542,7 +420,7 @@ def test_mlp_affine_epilogue_matches_separate_operations(
             2 if representation == "midpoint_radius" else 0,
         )
     ]
-    separate = jax.jit(taylor_bounds(network, degree, optimize=False, **options))(
+    separate = jax.jit(taylor_bounds(network, degree, optimize=False, **options, interval_representation="endpoints"))(
         *inputs, trust_region_size=radius
     )
     for got, want in zip(jax.tree.leaves(fused), jax.tree.leaves(separate), strict=True):
@@ -553,7 +431,6 @@ def test_mlp_affine_epilogue_matches_separate_operations(
     "dtype,degree,dim,nested,representation,batched,shared",
     [
         (jnp.float32, 1, 3, True, "endpoints", True, True),
-        (jnp.float64, 2, 3, False, "scalar_radius", True, False),
         (jnp.float32, 2, 3, True, "midpoint_radius", False, True),
         (jnp.float64, 3, 1, True, "midpoint_radius", True, False),
     ],

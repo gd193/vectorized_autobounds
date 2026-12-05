@@ -15,7 +15,7 @@ from jax.extend.core import Var
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
 from jnp_bounds.primitives import catalog, dispatch
-from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial, ScalarRadius
+from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 from jnp_bounds.warp_kernels import (
     CompositionHooks,
@@ -102,8 +102,8 @@ def test_static_parameters_reach_warp_factories(dtype):
         ("test_scaled", (("scale", 2.0),), 2.0),
         ("test_scaled", (("scale", -0.5),), -0.5),
     ):
-        kernel = build_enclosure_kernel(name, dtype, 1, params=params)
-        assert kernel is build_enclosure_kernel(name, dtype, 1, params=params)
+        kernel = build_enclosure_kernel(name, dtype, 1, params=params, interval_representation=Interval)
+        assert kernel is build_enclosure_kernel(name, dtype, 1, params=params, interval_representation=Interval)
         center = wp.array([-2.0, 0.0, 2.0], dtype=dtype)
         real = wp.empty((1, 3), dtype=dtype)
         lower, upper = (wp.empty((1, 3), dtype=dtype) for _ in range(2))
@@ -220,6 +220,7 @@ def test_warp_register_degree_matches_batched_factory(degree):
             composition_algorithm="generic",
             composition_implementation="warp",
             batched=True,
+            interval_representation="endpoints",
         )
 
     if 1 <= degree <= 3:
@@ -248,7 +249,7 @@ def test_warp_plan_owns_affine_eligibility(dtype, degree, dim):
 
     inner = _layout_polynomial(degree, dim, dtype)
     selection = dispatch.Selection(degree, dim, "specialized", "warp")
-    for codec in (Interval, MidpointRadius, ScalarRadius):
+    for codec in (Interval, MidpointRadius):
         packed = MixedIntervalPolynomial(
             inner.real_coeffs, ia.convert(inner.interval_coeffs, codec), dim=dim
         )
@@ -276,9 +277,9 @@ def test_graph_fusion_delegates_eligibility_to_plan():
     names = {n.id for n in ast.walk(syntax) if isinstance(n, ast.Name)}
     attributes = {n.attr for n in ast.walk(syntax) if isinstance(n, ast.Attribute)}
     literals = {n.value for n in ast.walk(syntax) if isinstance(n, ast.Constant)}
-    assert not names & {"MidpointRadius", "ScalarRadius"}
+    assert not names & {"MidpointRadius"}
     assert not attributes & {"degree", "max_degree", "float32", "float64"}
-    assert not literals & {"endpoints", "midpoint_radius", "scalar_radius", "fp32", "fp64"}
+    assert not literals & {"endpoints", "midpoint_radius", "fp32", "fp64"}
     for node in ast.walk(syntax):
         if isinstance(node, ast.Compare) and any(
             isinstance(item, ast.Attribute) and item.attr == "dim" for item in ast.walk(node)
@@ -434,7 +435,7 @@ def test_registered_storage_composes_without_primitive_changes(dtype):
     jax.tree.map(np.testing.assert_array_equal, roots(actual), roots(expected))
 
 
-@pytest.mark.parametrize("representation", [Interval, MidpointRadius, ScalarRadius])
+@pytest.mark.parametrize("representation", [Interval, MidpointRadius])
 @pytest.mark.parametrize(
     "degree,stored_degree,with_range",
     [
@@ -741,7 +742,7 @@ def test_degree_four_integer_power_calls_planned_composition(monkeypatch):
         return selected
 
     monkeypatch.setattr(dispatch, "plan", record)
-    bound = taylor_bounds(lambda x: x**4, 4, composition_algorithm="specialized")(
+    bound = taylor_bounds(lambda x: x**4, 4, composition_algorithm="specialized", interval_representation="endpoints")(
         jnp.array([2.0]), trust_region_size=jnp.array(0.5)
     )
     assert calls == [("ipow", 4, (("exponent", 4),), (1,), (1,))]
@@ -779,6 +780,7 @@ def test_graph_requests_only_consumed_range_buffers(optimize, hooked):
         composition_implementation="warp",
         optimize=optimize,
         trace_hook=observe if hooked else None,
+        interval_representation="endpoints",
     )
     x = jnp.ones(1, dtype=jnp.float32)
     program = jax.make_jaxpr(build)(x, x, trust_region_size=jnp.array(0.25, x.dtype)).jaxpr
@@ -897,9 +899,6 @@ def test_builder_cache_keys_are_canonical():
             warp_plan(inner, primitive="softplus", algorithm="specialized"),
             prod((1024, 64)),
             region_representation="endpoints",
-            vector_features=4,
-            region_radius_dim=1,
-            region_radius_features=4,
             **options,
         )
         assert kernel is not build_composition_kernel(plan, batch + 1, **options)
@@ -922,31 +921,16 @@ def test_builder_cache_keys_are_canonical():
             *stage_args,
             interval_representation=MidpointRadius,
             region_representation=Interval,
-            vector_features=4,
-            operand_features=(4,),
-            region_radius_dim=1,
-            region_radius_features=4,
             return_jax_ffi_flag=False,
         )
-        for stored, effective in ((layout, 4), ((2, 0), 1)):
-            compact_args = (stage, native, 1, batch, (stored,), (("shared", 1),))
-            compact_opts = dict(interval_representation=ScalarRadius, vector_features=4, **options)
-            default = build_stage_kernel(*compact_args, **compact_opts)
-            assert default is build_stage_kernel(
-                *compact_args, operand_features=(effective,), **compact_opts
-            )
-            if not stored[1]:
-                assert default is build_stage_kernel(
-                    *compact_args, operand_features=(7,), **compact_opts
-                )
         power = (("exponent", 0.5), ("native", "sqrt"))
         provider = catalog.get("pow").id
         binding = registry.get_enclosure("pow", native, 2, params=power)
         misses = registry._bind_enclosure.cache_info().misses
         assert registry.get_enclosure("pow", native, 2, provider, power[::-1]) is binding
         assert registry._bind_enclosure.cache_info().misses == misses
-        assert build_enclosure_kernel("pow", dtype, 2, params=power) is build_enclosure_kernel(
-            "pow", native, 2, provider, power[::-1]
+        assert build_enclosure_kernel("pow", dtype, 2, params=power, interval_representation=Interval) is build_enclosure_kernel(
+            "pow", native, 2, provider, power[::-1], interval_representation=Interval
         )
         assert build_ray_roots_kernel(
             dtype, 1, 2, batch, layout, 1, "endpoints", False, return_jax_ffi_flag=False
@@ -959,27 +943,13 @@ def test_builder_cache_keys_are_canonical():
             1,
             Interval,
             False,
-            vector_features=4,
             return_jax_ffi_flag=False,
         )
         for alias, representation in (("endpoints", Interval), ("midpoint_radius", MidpointRadius)):
             assert build_enclosure_kernel(
                 "softplus", dtype, 2, interval_representation=alias
             ) is build_enclosure_kernel(
-                "softplus", native, 2, interval_representation=representation, vector_features=4
-            )
-        compact = build_enclosure_kernel(
-            "softplus", dtype, 2, interval_representation="scalar_radius", vector_features=4
-        )
-        assert compact is build_enclosure_kernel(
-            "softplus", native, 2, interval_representation=ScalarRadius, vector_features=4
-        )
-        assert compact is not build_enclosure_kernel(
-            "softplus", native, 2, interval_representation=ScalarRadius
-        )
-        with pytest.raises(ValueError, match="vector_features must be positive"):
-            build_enclosure_kernel(
-                "softplus", native, 2, interval_representation=ScalarRadius, vector_features=0
+                "softplus", native, 2, interval_representation=representation
             )
         assert build_cubic_bound_kernel(
             dtype, batch, 6, return_jax_ffi_flag=False
@@ -1010,17 +980,6 @@ def test_enclosure_io_cache_keys_are_canonical():
         read_or_write = factory(jnp.float32, *args, interval_representation="midpoint_radius")
         assert read_or_write is factory(wp.float32, *args, interval_representation=MidpointRadius)
         assert read_or_write is not factory(wp.float32, *args, interval_representation=Interval)
-    for representation, stored in ((MidpointRadius, (2, 1)), (ScalarRadius, (2, 0))):
-        opts = {"interval_representation": representation}
-        assert coefficient_reader(wp.float32, stored, (2, 1), 8, **opts) is coefficient_reader(
-            wp.float32, stored, (2, 1), 8, vector_features=4, **opts
-        )
-    assert region_reader(wp.float32, 2, 8) is region_reader(
-        wp.float32, 2, 8, radius_dim=1, radius_features=4
-    )
-    assert region_reader(wp.float32, 2, 8, interval_representation=ScalarRadius) is region_reader(
-        wp.float32, 2, 8, interval_representation=ScalarRadius, radius_dim=2
-    )
     assert value_range_reader(jnp.float32, 6, ()) is value_range_reader(wp.float32, 6, ())
 
 
@@ -1060,51 +1019,8 @@ def test_array_io_caches_each_direction_and_handles_stacked_launches(contiguous)
     np.testing.assert_array_equal(dst.numpy(), values)
 
 
-class CompactEndpoints:
-    """Test representation with shared upper components and identity conversion."""
 
 
-@pytest.mark.parametrize(
-    "representation", [Interval, MidpointRadius, ScalarRadius, CompactEndpoints]
-)
-def test_coefficient_writer_returns_compact_components_only(representation, monkeypatch):
-    from dataclasses import replace
-
-    from jnp_bounds.warp_kernels.common.io import enclosures
-    from jnp_bounds.warp_kernels.common.io.arrays import array_writer
-
-    if representation is CompactEndpoints:
-        codec = replace(interval_codec(Interval), representation=CompactEndpoints, compact=True)
-        monkeypatch.setattr(enclosures, "interval_codec", lambda rep: codec)
-    else:
-        codec = interval_codec(representation)
-    dtype: Any = wp.float32
-    write = enclosures.coefficient_writer(dtype, (1, 2), 1, interval_representation=representation)
-    write_radii = array_writer(2, dtype, 1)
-    compact = codec.compact
-    arr = wp.array2d(dtype=dtype)
-    real_t = wp.types.vector(length=1, dtype=dtype)
-    top_t = wp.types.vector(length=4, dtype=dtype)
-
-    @wp.kernel(module="unique", enable_backward=False)
-    def store(real: arr, lower: arr, upper: arr, radii: arr):
-        tid = wp.tid()
-        current = write(real, lower, upper, real_t(7.0), top_t(-2.0, 4.0, -4.0, 2.0), tid)
-        if wp.static(compact):
-            write_radii(radii, current, tid)
-
-    real = wp.empty((1, 1), dtype=dtype, device="cpu")
-    lower = wp.empty((2, 1), dtype=dtype, device="cpu")
-    upper = wp.full((2, 1), -99.0, dtype=dtype, device="cpu")
-    radii = wp.full((2, 1), -99.0, dtype=dtype, device="cpu")
-    wp.launch(store, 1, outputs=[real, lower, upper, radii], device="cpu")
-    np.testing.assert_array_equal(real.numpy(), [[7.0]])
-    first, second = (
-        ([1.0, -1.0], [3.0, 3.0]) if codec.requires_conversion else ([-2.0, -4.0], [4.0, 2.0])
-    )
-    np.testing.assert_array_equal(lower.numpy()[:, 0], first)
-    np.testing.assert_array_equal(upper.numpy()[:, 0], [-99.0, -99.0] if compact else second)
-    np.testing.assert_array_equal(radii.numpy()[:, 0], second if compact else [-99.0, -99.0])
 
 
 @pytest.mark.parametrize(

@@ -25,7 +25,6 @@ from jnp_bounds.types import (
     Interval,
     MidpointRadius,
     MixedIntervalPolynomial,
-    ScalarRadius,
 )
 from tests._containment import ContainmentCheck
 from tests._helpers import polynomial
@@ -42,7 +41,7 @@ _BACKENDS = [
     "jax",
     pytest.param("warp", marks=pytest.mark.warp),
 ]
-_STORAGE = {"endpoints": Interval, "midpoint_radius": MidpointRadius, "scalar_radius": ScalarRadius}
+_STORAGE = {"endpoints": Interval, "midpoint_radius": MidpointRadius}
 _RECIPROCAL_NATIVE = {
     "pow": PRIMITIVES["pow_m1"].native,
     "reciprocal": PRIMITIVES["reciprocal"].native,
@@ -190,7 +189,7 @@ def test_specialized_reciprocal_rejects_quadratic_family_poles(dtype, implementa
     [
         ("endpoints", False),
         ("midpoint_radius", False),
-        ("scalar_radius", False),
+
         ("endpoints", True),
     ],
 )
@@ -248,18 +247,6 @@ def test_reciprocal_restricted_actual_range(dim, implementation):
     assert np.isnan(ia.lower(invalid.interval_coeffs)).all()
 
 
-@pytest.mark.parametrize("vector_axis", [None, 0])
-def test_quadratic_storage_preserves_independent_queries(vector_axis):
-    """Compact storage must retain independent widths when queries are not grouped."""
-    real = jnp.array([[2.0, 2.0], [0.0, 0.0], [0.0, 0.0]])
-    radius = jnp.broadcast_to(jnp.array([[0.01, 0.5]]), (3, 2) if vector_axis is None else (1, 2))
-    top = ScalarRadius(jnp.zeros((3, 2)), radius, vector_axis=vector_axis)
-    compose = _reciprocal_composer("jax", region=Interval(-jnp.ones(2) / 8, jnp.ones(2) / 8))
-    compact = compose(MixedIntervalPolynomial(real, top, dim=2)).interval_coeffs
-    dense = compose(MixedIntervalPolynomial(real, ia.convert(top, Interval), dim=2)).interval_coeffs
-    expected = ia.scalar_radius_compact(ia.convert(dense, MidpointRadius), vector_axis=vector_axis)
-    assert compact.vector_axis == expected.vector_axis
-    np.testing.assert_array_equal(compact.radius, expected.radius)
 
 
 @pytest.mark.parametrize(
@@ -769,7 +756,7 @@ def test_bounded_gate_secant_range(primitive, dtype, compiled):
 
 
 @pytest.mark.parametrize("primitive", ["tanh", "sigmoid", "swish", "gelu", "reciprocal"])
-@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius", "scalar_radius"])
+@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
 @pytest.mark.parametrize("affine", [False, True])
 def test_quadratic_transfer_dimension_four_and_batch_layout(primitive, representation, affine):
     """JAX transfers support arbitrary dimension and trailing batch axes."""

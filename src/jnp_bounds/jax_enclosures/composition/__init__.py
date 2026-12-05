@@ -13,7 +13,6 @@ from jnp_bounds.types import (
     Interval,
     IntervalRep,
     MixedIntervalPolynomial,
-    ScalarRadius,
     TaylorEnclosure,
 )
 
@@ -154,8 +153,6 @@ class _Math:
         self.alternatives = dict(self.hooks.candidates)
 
     def prepare(self, P, X, Y, *, specialized=False, representation=None):
-        if isinstance(P.interval_coeffs, ScalarRadius):
-            representation = Interval
         p = parts(P, X, Y, degree=self.binding.degree, specialized=specialized, representation=representation)
         return p, self.native(p.c)
 

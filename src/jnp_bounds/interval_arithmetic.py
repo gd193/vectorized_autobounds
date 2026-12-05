@@ -78,20 +78,10 @@ def validate(a: IntervalRep) -> IntervalRep:
     for leaf in jax.tree_util.tree_leaves(a):
         if not isinstance(leaf, (jax.Array, Tracer, np.ndarray)):
             raise TypeError("Interval dynamic leaves must be arrays; metadata must be static")
-        if not isinstance(a, ScalarRadius) and leaf.shape != a.shape:
+        if leaf.shape != a.shape:
             raise ValueError(f"Interval leaf shape {leaf.shape} does not match {a.shape}")
         if leaf.dtype != a.dtype:
             raise ValueError(f"Interval leaf dtype {leaf.dtype} does not match {a.dtype}")
-    if isinstance(a, ScalarRadius):
-        shape = list(a.shape)
-        if a.vector_axis is not None:
-            if not a.ndim or not -a.ndim <= a.vector_axis < a.ndim:
-                raise ValueError("ScalarRadius vector_axis is out of range")
-            shape[a.vector_axis] = 1
-        if a.radius.shape != tuple(shape):
-            raise ValueError(
-                f"ScalarRadius radius shape {a.radius.shape} does not match {tuple(shape)}"
-            )
     return a
 
 
@@ -145,11 +135,6 @@ def from_endpoints(
     lower: jax_NDArray, upper: jax_NDArray, like: IntervalRep | type[IntervalRep] | None = None
 ) -> IntervalRep:
     """Construct an interval using ``like`` storage (endpoint storage by default)."""
-    if isinstance(like, ScalarRadius):
-        axis = like.vector_axis
-        if axis is not None and -axis > jnp.ndim(lower):
-            axis = None
-        return scalar_radius_compact(_midrad_from_endpoints(lower, upper), vector_axis=axis)
     return _operation(_backend_for(like), "from_endpoints")(lower, upper)
 
 
@@ -160,12 +145,6 @@ def from_point(
     if is_interval(x):
         _backend_for(x, like)
         return cast(IntervalRep, x)
-    if isinstance(like, ScalarRadius):
-        point = jnp.asarray(x)
-        axis = like.vector_axis
-        if axis is not None and -axis > point.ndim:
-            axis = None
-        return scalar_radius_compact(_midrad_point(point), vector_axis=axis)
     return _operation(_backend_for(like), "from_point")(jnp.asarray(x))
 
 
@@ -182,29 +161,10 @@ def map_structure(fn: Callable[..., jax_NDArray], *intervals: IntervalRep) -> In
 
 
 def concatenate(intervals: Sequence[IntervalRep], axis: int = 0) -> IntervalRep:
-    if intervals and all(isinstance(a, ScalarRadius) for a in intervals):
-        midpoint = jnp.concatenate([a.midpoint for a in intervals], axis=axis)
-        radius = jnp.concatenate(
-            [jnp.broadcast_to(a.radius, a.shape) for a in intervals], axis=axis
-        )
-        return scalar_radius_compact(
-            MidpointRadius(midpoint, radius), vector_axis=_scalar_axis(intervals, midpoint.shape)
-        )
     return map_structure(lambda *xs: cast(jax_NDArray, jnp.concatenate(xs, axis=axis)), *intervals)
 
 
 def stack(intervals: Sequence[IntervalRep], axis: int = 0) -> IntervalRep:
-    if intervals and all(isinstance(a, ScalarRadius) for a in intervals):
-        midpoint = jnp.stack([a.midpoint for a in intervals], axis=axis)
-        radius = jnp.stack([jnp.broadcast_to(a.radius, a.shape) for a in intervals], axis=axis)
-        vector_axis = intervals[0].vector_axis
-        if vector_axis is not None and all(a.vector_axis == vector_axis for a in intervals):
-            old = vector_axis % intervals[0].ndim
-            added = axis % midpoint.ndim
-            vector_axis = old + (added <= old) - midpoint.ndim
-        else:
-            vector_axis = None
-        return scalar_radius_compact(MidpointRadius(midpoint, radius), vector_axis=vector_axis)
     return map_structure(lambda *xs: cast(jax_NDArray, jnp.stack(xs, axis=axis)), *intervals)
 
 
@@ -1434,269 +1394,3 @@ class _MidpointRadiusBackend:
 
 
 register_interval_backend(MidpointRadius, _MidpointRadiusBackend())
-
-
-def _scalar_radius_cast(radius, dtype):
-    """Cast a scalar radius without decreasing its represented magnitude."""
-    rounded = radius.astype(dtype)
-    if jnp.issubdtype(radius.dtype, jnp.floating) and jnp.issubdtype(dtype, jnp.floating):
-        rounded = _step_endpoint(rounded, rounded.astype(radius.dtype) < radius, True)
-    return rounded
-
-
-def scalar_radius_expand(a: ScalarRadius) -> MidpointRadius:
-    """Aligned native view, without an endpoint conversion or numerical change."""
-    return MidpointRadius(a.midpoint, jnp.broadcast_to(a.radius, a.shape))
-
-
-def scalar_radius_compact(a: MidpointRadius, *, vector_axis=-1) -> ScalarRadius:
-    """Enclose aligned radii by their maximum along only the vector axis.
-
-    Use vector_axis=None for scalar-valued query/coefficient batches. This
-    grouping is explicit: no batch or coefficient reduction is performed.
-    """
-    m, r = a.midpoint, jnp.broadcast_to(a.radius, a.shape)
-    if not m.ndim:
-        vector_axis = None
-    if vector_axis is not None:
-        vector_axis = vector_axis % m.ndim - m.ndim
-        r = jnp.max(r, axis=vector_axis, keepdims=True, initial=0)
-    return ScalarRadius(m, r, vector_axis)
-
-
-def _scalar_point(x):
-    if isinstance(x, ScalarRadius):
-        return x
-    x = jnp.asarray(x)
-    shape = (*x.shape[:-1], 1) if x.ndim else ()
-    return ScalarRadius(x, jnp.zeros(shape, x.dtype))
-
-
-def _scalar_axis(args, shape):
-    grouped = [a.vector_axis for a in args if isinstance(a, ScalarRadius) and a.ndim]
-    axes = [a for a in grouped if a is not None]
-    # Ungrouped scalar-output batches must remain independent even when a
-    # point operand broadcasts over them.
-    if not shape:
-        return None
-    if not grouped:
-        return -1
-    if not axes or any(a is None for a in grouped):
-        return None
-    return axes[0] if all(a == axes[0] for a in axes) and -axes[0] <= len(shape) else None
-
-
-def _scalar_native(operation, *args, **kwargs):
-    expanded = tuple(scalar_radius_expand(a) if isinstance(a, ScalarRadius) else a for a in args)
-    expanded_kw = {
-        k: scalar_radius_expand(v) if isinstance(v, ScalarRadius) else v for k, v in kwargs.items()
-    }
-    result = operation(*expanded, **expanded_kw)
-    if not isinstance(result, MidpointRadius):
-        return result
-    return scalar_radius_compact(result, vector_axis=_scalar_axis(args, result.shape))
-
-
-def _scalar_radius_matmul_factors(n: int, dtype: Any) -> tuple[float, float]:
-    """midpoint_radius_matmul_factors with one more rounding: the final product."""
-    u = Fraction(float(np.finfo(dtype).eps)) / 2
-    if n < 0 or 2 * n * u >= 1:
-        raise ValueError("Contraction length outside the rounding-error bound")
-    g, h = n * u / (1 - n * u), 1 - u
-    return (
-        float(_upper_scalar(g / ((1 - g) * h**3), dtype)),
-        float(_upper_scalar(1 / ((1 - g) * h**3), dtype)),
-    )
-
-
-def _scalar_radius_contraction(a: ScalarRadius, b, point_abs, params) -> ScalarRadius:
-    """Contract a's compact vector axis with point b, without a radius GEMM.
-
-    prepared_matmul needs rho_j >= (g*abs(M) + R) @ abs(W) per output j. R is
-    one value r along the contracted vector, so after compaction over j
-
-        max_j ((g*abs(M) + R) @ abs(W))_j <= (g*max abs(M) + r) * c,
-        c = max_j sum_i abs(W_ij),
-
-    exact in the r term; only the rounding term uses max abs(M). With
-    Q = fl(alpha*max abs(M) + beta*r) >= h**2*(...), C = fl(c) >= (1-g)*c
-    (nonnegative sums) and fl(Q*C) >= h*Q*C, the factors
-    alpha >= g/((1-g)*h**3) and beta >= 1/((1-g)*h**3) cover it. Same
-    full-precision RN, finite, no-underflow assumptions as prepared_matmul.
-    """
-    (contract_a, contract_b), _ = params["dimension_numbers"]
-    axis = contract_a[0]
-    alpha, beta = _scalar_radius_matmul_factors(a.shape[axis], a.dtype)
-    midpoint = jax.lax.dot_general(a.midpoint, b, **params)
-    magnitude = jnp.max(jnp.abs(a.midpoint), axis=axis, keepdims=True)
-    q = jnp.squeeze(alpha * magnitude + beta * a.radius, axis)
-    column = jnp.max(jnp.sum(_point_magnitude(b, point_abs), axis=contract_b))
-    radius = (q * column).reshape(q.shape + (1,) * (midpoint.ndim - q.ndim))
-    # dot_general puts b's free axes last; the vector regroups along the last one.
-    return ScalarRadius(midpoint, jnp.broadcast_to(radius, (*midpoint.shape[:-1], 1)), -1)
-
-
-class _ScalarRadiusBackend:
-    """Native midpoint/radius arithmetic followed by vector-local compression.
-
-    Arithmetic inherits the corrected midpoint/radius formulas and their
-    documented finite-normal RN assumptions. Structural transforms expand
-    radii temporarily, preserving selection semantics before compression.
-    """
-
-    @staticmethod
-    def warp_codec():
-        from .warp_kernels.common.io.intervals import SCALAR_RADIUS_CODEC
-
-        return SCALAR_RADIUS_CODEC
-
-    @staticmethod
-    def from_endpoints(lo, hi):
-        return scalar_radius_compact(_midrad_from_endpoints(lo, hi))
-
-    from_point = staticmethod(_scalar_point)
-
-    @staticmethod
-    def endpoints(a):
-        return _midrad_endpoints(scalar_radius_expand(a))
-
-    @staticmethod
-    def map_structure(fn, *intervals):
-        midpoint = fn(*(a.midpoint for a in intervals))
-        radius = fn(*(jnp.broadcast_to(a.radius, a.shape) for a in intervals))
-        # An opaque callable does not identify where it moved the vector
-        # axis. Keep all output entries independent; callers with known layout
-        # can explicitly compact along their output feature axis afterward.
-        return scalar_radius_compact(MidpointRadius(midpoint, radius), vector_axis=None)
-
-    @staticmethod
-    def negative(a):
-        return ScalarRadius(-a.midpoint, a.radius, a.vector_axis)
-
-    @staticmethod
-    def zeros(shape, dtype=None):
-        return _scalar_point(jnp.zeros(shape, dtype))
-
-    @staticmethod
-    def zeros_like(a):
-        return jnp.zeros_like(a.midpoint)
-
-    @staticmethod
-    def ones_like(a):
-        return jnp.ones_like(a.midpoint)
-
-    @staticmethod
-    def zeros_like_interval(a):
-        return ScalarRadius(jnp.zeros_like(a.midpoint), jnp.zeros_like(a.radius), a.vector_axis)
-
-    @staticmethod
-    def sum(a, axis=None, keepdims=False):
-        result = _sum_interval(scalar_radius_expand(a), axis, keepdims)
-        vector_axis = a.vector_axis
-        if vector_axis is not None:
-            axes = (
-                tuple(range(a.ndim))
-                if axis is None
-                else ((axis,) if isinstance(axis, int) else tuple(axis))
-            )
-            axes = tuple(i % a.ndim for i in axes)
-            old = vector_axis % a.ndim
-            if old in axes:
-                vector_axis = None
-            elif not keepdims:
-                vector_axis = old - len([i for i in axes if i < old]) - result.ndim
-        return scalar_radius_compact(result, vector_axis=vector_axis)
-
-    @staticmethod
-    def prod(a, axis=0, unroll=True):
-        result = _MidpointRadiusBackend.prod(scalar_radius_expand(a), axis, unroll)
-        old = a.vector_axis
-        if old is not None:
-            old = old % a.ndim
-            reduced = axis % a.ndim
-            old = None if old == reduced else old - (reduced < old) - result.ndim
-        return scalar_radius_compact(result, vector_axis=old)
-
-    @staticmethod
-    def matrix_multiplication(a, b, *, point_abs=None, **params):
-        (contract_a, _), batches = params["dimension_numbers"]
-        if (
-            isinstance(a, ScalarRadius)
-            and not isinstance(b, ScalarRadius)
-            and a.vector_axis is not None
-            and contract_a == (a.vector_axis % a.ndim,)
-            and batches == ((), ())
-            and b.ndim > len(params["dimension_numbers"][0][1])
-        ):
-            return _scalar_radius_contraction(a, b, point_abs, params)
-        expanded_a = scalar_radius_expand(a) if isinstance(a, ScalarRadius) else a
-        expanded_b = scalar_radius_expand(b) if isinstance(b, ScalarRadius) else b
-        result = _midrad_matmul(expanded_a, expanded_b, point_abs=point_abs, **params)
-        # Track the grouped vector through dot_general's documented output
-        # order: batch dimensions, free lhs dimensions, free rhs dimensions.
-        contracted, batches = params["dimension_numbers"]
-        operands = (a, b)
-        free = [
-            tuple(i for i in range(x.ndim) if i not in contracted[k] and i not in batches[k])
-            for k, x in enumerate(operands)
-        ]
-        grouped_axis = None
-        for k, x in enumerate(operands):
-            if not isinstance(x, ScalarRadius) or x.vector_axis is None:
-                continue
-            old = x.vector_axis % x.ndim
-            if old in free[k]:
-                grouped_axis = len(batches[0]) + (len(free[0]) if k else 0) + free[k].index(old)
-            elif old in contracted[k] and free[1 - k]:
-                other = 1 - k
-                grouped_axis = (
-                    len(batches[0]) + (len(free[0]) if other else 0) + len(free[other]) - 1
-                )
-        return scalar_radius_compact(result, vector_axis=grouped_axis)
-
-    @staticmethod
-    def at_set(a, indices, values):
-        a = _scalar_point(a)
-        axis = a.vector_axis
-        values = (
-            scalar_radius_expand(values)
-            if isinstance(values, ScalarRadius)
-            else _midrad_point(values)
-        )
-        result = _MidpointRadiusBackend.at_set(scalar_radius_expand(a), indices, values)
-        return scalar_radius_compact(result, vector_axis=axis)
-
-    @staticmethod
-    def at_add(a, indices, values):
-        a = _scalar_point(a)
-        values = scalar_radius_expand(values) if isinstance(values, ScalarRadius) else values
-        result = _MidpointRadiusBackend.at_add(scalar_radius_expand(a), indices, values)
-        return scalar_radius_compact(result, vector_axis=a.vector_axis)
-
-    @staticmethod
-    def append(a, b, axis=0):
-        return concatenate((_scalar_point(a), _scalar_point(b)), axis)
-
-
-for _name in (
-    "add",
-    "subtract",
-    "multiply",
-    "multiply_points",
-    "multiply_interval_by_point",
-    "power",
-    "reciprocal",
-    "intersect",
-    "pad",
-    "segment_sum",
-    "apply_elementwise_fn",
-    "arbitrary_product_bilinear",
-    "arbitrary_bilinear",
-):
-    setattr(
-        _ScalarRadiusBackend,
-        _name,
-        staticmethod(functools.partial(_scalar_native, getattr(_MidpointRadiusBackend, _name))),
-    )
-
-register_interval_backend(ScalarRadius, _ScalarRadiusBackend())
