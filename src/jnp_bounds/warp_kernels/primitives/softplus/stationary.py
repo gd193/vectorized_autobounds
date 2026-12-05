@@ -10,11 +10,13 @@ from jnp_bounds.warp_kernels.common.scalar_math import (
     reciprocal_f32_scaled,
     sqrt_f32_scaled,
 )
-from jnp_bounds.warp_kernels.common.stationary_roots import safeguarded_halley
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 from jnp_bounds.warp_kernels.composition.nodes import layout
 
 from .numerics import _softplus_quadratic_core
+
+
+_BISECTION_STEPS = 16
 
 
 @cache
@@ -103,8 +105,6 @@ def stationary(dtype, dim):
             ddf = fma((b * k) * b, b * skew, (dtype(6) * a) * (b * k))
         return f, df, ddf
 
-    solve = safeguarded_halley(dtype, Branch, jet)
-
     @wp.func
     def preimage(g: dtype, a: dtype, delta: wp.float64, near: bool):
         """Root on the center's monotone arm, or the other root."""
@@ -152,11 +152,20 @@ def stationary(dtype, dim):
             fl, _, _ = jet(p, lo)
             fr, _, _ = jet(p, hi)
             if fl > dtype(0) and fr < dtype(0):
-                l, u = solve(p, lo, hi)
+                l, u = lo, hi
+                steps = wp.static(_BISECTION_STEPS)
+                for _iteration in range(steps):
+                    mid = dtype(0.5) * l + dtype(0.5) * u
+                    fm, _, _ = jet(p, mid)
+                    l = wp.where(fm > dtype(0), mid, l)
+                    u = wp.where(fm < dtype(0), mid, u)
                 t = dtype(0.5) * l + dtype(0.5) * u
-                # Bound the increase from evaluating off the maximum.
-                # |rho| <= 1/8, |rho'| <= 1/24, |rho''| <= 1/48 follow
-                # by integrating the bounds on S'', S''' and S''''.
+                # At the root R' = 0. Taylor's theorem bounds the loss by
+                # half the supremum of |R''| times the squared bracket span
+                # (also valid with zero halvings). For h = g+a*t, q' = h+a*t,
+                # R'' = 2*a²*b + (4*a*h*q' + 2*a*h²)*b' + h²*q'²*b''.
+                # Integrating the softplus derivative bounds gives
+                # |b| <= 1/8, |b'| <= 1/24, |b''| <= 1/48.
                 h = wp.max(wp.abs(fma(p.a, l, p.g)), wp.abs(fma(p.a, u, p.g)))
                 b = h + wp.abs(p.a) * wp.max(wp.abs(l), wp.abs(u))
                 span = u - l
@@ -326,6 +335,10 @@ def stationary(dtype, dim):
             Branch(c, g, al, e), au, lo, hi, yl, yu, clip, False, dtype(wp.inf), dtype(0)
         )
         upper = endpoint(upper_branch, al, lo, hi, yl, yu, clip, True, peak, error)
+        # Independently cap the maximum by splitting off the affine input
+        # (S'' <= 1/4) and using the 1-Lipschitz bound on the quadratic
+        # increment. This keeps coarse brackets useful at large scales.
+        upper = wp.min(upper, add_product(dtype(0.125) * g, g, wp.max(au, dtype(0))))
         if not (wp.isfinite(lower) and wp.isfinite(upper) and lower <= upper):
             return top(dtype(wp.nan))
         return top(lower, upper)
