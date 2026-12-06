@@ -123,9 +123,7 @@ def select_composition(
                 continue
             if candidate.requires_scalar and not scalar_available:
                 continue
-            if is_jax and provider.jax is None:
-                continue
-            if not is_jax and not candidate.has_warp:
+            if (is_jax and provider.jax is None) or (not is_jax and candidate.warp is None):
                 continue
             if rule.supports(degree, dim, dtype, params):
                 factory = candidate
@@ -222,12 +220,14 @@ register(
     Provider("softplus", "softplus", softplus.IMPLEMENTATION, _warp("softplus"), rules.SOFTPLUS),
     default=True,
 )
-register(Provider("exp", "exp", exp.IMPLEMENTATION, _warp("exp"), rules.SHARP_PATH), default=True)
 register(
-    Provider("tanh", "tanh", tanh.IMPLEMENTATION, _warp("tanh"), rules.SHARP_PATH), default=True
+    Provider("exp", "exp", exp.IMPLEMENTATION, _warp("exp"), rules.QUADRATIC_PATH), default=True
 )
 register(
-    Provider("sigmoid", "sigmoid", sigmoid.IMPLEMENTATION, _warp("sigmoid"), rules.SHARP_PATH),
+    Provider("tanh", "tanh", tanh.IMPLEMENTATION, _warp("tanh"), rules.QUADRATIC_PATH), default=True
+)
+register(
+    Provider("sigmoid", "sigmoid", sigmoid.IMPLEMENTATION, _warp("sigmoid"), rules.QUADRATIC_PATH),
     default=True,
 )
 register(
@@ -237,7 +237,7 @@ register(
     Provider("cos", "cos", cos.IMPLEMENTATION, _warp("cos"), rules.QUADRATIC_PATH), default=True
 )
 register(
-    Provider("swish", "swish", swish.IMPLEMENTATION, _warp("swish"), rules.SHARP_PATH),
+    Provider("swish", "swish", swish.IMPLEMENTATION, _warp("swish"), rules.QUADRATIC_PATH),
     default=True,
 )
 register(Provider("pow", "pow", power.IMPLEMENTATION, _warp("pow"), rules.POWER), default=True)
@@ -253,5 +253,5 @@ register(
 )
 register(Provider("log", "log", log.IMPLEMENTATION, _warp("log"), rules.LOG), default=True)
 register(
-    Provider("gelu", "gelu", gelu.IMPLEMENTATION, _warp("gelu"), rules.SHARP_PATH), default=True
+    Provider("gelu", "gelu", gelu.IMPLEMENTATION, _warp("gelu"), rules.QUADRATIC_PATH), default=True
 )

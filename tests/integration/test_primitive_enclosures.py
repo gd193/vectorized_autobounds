@@ -581,18 +581,26 @@ def test_invalid_domain_lanes_are_nan(case, dtype, degree, backend, representati
 
 
 @pytest.mark.parametrize(
-    "primitive,dtype,dim,implementation,storage",
+    "dtype,dim,implementation,storage,primitive",
     [
         case
         for name in _COMPOSITION["cases"]
         for case in (
-            (name, jnp.float64, 1, "jax", None),
-            (name, jnp.float32, 2, "jax", MidpointRadius),
-            pytest.param(name, jnp.float64, 2, "warp", Interval, marks=pytest.mark.warp),
+            (jnp.float64, 1, "jax", None, name),
+            (jnp.float32, 2, "jax", MidpointRadius, name),
+            pytest.param(jnp.float64, 2, "warp", Interval, name, marks=pytest.mark.warp),
         )
     ] + [
-        pytest.param("softplus", jnp.float32, 1, "warp", storage, marks=pytest.mark.warp)
-        for storage in (None, MidpointRadius)
+        pytest.param(
+            jnp.float32,
+            1,
+            "warp",
+            storage,
+            "softplus",
+            id=f"softplus-float32-1-warp-{label}",
+            marks=pytest.mark.warp,
+        )
+        for storage, label in ((None, "None"), (MidpointRadius, "MidpointRadius"))
     ],
 )
 def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, storage):
@@ -652,7 +660,7 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
     actual = None
     if storage is not None:
         radius = jnp.linspace(0.2, 0.4, len(states), dtype=dtype)
-        actual = Interval(data[:, 0] - radius, data[:, 0] + radius)
+        actual = ia.from_endpoints(data[:, 0] - radius, data[:, 0] + radius, like=storage)
     linear_host = np.asarray(linear)
     al_host, ah_host = map(np.asarray, ia.endpoints(inner.interval_coeffs))
     admitted = (

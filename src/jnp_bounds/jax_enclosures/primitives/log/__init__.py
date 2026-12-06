@@ -11,7 +11,6 @@ from jnp_bounds.jax_enclosures.composition.nodes import (
     monotone_fixed_valid,
     monotone_path,
 )
-from jnp_bounds.jax_enclosures.composition.sharp_scalar import StationaryHooks, relative_levels
 from jnp_bounds.jax_enclosures.primitives._scalar import native_coefficients
 from jnp_bounds.jax_enclosures.primitives.log.enclosures import (
     degree1,
@@ -72,33 +71,11 @@ def _centered_candidate(p, native, real):
     return top
 
 
-def _jets(y):
-    inverse = 1 / y
-    square = inverse * inverse
-    return -square, 2 * square * inverse
-
-
-def _stationary_valid(p, native, real):
-    return monotone_fixed_valid(p, native, real) & (p.c > 0) & (p.U.lower > 0)
-
-
-def _stationary():
-    return StationaryHooks(
-        relative_levels(-2),
-        _jets,
-        lambda c, d: jnp.abs(d) <= 0.125 * c,
-        lambda c, y: ((c - y) / jnp.maximum(c, y)) / jnp.minimum(c, y),
-        lambda c: ia.reciprocal(ia.from_point(c)),
-        valid=_stationary_valid,
-    )
-
-
 IMPLEMENTATION = JaxImplementation(
     hooks=CompositionHooks(
         partial(native_coefficients, jnp.log),
         path=monotone_path(log_coefficient_bounds, _slope, _domain_valid),
         candidates=(("centered", _centered_candidate),),
-        stationary=_stationary,
     ),
     value_range=value_range,
     enclosures=(

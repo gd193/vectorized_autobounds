@@ -37,17 +37,6 @@ def image_with_minimum(bounds, region, minimum):
     )
 
 
-def reflected_slope_change(slope_on_negative, c, y):
-    """Difference of slopes with f'(x) = 1 - f'(-x), including both tails."""
-    left = slope_on_negative(-jnp.abs(c))
-    right = slope_on_negative(-jnp.abs(y))
-    return jnp.where(
-        c >= 0,
-        jnp.where(y >= 0, left - right, (left + right) - 1),
-        jnp.where(y >= 0, 1 - (left + right), right - left),
-    )
-
-
 def native_coefficients(
     function: Callable[[jax_NDArray], jax_NDArray], center: jax_NDArray, degree: int
 ) -> jax_NDArray:

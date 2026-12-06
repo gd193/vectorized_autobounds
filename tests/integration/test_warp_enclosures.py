@@ -841,17 +841,10 @@ def test_softplus_odd_warp_batched_layout(dtype, degree, dim, representation, mo
     check.finish()
 
 
-def _winning_formula_cases(*cases):
-    return [
-        pytest.param(dtype, *case.values, id=f"{case.id}-{dtype.__name__}")
-        for case in cases
-        for dtype in (jnp.float32, jnp.float64)
-    ]
-
-
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize(
-    "dtype,primitive,params,winner,real,lower,upper,left,right,admitted",
-    _winning_formula_cases(
+    "primitive,params,winner,real,lower,upper,left,right,admitted",
+    [
         pytest.param(
             "log",
             (),
@@ -960,7 +953,7 @@ def _winning_formula_cases(*cases):
             (0.021302, 4.40264),
             id="pow-endpoint_curvature",
         ),
-    ),
+    ],
 )
 def test_winning_composition_formula(
     dtype, primitive, params, winner, real, lower, upper, left, right, admitted, monkeypatch
@@ -1001,11 +994,17 @@ def test_winning_composition_formula(
     assert int(jnp.argmin(scores)) == winner
     reference = jax.jit(plan.composition.jax)(inner, region, supplied)
     jax.tree.map(np.testing.assert_array_equal, observed, reference)
-    actual, _ = jax.jit(lambda p, x, y: compose_enclosure(plan, p, x, supplied_range=y))(
-        inner, region, supplied
-    )
+    # Softplus propagates a primitive image in JAX and a polynomial range in Warp.
+    compare_image = primitive != "softplus"
+    actual = jax.jit(
+        lambda p, x, y: compose_enclosure(
+            plan, p, x, supplied_range=y, return_value_range=compare_image
+        )
+    )(inner, region, supplied)
     jax.tree.map(
-        lambda got, want: assert_close(got, want, n_ulp=32, abs_floor=1), actual, reference[0]
+        lambda got, want: assert_close(got, want, n_ulp=32, abs_floor=1),
+        actual,
+        reference if compare_image else (reference[0], None),
     )
 
 

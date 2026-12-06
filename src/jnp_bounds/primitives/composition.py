@@ -84,8 +84,8 @@ class Composition:
 
     @cached_property
     def warp(self):
-        if not self.factory.has_warp:
-            raise NotImplementedError(f"Composition has no Warp implementation for {self.dtype}")
+        if self.factory.warp is None:
+            raise NotImplementedError("Composition has no Warp implementation")
         from jnp_bounds.warp_kernels.composition import bind
 
         return bind(self, self.factory.warp)

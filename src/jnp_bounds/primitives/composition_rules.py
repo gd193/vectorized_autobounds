@@ -6,15 +6,8 @@ from jnp_bounds.primitives.composition import CompositionFactory, Rule
 
 GENERIC = CompositionFactory(jax_math.generic)
 PATH = CompositionFactory(jax_math.path, hook="path")
-SHARP_SCALAR = Rule(
-    2, CompositionFactory(jax_math.sharp_scalar, hook="stationary", has_warp=False), (1,)
-)
 QUADRATIC_PATH = (Rule(2, PATH),)
-SHARP_PATH = (SHARP_SCALAR, *QUADRATIC_PATH)
-LOG = (
-    SHARP_SCALAR,
-    Rule(2, CompositionFactory(jax_math.log, hook="path", candidates=("centered",))),
-)
+LOG = (Rule(2, CompositionFactory(jax_math.log, hook="path", candidates=("centered",))),)
 SOFTPLUS = (
     Rule(
         2,
@@ -57,15 +50,7 @@ _RECIPROCAL = (
     Rule(2, CompositionFactory(jax_math.reciprocal, hook="reciprocal_valid"), when=_reciprocal),
 )
 _CENTERED = Rule(2, CompositionFactory(jax_math.centered, hook="centered"))
-
-
-def _sharp_power(dtype, items):
-    exponent = dict(items)["exponent"]
-    return exponent in (-1, -0.5) or (exponent > 0 and not float(exponent).is_integer())
-
-
 POWER = (
-    Rule(2, SHARP_SCALAR.composition, (1,), when=_sharp_power),
     *_RECIPROCAL,
     Rule(
         2,

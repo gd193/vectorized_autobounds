@@ -923,66 +923,6 @@ def test_sharp_softplus_supplied_range_width(dtype):
         )
 
 
-def test_sharp_scalar_tanh_contains_tail_with_rounded_quadratic_arguments():
-    cases = np.array(
-        [
-            [
-                46.46525557662669,
-                -11.889333167356384,
-                -16.551748534554463,
-                0.25089776584930235,
-                -1.4311361743094777,
-                1.0678169156616917,
-            ],
-            [
-                -33.57969253905768,
-                8.743068624171862,
-                -22.379022975034935,
-                49.606699475666275,
-                -0.8312734981045788,
-                0.6502962011151336,
-            ],
-        ]
-    )
-    c, g, lower, upper, lo, hi = jnp.asarray(cases.T)
-    inner = MixedIntervalPolynomial(jnp.stack((c, g)), Interval(lower[None], upper[None]), dim=1)
-    region = Interval(lo[None], hi[None])
-    arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm="specialized")
-    out = jax.jit(arithmetic.get_elementwise_fun("tanh"))(inner)
-    check = ContainmentCheck(dtype=jnp.float64, ulp_tolerance=4)
-    ref = PRIMITIVES["tanh"]
-    with mp.workdps(100):
-        for lane, row in enumerate(cases):
-            c, g, lower, upper, lo, hi = (mp.mpf(float(x)) for x in row)
-            slope = ref.coefficients(c)[1]
-            targets = [
-                (ref.difference(c, c + t * (g + a * t)) - slope * g * t) / t**2
-                for t in (lo, hi)
-                for a in (lower, upper)
-            ]
-            check.observe(
-                np.repeat(out.interval_coeffs.lower[0, lane], len(targets)),
-                np.repeat(out.interval_coeffs.upper[0, lane], len(targets)),
-                targets,
-                msg=f"tanh tail lane {lane}",
-            )
-    check.finish()
-
-
-def test_sharp_scalar_exp_preserves_overflow_mask_under_clipping():
-    c, g = jnp.array([[0, 0], [89, 0.25]], jnp.float32)
-    inner = MixedIntervalPolynomial(
-        jnp.stack((c, g)), ia.from_point(jnp.zeros((1, 2), c.dtype)), dim=1
-    )
-    region = Interval(jnp.array([-1], c.dtype), jnp.array([1], c.dtype))
-    admitted = Interval(jnp.array(-0.5, c.dtype), jnp.array(0.5, c.dtype))
-    arithmetic = TaylorEnclosureArithmetic(2, region, composition_algorithm="specialized")
-    compose = jax.jit(arithmetic.get_elementwise_fun("exp"))
-    for supplied in (None, admitted):
-        bounds = compose(inner, supplied).interval_coeffs
-        np.testing.assert_array_equal(nodes.finite(bounds), [[False, True]])
-
-
 @pytest.mark.parametrize("specialized", [False, True])
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 def test_univariate_quadratic_range_preserves_endpoint_and_vertex_bounds(specialized, dtype):
@@ -1085,14 +1025,7 @@ def test_power_candidates_respect_centered_curvature_guard(monkeypatch):
         centered=centered,
         candidates=tuple((name, candidate) for name, _ in source.jax.hooks.candidates),
     )
-    provider = replace(
-        source,
-        id="test/pow-curve",
-        jax=replace(source.jax, hooks=hooks),
-        compositions=tuple(
-            row for row in source.compositions if row.composition.hook == "centered"
-        ),
-    )
+    provider = replace(source, id="test/pow-curve", jax=replace(source.jax, hooks=hooks))
     monkeypatch.setattr(catalog, "_providers", dict(catalog._providers))
     catalog.register(provider)
     inner = polynomial([2, 0.2], [0.01], [0.02], 1)

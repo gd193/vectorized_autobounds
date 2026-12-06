@@ -18,9 +18,8 @@ class StationaryHooks:
     levels returns the argument roots of (g² + 4a(y-c)) f'''(y) + 6a f''(y).
     jets returns (f'', f''') and small_step selects the local quadrature domain.
     slope_change computes f'(y)-f'(c) outside that domain, and slope returns
-    an outward enclosure of f'(c). An analytic offsets hook can supply the
-    stationary offsets directly. A quadratic hook can exploit a factored
-    branch quotient specific to the primitive.
+    an outward enclosure of f'(c). ratio encloses the quadratic remainder
+    ratio using the explicit displacement from c.
     """
 
     levels: Callable
@@ -28,31 +27,17 @@ class StationaryHooks:
     small_step: Callable
     slope_change: Callable
     slope: Callable
-    valid: Callable | None = None
-    turns: tuple[float, ...] = ()
-    ratio: Callable | None = None
-    offsets: Callable | None = None
-    quadratic: Callable | None = None
-    fourth_bound: Callable | None = None
+    ratio: Callable
 
 
 def _divide(x, y):
     return x / jnp.where(y == 0, 1, y)
 
 
-def curvature_levels(log_curvature, poles=()):
-    """Make a level solver from a decreasing f'''/f'' on each curvature interval."""
+def curvature_levels(log_curvature):
+    """Make a level solver for a decreasing f'''/f'' on the admitted interval."""
 
     def levels(c, g, a, lo, hi):
-        bounds = [
-            jnp.full_like(c, -jnp.inf),
-            *[jnp.full_like(c, x) for x in poles],
-            jnp.full_like(c, jnp.inf),
-        ]
-        bottom, top = jnp.stack(bounds[:-1]), jnp.stack(bounds[1:])
-        bottom, top = bottom[:, None], top[:, None]
-        lo = jnp.maximum(lo, bottom)
-        hi = jnp.minimum(hi, top)
         scale = jnp.maximum(jnp.abs(g), jnp.sqrt(jnp.abs(a)))
         a_scaled = _divide(_divide(a, scale), scale)
         g_scaled = _divide(g, scale)
@@ -60,30 +45,12 @@ def curvature_levels(log_curvature, poles=()):
         def equation(y):
             length = jnp.maximum(0, g_scaled**2 / 6 + (2 / 3) * a_scaled * (y - c))
             r = log_curvature(y)
-            # At a simple curvature zero the two intervals use opposite
-            # one-sided limits. The stored pole may round to either side.
-            r = jnp.where(y == bottom, jnp.inf, jnp.where(y == top, -jnp.inf, r))
             r = jnp.where(a > 0, jnp.minimum(0, r), jnp.where(a < 0, jnp.maximum(0, r), r))
             weighted = jnp.where(length == 0, 0, length * r)
             return weighted + a_scaled
 
         left, right, valid = bracketed_root(equation, lo, hi)
-        return jnp.where(valid & (scale > 0), 0.5 * left + 0.5 * right, jnp.nan)
-
-    return levels
-
-
-def relative_levels(beta):
-    """Closed-form levels when f'''(y)/f''(y) = beta/y."""
-
-    def levels(c, g, a, lo, hi):
-        denom = (4 * beta + 6) * a
-        # beta=0 is the constant-curvature case; y=0 after clearing
-        # denominators is extraneous. An identically zero equation needs no cut.
-        level = beta * (4 * a * c - g * g) / jnp.where(denom != 0, denom, 1)
-        return jnp.where(
-            (beta != 0) & (denom != 0) & (lo <= level) & (level <= hi), level, jnp.nan
-        )[None]
+        return jnp.where(valid & (scale > 0), 0.5 * left + 0.5 * right, jnp.nan)[None]
 
     return levels
 
@@ -106,7 +73,7 @@ _NODES = (0.06943184420297371, 0.33000947820757187, 0.6699905217924281, 0.930568
 _WEIGHTS = (0.17392742256872693, 0.32607257743127307, 0.32607257743127307, 0.17392742256872693)
 
 
-def _residual(hooks, ratio, c, g, a, t, *, first_derivative):
+def _residual(hooks, c, g, a, t, *, first_derivative):
     """N'/t² or N/t³, extended to zero without canceling the lower jet."""
     h = g + a * t
     delta = t * h
@@ -133,44 +100,19 @@ def _residual(hooks, ratio, c, g, a, t, *, first_derivative):
         return a_scaled * (ts + 2 * hs) * s + ts**2 * hs * jnp.where(small, correction, far)
     # (s-2*ratio)/delta = integral_0^1 u*(1-u) f'''(c+u*delta) du.
     correction = jnp.sum(w * u * (1 - u) * f3, axis=0)
-    bounds = ratio(c, y, delta)
+    bounds = hooks.ratio(c, y, delta)
     far = (change - (bounds.lower + bounds.upper)) / delta_far
     s = jnp.where(small, s, change)
     return jnp.sign(h) * (a_scaled * s + hs**2 * jnp.where(small, correction, far))
 
 
-def _curve_from_displacement(hooks, ratio, c, h, t, delta, yl, yu):
-    if hooks.fourth_bound is None:
-        return ratio(c, jnp.clip(c + delta, yl, yu), delta)
-
-    displacement = ia.multiply(h, t)
-    ends = jnp.stack(ia.endpoints(displacement))
-    values = ratio(c, c + ends, ends)
-    argument = ia.add(displacement, c)
-    lower, upper = jnp.minimum(c, argument.lower), jnp.maximum(c, argument.upper)
-    fourth = hooks.fourth_bound(lower, upper)
-    # rho(c,d)=integral_0^1 (1-u) f''(c+u*d) du gives |rho''|<=M/12.
-    # Linear interpolation over a displacement interval of width w then
-    # has error at most M*w²/96. Use 1/64 to cover the error-bound arithmetic.
-    # Multiplying by the curvature first avoids squaring a large width.
-    width = ia.upper(ia.subtract(ia.from_point(displacement.upper), displacement.lower))
-    error = ((fourth / 64) * width) * width
-    return ia.add(
-        Interval(jnp.min(values.lower, axis=0), jnp.max(values.upper, axis=0)),
-        Interval(-error, error),
-    )
-
-
-def _quadratic_values(hooks, ratio, c, g, a, lo, hi, yl, yu, clip_levels, turning_levels):
+def _quadratic_values(hooks, c, g, a, lo, hi, yl, yu, clip_roots):
     """Hull candidates for both quadratic endpoint branches in parallel."""
     vertex = jnp.where(a != 0, -0.5 * _divide(g, a), jnp.nan)
     zero = jnp.zeros_like(a)
-    if hooks.offsets is None:
-        levels = hooks.levels(c, g, a, yl, yu)
-        critical = _preimages(c, g, a, levels, lo, hi).reshape((-1, *a.shape))
-    else:
-        critical = hooks.offsets(c, g, a)
-    cuts = _cuts(lo, hi, zero[None], vertex[None], critical, clip_levels, turning_levels)
+    levels = hooks.levels(c, g, a, yl, yu)
+    critical = _preimages(c, g, a, levels, lo, hi).reshape((-1, *a.shape))
+    cuts = _cuts(lo, hi, zero[None], vertex[None], critical, clip_roots)
 
     def displacement(t):
         return t * (g + a * t)
@@ -192,48 +134,42 @@ def _quadratic_values(hooks, ratio, c, g, a, lo, hi, yl, yu, clip_levels, turnin
     point_box = (lo == 0) & (hi == 0) & (dl <= 0) & (du >= 0)
     edge_valid &= (edges != 0) | point_box
 
-    candidates = (
-        boundaries,
-        jnp.where(edge_valid, edges, jnp.nan),
-        jnp.where(clip_levels != 0, clip_levels, jnp.nan),
-        jnp.where(turning_levels != 0, turning_levels, jnp.nan),
-    )
-    if hooks.offsets is None:
+    def roots(first_derivative, lower, upper, active):
+        def residual(t):
+            return _residual(hooks, c, g, a, t, first_derivative=first_derivative)
 
-        def roots(first_derivative, lower, upper, active):
-            def residual(t):
-                return _residual(hooks, ratio, c, g, a, t, first_derivative=first_derivative)
-
-            l, r, hit = bracketed_root(
-                residual, jnp.where(active, lower, 0), jnp.where(active, upper, 0)
-            )
-            return l, r, hit & active
-
-        dl_root, du_root, hit = roots(True, left, right, inside)
-        # A bracket spans at most adjacent floating-point offsets. Keep its two
-        # ends as candidates and split the monotone search on either side.
-        split_l = jnp.where(hit, dl_root, right)
-        split_u = jnp.where(hit, du_root, right)
-        l, r, found = roots(
-            False,
-            jnp.concatenate((left, split_u)),
-            jnp.concatenate((split_l, right)),
-            jnp.concatenate((inside, inside & (split_u < right))),
+        l, r, hit = bracketed_root(
+            residual, jnp.where(active, lower, 0), jnp.where(active, upper, 0)
         )
-        candidates += (
+        return l, r, hit & active
+
+    dl_root, du_root, hit = roots(True, left, right, inside)
+    # A bracket spans at most adjacent floating-point offsets. Keep its two
+    # ends as candidates and split the monotone search on either side.
+    split_l = jnp.where(hit, dl_root, right)
+    split_u = jnp.where(hit, du_root, right)
+    l, r, found = roots(
+        False,
+        jnp.concatenate((left, split_u)),
+        jnp.concatenate((split_l, right)),
+        jnp.concatenate((inside, inside & (split_u < right))),
+    )
+    candidates = jnp.concatenate(
+        (
+            boundaries,
+            jnp.where(edge_valid, edges, jnp.nan),
+            jnp.where(clip_roots != 0, clip_roots, jnp.nan),
             jnp.where(hit, dl_root, jnp.nan),
             jnp.where(hit, du_root, jnp.nan),
             jnp.where(found, l, jnp.nan),
             jnp.where(found, r, jnp.nan),
         )
-    candidates = jnp.concatenate(candidates)
+    )
     active = jnp.isfinite(candidates)
     t = jnp.where(active, candidates, 0)
-    if hooks.quadratic is not None:
-        return hooks.quadratic(c, g, a, t, yl, yu), active
     h = ia.add(ia.multiply(ia.from_point(a), t), g)
     delta = displacement(t)
-    curve = _curve_from_displacement(hooks, ratio, c, h, t, delta, yl, yu)
+    curve = hooks.ratio(c, jnp.clip(c + delta, yl, yu), delta)
     inherited = ia.multiply(hooks.slope(c), a)
     bound = ia.add(ia.multiply(ia.multiply(curve, h), h), inherited)
     return bound, active
@@ -284,30 +220,14 @@ def sharp_scalar(math, P, X, Y):
     a = jnp.stack(ia.endpoints(p.a[0]))
     lo, hi = jnp.broadcast_arrays(*ia.endpoints(p.region[0]), c)[:2]
     yl, yu = jnp.broadcast_arrays(*ia.endpoints(p.U), c)[:2]
-    # The spec is the authoritative degree-two ratio; a provider can supply
-    # the same evaluator with an explicit displacement when it supports one.
-    spec = math.binding.provider.jax.spec(2)
-
-    def ratio(c, y, delta):
-        if hooks.ratio is not None:
-            return hooks.ratio(c, y, delta)
-        return spec.ratio(c, y, **math.params)
-
     clip = jnp.stack((yl, yu)) if Y is not None else jnp.empty((0, *c.shape), c.dtype)
-    turns = jnp.broadcast_to(
-        jnp.asarray(hooks.turns, c.dtype).reshape((-1,) + (1,) * c.ndim),
-        (len(hooks.turns), *c.shape),
-    )
-    turns = jnp.where((yl <= turns) & (turns <= yu), turns, jnp.nan)
-    clip_roots, turn_roots = (
-        _preimages(c, g, a, levels[:, None], lo, hi).reshape((-1, *a.shape))
-        if levels.shape[0]
+    clip_roots = (
+        _preimages(c, g, a, clip[:, None], lo, hi).reshape((-1, *a.shape))
+        if Y is not None
         else jnp.empty((0, *a.shape), c.dtype)
-        for levels in (clip, turns)
     )
     values, valid = _quadratic_values(
         hooks,
-        ratio,
         c,
         g,
         a,
@@ -316,12 +236,10 @@ def sharp_scalar(math, P, X, Y):
         yl,
         yu,
         clip_roots,
-        turn_roots,
     )
     lower, upper = _hull(values, valid, (0, 1))
-    levels = jnp.concatenate((clip, turns))
-    if levels.shape[0]:
-        constant, active = _constant_values(ratio, hooks.slope(c), c, g, a, lo, hi, yl, yu, levels)
+    if Y is not None:
+        constant, active = _constant_values(hooks.ratio, hooks.slope(c), c, g, a, lo, hi, yl, yu, clip)
         cl, cu = _hull(constant, active, (0, 1))
         lower, upper = jnp.minimum(lower, cl), jnp.maximum(upper, cu)
 
@@ -338,7 +256,5 @@ def sharp_scalar(math, P, X, Y):
         & (a[0] <= a[1])
         & (lower <= upper)
     )
-    if hooks.valid is not None:
-        valid &= hooks.valid(p, native, fixed)
     top = nodes.mask(Interval(lower[None], upper[None]), valid)
     return MixedIntervalPolynomial(fixed, top, dim=1), p.U

@@ -31,7 +31,7 @@ class JaxEnclosureSpec:
     """Scalar enclosure(center, region, **params) of one degree.
 
     params names the static parameters the enclosure requires, passed by name.
-    ratio bounds the degree's remainder ratio directly:
+    ratio, for audits, bounds the degree's remainder ratio directly:
     ratio(x0, x, **params) -> Interval.
     """
 

@@ -65,9 +65,7 @@ def _center_terms(a: jax_NDArray) -> tuple[jax_NDArray, jax_NDArray, jax_NDArray
     return jnp.expm1(2 * a) / (1 + q), 4 * q / ((1 + q) * (1 + q)), q
 
 
-def _tanh_ratio(
-    x0: jax_NDArray, x: jax_NDArray, degree: int, *, displacement: jax_NDArray | None = None
-) -> Interval:
+def _tanh_ratio(x0: jax_NDArray, x: jax_NDArray, degree: int) -> Interval:
     """Outward bound for the degree-d tanh remainder ratio, d = 1, 2, 3.
 
     With A = t*P(t**2) and G = 1 + t*A, the series branch evaluates
@@ -83,7 +81,7 @@ def _tanh_ratio(
     flip = x0 > 0
     c = jnp.where(flip, -x0, x0)
     endpoint = jnp.where(flip, -x, x)
-    t = endpoint - c if displacement is None else jnp.where(flip, -displacement, displacement)
+    t = endpoint - c
     T, S, q = _center_terms(c)
     big = jnp.abs(t) > _TANH_T_SERIES
 
@@ -112,14 +110,6 @@ def _tanh_ratio(
     td = jnp.where(big, t, jnp.ones_like(t))
     xd = jnp.where(big, endpoint, c + 1)
     p = jnp.exp(-2 * jnp.abs(xd))
-    if displacement is not None:
-        # On the same tail, recover the rounding error in c+t before the
-        # exponential. Sterbenz makes xd-c exact for comparable endpoints.
-        close = big & (xd < 0) & (xd >= 2 * c) & (c >= 2 * xd)
-        correction = jnp.where(close, 2 * (td - (xd - c)), 0)
-        # Multiplying two exponentials lets XLA add their arguments first,
-        # which loses this small correction again.
-        p = p + p * jnp.expm1(correction)
     m = -jnp.expm1(-2 * jnp.abs(td))
     scale = jnp.where(xd > 0, jnp.ones_like(p), jnp.where(xd > c, p, q))
     d = 2 * jnp.sign(td) * m * scale / ((1 + p) * (1 + q))

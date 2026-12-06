@@ -7,7 +7,7 @@ import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.composition.sharp_scalar import StationaryHooks, curvature_levels
-from jnp_bounds.jax_enclosures.primitives._scalar import native_coefficients, reflected_slope_change
+from jnp_bounds.jax_enclosures.primitives._scalar import native_coefficients
 from jnp_bounds.jax_enclosures.primitives.softplus.candidates import (
     PATH,
     softplus_convex,
@@ -33,7 +33,14 @@ def _jets(y):
 
 
 def _slope_change(c, y):
-    return reflected_slope_change(lambda x: _reflect(x)[0], c, y)
+    """Difference of slopes using S'(x) = 1 - S'(-x) in both tails."""
+    left = _reflect(-jnp.abs(c))[0]
+    right = _reflect(-jnp.abs(y))[0]
+    return jnp.where(
+        c >= 0,
+        jnp.where(y >= 0, left - right, (left + right) - 1),
+        jnp.where(y >= 0, 1 - (left + right), right - left),
+    )
 
 
 def _slope(c):
@@ -64,7 +71,7 @@ def _stationary():
         lambda c, d: jnp.abs(d) <= 0.125,
         _slope_change,
         _slope,
-        ratio=_ratio,
+        _ratio,
     )
 
 
