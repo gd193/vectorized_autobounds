@@ -69,7 +69,7 @@ def _stationary():
 
 
 def _value_range(region):
-    lo, hi = jax.nn.softplus(region.lower), jax.nn.softplus(region.upper)
+    lo, hi = map(jax.nn.softplus, ia.endpoints(region))
     return Interval(jnp.maximum(0, jnp.nextafter(lo, -jnp.inf)), jnp.nextafter(hi, jnp.inf))
 
 

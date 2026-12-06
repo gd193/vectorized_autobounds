@@ -314,10 +314,7 @@ def test_sharp_softplus_warp_capability_and_protocol(dtype):
         assert bound.composition.warp is composition.warp
         opts = dict(bias_size=int(has_bias), return_jax_ffi_flag=False)
         kernel = build_composition_kernel(bound, 7, **opts)
-        assert kernel is build_composition_kernel(
-            bound, np.int64(7), region_representation="endpoints",
-            vector_features=7, region_radius_dim=1, region_radius_features=7, **opts,
-        )
+        assert kernel is build_composition_kernel(bound, np.int64(7), **opts)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])

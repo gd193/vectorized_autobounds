@@ -21,13 +21,13 @@ from jnp_bounds.types import (
 
 def endpoint_image(function, region):
     """Outward endpoint evaluation of a monotone activation."""
-    lo, hi = function(region.lower), function(region.upper)
+    lo, hi = map(function, ia.endpoints(region))
     return Interval(jnp.nextafter(lo, -jnp.inf), jnp.nextafter(hi, jnp.inf))
 
 
 def image_with_minimum(bounds, region, minimum):
     """Image of an activation decreasing to its sole minimum then increasing."""
-    lo, hi = region.lower, region.upper
+    lo, hi = ia.endpoints(region)
     left, right = bounds(lo), bounds(hi)
     lower = jnp.minimum(left.lower, right.lower)
     at_minimum = bounds(jnp.full_like(lo, minimum)).lower
