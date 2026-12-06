@@ -732,6 +732,11 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
                                     continue
                             a = hi_a if upper_endpoint else lo_a
                             v = z * (g + a * z)
+                            if admitted is not None and dim == 1 and z:
+                                # Evaluate clipped boundaries at their supplied arguments.
+                                # Reconstructing one from a divided coefficient can round
+                                # the reference argument outside the domain at sqrt(0).
+                                v = min(yu - c, max(yl - c, v))
                             if (
                                 dim > 1 and admitted is not None
                                 and not admitted[0][i] <= c + v <= admitted[1][i]
@@ -745,6 +750,13 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
                             lows.append(low)
                             highs.append(high)
                             truths.append(slope * a + psi)
+                            if dim == 1 and not upper_endpoint and z:
+                                for level in profile.get("turning_levels", ()):
+                                    v = mp.mpf(level) - c
+                                    if z * (g + lo_a * z) <= v <= z * (g + hi_a * z):
+                                        lows.append(low)
+                                        highs.append(high)
+                                        truths.append((spec.difference(c, c + v) - slope * g * z) / z**2)
             try:
                 # Check the whole region before raising: one earlier <=4-ULP
                 # miss cannot hide a larger miss later in the batch.

@@ -634,7 +634,7 @@ ratio_points = [[1.0, 0.0], [1.0, -1.0], [0.0, 1.0], [0.0, 0.0], [-1.0, -2.0], [
 # Degree-2 composition quotients against the mathematical reference.
 # Compare explicit generic composition with the registered specializations.
 [quadratic_composition]
-sharp_scalar = ["softplus", "exp", "sigmoid", "tanh", "reciprocal"]
+sharp_scalar = ["softplus", "exp", "sigmoid", "tanh", "log", "reciprocal", "pow_m1", "sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m5_2", "pow_third", "pow_2", "pow_3", "ipow_2", "ipow_7", "ipow_m2"]
 cases = ["softplus", "tanh", "sigmoid", "sin", "cos", "swish", "gelu", "exp", "log", "reciprocal", "pow_m1", "sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m5_2", "pow_third", "pow_2", "pow_3", "ipow_2", "ipow_7", "ipow_m2"]
 centers = [-120.0, -100.0, -40.0, -2.0, 0.0, 2.0, 40.0, 100.0, 120.0]
 # Each state is (linear coefficient, quadratic lower coefficient, quadratic width).
@@ -674,6 +674,11 @@ centers = [0.5, 1.0, 2.0]
 states = [[0.0, 0.0, 0.0], [0.0, -0.125, 0.25], [0.125, 0.03125, 0.03125]]
 boxes = [[-0.25, 0.25], [0.0, 0.0]]
 
+[quadratic_composition.primitives.log.clipped]
+states = [[0.0, -2.0, 4.0], [0.125, -2.0, 4.0]]
+boxes = [[-0.25, 0.25]]
+clip_radii = [0.05, 0.1]
+
 # Keep the full family off zero: the sharper D=1 rule certifies it even with Y supplied.
 [quadratic_composition.primitives.reciprocal]
 centers = [-2.0, 2.0]
@@ -699,11 +704,28 @@ states = [[0.0, -0.125, 0.25], [0.125, -0.03125, 0.0625]]
 boxes = [[-0.25, 0.25], [0.0, 0.0]]
 restrict_storage = false
 
+[quadratic_composition.primitives.pow.clipped]
+states = [[0.0, -2.0, 4.0], [0.125, -2.0, 4.0]]
+boxes = [[-0.25, 0.25]]
+clip_radii = [0.05, 0.1]
+
+[quadratic_composition.primitives.sqrt.clipped]
+# (1 + z)^2 crosses its vertex at zero and has an exact reference quotient.
+centers = [1.0, 4.0]
+states = [[2.0, 1.0, 0.0], [0.125, -2.0, 4.0]]
+boxes = [[-2.5, 0.25]]
+clip_radii = [1.0, 1.0]
+
 [quadratic_composition.primitives.ipow]
 centers = [-1.0, 1.0]
 states = [[0.0, -0.125, 0.25], [0.125, -0.03125, 0.0625]]
 boxes = [[-0.25, 0.25]]
 restrict_storage = false
+
+[quadratic_composition.primitives.ipow.clipped]
+states = [[0.0, -2.0, 4.0], [0.125, -2.0, 4.0]]
+boxes = [[-0.25, 0.25]]
+clip_radii = [0.05, 0.1]
 
 [quadratic_composition.primitives.cbrt]
 centers = [-2.0, 0.5, 1.0, 2.0]
@@ -711,8 +733,22 @@ centers = [-2.0, 0.5, 1.0, 2.0]
 [quadratic_composition.primitives.pow_2]
 centers = [-2.0, 0.0, 2.0]
 
+[quadratic_composition.primitives.pow_2.clipped]
+centers = [-0.125, 0.0, 0.125]
+states = [[0.0, -2.0, 4.0], [0.125, -2.0, 4.0]]
+boxes = [[-0.25, 0.25]]
+clip_radii = [0.05, 0.1]
+turning_levels = [0.0]
+
 [quadratic_composition.primitives.pow_3]
 centers = [-2.0, 0.0, 2.0]
+
+[quadratic_composition.primitives.ipow_2.clipped]
+centers = [-0.125, 0.0, 0.125]
+states = [[0.0, -2.0, 4.0], [0.125, -2.0, 4.0]]
+boxes = [[-0.25, 0.25]]
+clip_radii = [0.05, 0.1]
+turning_levels = [0.0]
 
 # Direct ratio-helper checks; offsets reach far below eps**(1/3) to expose
 # cancellation; neighbors of +/-0.5 and +/-1 straddle the tanh and sin/cos switches.

@@ -27,6 +27,13 @@ from jnp_bounds.primitive_constants.log import _K_LOG, _LOG_T_HIGH, _LOG_T_LOW, 
 from jnp_bounds.types import ElementwiseTaylorEnclosure, Interval, IntervalRep, jax_NDArray
 
 
+def _atanh_series(t, offset):
+    m = 1 / (2 + t)
+    s = t * m
+    series = _horner(_series(offset, np.dtype(t.dtype)), s * s)
+    return m, series if offset == 1 else 2 * (m * m * m) * series
+
+
 def _ratio_bounds(x0: jax_NDArray, x: jax_NDArray, degree: int) -> Interval:
     dtype = np.dtype(x0.dtype)
     info = jnp.finfo(x0.dtype)
@@ -51,14 +58,12 @@ def _ratio_bounds(x0: jax_NDArray, x: jax_NDArray, degree: int) -> Interval:
     use_series = (t >= _LOG_T_LOW) & (t <= _LOG_T_HIGH)
 
     series_t = jnp.where(use_series, t, jnp.zeros_like(t))
-    m = 1 / (2 + series_t)
-    s = series_t * m
-    w = s * s
+    m, series = _atanh_series(series_t, 1 if degree == 1 else 3)
     if degree == 1:
-        series_ratio = 2 * m * _horner(_series(1, dtype), w)
+        series_ratio = 2 * m * series
         series_scale = series_ratio
     else:
-        tail = 2 * (m * m * m) * _horner(_series(3, dtype), w)
+        tail = series
         if degree == 2:
             series_ratio = series_t * tail - m
             series_scale = jnp.abs(series_t) * tail + m

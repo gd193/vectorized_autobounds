@@ -88,7 +88,9 @@ class PowPlan:
     domain: str
 
 
-def _series_terms(p: float, degree: int, eps: float, tau: float) -> tuple[int, float]:
+def _series_terms(
+    p: float | Fraction, degree: int, eps: float, tau: float, max_terms: int = _MAX_TERMS,
+) -> tuple[int, float]:
     """Fewest terms J whose tail sum_{j>=J} |b_j| tau**j is below eps/64 of min |B|.
 
     By the mean value theorem B(t) = binom(p, d)*(1 + s)**(p - d) for some s
@@ -104,12 +106,12 @@ def _series_terms(p: float, degree: int, eps: float, tau: float) -> tuple[int, f
         raise NotImplementedError(f"pow exponent {p} exceeds the series setup range")
     terms = [abs(float(binomial(p, degree + j))) * tau**j for j in range(explicit_terms + 1)]
     geometric_tail = terms[explicit_terms] * tail_ratio / (1 - tail_ratio)
-    for count in range(1, _MAX_TERMS + 1):
+    for count in range(1, max_terms + 1):
         tail = sum(terms[count:explicit_terms]) + terms[explicit_terms] + geometric_tail
         if tail <= eps / 64 * min_magnitude:
             return count, 2 * tail
     raise NotImplementedError(
-        f"pow exponent {p} needs more than {_MAX_TERMS} series terms at degree {degree}"
+        f"pow exponent {p} needs more than {max_terms} series terms at degree {degree}"
     )
 
 
@@ -232,3 +234,14 @@ def inverse_parameters(exponent: float, native: str, dtype: np.dtype):
         return tuple(endpoints(v) for v in (p, (1 - p) / 2, 1 / p - 2, 1 - 1 / p))
     except OverflowError:
         return None
+
+
+@cache
+def stationary_series(exponent, dtype):
+    """Dimensionless second ratio series and its derivative."""
+    radius = _T_SERIES[dtype]
+    # The reverse ratio of f' uses p-1, which can need more terms than
+    # the supported exponent p. Use the same tail criterion for both.
+    count, _ = _series_terms(exponent, 2, float(np.finfo(dtype).eps), radius, 2 * _MAX_TERMS)
+    exact = tuple(binomial(exponent, 2 + i) for i in range(count + 1))
+    return radius, tuple(map(float, exact)), tuple(float(i * b) for i, b in enumerate(exact) if i)

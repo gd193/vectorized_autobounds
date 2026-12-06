@@ -22,6 +22,7 @@ from jnp_bounds.jax_enclosures.primitives.log.enclosures import (
     log_ratio_bounds,
     value_range,
 )
+from jnp_bounds.jax_enclosures.primitives.log.stationary import stationary
 from jnp_bounds.jax_enclosures.protocols import (
     CompositionHooks,
     JaxEnclosureSpec,
@@ -75,6 +76,7 @@ IMPLEMENTATION = JaxImplementation(
     hooks=CompositionHooks(
         partial(native_coefficients, jnp.log),
         path=monotone_path(log_coefficient_bounds, _slope, _domain_valid),
+        stationary=stationary,
         candidates=(("centered", _centered_candidate),),
     ),
     value_range=value_range,

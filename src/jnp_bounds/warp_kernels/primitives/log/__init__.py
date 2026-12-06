@@ -9,6 +9,7 @@ def implementation():
     """Describe this primitive without importing launch orchestration."""
     from ...composition.hooks import monotone_path
     from .hooks import centered_candidate, positive_domain
+    from .stationary import stationary
 
     return LOG.implementation(
         path=lambda dtype, dim: monotone_path(
@@ -20,5 +21,6 @@ def implementation():
             increasing=False,
         ),
         candidates=(("centered", centered_candidate),),
+        stationary=stationary,
         value_range=value_range,
     )

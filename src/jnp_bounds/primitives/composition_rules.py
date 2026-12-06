@@ -7,10 +7,13 @@ from jnp_bounds.primitives.composition import CompositionFactory, Rule
 GENERIC = CompositionFactory(jax_math.generic)
 PATH = CompositionFactory(jax_math.path, hook="path")
 QUADRATIC_PATH = (Rule(2, PATH),)
-LOG = (Rule(2, CompositionFactory(jax_math.log, hook="path", candidates=("centered",))),)
 SHARP_SCALAR = CompositionFactory(jax_math.sharp_scalar, hook="stationary")
 
 SHARP_SCALAR_PATH = (Rule(2, SHARP_SCALAR, (1,)), Rule(2, PATH))
+LOG = (
+    Rule(2, SHARP_SCALAR, (1,)),
+    Rule(2, CompositionFactory(jax_math.log, hook="path", candidates=("centered",))),
+)
 
 SOFTPLUS = (
     Rule(2, SHARP_SCALAR, (1,)),
@@ -38,16 +41,14 @@ def _positive_noninteger(dtype, items):
     )
 
 
-_RECIPROCAL = (
-    Rule(2, SHARP_SCALAR, (1,), when=_reciprocal),
-    Rule(
-        2, CompositionFactory(jax_math.reciprocal, hook="reciprocal_valid"),
-        when=_reciprocal,
-    ),
+_RECIPROCAL = Rule(
+    2, CompositionFactory(jax_math.reciprocal, hook="reciprocal_valid"),
+    when=_reciprocal,
 )
 _CENTERED = Rule(2, CompositionFactory(jax_math.centered, hook="centered"))
 POWER = (
-    *_RECIPROCAL,
+    Rule(2, SHARP_SCALAR, (1,)),
+    _RECIPROCAL,
     Rule(
         2,
         CompositionFactory(
@@ -68,7 +69,8 @@ def _nonnegative_integer(dtype, items):
 
 
 INTEGER_POWER = (
-    *_RECIPROCAL,
+    Rule(2, SHARP_SCALAR, (1,)),
+    _RECIPROCAL,
     _CENTERED,
     Rule(
         lambda degree: degree > 3,

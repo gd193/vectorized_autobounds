@@ -75,7 +75,7 @@ def _candidate_hull(
             sloped = ((lo < 0) & jnp.where(left_rises, c < yu, c > yl)) | (
                 (hi > 0) & jnp.where(left_rises, c > yl, c < yu)
             )
-            active = jnp.where(limit, jnp.where(g == 0, flat, sloped), active)
+            active = (yl <= c) & (c <= yu) & jnp.where(limit, jnp.where(g == 0, flat, sloped), active)
             a = jnp.where(limit & (g == 0) & pinned, 0, a)
         elif slot < 3:
             t = lo if slot == 1 else hi
@@ -125,16 +125,14 @@ def _candidate_hull(
         # At an opposite-branch cut, the admitted value is a singleton.
         upper_bound = upper_argument == increasing
         singleton = cut and (upper_argument == low_level)
-        if upper_bound or singleton:
-            upper = jnp.where(active, jnp.maximum(upper, bound), upper)
-        if not upper_bound or singleton:
-            lower = jnp.where(active, jnp.minimum(lower, bound), lower)
+        upper = jnp.where(active & (upper_bound | singleton), jnp.maximum(upper, bound), upper)
+        lower = jnp.where(active & (~jnp.asarray(upper_bound) | singleton), jnp.minimum(lower, bound), lower)
     return jnp.where(valid, lower, jnp.nan), jnp.where(valid, cap(g, au, upper), jnp.nan)
 
 
 def transfer(
     p, linear, ratio, stationary, *, evaluate=None, cap=uncapped, domain=everywhere,
-    increasing=True, argument_scale=1, image_scale=1,
+    increasing=True, argument_scale=1, image_scale=1, bands=1, partition=None,
 ):
     """Fold private stationary extrema into the admitted endpoint and clip hull.
 
@@ -142,6 +140,7 @@ def transfer(
     state for linear(state, a) and ratio(state, delta, y). The optional
     evaluation hook computes the composed coefficient at one candidate.
     Positive scales let affinely related primitives use the same hooks.
+    A partition supplies monotone bands with shared boundaries at turning levels.
     """
     if evaluate is None:
         def evaluate(state, g, a, h, t, delta, y):
@@ -158,13 +157,24 @@ def transfer(
     clip = (yl > nl) | (yu < nu)
     c, g, al, au, yl, yu = (argument_scale * x for x in (c, g, al, au, yl, yu))
     valid &= domain(c, yl, yu)
-    upper_cuts = _clip_cuts(g, au, c, yl, yu)
-    upper_cuts = tuple(jnp.where(clip, t, _INF) for t in upper_cuts)
-    lower, upper, state = stationary(c, g, al, au, lo, hi, yl, yu, clip, upper_cuts)
-    lower_cuts = _clip_cuts(g, al, c, yl, yu)
-    lower_cuts = tuple(jnp.where(clip, t, _INF) for t in lower_cuts)
-    lower, upper = _candidate_hull(
-        state, c, g, al, au, lo, hi, yl, yu, clip, lower_cuts, upper_cuts, lower, upper,
-        linear, ratio, evaluate, cap, increasing, valid,
-    )
-    return image_scale * lower, image_scale * upper
+    if partition is None:
+        def partition(c, yl, yu, band):
+            return yl, yu, increasing
+
+    lower = jnp.full_like(c, _INF)
+    upper = jnp.full_like(c, -_INF)
+    for band in range(bands):
+        bl, bu, rises = partition(c, yl, yu, band)
+        restrict = clip | (bl > yl) | (bu < yu)
+        lower_cuts = tuple(jnp.where(restrict, t, _INF) for t in _clip_cuts(g, al, c, bl, bu))
+        upper_cuts = tuple(jnp.where(restrict, t, _INF) for t in _clip_cuts(g, au, c, bl, bu))
+        amin, amax = jnp.where(rises, al, au), jnp.where(rises, au, al)
+        high_cuts = tuple(jnp.where(rises, u, l) for l, u in zip(lower_cuts, upper_cuts, strict=True))
+        low, high, state = stationary(c, g, amin, amax, lo, hi, bl, bu, restrict, high_cuts)
+        low, high = _candidate_hull(
+            state, c, g, al, au, lo, hi, bl, bu, restrict, lower_cuts, upper_cuts, low, high,
+            linear, ratio, evaluate, cap, rises, bl <= bu,
+        )
+        lower = jnp.where(bl <= bu, jnp.minimum(lower, low), lower)
+        upper = jnp.where(bl <= bu, jnp.maximum(upper, high), upper)
+    return jnp.where(valid, image_scale * lower, jnp.nan), jnp.where(valid, image_scale * upper, jnp.nan)

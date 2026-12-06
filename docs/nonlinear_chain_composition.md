@@ -11,21 +11,21 @@ lost through successive matrix layers remains a separate problem.
 Here `d` is polynomial degree and `D` is input dimension. Both f32 and f64
 select the same transfer rows from normalized layouts.
 
-| Degree-two family | Base | Candidates |
+| Degree-two family | Dimension 1 | Dimension 2 and higher |
 | --- | --- | --- |
-| exp, sigmoid, tanh | Sharp scalar in D=1, path in D>=2 | |
-| Softplus | Sharp scalar in D=1, path in D>=2 | Softplus convex in D=2–3 |
-| sin, cos, GELU, swish | Path | |
-| log | Path | Centered |
-| Reciprocal (native pow, reciprocal and integer power) | Rational | Extrema in D=1 |
-| Other supported powers | Centered | Inverse map and endpoint curvature when available |
+| exp, sigmoid, tanh | Sharp scalar | Path |
+| Softplus | Sharp scalar | Path with the convex rule in D=2–3 |
+| sin, cos, GELU, swish | Path | Path |
+| log | Sharp scalar | Path with the centered candidate |
+| Reciprocal (native pow, reciprocal and integer power) | Sharp scalar | Rational |
+| Other supported powers | Sharp scalar | Centered with inverse map and endpoint curvature when available |
 
 For powers of `u=c+l+q`, let `S` and `Q` be the scalar degree-one and
 degree-two remainder ratios centered at `c`, both bounded on the actual input
 range. Since `S=f′(c)+Q*(u-c)`, the remainder after the fixed linear term
 is `Q*l²+(S+Q*l)*q`. This needs no domain check on the auxiliary value
 `c+l`. Each native spelling retains its scalar domain restrictions.
-Positive noninteger powers also bound the inverse-map residual and the
+For multivariate composition, positive noninteger powers also bound the inverse-map residual and the
 remainders at the two endpoint curvatures of the inner quadratic. Each
 candidate replaces the current box when it is finite and its extent-weighted
 width is strictly smaller. Ties keep the current box. A finite candidate can
@@ -67,7 +67,7 @@ range `U=range(P) intersect Y`. Packing `l^2` gives the output interval quadrati
 coefficients B. This proof applies pointwise to admitted coefficient witnesses;
 it does not require a single fixed quadratic witness across the domain.
 
-Exp/log use existing scalar remainder/secant routines. Exp secants increase in
+Multivariate exp/log use existing scalar remainder/secant routines. Exp secants increase in
 both arguments, so use the lower/lower and upper/upper endpoint pairs; log
 secants decrease, reversing the bounds. At zero gradient only the
 center-to-actual secant is needed. Log requires both U and the auxiliary V to

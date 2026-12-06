@@ -250,7 +250,15 @@ def test_warp_register_composition_cache_excludes_epilogue():
         ("exp", ()),
         ("sigmoid", ()),
         ("tanh", ()),
+        ("log", ()),
         pytest.param("pow", (("exponent", -1.0), ("native", "reciprocal")), id="reciprocal"),
+        pytest.param("pow", (("exponent", 0.5), ("native", "sqrt")), id="sqrt"),
+        pytest.param("pow", (("exponent", -0.5), ("native", "rsqrt")), id="rsqrt"),
+        pytest.param("pow", (("exponent", 1 / 3), ("native", "cbrt")), id="cbrt"),
+        pytest.param("pow", (("exponent", 2.5), ("native", "pow")), id="fractional-power"),
+        pytest.param("ipow", (("exponent", 2),), id="even-integer-power"),
+        pytest.param("ipow", (("exponent", 7),), id="odd-integer-power"),
+        pytest.param("ipow", (("exponent", -2),), id="negative-integer-power"),
     ],
 )
 def test_sharp_scalar_warp_capability_and_protocol(dtype, primitive, params):

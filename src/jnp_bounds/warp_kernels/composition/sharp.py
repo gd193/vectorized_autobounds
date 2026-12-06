@@ -55,6 +55,7 @@ def preimages_function(dtype):
 def transfer_function(
     dtype, dim, linear, ratio, stationary, *,
     evaluate=None, cap=None, domain=None, increasing=True, argument_scale=1, image_scale=1,
+    bands=1, partition=None,
 ):
     """Fold private register-local stationary extrema into the admitted candidate hull.
 
@@ -62,6 +63,7 @@ def transfer_function(
     state for linear(state, a) and ratio(state, delta, y). The optional
     evaluation hook computes the composed coefficient at one candidate.
     Positive scales let affinely related primitives use the same hooks.
+    A partition supplies monotone bands with shared boundaries at turning levels.
     """
     if dim != 1 or dtype not in (wp.float32, wp.float64):
         raise ValueError("Sharp scalar composition requires one-dimensional float32 or float64 quadratics")
@@ -80,8 +82,13 @@ def transfer_function(
     def uncapped(g: dtype, au: dtype, upper: dtype):
         return upper
 
+    @wp.func(inline=True)
+    def full_band(c: dtype, yl: dtype, yu: dtype, band: int):
+        return yl, yu, wp.static(increasing)
+
     check_domain = domain or everywhere
     cap_upper = cap or uncapped
+    band_limits = partition or full_band
 
     @wp.func
     def from_ratio(state: Any, g: dtype, a: dtype, h: dtype, t: dtype, delta: dtype, y: dtype) -> dtype:
@@ -107,14 +114,16 @@ def transfer_function(
         yl: dtype,
         yu: dtype,
         clip: bool,
+        rises: bool,
     ):
+        lower_cuts = cuts_type(dtype(wp.inf))
         upper_cuts = cuts_type(dtype(wp.inf))
         if clip:
-            upper_cuts = clip_cuts(g, au, c, yl, yu)
-        lower, upper, state = stationary(c, g, al, au, lo, hi, yl, yu, clip, upper_cuts)
-        lower_cuts = cuts_type(dtype(wp.inf))
-        if clip:
             lower_cuts = clip_cuts(g, al, c, yl, yu)
+            upper_cuts = clip_cuts(g, au, c, yl, yu)
+        amin, amax = wp.where(rises, al, au), wp.where(rises, au, al)
+        high_cuts = wp.where(rises, upper_cuts, lower_cuts)
+        lower, upper, state = stationary(c, g, amin, amax, lo, hi, yl, yu, clip, high_cuts)
         # Stream the center, box endpoints, clip cuts and stationary points
         # of the constant clip branches. Unroll the slots to keep the
         # preimages in registers and specialize the geometry of each slot.
@@ -146,6 +155,7 @@ def transfer_function(
                                 (lo < dtype(0) and wp.where(left_rises, c < yu, c > yl))
                                 or (hi > dtype(0) and wp.where(left_rises, c > yl, c < yu))
                             )
+                    active = active and yl <= c and c <= yu
                 elif slot < 3:
                     t = wp.where(slot == 1, lo, hi)
                     active = t != dtype(0)
@@ -190,10 +200,10 @@ def transfer_function(
                                 a = (fma(-t, g, delta) * inverse) * inverse
                         bound = coefficient(state, g, a, h, t, delta, y)
                         # At an opposite-branch cut, the admitted value is a singleton.
-                        upper_bound = upper_argument == wp.static(increasing)
-                        if upper_bound or (cut and (low_level != wp.static(increasing))):
+                        upper_bound = upper_argument == rises
+                        if upper_bound or (cut and low_level != rises):
                             upper = wp.max(upper, bound)
-                        if not upper_bound or (cut and (low_level == wp.static(increasing))):
+                        if not upper_bound or (cut and low_level == rises):
                             lower = wp.min(lower, bound)
         return lower, upper
 
@@ -210,7 +220,13 @@ def transfer_function(
         c, g, al, au, yl, yu = c * scale, g * scale, al * scale, au * scale, yl * scale, yu * scale
         if not check_domain(c, yl, yu):
             return top(dtype(wp.nan))
-        lower, upper = candidate_hull(c, g, al, au, lo, hi, yl, yu, clip)
+        lower, upper = dtype(wp.inf), dtype(-wp.inf)
+        for band in range(wp.static(bands)):
+            bl, bu, rises = band_limits(c, yl, yu, band)
+            if bl <= bu:
+                restrict = clip or bl > yl or bu < yu
+                low, high = candidate_hull(c, g, al, au, lo, hi, bl, bu, restrict, rises)
+                lower, upper = wp.min(lower, low), wp.max(upper, high)
         gain = dtype(wp.static(image_scale))
         return top(gain * lower, gain * cap_upper(g, au, upper))
 

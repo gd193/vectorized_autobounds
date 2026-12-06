@@ -29,12 +29,28 @@ from jnp_bounds.warp_kernels.common.primitive import (
 from jnp_bounds.warp_kernels.common.scalar_enclosures import numpy_dtype
 from jnp_bounds.warp_kernels.common.scalar_math import endpoint_rule, horner_function
 
-atanh_series = bound_in_setup("atanh_series")  # B(w) for D = 1, A(w) otherwise
+atanh_series = bound_in_setup("atanh_series")
 OVERFLOW = bound_in_setup("OVERFLOW")  # max*(1 - K*eps) with the sign of L_D
 SIGN_ONLY = bound_in_setup("SIGN_ONLY")  # [0, inf] or [-inf, 0] for the sign of L_D
 input_kind = bound_in_setup("input_kind")
 native_mul = bound_in_setup("native_mul")
 native_div = bound_in_setup("native_div")
+
+
+@cache
+def atanh_series_function(dtype, offset):
+    evaluate = horner_function(dtype, source._series(offset, numpy_dtype(dtype)))
+
+    @wp.func(inline=True)
+    def series(t: dtype):
+        m = dtype(1) / (dtype(2) + t)
+        s = t * m
+        value = evaluate(s * s)
+        if wp.static(offset == 3):
+            value = dtype(2) * (m * m * m) * value
+        return m, value
+
+    return series
 
 
 def ratio(c: Real, x: Real) -> Interval:
@@ -50,15 +66,12 @@ def ratio(c: Real, x: Real) -> Interval:
     value = Real(0)
     scale = Real(0)
     if t >= Real(wp.static(source._LOG_T_LOW)) and t <= Real(wp.static(source._LOG_T_HIGH)):
-        m = Real(1) / (Real(2) + t)
-        s = t * m
-        w = s * s
-        series = atanh_series(w)
+        m, series = atanh_series(t)
         if wp.static(D == 1):
             value = Real(2) * m * series
             scale = value
         else:
-            tail = Real(2) * (m * m * m) * series
+            tail = series
             if wp.static(D == 2):
                 value = t * tail - m
                 scale = wp.abs(t) * tail + m
@@ -155,7 +168,7 @@ def setup(dtype, degree):
 
     native_mul, _, native_div, _ = native_jax(dtype)
     return {
-        "atanh_series": horner_function(dtype, source._series(1 if degree == 1 else 3, np_dtype)),
+        "atanh_series": atanh_series_function(dtype, 1 if degree == 1 else 3),
         "OVERFLOW": float(sign * info.max * (1 - np_dtype.type(source._K_LOG) * info.eps)),
         "SIGN_ONLY": (-float("inf"), 0.0) if sign < 0 else (0.0, float("inf")),
         "input_kind": input_kind,
