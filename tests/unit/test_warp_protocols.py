@@ -243,20 +243,28 @@ def test_warp_register_composition_cache_excludes_epilogue():
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_sharp_softplus_warp_capability_and_protocol(dtype):
+@pytest.mark.parametrize(
+    "primitive,params",
+    [
+        ("softplus", ()),
+        pytest.param("pow", (("exponent", -1.0), ("native", "reciprocal")), id="reciprocal"),
+    ],
+)
+def test_sharp_scalar_warp_capability_and_protocol(dtype, primitive, params):
     from jnp_bounds.jax_enclosures.composition import sharp_scalar
     from jnp_bounds.warp_kernels.composition import sharp_scalar as device_sharp
     from jnp_bounds.warp_kernels.orchestration import build_composition_kernel
 
     choice = dispatch.Selection(2, 1, "specialized", "warp")
     inner = _layout_polynomial(2, 1, dtype)
-    warp_plan = dispatch.plan("softplus", inner, choice)
-    jax_plan = dispatch.plan("softplus", inner, dispatch.Selection(2, 1, "specialized"))
+    warp_plan = dispatch.plan(primitive, inner, choice, params)
+    jax_plan = dispatch.plan(primitive, inner, dispatch.Selection(2, 1, "specialized"), params)
     composition = warp_plan.composition
     assert jax_plan.composition == composition
     assert composition.factory.jax is sharp_scalar
     assert composition.factory.warp is device_sharp
     assert composition.factory.hook == "stationary"
+    assert isinstance(composition.warp, wp.Function)
     assert tuple(inspect.signature(composition.jax).parameters) == ("P", "X", "Y")
     assert tuple(inspect.signature(composition.warp.func).parameters) == ("P", "X", "Y")
 
@@ -271,14 +279,19 @@ def test_sharp_softplus_warp_capability_and_protocol(dtype):
             assert isinstance(image, Interval) and image.shape == inner.data_shape
             assert poly.dtype == image.dtype == dtype
 
+    launch = partial(warp_plan.launch, return_value_range=True)
+    for supplied in (None, admitted):
+        program = jax.make_jaxpr(launch)(inner, box, supplied).jaxpr
+        assert sum(eq.primitive.name == "ffi_call" for eq in program.eqns) == 1
+
     for degree, dim in ((2, 2), (3, 1)):
         other = _layout_polynomial(degree, dim, dtype)
         selection = dispatch.Selection(degree, dim, "specialized", "warp")
-        factory = dispatch.plan("softplus", other, selection).composition.factory
+        factory = dispatch.plan(primitive, other, selection, params).composition.factory
         assert factory.warp is not device_sharp
 
     for has_bias in (False, True):
-        bound = dispatch.plan("softplus", inner, choice, has_bias=has_bias)
+        bound = dispatch.plan(primitive, inner, choice, params, has_bias=has_bias)
         assert bound.composition.warp is composition.warp
         opts = dict(bias_size=int(has_bias), return_jax_ffi_flag=False)
         kernel = build_composition_kernel(bound, 7, **opts)

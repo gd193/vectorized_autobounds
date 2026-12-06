@@ -194,27 +194,6 @@ def reciprocal(math):
     return evaluate
 
 
-def reciprocal_extrema(math):
-    prepared = math.types.prepared
-    native, fixed = math.native, math.fixed
-    valid = math.hooks.reciprocal_valid(math.dtype, math.dim, **math.params)
-    transfer = nodes.reciprocal(math.dtype, math.dim, valid)
-    weights = nodes.extents(math.dtype, math.dim, math.degree)
-    select = nodes.select(math.dtype, math.dim, math.degree)
-    extrema = math.alternative("reciprocal_extrema")
-
-    @wp.func
-    def evaluate(p: prepared):
-        f, s, k = native(p.r[0])
-        output = fixed(p.r, f, s, k)
-        top, inverse_square = transfer(p, s, output)
-        proposed = extrema(p, inverse_square, s, output)
-        top = select(top, proposed, weights(p.lo, p.hi))
-        return output, top
-
-    return evaluate
-
-
 def cubic(math):
     prepared = math.types.prepared
     native, fixed, centered_curve = math.native, math.fixed, math.centered_curve

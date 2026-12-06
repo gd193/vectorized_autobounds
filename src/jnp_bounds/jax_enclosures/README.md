@@ -35,9 +35,14 @@ image of this admitted range when the provider implements a range rule.
 Otherwise it evaluates the composed enclosure over `X`.
 
 Compositions use the mathematical helpers in `composition/nodes.py` and
-primitive-specific helpers. They restore the input interval representation,
-Use the compiled native JAX value and JVP
-rule as the fixed-coefficient reference.
+primitive-specific helpers. They restore the input interval representation
+and use the compiled native JAX value and JVP as the fixed-coefficient
+reference.
+
+`composition/sharp.py` evaluates the admitted endpoint and clip branches in
+dimension one at degree two. Softplus and reciprocal supply their own
+remainder ratios, center slopes and stationary candidates. Reciprocal uses
+the closed-form roots on the admitted nonzero branch.
 
 Primitive packages keep scalar numerics and degree declarations in
 `enclosures.py`. Cos shares sin's module.

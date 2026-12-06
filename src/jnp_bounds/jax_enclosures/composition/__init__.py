@@ -3,7 +3,6 @@
 from functools import cache
 
 import jax
-import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
@@ -112,14 +111,6 @@ def _reciprocal(math, p, native):
 def reciprocal(math, P, X, Y):
     p, native = math.prepare(P, X, Y, specialized=True, representation=Interval)
     fixed, top = _reciprocal(math, p, native)
-    return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
-
-
-def reciprocal_extrema(math, P, X, Y):
-    p, native = math.prepare(P, X, Y, specialized=True, representation=Interval)
-    fixed, top = _reciprocal(math, p, native)
-    proposed = math.alternatives["reciprocal_extrema"](p, native)
-    top = nodes.select(top, proposed, region=p.weights)
     return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
 
 

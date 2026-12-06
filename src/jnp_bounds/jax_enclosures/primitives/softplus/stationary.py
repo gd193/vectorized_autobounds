@@ -4,10 +4,9 @@ The same algorithm as the Warp transfer in
 ``warp_kernels/primitives/softplus/stationary.py``, written lane-parallel.
 """
 
-import jax
 import jax.numpy as jnp
 
-from jnp_bounds import interval_arithmetic as ia
+from jnp_bounds.jax_enclosures.composition.sharp import bisect, transfer
 from jnp_bounds.jax_enclosures.primitives.softplus.enclosures import _q_on_form
 
 _INF = jnp.inf
@@ -28,7 +27,9 @@ def _stationary_sign(c, g, a, e, t, series_cutoff):
 
     # Taylor-expand b and b' through the eighth derivative at the reflected
     # center. Cancel the common positive S''(c) before evaluating H, so even
-    # the deep tail preserves the sign.
+    # the deep tail preserves the sign. Truncation can flip the residual when
+    # |R'| is below its error and skip a maximum that improves the hull by
+    # less than one output ULP.
     ds = jnp.where(series, d, 0)
     k = (e * inv_c) * inv_c
     skew = (1 - e) * inv_c
@@ -66,28 +67,6 @@ def _stationary_sign(c, g, a, e, t, series_cutoff):
     return jnp.where(series, near, far)
 
 
-def _preimages(g, a, delta):
-    """Offsets t with t*(g+a*t) = delta; absent roots are +inf."""
-    inf = jnp.full_like(g, _INF)
-    disc = 4 * a * delta + g * g
-    # The far root uses a sum of like signs. Use the root product for the near root.
-    q = 0.5 * (g + jnp.copysign(jnp.sqrt(jnp.maximum(disc, 0)), g))
-    near = jnp.where(delta == 0, 0, delta / q)
-    far = -q / a
-    near = jnp.where(disc < 0, inf, near)
-    far = jnp.where(disc < 0, inf, far)
-    linear = jnp.where(g == 0, inf, delta / g)
-    near = jnp.where(a == 0, linear, near)
-    far = jnp.where(a == 0, inf, far)
-    return near, far
-
-
-def _clip_cuts(g, a, c, yl, yu):
-    lower = _preimages(g, a, yl - c)
-    upper = _preimages(g, a, yu - c)
-    return (*lower, *upper)
-
-
 def _maximum(c, g, a, e, lo, hi, yl, yu, clip, cuts, steps, series_cutoff):
     # The other arm contains the minimum (-g/a). H is nonzero at the vertex
     # and minimum with the same sign at both. The common sign of R' at both
@@ -114,13 +93,7 @@ def _maximum(c, g, a, e, lo, hi, yl, yu, clip, cuts, steps, series_cutoff):
     search = (lo < hi) & (bmax * bmax > 6 * jnp.abs(a))
     search &= (sign(lo) > 0) & (sign(hi) < 0)
 
-    def bisect(_, bracket):
-        l, u = bracket
-        mid = 0.5 * l + 0.5 * u
-        positive = sign(mid) >= 0
-        return jnp.where(positive, mid, l), jnp.where(positive, u, mid)
-
-    l, u = jax.lax.fori_loop(0, steps, bisect, (lo, hi))
+    l, u = bisect(sign, lo, hi, steps)
     t = 0.5 * l + 0.5 * u
     # At the root R' = 0. Taylor's theorem bounds the loss by half the
     # supremum of |R''| times the squared distance to the farther bracket
@@ -144,133 +117,51 @@ def _inherited(a, tail, reflect):
     return reflect * a * tail + jnp.where(reflect < 0, a, 0)
 
 
-def _coefficient(a, h, r, tail, reflect):
-    return r * h * h + _inherited(a, tail, reflect)
+def _center(c):
+    e = jnp.exp(-jnp.abs(c))
+    reflect = jnp.where(c > 0, -1.0, 1.0).astype(c.dtype)
+    return e, reflect, e / (1 + e), jnp.log1p(e)
 
 
-def _candidate_hull(c, g, au, al, e, lo, hi, yl, yu, clip, steps, series_cutoff):
+def _linear(state, a):
+    _, reflect, tail, _ = state
+    return _inherited(a, tail, reflect)
+
+
+def _ratio(state, delta, y):
+    _, reflect, tail, normalizer = state
+    return _q_on_form(tail, normalizer, delta * reflect, y * reflect)[0]
+
+
+def _extrema(c, g, al, au, lo, hi, yl, yu, clip, upper_cuts):
     inf = jnp.full_like(c, _INF)
-    upper_cuts = _clip_cuts(g, au, c, yl, yu)
-    upper_cuts = tuple(jnp.where(clip, x, inf) for x in upper_cuts)
+    single = c.dtype == jnp.float32
+    steps = 15 if single else 30
+    series_cutoff = 0.125 if single else 1.0 / 256
+    state = _center(c)
+    e, _, _, _ = state
     peak, peak_error = _maximum(c, g, au, e, lo, hi, yl, yu, clip, upper_cuts, steps, series_cutoff)
     affine_peak = jnp.where((yl <= -c) & (-c <= yu), -2 * c / g, inf)
     peak = jnp.where(au != 0, peak, affine_peak)
     peak_error = jnp.where(au != 0, peak_error, 0)
     peak = jnp.where(g != 0, peak, inf)
-    reflect = jnp.where(c > 0, -1.0, 1.0).astype(c.dtype)
-    tail = e / (1 + e)
-    normalizer = jnp.log1p(e)
-
-    def ratio(delta, y):
-        return _q_on_form(tail, normalizer, delta, y)[0]
-
     minimum = -g / al
     lower = jnp.where(
-        (g != 0) & (al != 0) & (lo <= minimum) & (minimum <= hi), _inherited(al, tail, reflect), inf
+        (g != 0) & (al != 0) & (lo <= minimum) & (minimum <= hi), _linear(state, al), inf
     )
     feasible = (lo <= peak) & (peak <= hi)
     tp = jnp.where(feasible, peak, 0)
     h = au * tp + g
-    y = tp * (h * reflect) - jnp.abs(c)
-    r = ratio((tp * h) * reflect, y)
-    upper = jnp.where(feasible, _coefficient(au, h, r, tail, reflect) + peak_error, -inf)
+    r = _ratio(state, tp * h, tp * h + c)
+    upper = jnp.where(feasible, r * h * h + _linear(state, au) + peak_error, -inf)
+    return lower, upper, state
 
-    lower_cuts = _clip_cuts(g, al, c, yl, yu)
-    lower_cuts = tuple(jnp.where(clip, x, inf) for x in lower_cuts)
-    # Evaluate the center, box endpoints, clip cuts and stationary points of
-    # the constant clip branches, mirroring the Warp slot stream.
-    for i in range(16):
-        slot = i // 2
-        is_upper = (i & 1) != 0
-        a = au if is_upper else al
-        t = jnp.zeros_like(c)
-        level = yu if is_upper else yl
-        constant = jnp.asarray(slot == 7)
-        active = jnp.asarray(True) if slot != 7 else g != 0
-        cut = 3 <= slot < 7
-        low_level = slot < 5
-        if slot == 0:
-            # The center limit must be approached through feasible offsets.
-            limit = clip & (lo != hi)
-            flat = ((yl < c) | (au >= 0)) & ((yu > c) | (al <= 0))
-            pinned = (yu == c) & (a > 0) if is_upper else (yl == c) & (a < 0)
-            left_rises = g < 0
-            sloped = ((lo < 0) & jnp.where(left_rises, c < yu, c > yl)) | (
-                (hi > 0) & jnp.where(left_rises, c > yl, c < yu)
-            )
-            active = jnp.where(limit, jnp.where(g == 0, flat, sloped), active)
-            a = jnp.where(limit & (g == 0) & pinned, 0, a)
-        elif slot < 3:
-            t = lo if slot == 1 else hi
-            active = t != 0
-            dl, du = yl - c, yu - c
-            ql = t * (al * t + g)
-            qu = t * (au * t + g)
-            active = active & (~clip | ((ql <= du) & (qu >= dl)))
-            constant = clip & ((qu > du) if is_upper else (ql < dl))
-        elif cut:
-            cuts = upper_cuts if is_upper else lower_cuts
-            near = (slot & 1) != 0
-            t = (cuts[0] if low_level else cuts[2]) if near else (cuts[1] if low_level else cuts[3])
-            level = yl if low_level else yu
-            active = t != 0
-        if i >= 6:
-            active = active & clip
-        active = active & (lo <= t) & (t <= hi)
-        t = jnp.where(active, t, 1)
-        h = a * t + g
-        delta = t * h
-        y = t * (h * reflect) - jnp.abs(c)
-        if cut:
-            delta = level - c
-            y = level * reflect
-        else:
-            delta = jnp.where(constant, level - c, delta)
-            y = jnp.where(constant, level * reflect, y)
-        r = ratio(delta * reflect, y)
-        if slot == 7:
-            # The derivative vanishes at 2*(S(level)-S(c))/(S'(c)*g).
-            slope = _inherited(jnp.ones_like(c), tail, reflect)
-            linear = slope * g
-            t = (2 * delta) * (delta * r + slope) / linear
-            active = (
-                active & (t != 0) & (lo <= t) & (t <= hi)
-                & (t * (al * t + g) <= delta) & (delta <= t * (au * t + g))
-            )
-            t = jnp.where(active, t, 1)
-        if cut or slot == 7 or 0 < slot < 3:
-            inverse = 1 / t
-            fixed_h = delta * inverse
-            on_level = jnp.asarray(cut) | constant
-            h = jnp.where(on_level, fixed_h, h)
-            a = jnp.where(constant, ((-t * g + delta) * inverse) * inverse, a)
-        bound = _coefficient(a, h, r, tail, reflect)
-        # At an opposite-branch cut, the admitted value is a singleton.
-        if is_upper or (cut and not low_level):
-            upper = jnp.where(active, jnp.maximum(upper, bound), upper)
-        if not is_upper or (cut and low_level):
-            lower = jnp.where(active, jnp.minimum(lower, bound), lower)
-    return lower, upper
+
+def _cap(g, au, upper):
+    # Split off the affine input (S'' <= 1/4) and use the 1-Lipschitz bound
+    # on the quadratic increment. This keeps coarse brackets useful.
+    return jnp.minimum(upper, (0.125 * g) * g + jnp.maximum(au, 0))
 
 
 def stationary(p):
-    """Sharp quadratic coefficient interval of softplus composed with a scalar quadratic."""
-    if p.inner.dim != 1 or p.c.dtype not in (jnp.float32, jnp.float64):
-        raise ValueError("Sharp Softplus requires one-dimensional float32 or float64 quadratics")
-    single = p.c.dtype == jnp.float32
-    steps = 15 if single else 30
-    series_cutoff = 0.125 if single else 1.0 / 256
-    c, g = p.c, p.g[0]
-    al, au = (jnp.broadcast_to(x, c.shape) for x in ia.endpoints(p.a[0]))
-    lo, hi = (jnp.broadcast_to(x, c.shape) for x in ia.endpoints(p.region[0]))
-    yl, yu = (jnp.broadcast_to(x, c.shape) for x in ia.endpoints(p.U))
-    nl, nu = (jnp.broadcast_to(x, c.shape) for x in ia.endpoints(p.natural_range))
-    valid = (al <= au) & (lo <= 0) & (0 <= hi) & (yl <= c) & (c <= yu)
-    clip = (yl > nl) | (yu < nu)
-    e = jnp.exp(-jnp.abs(c))
-    lower, upper = _candidate_hull(c, g, au, al, e, lo, hi, yl, yu, clip, steps, series_cutoff)
-    # Independently cap the maximum by splitting off the affine input
-    # (S'' <= 1/4) and using the 1-Lipschitz bound on the quadratic increment.
-    # This keeps coarse brackets useful at large scales.
-    upper = jnp.minimum(upper, (0.125 * g) * g + jnp.maximum(au, 0))
-    return jnp.where(valid, lower, jnp.nan), jnp.where(valid, upper, jnp.nan)
+    return transfer(p, _linear, _ratio, _extrema, cap=_cap)

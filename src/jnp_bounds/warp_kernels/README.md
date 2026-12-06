@@ -31,7 +31,8 @@ warp_kernels/
     ├── softplus/
     │   ├── enclosures.py      # degree 1–3 scalar formulas
     │   ├── numerics.py        # shared transcendental/secant helpers
-    │   └── candidates.py      # quadratic scalar hooks and candidate math
+    │   ├── candidates.py      # multivariate quadratic hooks and candidate math
+    │   └── stationary.py      # direct scalar quadratic stationary candidates
     ├── exp/                   # scalar enclosures; quadratic secant + generic
     ├── tanh/, sigmoid/        # scalar enclosures; degree-2 transfer
     ├── swish/                 # on sigmoid's ratios; degree-2 transfer
@@ -56,6 +57,11 @@ primitive. A composition without a provider range rule evaluates the output
 enclosure over `X`. Lower-degree coefficients follow the compiled native JAX
 value and derivative rules. Each composition owns its mathematical helpers,
 candidate selection and interval arithmetic.
+
+`composition/sharp.py` streams the box endpoints, center limits, clip cuts
+and constant branch extrema for scalar quadratics. Softplus and reciprocal
+supply private register functions for the remainder ratio, center slope and
+polynomial branch stationary candidates.
 
 Composition launches support monomial inputs in dimensions 1–3. One builder
 reads the inputs into registers, applies an affine epilogue when requested,

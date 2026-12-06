@@ -97,13 +97,18 @@ class Rule:
 
     degree: int | Callable[[int], bool]
     composition: CompositionFactory
-    dimensions: tuple[int, ...] = ()
+    dimensions: tuple[int, ...] | Callable[[int], bool] = ()
     when: Callable[[np.dtype, Params], bool] | None = None
 
     def supports(self, degree: int, dim: int, dtype, params: Params) -> bool:
+        dim_supported = (
+            self.dimensions(dim)
+            if callable(self.dimensions)
+            else (not self.dimensions or dim in self.dimensions)
+        )
         return (
             (self.degree(degree) if callable(self.degree) else self.degree == degree)
-            and (not self.dimensions or dim in self.dimensions)
+            and dim_supported
             and (self.when is None or self.when(dtype, params))
         )
 

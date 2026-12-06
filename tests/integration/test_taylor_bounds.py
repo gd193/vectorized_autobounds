@@ -24,12 +24,8 @@ _BACKENDS = [
 
 
 @pytest.mark.parametrize("spelling", ["division", "reciprocal", "integer_pow", "float_pow"])
-def test_public_reciprocal_spellings_and_native_coefficients(spelling, monkeypatch):
+def test_public_reciprocal_spellings_and_native_coefficients(spelling):
     """Check fixed terms and containment against compiled native JAX."""
-    from unittest.mock import Mock
-
-    from jnp_bounds.jax_enclosures.primitives.pow import candidates
-
     dtype, degree = jnp.float32, 2
     functions = {
         "division": lambda x: 1 / x,
@@ -38,8 +34,6 @@ def test_public_reciprocal_spellings_and_native_coefficients(spelling, monkeypat
         "float_pow": lambda x: x**-1.0,
     }
     forward = functions[spelling]
-    implementation = Mock(wraps=candidates.reciprocal_quadratic_bounds)
-    monkeypatch.setattr(candidates, "reciprocal_quadratic_bounds", implementation)
     bound_fn = ab.taylor_bounds(forward, degree, composition_algorithm="specialized", interval_representation="endpoints")
     build = lambda center: bound_fn(center, trust_region_size=dtype(0.5))
     build = jax.jit(build)
@@ -65,7 +59,6 @@ def test_public_reciprocal_spellings_and_native_coefficients(spelling, monkeypat
                 reference(x),
                 msg=f"{spelling} d={degree} {dtype} offset={offset}",
             )
-    assert implementation.called
     check.finish()
 
 

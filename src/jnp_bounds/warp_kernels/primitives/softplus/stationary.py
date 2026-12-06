@@ -6,7 +6,7 @@ import warp as wp
 
 from jnp_bounds.warp_kernels.common.scalar_math import fast_divide_f32, fused_multiply_add
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
-from jnp_bounds.warp_kernels.composition.nodes import layout
+from jnp_bounds.warp_kernels.composition.sharp import bisection_function, transfer_function
 
 from .numerics import _softplus_quadratic_core
 
@@ -17,18 +17,14 @@ def stationary(dtype, dim):
         raise ValueError("Sharp Softplus requires one-dimensional float32 or float64 quadratics")
     single = dtype == wp.float32
     divide = fast_divide_f32 if single else wp.div
-    # The midpoint's distance to either endpoint is half the span in real
-    # arithmetic, so one fewer halving attains the previous distance bound.
-    steps = 15 if single else 30
     # The first omitted term of b' scales as d**6. The smaller float64
     # cutoff keeps the same eighth-derivative expansion below roundoff.
     series_cutoff = 0.125 if single else 1.0 / 256
     cuts_type = wp.types.vector(length=4, dtype=dtype)
-    types = layout(dtype, dim, 2)
-    prepared, top = types.prepared, types.top
+    state_type = wp.types.vector(length=3, dtype=dtype)
     log1p, _ = transcendentals(dtype)
     fma = fused_multiply_add(dtype)
-    ratio = _softplus_quadratic_core(dtype, fast_division=single)
+    scalar_ratio = _softplus_quadratic_core(dtype, fast_division=single)
 
     @wp.struct
     class Branch:
@@ -83,26 +79,7 @@ def stationary(dtype, dim):
         slope = fma(q_prime, e, (one_plus_e * base_slope) * p.g)
         return wp.copysign(dtype(1), t) * fma(side * t, slope, -dtype(2) * one_plus_e * increment)
 
-    @wp.func
-    def preimages(g: dtype, a: dtype, delta: dtype) -> top:
-        if a == dtype(0):
-            if g == dtype(0):
-                return top(dtype(wp.inf))
-            return top(divide(delta, g), dtype(wp.inf))
-        if delta == dtype(0):
-            return top(dtype(0), divide(-g, a))
-        disc = fma(dtype(4) * a, delta, g * g)
-        if disc < dtype(0):
-            return top(dtype(wp.inf))
-        # The far root uses a sum of like signs. Use the root product for the near root.
-        q = dtype(0.5) * (g + wp.copysign(wp.sqrt(disc), g))
-        return top(divide(delta, q), divide(-q, a))
-
-    @wp.func
-    def clip_cuts(g: dtype, a: dtype, c: dtype, yl: dtype, yu: dtype):
-        at_lower = preimages(g, a, yl - c)
-        at_upper = preimages(g, a, yu - c)
-        return cuts_type(at_lower[0], at_lower[1], at_upper[0], at_upper[1])
+    bisect = bisection_function(dtype, Branch, stationary_sign)
 
     @wp.func
     def maximum(p: Branch, lo: dtype, hi: dtype, yl: dtype, yu: dtype, clip: bool, cuts: cuts_type):
@@ -133,13 +110,7 @@ def stationary(dtype, dim):
             fl = stationary_sign(p, lo)
             fr = stationary_sign(p, hi)
             if fl > dtype(0) and fr < dtype(0):
-                l, u = lo, hi
-                for _iteration in range(wp.static(steps)):
-                    mid = dtype(0.5) * l + dtype(0.5) * u
-                    fm = stationary_sign(p, mid)
-                    positive = fm >= dtype(0)
-                    l = wp.where(positive, mid, l)
-                    u = wp.where(positive, u, mid)
+                l, u = bisect(p, lo, hi, True)
                 t = dtype(0.5) * l + dtype(0.5) * u
                 # At the root R' = 0. Taylor's theorem bounds the loss by
                 # half the supremum of |R''| times the squared distance to
@@ -165,142 +136,51 @@ def stationary(dtype, dim):
         return fma(reflect * a, tail, wp.where(reflect < dtype(0), a, dtype(0)))
 
     @wp.func
-    def coefficient(a: dtype, h: dtype, r: dtype, tail: dtype, reflect: dtype):
-        return fma(r * h, h, inherited(a, tail, reflect))
+    def linear(state: state_type, a: dtype) -> dtype:
+        return inherited(a, state[1], state[0])
 
     @wp.func
-    def candidate_hull(
-        p: Branch,
+    def ratio(state: state_type, delta: dtype, y: dtype) -> dtype:
+        r, _ = scalar_ratio(state[1], state[2], delta * state[0], y * state[0])
+        return r
+
+    @wp.func
+    def extrema(
+        c: dtype,
+        g: dtype,
         al: dtype,
+        au: dtype,
         lo: dtype,
         hi: dtype,
         yl: dtype,
         yu: dtype,
         clip: bool,
+        upper_cuts: cuts_type,
     ):
-        upper_cuts = cuts_type(dtype(wp.inf))
-        if clip:
-            upper_cuts = clip_cuts(p.g, p.a, p.c, yl, yu)
+        e = wp.exp(-wp.abs(c))
         peak, peak_error = dtype(wp.inf), dtype(0)
-        if p.g != dtype(0):
-            if p.a != dtype(0):
-                peak, peak_error = maximum(p, lo, hi, yl, yu, clip, upper_cuts)
-            elif yl <= -p.c and -p.c <= yu:
-                peak = divide(-dtype(2) * p.c, p.g)
+        if g != dtype(0):
+            if au != dtype(0):
+                peak, peak_error = maximum(Branch(c, g, au, e), lo, hi, yl, yu, clip, upper_cuts)
+            elif yl <= -c and -c <= yu:
+                peak = divide(-dtype(2) * c, g)
         lower, upper = dtype(wp.inf), dtype(-wp.inf)
-        reflect = wp.where(p.c > dtype(0), dtype(-1), dtype(1))
-        tail = divide(p.e, dtype(1) + p.e)
-        normalizer = log1p(p.e)
-        # Fold the stationary candidates before opening the stream so the
-        # root bracket and its allowance die before the lower cuts are live.
-        if p.g != dtype(0) and al != dtype(0):
-            minimum = divide(-p.g, al)
+        reflect = wp.where(c > dtype(0), dtype(-1), dtype(1))
+        state = state_type(reflect, divide(e, dtype(1) + e), log1p(e))
+        if g != dtype(0) and al != dtype(0):
+            minimum = divide(-g, al)
             if lo <= minimum and minimum <= hi:
-                lower = inherited(al, tail, reflect)
+                lower = linear(state, al)
         if lo <= peak and peak <= hi:
-            h = fma(p.a, peak, p.g)
-            y = fma(peak, h * reflect, -wp.abs(p.c))
-            r, _ = ratio(tail, normalizer, (peak * h) * reflect, y)
-            upper = coefficient(p.a, h, r, tail, reflect) + peak_error
-
-        lower_cuts = cuts_type(dtype(wp.inf))
-        if clip:
-            lower_cuts = clip_cuts(p.g, al, p.c, yl, yu)
-        # Stream the center, box endpoints, clip cuts and stationary points
-        # of the constant clip branches. Unroll the slots to keep the
-        # preimages in registers and specialize the geometry of each slot.
-        for i in range(16):
-            if wp.static(i < 6) or clip:
-                slot = i // 2
-                is_upper = (i & 1) != 0
-                a = wp.where(is_upper, p.a, al)
-                t = dtype(0)
-                level = wp.where(is_upper, yu, yl)
-                constant = slot == 7
-                active = not constant or p.g != dtype(0)
-                cut = slot >= 3 and slot < 7
-                low_level = slot < 5
-                if slot == 0:
-                    # The center limit must be approached through feasible offsets.
-                    if clip and lo != hi:
-                        if p.g == dtype(0):
-                            active = (yl < p.c or p.a >= dtype(0)) and (
-                                yu > p.c or al <= dtype(0)
-                            )
-                            if (is_upper and yu == p.c and a > dtype(0)) or (
-                                not is_upper and yl == p.c and a < dtype(0)
-                            ):
-                                a = dtype(0)
-                        else:
-                            left_rises = p.g < dtype(0)
-                            active = (
-                                (lo < dtype(0) and wp.where(left_rises, p.c < yu, p.c > yl))
-                                or (hi > dtype(0) and wp.where(left_rises, p.c > yl, p.c < yu))
-                            )
-                elif slot < 3:
-                    t = wp.where(slot == 1, lo, hi)
-                    active = t != dtype(0)
-                    if clip:
-                        dl, du = yl - p.c, yu - p.c
-                        ql = t * fma(al, t, p.g)
-                        qu = t * fma(p.a, t, p.g)
-                        active = active and ql <= du and qu >= dl
-                        constant = wp.where(is_upper, qu > du, ql < dl)
-                elif cut:
-                    cuts = wp.where(is_upper, upper_cuts, lower_cuts)
-                    near = (slot & 1) != 0
-                    t = wp.where(
-                        near, wp.where(low_level, cuts[0], cuts[2]),
-                        wp.where(low_level, cuts[1], cuts[3]),
-                    )
-                    level = wp.where(low_level, yl, yu)
-                    active = t != dtype(0)
-                if active and lo <= t and t <= hi:
-                    h = fma(a, t, p.g)
-                    delta = t * h
-                    y = fma(t, h * reflect, -wp.abs(p.c))
-                    if constant or cut:
-                        delta = level - p.c
-                        y = level * reflect
-                    r, _ = ratio(tail, normalizer, delta * reflect, y)
-                    if slot == 7:
-                        # The derivative vanishes at 2*(S(level)-S(c))/(S'(c)*g).
-                        slope = inherited(dtype(1), tail, reflect)
-                        linear = slope * p.g
-                        t = divide((dtype(2) * delta) * fma(delta, r, slope), linear)
-                        active = (
-                            t != dtype(0) and lo <= t and t <= hi
-                            and t * fma(al, t, p.g) <= delta
-                            and delta <= t * fma(p.a, t, p.g)
-                        )
-                    if active:
-                        if constant or cut:
-                            inverse = divide(dtype(1), t)
-                            h = delta * inverse
-                            if constant:
-                                a = (fma(-t, p.g, delta) * inverse) * inverse
-                        bound = coefficient(a, h, r, tail, reflect)
-                        # At an opposite-branch cut, the admitted value is a singleton.
-                        if is_upper or (cut and not low_level):
-                            upper = wp.max(upper, bound)
-                        if not is_upper or (cut and low_level):
-                            lower = wp.min(lower, bound)
-        return lower, upper
+            h = fma(au, peak, g)
+            r = ratio(state, peak * h, fma(peak, h, c))
+            upper = fma(r * h, h, linear(state, au)) + peak_error
+        return lower, upper, state
 
     @wp.func
-    def transfer(p: prepared) -> top:
-        c, g = p.r[0], p.r[1]
-        lo, hi = p.lo[0], p.hi[0]
-        yl, yu = p.U[0], p.U[1]
-        al, au = p.a[0], p.a[1]
-        if not (al <= au and lo <= dtype(0) and dtype(0) <= hi and yl <= c and c <= yu):
-            return top(dtype(wp.nan))
-        clip = yl > p.natural_range[0] or yu < p.natural_range[1]
-        lower, upper = candidate_hull(Branch(c, g, au, wp.exp(-wp.abs(c))), al, lo, hi, yl, yu, clip)
-        # Independently cap the maximum by splitting off the affine input
-        # (S'' <= 1/4) and using the 1-Lipschitz bound on the quadratic
-        # increment. This keeps coarse brackets useful at large scales.
-        upper = wp.min(upper, fma(dtype(0.125) * g, g, wp.max(au, dtype(0))))
-        return top(lower, upper)
+    def cap(g: dtype, au: dtype, upper: dtype) -> dtype:
+        # Split off the affine input (S'' <= 1/4) and use the 1-Lipschitz bound
+        # on the quadratic increment. This keeps coarse brackets useful.
+        return wp.min(upper, fma(dtype(0.125) * g, g, wp.max(au, dtype(0))))
 
-    return transfer
+    return transfer_function(dtype, dim, linear, ratio, extrema, cap=cap)

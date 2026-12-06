@@ -7,7 +7,6 @@ from jnp_bounds.jax_enclosures.primitives.pow.candidates import (
     endpoint_curvature,
     inverse_map,
     power_centered,
-    reciprocal_extrema,
     reciprocal_valid,
 )
 from jnp_bounds.jax_enclosures.primitives.pow.enclosures import (
@@ -21,6 +20,7 @@ from jnp_bounds.jax_enclosures.primitives.pow.enclosures import (
     pow_ratio_bounds,
     value_range,
 )
+from jnp_bounds.jax_enclosures.primitives.pow.stationary import stationary
 from jnp_bounds.jax_enclosures.protocols import (
     CompositionHooks,
     JaxEnclosureSpec,
@@ -38,10 +38,10 @@ _HOOKS = CompositionHooks(
     _fixed,
     centered=power_centered,
     reciprocal_valid=reciprocal_valid,
+    stationary=stationary,
     candidates=(
         ("inverse_map", inverse_map),
         ("endpoint_curvature", endpoint_curvature),
-        ("reciprocal_extrema", reciprocal_extrema),
     ),
 )
 
@@ -74,7 +74,7 @@ INTEGER_IMPLEMENTATION = JaxImplementation(
         partial(_fixed, native="ipow"),
         centered=partial(power_centered, native="ipow"),
         reciprocal_valid=reciprocal_valid,
-        candidates=(("reciprocal_extrema", reciprocal_extrema),),
+        stationary=stationary,
     ),
     value_range=integer_image,
 )

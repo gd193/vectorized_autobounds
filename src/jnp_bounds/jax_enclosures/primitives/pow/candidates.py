@@ -1,30 +1,10 @@
-"""Degree-two power composition with fixed native value and linear terms.
-
-The one-dimensional reciprocal uses fixed-size rational extrema.
-
-For u=c+g*z+a*z², the normalized remainder is
-B(a,z)=(g²-c*a+g*a*z)/(c²*u). Its derivative in a is -1/u².
-Consequently the lower coefficient uses a_upper and the upper uses a_lower.
-For each endpoint a, extrema in z occur at the domain endpoints or at
-z1=-g/a and z2=2*c/g-g/a. For c>0 only z1 can minimize B and only z2
-can maximize it; c<0 reverses these roles. This gives six candidates.
-
-Interval operations enclose candidate locations and values. A possible root
-is included even when its location interval overlaps a domain boundary. If
-its location or closed value cannot be resolved numerically, the direct
-rational expression over the certified input range supplies a fallback.
-These are exact-real formulas with the numerical limitations of the interval
-backend, not a floating-point sharpness guarantee. Required nonzero arithmetic
-must remain finite and normal. Unsupported intermediate scales return NaN top
-coefficients; native fixed coefficients are retained.
-"""
+"""Degree-two power composition with fixed native value and linear terms."""
 
 import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.composition.nodes import (
     CenteredHooks,
-    mask,
     packed_square,
 )
 from jnp_bounds.jax_enclosures.composition.nodes import (
@@ -33,7 +13,7 @@ from jnp_bounds.jax_enclosures.composition.nodes import (
 from jnp_bounds.jax_enclosures.composition.nodes import (
     finite as _finite,
 )
-from jnp_bounds.jax_enclosures.composition.parts import _hull, _point, quadratic_value
+from jnp_bounds.jax_enclosures.composition.parts import _hull, _point
 from jnp_bounds.jax_enclosures.primitives.pow.enclosures import (
     pow_coefficient_bounds,
     pow_linear_ratio_bounds,
@@ -44,107 +24,12 @@ from jnp_bounds.primitive_constants.pow import inverse_parameters
 from jnp_bounds.types import Interval
 
 
-def _nonzero(value):
-    return (ia.lower(value) > 0) | (ia.upper(value) < 0)
-
-
 def _scale(a, factor):
     return ia.multiply_finite_normal(a, _point(jnp.full_like(ia.lower(a), factor)))
 
 
 def _subtract(a, b):
     return ia.add_finite_normal(a, ia.negative(b))
-
-
-def _divide(numerator, denominator):
-    return ia.multiply_finite_normal(numerator, ia.reciprocal_finite_normal(denominator))
-
-
-def reciprocal_quadratic_bounds(c, g, a_lower, a_upper, z_lower, z_upper, domain):
-    """Top coefficient for a 1D reciprocal of a quadratic coefficient family.
-
-    Arrays broadcast over independent scalar outputs. The full quadratic
-    family must stay finite on the center's nonzero sign branch. Otherwise
-    return NaN, including a numerically unresolved pole boundary.
-    """
-    a = _point(jnp.stack((a_upper, a_lower)))
-    cp, gp = _point(c), _point(g)
-    zl, zu = _point(z_lower), _point(z_upper)
-    ac = ia.multiply_finite_normal(a, cp)
-    info = jnp.finfo(c.dtype)
-    square_lower = 2.0 ** (info.minexp // 2)
-    square_upper = 2.0 ** (info.maxexp // 2)
-    # Exact powers of two classify the raw inputs, independently of fusion/FTZ.
-    scale_valid = (
-        (jnp.abs(c) >= square_lower)
-        & (jnp.abs(c) <= 1 / square_lower)
-        & ((g == 0) | ((jnp.abs(g) >= square_lower) & (jnp.abs(g) < square_upper)))
-    )
-    valid = (
-        _finite(domain)
-        & jnp.all(_finite(ac), axis=0)
-        & scale_valid
-        & jnp.isfinite(c)
-        & jnp.isfinite(g)
-        & jnp.isfinite(a_lower)
-        & jnp.isfinite(a_upper)
-        & (a_lower <= a_upper)
-        & jnp.isfinite(z_lower)
-        & jnp.isfinite(z_upper)
-        & (z_lower <= z_upper)
-        & (((c > 0) & (domain.lower > 0)) | ((c < 0) & (domain.upper < 0)))
-    )
-    one = _point(jnp.ones_like(c))
-    safe_c = _choose(valid, cp, one)
-    safe_domain = _choose(valid, domain, one)
-    inverse_c2 = ia.square_finite_normal(ia.reciprocal_finite_normal(safe_c))
-    g2 = ia.square_finite_normal(gp)
-
-    def quotient(z, argument):
-        numerator = ia.add_finite_normal(
-            g2, ia.multiply_finite_normal(a, _subtract(ia.multiply_finite_normal(gp, z), cp))
-        )
-        return ia.multiply_finite_normal(
-            ia.multiply_finite_normal(numerator, inverse_c2), ia.reciprocal_finite_normal(argument)
-        )
-
-    left = quotient(zl, _choose(valid, quadratic_value(cp, gp, a, zl), one))
-    right = quotient(zu, _choose(valid, quadratic_value(cp, gp, a, zu), one))
-    endpoints = _hull(left, right)
-
-    # Row zero minimizes and row one maximizes; the role swaps with c's sign.
-    minimize = jnp.arange(2).reshape((2,) + (1,) * c.ndim) == 0
-    first_root = (c > 0) == minimize
-    active = (ia.lower(a) != 0) & (first_root | (g != 0))
-    root_numerator = _choose(first_root, ia.negative(gp), _subtract(_scale(ac, 2), g2))
-    root_denominator = _choose(first_root, a, ia.multiply_finite_normal(a, gp))
-    root_denominator = _choose(active, root_denominator, one)
-    root = _divide(root_numerator, root_denominator)
-    possible = active & ~((ia.upper(root) < z_lower) | (ia.lower(root) > z_upper))
-
-    # B(z1)=-a/c²; B(z2)=a*g²/(c²*(4*a*c-g²)).
-    numerator = _choose(first_root, ia.negative(a), ia.multiply_finite_normal(a, g2))
-    denominator = _choose(first_root, one, _subtract(_scale(ac, 4), g2))
-    resolved = _finite(root) & _finite(denominator) & _nonzero(denominator)
-    safe_denominator = _choose(resolved, denominator, one)
-    critical = ia.multiply_finite_normal(_divide(numerator, safe_denominator), inverse_c2)
-    fallback = quotient(Interval(z_lower, z_upper), safe_domain)
-    critical = _choose(resolved & _finite(critical), critical, fallback)
-    candidates = _choose(possible, _hull(endpoints, critical), endpoints)
-    return Interval(
-        jnp.where(valid, candidates.lower[0], jnp.nan),
-        jnp.where(valid, candidates.upper[1], jnp.nan),
-    )
-
-
-def reciprocal_extrema(p, scalar):
-    c, g = p.c, p.g[0]
-    zl, zu = (endpoint[0] for endpoint in ia.endpoints(p.region))
-    top = reciprocal_quadratic_bounds(c, g, p.a.lower[0], p.a.upper[0], zl, zu, p.natural_range)
-    slope = scalar[1] * g
-    valid = ia.is_normal_or_zero(scalar[0]) & ia.is_normal_or_zero(slope)
-    valid &= (g == 0) | (slope != 0)
-    return ia.map_structure(lambda x: x[None], mask(top, valid))
 
 
 def _normal_transfer(p, native_fixed, fixed, exponent):

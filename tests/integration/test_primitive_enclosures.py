@@ -581,29 +581,31 @@ def test_invalid_domain_lanes_are_nan(case, dtype, degree, backend, representati
 
 
 @pytest.mark.parametrize(
-    "dtype,dim,implementation,storage,primitive",
+    "dtype,dim,implementation,storage,primitive,supplied",
     [
         case
         for name in _COMPOSITION["cases"]
         for case in (
-            (jnp.float64, 1, "jax", None, name),
-            (jnp.float32, 2, "jax", MidpointRadius, name),
-            pytest.param(jnp.float64, 2, "warp", Interval, name, marks=pytest.mark.warp),
+            pytest.param(
+                jnp.float64, 1, "jax", None, name, False, id=f"float64-1-jax-None-{name}"
+            ),
+            (jnp.float32, 2, "jax", MidpointRadius, name, True),
+            pytest.param(jnp.float64, 2, "warp", Interval, name, True, marks=pytest.mark.warp),
         )
     ] + [
+        pytest.param(jnp.float64, 1, "jax", None, name, True, id=f"{name}-float64-1-jax-clipped")
+        for name in _COMPOSITION["sharp_scalar"]
+        if name != "softplus"
+    ] + [
         pytest.param(
-            jnp.float32,
-            1,
-            "warp",
-            storage,
-            "softplus",
-            id=f"softplus-float32-1-warp-{label}",
-            marks=pytest.mark.warp,
+            jnp.float32, 1, "warp", storage, name, storage is not None,
+            id=f"{name}-float32-1-warp-{label}", marks=pytest.mark.warp,
         )
+        for name in _COMPOSITION["sharp_scalar"]
         for storage, label in ((None, "None"), (MidpointRadius, "MidpointRadius"))
     ],
 )
-def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, storage):
+def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, storage, supplied):
     """Exact mathematical quotient of stored inputs, not the rounded native function."""
 
     from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
@@ -614,7 +616,9 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
     profiles = _COMPOSITION["primitives"]
     profile = _COMPOSITION | profiles.get(spec.primitive, {}) | profiles.get(primitive, {})
 
-    if storage is not None and profile.get("restrict_storage", True):
+    if supplied and dim == 1 and "clipped" in profile:
+        profile = profile | profile["clipped"]
+    elif storage is not None and profile.get("restrict_storage", True):
         profile = profile | {"states": [[0.1, -4.0, 8.0]], "boxes": [[-1.0, 1.0]]}
     if implementation != "jax" and jax.default_backend() != "gpu":
         pytest.skip("Warp JAX FFI requires CUDA")
@@ -658,9 +662,9 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
         dim=dim,
     )
     actual = None
-    if storage is not None:
-        radius = jnp.linspace(0.2, 0.4, len(states), dtype=dtype)
-        actual = ia.from_endpoints(data[:, 0] - radius, data[:, 0] + radius, like=storage)
+    if supplied:
+        radius = jnp.linspace(*profile.get("clip_radii", (0.2, 0.4)), len(states), dtype=dtype)
+        actual = ia.from_endpoints(data[:, 0] - radius, data[:, 0] + radius, like=storage or Interval)
     linear_host = np.asarray(linear)
     al_host, ah_host = map(np.asarray, ia.endpoints(inner.interval_coeffs))
     admitted = (
@@ -678,6 +682,11 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
         out_lo, out_hi = map(np.asarray, ia.endpoints(out.interval_coeffs))
         assert out.num_real_coeffs == dim + 1 and out.num_interval_coeffs == dim * (dim + 1) // 2
         assert np.all(np.isfinite(ia.lower(out.interval_coeffs)))
+        if dim == 1 and admitted is not None and z_min < z_max:
+            centers = np.asarray(data[:, 0])
+            pinned = (admitted[0] == centers) & (admitted[1] == centers) & (linear_host[0] == 0)
+            np.testing.assert_array_equal(out_lo[0, pinned], 0)
+            np.testing.assert_array_equal(out_hi[0, pinned], 0)
         native_value, native_slope = native_fixed_terms(inner.real_coeffs[0])
         expected_fixed = jnp.concatenate((native_value[None], native_slope * inner.real_coeffs[1:]))
         check.observe(
@@ -712,13 +721,24 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
                     ah = project(al_host[:, i], ah_host[:, i], True)
                     low = project(out_lo[:, i], out_hi[:, i], False)
                     high = project(out_lo[:, i], out_hi[:, i], True)
-                    for a in (al, ah):
+                    for upper_endpoint in (False, True):
                         for z in grid:
                             z = mp.mpf(float(z))
+                            lo_a, hi_a = al, ah
+                            if admitted is not None and dim == 1:
+                                yl, yu = (mp.mpf(endpoint[i]) for endpoint in admitted)
+                                if z:
+                                    lo_a = max(lo_a, (yl - c - g * z) / z**2)
+                                    hi_a = min(hi_a, (yu - c - g * z) / z**2)
+                                elif not g and z_min < z_max:
+                                    lo_a = max(lo_a, 0) if yl == c else lo_a
+                                    hi_a = min(hi_a, 0) if yu == c else hi_a
+                                if lo_a > hi_a:
+                                    continue
+                            a = hi_a if upper_endpoint else lo_a
                             v = z * (g + a * z)
-                            # Only P(z) intersect Y represents the actual target.
                             if (
-                                admitted is not None
+                                dim > 1 and admitted is not None
                                 and not admitted[0][i] <= c + v <= admitted[1][i]
                             ):
                                 continue
