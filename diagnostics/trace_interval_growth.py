@@ -212,6 +212,7 @@ def run_case(
             optimize=False,
             composition_implementation="jax",
             composition_algorithm="generic",
+            interval_representation="endpoints",
         )
         bound_fn(params, x0, trust_region_size=jnp.asarray(radius, jnp.float32))
     return out

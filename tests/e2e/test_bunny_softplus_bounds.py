@@ -178,6 +178,7 @@ def build_batched_bound_fn(f, max_degree, use_warp):
         composition_implementation=implementation,
         composition_algorithm="specialized",
         batched=not use_warp,
+        interval_representation="endpoints",
     )
     if not use_warp:
         return jax.jit(lambda x0, ts: per_sample(x0, trust_region_size=ts))

@@ -80,7 +80,7 @@ def constant_intermediate_enclosure(
         enclosure=MixedIntervalPolynomial(
             jnp.expand_dims(val, axis=0), interval_arithmetic.from_point(empty, like=like), dim=dim
         ),
-        trust_region=Interval(val, val),
+        trust_region=interval_arithmetic.from_point(val, like=like),
     )
 
 
@@ -102,7 +102,7 @@ def _dot_general_pushforward_fun(
         lhs_intermediate: IntermediateEnclosure,
         rhs_intermediate: IntermediateEnclosure,
         outvars: list[jex.core.Var],
-        point_abs=None,
+        point_weights=None,
         **params,
     ):
         if len(outvars) != 1:
@@ -128,13 +128,15 @@ def _dot_general_pushforward_fun(
                 polynomial_on_left=not lhs_is_point,
                 output_shape=output.shape,
                 output_dtype=output.dtype,
-                point_abs=point_abs,
+                point_weights=point_weights,
                 **params,
             )
             value_range = None
             varying = rhs_intermediate if lhs_is_point else lhs_intermediate
             if need_range and lhs_is_point and rhs.num_coeffs == rhs.num_real_coeffs == 1:
-                value_range = Interval(result.real_coeffs[0], result.real_coeffs[0])
+                value_range = interval_arithmetic.from_point(
+                    result.real_coeffs[0], like=result.interval_coeffs
+                )
             elif need_range and varying.trust_region is not None:
                 lhs_range = (
                     lhs.real_coeffs[0]
@@ -147,7 +149,7 @@ def _dot_general_pushforward_fun(
                     else _value_range(rhs_intermediate, arithmetic)
                 )
                 value_range = interval_arithmetic.matrix_multiplication(
-                    lhs_range, rhs_range, point_abs=point_abs, **params
+                    lhs_range, rhs_range, point_weights=point_weights, **params
                 )
             return (IntermediateEnclosure(arithmetic._truncate_if_necessary(result), value_range),)
 
@@ -171,7 +173,7 @@ def _value_range(intermediate, arithmetic):
     value = intermediate.trust_region
     if value is None:
         return arithmetic.value_range(intermediate.enclosure)
-    return Interval(*interval_arithmetic.endpoints(value))
+    return value
 
 
 def _elementwise_pushforward_fun(
@@ -195,19 +197,19 @@ def _pass_thru_pushforward_fun(primitive, *, need_range=True):
     def fun(intermediate, *, outvars: list[jex.core.Var] | None = None, **params):
         array_fun = functools.partial(primitive.bind, **params)
         interval_fun = None
-        if primitive in (
-            jax.lax.reduce_sum_p,
-            jax.lax.reduce_window_sum_p,
-        ):
-            # Native dispatch preserves the endpoint primitive's rounding order;
-            # ia.sum uses different, outward-rounded arithmetic.
-            interval_fun = functools.partial(interval_arithmetic.apply_elementwise_fn, fn=array_fun)
+        if primitive is jax.lax.reduce_sum_p:
+            interval_fun = functools.partial(interval_arithmetic.sum, axis=params["axes"])
+        elif primitive is jax.lax.reduce_window_sum_p:
+            interval_fun = functools.partial(
+                interval_arithmetic.sum_window,
+                fn=array_fun,
+                terms=math.prod(params["window_dimensions"]),
+            )
         value_range = intermediate.trust_region if need_range else None
         if value_range is not None:
             value_range = (
-                interval_arithmetic.sum(value_range, axis=params["axes"])
-                if primitive is jax.lax.reduce_sum_p
-                else interval_arithmetic.apply_elementwise_fn(value_range, fn=array_fun)
+                interval_fun(value_range) if interval_fun is not None
+                else interval_arithmetic.map_structure(array_fun, value_range)
             )
         return (
             IntermediateEnclosure(
@@ -246,10 +248,6 @@ def pushforward_funs(
 
     primitive_to_enclosure_fun = {
         jax.lax.add_p: wrap(arithmetic.add, interval_arithmetic.add),
-        jax.lax.div_p: wrap(
-            arithmetic.divide,
-            lambda a, b: interval_arithmetic.multiply(a, interval_arithmetic.reciprocal(b)),
-        ),
         jax.lax.mul_p: wrap(arithmetic.multiply, interval_arithmetic.multiply),
         jax.lax.neg_p: wrap(arithmetic.negative, interval_arithmetic.negative),
         jax.lax.sub_p: wrap(arithmetic.subtract, interval_arithmetic.subtract),
@@ -305,10 +303,10 @@ def apply(
     params = eqn.params
     if eqn.primitive is jax.lax.dot_general_p:
         magnitudes = [
-            value.magnitude
+            value.point_weights
             for value in values
-            if value.magnitude is not None and value.intermediate.is_constant()
+            if value.point_weights is not None and value.intermediate.is_constant()
         ]
         if len(magnitudes) == 1:
-            params = dict(params, point_abs=magnitudes[0])
+            params = dict(params, point_weights=magnitudes[0])
     return rule(*inputs, outvars=operation.outvars, **params)

@@ -7,6 +7,7 @@ contractions and transcendental functions have separate error behavior, and
 backend flush-to-zero behavior is not emulated or repaired.
 """
 
+import builtins
 import functools
 import inspect
 import math
@@ -16,6 +17,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from numbers import Integral
+from operator import index
 from typing import Any, ParamSpec, Protocol, TypeVar, cast, overload
 
 import jax
@@ -78,20 +80,10 @@ def validate(a: IntervalRep) -> IntervalRep:
     for leaf in jax.tree_util.tree_leaves(a):
         if not isinstance(leaf, (jax.Array, Tracer, np.ndarray)):
             raise TypeError("Interval dynamic leaves must be arrays; metadata must be static")
-        if not isinstance(a, ScalarRadius) and leaf.shape != a.shape:
+        if leaf.shape != a.shape:
             raise ValueError(f"Interval leaf shape {leaf.shape} does not match {a.shape}")
         if leaf.dtype != a.dtype:
             raise ValueError(f"Interval leaf dtype {leaf.dtype} does not match {a.dtype}")
-    if isinstance(a, ScalarRadius):
-        shape = list(a.shape)
-        if a.vector_axis is not None:
-            if not a.ndim or not -a.ndim <= a.vector_axis < a.ndim:
-                raise ValueError("ScalarRadius vector_axis is out of range")
-            shape[a.vector_axis] = 1
-        if a.radius.shape != tuple(shape):
-            raise ValueError(
-                f"ScalarRadius radius shape {a.radius.shape} does not match {tuple(shape)}"
-            )
     return a
 
 
@@ -145,11 +137,6 @@ def from_endpoints(
     lower: jax_NDArray, upper: jax_NDArray, like: IntervalRep | type[IntervalRep] | None = None
 ) -> IntervalRep:
     """Construct an interval using ``like`` storage (endpoint storage by default)."""
-    if isinstance(like, ScalarRadius):
-        axis = like.vector_axis
-        if axis is not None and -axis > jnp.ndim(lower):
-            axis = None
-        return scalar_radius_compact(_midrad_from_endpoints(lower, upper), vector_axis=axis)
     return _operation(_backend_for(like), "from_endpoints")(lower, upper)
 
 
@@ -160,12 +147,6 @@ def from_point(
     if is_interval(x):
         _backend_for(x, like)
         return cast(IntervalRep, x)
-    if isinstance(like, ScalarRadius):
-        point = jnp.asarray(x)
-        axis = like.vector_axis
-        if axis is not None and -axis > point.ndim:
-            axis = None
-        return scalar_radius_compact(_midrad_point(point), vector_axis=axis)
     return _operation(_backend_for(like), "from_point")(jnp.asarray(x))
 
 
@@ -182,29 +163,10 @@ def map_structure(fn: Callable[..., jax_NDArray], *intervals: IntervalRep) -> In
 
 
 def concatenate(intervals: Sequence[IntervalRep], axis: int = 0) -> IntervalRep:
-    if intervals and all(isinstance(a, ScalarRadius) for a in intervals):
-        midpoint = jnp.concatenate([a.midpoint for a in intervals], axis=axis)
-        radius = jnp.concatenate(
-            [jnp.broadcast_to(a.radius, a.shape) for a in intervals], axis=axis
-        )
-        return scalar_radius_compact(
-            MidpointRadius(midpoint, radius), vector_axis=_scalar_axis(intervals, midpoint.shape)
-        )
     return map_structure(lambda *xs: cast(jax_NDArray, jnp.concatenate(xs, axis=axis)), *intervals)
 
 
 def stack(intervals: Sequence[IntervalRep], axis: int = 0) -> IntervalRep:
-    if intervals and all(isinstance(a, ScalarRadius) for a in intervals):
-        midpoint = jnp.stack([a.midpoint for a in intervals], axis=axis)
-        radius = jnp.stack([jnp.broadcast_to(a.radius, a.shape) for a in intervals], axis=axis)
-        vector_axis = intervals[0].vector_axis
-        if vector_axis is not None and all(a.vector_axis == vector_axis for a in intervals):
-            old = vector_axis % intervals[0].ndim
-            added = axis % midpoint.ndim
-            vector_axis = old + (added <= old) - midpoint.ndim
-        else:
-            vector_axis = None
-        return scalar_radius_compact(MidpointRadius(midpoint, radius), vector_axis=vector_axis)
     return map_structure(lambda *xs: cast(jax_NDArray, jnp.stack(xs, axis=axis)), *intervals)
 
 
@@ -295,13 +257,9 @@ class ConservativeBilinearWarning(UserWarning):
     """Emitted when ``arbitrary_bilinear(assume_product=False)`` is called
     with two interval operands.
 
-    The result implements Theorem 3 of `autobounds.pdf` (§3.2.1) — a
-    sign-split bilinear extension that is sound but **strictly looser**
-    than the 4-corner truth when entries of both operands straddle zero.
-    For separable bilinears (matmul, dot, tensordot, conv), a tight
-    per-element 4-corner alternative exists at K× memory + ~10×
-    throughput cost (custom kernel; see the cost analysis in commit
-    history). The current path is the documented portable choice.
+    Endpoint storage uses the sign-split extension in AutoBound §3.2.1.
+    Midpoint/radius contractions use a center product and a symmetric Rump
+    radius. Multi-term bounds can be wider than the exact interval hull.
 
     Set the env var ``JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=1``
     to silence, or use ``warnings.filterwarnings`` /
@@ -312,6 +270,17 @@ class ConservativeBilinearWarning(UserWarning):
 _SUPPRESS_CONSERVATIVE_BILINEAR_WARNING = bool(
     int(os.environ.get("JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING", "0"))
 )
+
+
+def _warn_conservative_bilinear():
+    if not _SUPPRESS_CONSERVATIVE_BILINEAR_WARNING:
+        warnings.warn(
+            "arbitrary_bilinear(assume_product=False) can widen an interval product. "
+            "For a single product per output, specify assume_product=True. "
+            "Set JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=1 to silence.",
+            category=ConservativeBilinearWarning,
+            stacklevel=3,
+        )
 
 
 def unary_interval_operator(unary_op: Callable[..., jax_NDArray], interval_arg: int = 0):
@@ -435,6 +404,12 @@ def subtract(a: IntervalInput, b: IntervalInput) -> IntervalInput:
 
 
 @_dispatch
+def sum_window(a: IntervalRep, fn: Callable, terms: int) -> IntervalRep:
+    """Apply a positive unit-weight window sum to an interval."""
+    return Interval(fn(a.lower), fn(a.upper))
+
+
+@_dispatch
 def apply_elementwise_fn(
     a: IntervalInput,
     fn: Callable[[jax_NDArray], jax_NDArray],
@@ -482,7 +457,7 @@ def arbitrary_product_bilinear(
 ) -> IntervalInput:
     """4-corner enumeration of `bilinear(a, b)`.
 
-    Each output entry must equal one product `x[I] * y[J]`. This includes
+    Each output entry must equal a fixed multiple of one product `x[I] * y[J]`. This includes
     outer products and contractions with total contracted extent one.
     For multi-term contractions use `arbitrary_bilinear(..., assume_product=False)`.
     Four joint corners can underestimate a sum of independently varying products.
@@ -526,63 +501,170 @@ def matrix_multiplication(
     a: IntervalInput,
     b: IntervalInput,
     *,
-    point_abs: jax_NDArray | None = None,
+    point_weights: jax_NDArray | None = None,
     **params: Any,
 ) -> IntervalInput:
-    """Point/interval contraction: three endpoint dots or two midpoint/radius dots.
-
-    Uses |fl(AB)-AB| <= gamma_n |A||B| (Rump, Fast Interval Matrix
-    Multiplication, section 2). Assumes full-precision round-to-nearest
-    products/accumulation and no underflow/overflow; reduced precision and
-    backend FTZ are not covered. Encloses the real product of stored inputs,
-    not every rounded implementation of that product.
-
-    The endpoint path below converts to midpoint/radius internally; native
-    midpoint/radius inputs dispatch to _midrad_matmul without that conversion.
-    With h=1-u, g=gamma_n, the raw radius r=max(fl(m-L),fl(U-m))
-    can underestimate by h. Thus R0 <= g*S/(1-g)+T/((1-g)*h).
-    Final endpoint rounding needs R >= (R0+u*abs(C))/h. Three positive
-    products and two additions lose at most h**3 on each expression path;
-    absorb all these factors into upward-rounded tracing-time constants.
-    FMA contraction only removes roundings. No runtime endpoint stepping.
-    """
+    """Contract point operands or use a native interval affine step."""
     if not isinstance(a, Interval) and not isinstance(b, Interval):
-        return jax.lax.dot_general(a, b, **params)  # type: ignore
+        return jax.lax.dot_general(a, b, **params)
     if isinstance(a, Interval) and isinstance(b, Interval):
         raise TypeError("matrix_multiplication requires at least one point operand")
-    interval_on_left = isinstance(a, Interval)
-    contract_axes = params["dimension_numbers"][0][0 if interval_on_left else 1]
-    # Normalize only the Python variables; preserve dot operand order, axes,
-    # precision and result layout. Both orientations share the error accounting.
-    dot = functools.partial(jax.lax.dot_general, **params)
-    if not interval_on_left:
-        a, b = b, a
-        dot = lambda x, y: jax.lax.dot_general(y, x, **params)
-    a = cast(Interval, a)
-    n = math.prod(a.lower.shape[d] for d in contract_axes)
-    dtype = np.dtype(a.lower.dtype)
-    u = Fraction(float(np.finfo(dtype).eps)) / 2
-    if 2 * n * u >= 1:
-        raise ValueError("Contraction too long for the rounding-error bound")
-    g, h = n * u / (1 - n * u), 1 - u
+    left = isinstance(a, Interval)
+    interval, point = (a, b) if left else (b, a)
+    axes = params["dimension_numbers"][0]
+    contraction = ContractionSpec(interval.shape, axes[0 if left else 1])
+    contraction.match(ContractionSpec(point.shape, axes[1 if left else 0]))
+    operand = _prepare_endpoints(interval, contraction)
+    return _prepared_endpoint_matmul(
+        operand, point, prepared_on_left=left, point_weights=point_weights, **params
+    )
 
-    def upper_constant(value):
-        rounded = dtype.type(float(value))
-        if Fraction(float(rounded)) < value:
-            rounded = np.nextafter(rounded, dtype.type(np.inf))
-        return jnp.asarray(rounded)
 
-    alpha = upper_constant(g / ((1 - g) * h**4))
-    beta = upper_constant(1 / ((1 - g) * h**5))
-    eta = upper_constant(u / h**4)
-    m = a.lower * 0.5 + a.upper * 0.5
-    r = jnp.maximum(m - a.lower, a.upper - m)
-    c = dot(m, b)
-    magnitude = _point_magnitude(b, point_abs)
-    s = dot(jnp.abs(m), magnitude)
-    t = dot(r, magnitude)
-    radius = (alpha * s + beta * t) + eta * jnp.abs(c)
-    return Interval(c - radius, c + radius)
+@dataclass(frozen=True)
+class ContractionSpec:
+    """Static operand shape and contracted axes in dot order."""
+
+    data_shape: tuple[int, ...]
+    axes: tuple[int, ...]
+
+    def __post_init__(self):
+        shape, axes = tuple(map(index, self.data_shape)), tuple(map(index, self.axes))
+        if len(set(axes)) != len(axes) or any(not 0 <= axis < len(shape) for axis in axes):
+            raise TypeError("Contracting dimensions must be distinct axes of the operand")
+        object.__setattr__(self, "data_shape", shape)
+        object.__setattr__(self, "axes", axes)
+
+    @property
+    def extents(self) -> tuple[int, ...]:
+        return tuple(self.data_shape[axis] for axis in self.axes)
+
+    @property
+    def size(self) -> int:
+        return math.prod(self.extents)
+
+    @property
+    def remaining_axes(self) -> tuple[int, ...]:
+        return tuple(axis for axis in range(len(self.data_shape)) if axis not in self.axes)
+
+    @property
+    def outer_shape(self) -> tuple[int, ...]:
+        return tuple(self.data_shape[axis] for axis in self.remaining_axes)
+
+    def match(self, other: "ContractionSpec") -> None:
+        if self.extents != other.extents:
+            raise TypeError(
+                "dot_general requires contracting dimensions to have the same shape, "
+                f"got {self.extents} and {other.extents}."
+            )
+
+
+@functools.partial(
+    jax.tree_util.register_dataclass, data_fields=("components",), meta_fields=("contraction",)
+)
+@dataclass(frozen=True)
+class EndpointMatmulOperand:
+    components: jax_NDArray
+    contraction: ContractionSpec
+
+
+def endpoint_matmul_padding(n: int, dtype: Any) -> float:
+    """Compute γ₃ₙ/(1−γ₃ₙ) using ordinary floating-point arithmetic."""
+    nu = 3 * n * (float(np.finfo(dtype).eps) / 2)
+    gamma = nu / (1 - nu)
+    return gamma / (1 - gamma)
+
+
+def _collapse_contraction(array, contraction):
+    order = contraction.remaining_axes + contraction.axes
+    return jnp.transpose(array, order).reshape(*contraction.outer_shape, contraction.size)
+
+
+def _prepare_endpoints(interval, contraction):
+    lo = _collapse_contraction(interval.lower, contraction)
+    hi = _collapse_contraction(interval.upper, contraction)
+    padding = endpoint_matmul_padding(contraction.size, lo.dtype)
+    q = jnp.asarray(padding, lo.dtype) * jnp.maximum(jnp.abs(lo), jnp.abs(hi))
+    return EndpointMatmulOperand(jnp.concatenate((lo, hi, q), axis=-1), contraction)
+
+
+def _endpoint_point_weights(point):
+    return jnp.maximum(point, 0), jnp.minimum(point, 0), jnp.abs(point)
+
+
+def _prepared_endpoint_matmul(operand, point, *, prepared_on_left, point_weights=None, **params):
+    """Contract the packed endpoint operand using the real-arithmetic padding model.
+
+    With a=max(abs(lo), abs(hi)) and q=γ₃ₙ/(1−γ₃ₙ)*a, disjoint supports
+    of W+ and W- bound the absolute dot terms by (a+q) @ abs(W).
+    Multiplying this by γ₃ₙ gives q @ abs(W) in real arithmetic. The
+    lower dot subtracts that padding and the upper dot adds it.
+
+    The 3n-term constant and max-endpoint scaling can widen the result
+    relative to the midpoint/radius n-term contractions. Floating-point
+    details, including rounding of the padding itself, are deferred.
+    """
+    contract, batch = params["dimension_numbers"]
+    i = 0 if prepared_on_left else 1
+    j = 1 - i
+    if operand.contraction.axes != tuple(contract[i]):
+        raise ValueError("Prepared operand contraction axes must match the consumer")
+    point_contraction = ContractionSpec(point.shape, contract[j])
+    operand.contraction.match(point_contraction)
+    if point_weights is None:
+        point_weights = _endpoint_point_weights(point)
+    plus, minus, magnitude = (_collapse_contraction(w, point_contraction) for w in point_weights)
+    batch_axes = tuple(
+        tuple(axis - builtins.sum(c < axis for c in contract[k]) for axis in batch[k])
+        for k in (0, 1)
+    )
+    axes = [0, 0]
+    axes[i] = operand.components.ndim - 1
+    axes[j] = plus.ndim - 1
+    params = dict(params, dimension_numbers=((tuple(axes[:1]), tuple(axes[1:])), batch_axes))
+
+    def dot(first, second, padding):
+        weights = jnp.concatenate((first, second, padding), axis=-1)
+        args = (operand.components, weights) if prepared_on_left else (weights, operand.components)
+        return jax.lax.dot_general(*args, **params)
+
+    return Interval(dot(plus, minus, -magnitude), dot(minus, plus, magnitude))
+
+
+def _direct_bilinear(bilinear, a, b):
+    """Recognize a bare multiply or dot, including its standard JIT wrappers."""
+    jaxpr = jax.make_jaxpr(bilinear)(a, b).jaxpr
+    while len(jaxpr.eqns) == 1:
+        eqn = jaxpr.eqns[0]
+        if eqn.invars != jaxpr.invars or eqn.outvars != jaxpr.outvars:
+            break
+        if eqn.primitive in (jax.lax.mul_p, jax.lax.dot_general_p):
+            return eqn
+        if eqn.primitive.name != "jit":
+            break
+        jaxpr = eqn.params["jaxpr"].jaxpr
+    return None
+
+
+def _sign_split_bilinear(a, b, bilinear):
+    """Theorem 3 of autobounds.pdf, §3.2.1, for nonnegative bilinear weights.
+
+    Floating-point cancellation can make the summed bounds miss the exact result.
+    """
+    al, au = endpoints(a)
+    bl, bu = endpoints(b)
+    a_pos_lo, a_pos_hi = jnp.maximum(al, 0), jnp.maximum(au, 0)
+    a_neg_lo, a_neg_hi = jnp.minimum(al, 0), jnp.minimum(au, 0)
+    b_pos_lo, b_pos_hi = jnp.maximum(bl, 0), jnp.maximum(bu, 0)
+    b_neg_lo, b_neg_hi = jnp.minimum(bl, 0), jnp.minimum(bu, 0)
+    lower_terms = (
+        bilinear(a_pos_lo, b_pos_lo), bilinear(a_pos_hi, b_neg_lo),
+        bilinear(a_neg_lo, b_pos_hi), bilinear(a_neg_hi, b_neg_hi),
+    )
+    upper_terms = (
+        bilinear(a_pos_hi, b_pos_hi), bilinear(a_neg_hi, b_pos_lo),
+        bilinear(a_pos_lo, b_neg_hi), bilinear(a_neg_lo, b_neg_lo),
+    )
+    return Interval(jnp.stack(lower_terms).sum(axis=0), jnp.stack(upper_terms).sum(axis=0))
 
 
 @_dispatch
@@ -593,79 +675,23 @@ def arbitrary_bilinear(
     bilinear: Callable[[jax_NDArray, jax_NDArray], jax_NDArray],
     assume_product: bool,
 ) -> IntervalInput:
-    """Arbitrary bilinear operation.
+    """Enclose a bilinear map over point or interval operands.
 
-    With ``assume_product=False`` AND both operands as intervals, this
-    runs the Theorem-3 sign-split bilinear extension (autobounds.pdf
-    §3.2.1) — a sound but **conservative** bound that may be strictly
-    looser than 4-corner truth when entries straddle zero. A
-    `ConservativeBilinearWarning` is emitted at trace time (once per
-    JIT specialization) so accidental routing through this path is
-    visible. Suppress via the env var
-    ``JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=1`` or
-    `warnings.filterwarnings` if intentional.
+    With assume_product=True, each output must be a fixed multiple of one
+    product of input entries. With assume_product=False, the bilinear map must
+    have nonnegative weights. Endpoint storage uses the sign-split extension.
+    Midpoint/radius storage requires a direct multiply or dot for this route
+    and uses Rump's symmetric bound for contractions. Multi-term bounds can
+    be conservative, and two interval operands emit ConservativeBilinearWarning
+    once per trace when assume_product=False.
     """
     if assume_product:
         return arbitrary_product_bilinear(a, b, bilinear)
-    else:
-        # Warn at trace time when the conservative interval×interval
-        # path actually fires. (Mixed array/interval routes through the
-        # `binary_interval_operator` decorator's tighter path; arrays-only
-        # is exact via direct bilinear application.)
-        if (
-            not _SUPPRESS_CONSERVATIVE_BILINEAR_WARNING
-            and isinstance(a, Interval)
-            and isinstance(b, Interval)
-        ):
-            warnings.warn(
-                "arbitrary_bilinear(assume_product=False) on two "
-                "interval operands uses the Theorem-3 sign-split bound "
-                "(autobounds.pdf §3.2.1). Result is conservative when "
-                "entries straddle zero — strictly looser than 4-corner "
-                "truth in that regime. If each output is a single "
-                "product of operand entries, pass "
-                "assume_product=True for an exact bound. Set "
-                "JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=1 "
-                "to silence.",
-                category=ConservativeBilinearWarning,
-                stacklevel=2,
-            )
-
-        def positive_and_negative_parts(x: jax_NDArray) -> Interval:
-            return Interval(jnp.where(x > 0, x, 0.0), jnp.where(x < 0, x, 0.0))
-
-        @binary_interval_operator(binary_op=bilinear)
-        def bilinear_fn(a: IntervalInput, b: IntervalInput) -> IntervalInput:
-            """Bilinear function."""
-            a = cast(Interval, a)
-            b = cast(Interval, b)
-            u_pos_neg = positive_and_negative_parts(a.lower)
-            v_pos_neg = positive_and_negative_parts(a.upper)
-            w_pos_neg = positive_and_negative_parts(b.lower)
-            x_pos_neg = positive_and_negative_parts(b.upper)
-
-            # didn't come up with a nicer way to write this...
-            min_val = jnp.array(
-                [
-                    bilinear(u_pos_neg.lower, w_pos_neg.lower),
-                    bilinear(v_pos_neg.lower, w_pos_neg.upper),
-                    bilinear(u_pos_neg.upper, x_pos_neg.lower),
-                    bilinear(v_pos_neg.upper, x_pos_neg.upper),
-                ]
-            ).sum(axis=0)
-
-            max_val = jnp.array(
-                [
-                    bilinear(v_pos_neg.lower, x_pos_neg.lower),
-                    bilinear(v_pos_neg.upper, w_pos_neg.lower),
-                    bilinear(u_pos_neg.lower, x_pos_neg.upper),
-                    bilinear(u_pos_neg.upper, w_pos_neg.upper),
-                ]
-            ).sum(axis=0)
-
-            return Interval(min_val, max_val)
-
-        return bilinear_fn(a, b)
+    if not isinstance(a, Interval) and not isinstance(b, Interval):
+        return bilinear(a, b)
+    if isinstance(a, Interval) and isinstance(b, Interval):
+        _warn_conservative_bilinear()
+    return _sign_split_bilinear(a, b, bilinear)
 
 
 @overload
@@ -760,13 +786,55 @@ def zeros_like_interval(a: IntervalInput) -> IntervalRep:
     return Interval(jnp.zeros(a.shape), jnp.zeros(a.shape))
 
 
+def _odd_reflection_pad(a, pad_width, mode):
+    """Apply odd reflection using native interval arithmetic for 2*edge - mirror."""
+    widths = np.broadcast_to(np.asarray(pad_width), (a.ndim, 2))
+    if not np.issubdtype(widths.dtype, np.integer) or np.any(widths < 0):
+        raise ValueError("pad_width must contain nonnegative integers")
+
+    for axis, pair in enumerate(widths):
+        size = a.shape[axis]
+        if not any(pair):
+            continue
+        if size == 0:
+            raise ValueError(f"Cannot apply {mode!r} padding to empty axis")
+        if size == 1:
+            edge_width = tuple(tuple(pair) if i == axis else (0, 0) for i in range(a.ndim))
+            a = map_structure(lambda x: jnp.pad(x, edge_width, "edge"), a)
+            continue
+
+        def flip(x):
+            return map_structure(lambda component: jnp.flip(component, axis), x)
+
+        offset = int(mode == "reflect")
+        axis_prefix = (slice(None),) * axis
+        edge_index = axis_prefix + (slice(1),)
+        for after, remaining in enumerate(pair):
+            if not remaining:
+                continue
+            if after:
+                a = flip(a)
+            while remaining:
+                count = min(remaining, size - offset)
+                edge = a[edge_index]
+                mirror_index = axis_prefix + (slice(offset, offset + count),)
+                reflected = subtract(add(edge, edge), flip(a[mirror_index]))
+                a = concatenate((reflected, a), axis=axis)
+                remaining -= count
+            if after:
+                a = flip(a)
+    return a
+
+
 @_dispatch
 @unary_interval_operator(unary_op=jnp.pad)
 def pad(
     a: IntervalInput, pad_width: Sequence[int], mode: str = "constant", **kwargs: Any
 ) -> IntervalInput:
-    """Interval pad."""
+    """Interval pad. A callable mode must preserve endpoint order."""
     a = cast(Interval, a)
+    if mode in ("reflect", "symmetric") and kwargs == {"reflect_type": "odd"}:
+        return _odd_reflection_pad(a, pad_width, mode)
     lower_padded = jnp.pad(a.lower, pad_width, mode, **kwargs)
     upper_padded = jnp.pad(a.upper, pad_width, mode, **kwargs)
     return Interval(lower_padded, upper_padded)
@@ -1081,7 +1149,11 @@ def at_add(a: IntervalInput, indices: IndexInput, values: Numeric | IntervalInpu
 
 
 class _EndpointBackend:
-    """Existing endpoint kernels; all floating-point formulas are unchanged."""
+    """Interval arithmetic with explicit lower and upper storage."""
+
+    prepare_point = staticmethod(_endpoint_point_weights)
+    prepared_operand_type = EndpointMatmulOperand
+    prepared_matmul = staticmethod(_prepared_endpoint_matmul)
 
     @staticmethod
     def warp_codec():
@@ -1224,7 +1296,7 @@ def _midrad_multiply(a, b):
     meta_fields=("contraction_size",),
 )
 @dataclass(frozen=True)
-class PreparedMatmulOperand:
+class MidpointRadiusMatmulOperand:
     """M and Q=alpha*abs(M)+beta*R for one contraction; NOT an interval."""
 
     midpoint: jax_NDArray
@@ -1253,12 +1325,12 @@ def _point_magnitude(point, magnitude):
     return magnitude
 
 
-def prepared_matmul(
-    a: PreparedMatmulOperand,
+def _prepared_midrad_matmul(
+    a: MidpointRadiusMatmulOperand,
     b: jax_NDArray,
     *,
     prepared_on_left: bool = True,
-    point_abs: jax_NDArray | None = None,
+    point_weights: jax_NDArray | None = None,
     **params: Any,
 ) -> MidpointRadius:
     """Consume a prepared operand with native dot_general, returning a completed interval.
@@ -1281,10 +1353,10 @@ def prepared_matmul(
             else jax.lax.dot_general(y, x, **params)
         )
 
-    return MidpointRadius(dot(a.midpoint, b), dot(a.radius_operand, _point_magnitude(b, point_abs)))
+    return MidpointRadius(dot(a.midpoint, b), dot(a.radius_operand, _point_magnitude(b, point_weights)))
 
 
-def _midrad_matmul(a, b, *, point_abs=None, **params):
+def _midrad_matmul(a, b, *, point_weights=None, **params):
     if isinstance(a, MidpointRadius) and isinstance(b, MidpointRadius):
         raise TypeError("matrix_multiplication requires at least one point operand")
     left = isinstance(a, MidpointRadius)
@@ -1292,9 +1364,13 @@ def _midrad_matmul(a, b, *, point_abs=None, **params):
         a, b = b, a
     axes = params["dimension_numbers"][0][0 if left else 1]
     n = math.prod(a.shape[d] for d in axes)
+    prepared = _prepare_midrad(a, n)
+    return _prepared_midrad_matmul(prepared, b, prepared_on_left=left, point_weights=point_weights, **params)
+
+
+def _prepare_midrad(a: MidpointRadius, n: int) -> MidpointRadiusMatmulOperand:
     alpha, beta = midpoint_radius_matmul_factors(n, a.dtype)
-    prepared = PreparedMatmulOperand(a.midpoint, alpha * jnp.abs(a.midpoint) + beta * a.radius, n)
-    return prepared_matmul(prepared, b, prepared_on_left=left, point_abs=point_abs, **params)
+    return MidpointRadiusMatmulOperand(a.midpoint, alpha * jnp.abs(a.midpoint) + beta * a.radius, n)
 
 
 def _midrad_endpoint_operation(operation, *args, **kwargs):
@@ -1312,7 +1388,92 @@ def _midrad_endpoint_operation(operation, *args, **kwargs):
     return _midrad_from_endpoints(*endpoints(result)) if is_interval(result) else result
 
 
+def _midrad_pad(a, pad_width, mode="constant", **kwargs):
+    """Pad by a constant, copying elements, or reflecting intervals natively."""
+    if mode == "constant":
+        return MidpointRadius(
+            jnp.pad(a.midpoint, pad_width, mode, **kwargs),
+            jnp.pad(a.radius, pad_width, mode),
+        )
+    if mode in ("edge", "wrap", "empty") or (
+        mode in ("reflect", "symmetric") and kwargs.get("reflect_type", "even") == "even"
+    ):
+        return map_structure(lambda x: jnp.pad(x, pad_width, mode, **kwargs), a)
+    if mode in ("reflect", "symmetric") and kwargs == {"reflect_type": "odd"}:
+        return _odd_reflection_pad(a, pad_width, mode)
+    raise ValueError(f"Unsupported midpoint/radius pad mode or options: {mode!r}")
+
+
+def _midrad_segment_sum(a, segment_ids, num_segments, indices_are_sorted=False, unique_indices=False):
+    """Accumulate each segment with the same corrected addition as interval sum."""
+    initial = _midrad_point(jnp.zeros((num_segments, *a.shape[1:]), dtype=a.dtype))
+
+    def accumulate(total, item):
+        index, value = item
+        # segment_sum drops indices outside [0, num_segments).
+        if num_segments:
+            total = jax.lax.cond(
+                (0 <= index) & (index < num_segments),
+                lambda x: _MidpointRadiusBackend.at_set(x, index, _midrad_add(x[index], value)),
+                lambda x: x,
+                total,
+            )
+        return total, None
+
+    return jax.lax.scan(accumulate, initial, (segment_ids, a))[0]
+
+
+def _midrad_interval_dot(a, b, **params):
+    """Rump's midpoint-radius product with the prepared matmul error factors.
+
+    Group the radius from Rump, Fast Interval Matrix Multiplication, §4.3,
+    equation (4.15), as (|Ma| + Ra) Rb + Ra |Mb|. Put the center-dot
+    error term in the second contraction. Each positive dot has at most two
+    operand roundings, as in the prepared point contraction. Use gamma_(n+1)
+    to cover the final radius addition too: (1 - gamma_n)(1 - u) is at least
+    1 - gamma_(n+1). The full-precision finite arithmetic assumptions of the
+    prepared matmul apply.
+    """
+    axes = params["dimension_numbers"][0][0]
+    n = math.prod(a.shape[axis] for axis in axes)
+    alpha, beta = midpoint_radius_matmul_factors(n + 1, a.dtype)
+
+    def dot(x, y):
+        return jax.lax.dot_general(x, y, **params)
+
+    magnitude_a = jnp.abs(a.midpoint)
+    radius_b = dot(magnitude_a + a.radius, beta * b.radius)
+    radius_a = dot(alpha * magnitude_a + beta * a.radius, jnp.abs(b.midpoint))
+    return MidpointRadius(dot(a.midpoint, b.midpoint), radius_a + radius_b)
+
+
+@functools.partial(jax.jit, static_argnames=("bilinear", "assume_product"))
+def _midrad_bilinear(a, b, bilinear, assume_product):
+    a_interval, b_interval = isinstance(a, MidpointRadius), isinstance(b, MidpointRadius)
+    direct = _direct_bilinear(
+        bilinear, a.midpoint if a_interval else a, b.midpoint if b_interval else b
+    )
+    if direct is not None:
+        if not assume_product and a_interval and b_interval:
+            _warn_conservative_bilinear()
+        if direct.primitive is jax.lax.mul_p:
+            return _midrad_multiply(a, b)
+        if a_interval and b_interval:
+            return _midrad_interval_dot(a, b, **direct.params)
+        return _midrad_matmul(a, b, **direct.params)
+    if assume_product:
+        return _midrad_endpoint_operation(arbitrary_product_bilinear, a, b, bilinear)
+    raise TypeError(
+        "Midpoint/radius bilinear maps with assume_product=False require a direct multiply or dot"
+    )
+
+
 class _MidpointRadiusBackend:
+    prepare_point = staticmethod(jnp.abs)
+
+    prepared_operand_type = MidpointRadiusMatmulOperand
+    prepared_matmul = staticmethod(_prepared_midrad_matmul)
+
     @staticmethod
     def warp_codec():
         from .warp_kernels.common.io.intervals import MIDPOINT_RADIUS_CODEC
@@ -1395,12 +1556,41 @@ class _MidpointRadiusBackend:
 
     @staticmethod
     def power(a, exponent):
-        if isinstance(exponent, Integral):
-            if exponent == 0:
-                return _midrad_point(jnp.ones_like(a.midpoint))
-            if exponent == 1:
-                return a
-        return _midrad_endpoint_operation(power, a, exponent)
+        if not isinstance(exponent, Integral) or exponent < 0:
+            return _midrad_endpoint_operation(power, a, exponent)
+        if exponent == 0:
+            return _midrad_point(jnp.ones_like(a.midpoint))
+        if exponent == 1:
+            return a
+
+        # For t=abs(m), split (t+r)^n into even and odd powers of r.
+        # Multiplying two such splits preserves this parity algebra. Their
+        # sum and difference are the endpoint powers before sign restoration.
+        def combine(left, right):
+            c, r = left
+            d, s = right
+            return (
+                _midrad_add(_midrad_multiply(c, d), _midrad_multiply(r, s)),
+                _midrad_add(_midrad_multiply(c, s), _midrad_multiply(r, d)),
+            )
+
+        base = _midrad_point(jnp.abs(a.midpoint)), _midrad_point(a.radius)
+        terms = base
+        for bit in bin(exponent)[3:]:
+            terms = combine(terms, terms)
+            if bit == "1":
+                terms = combine(terms, base)
+        center, radius = terms
+        radius_hi = _add_endpoint(radius.midpoint, radius.radius, True)
+        spread = _add_endpoint(radius_hi, center.radius, True)
+        if exponent % 2:
+            return MidpointRadius(jnp.copysign(center.midpoint, a.midpoint), spread)
+        crosses_zero = jnp.abs(a.midpoint) <= a.radius
+        half_upper = _add_endpoint(center.midpoint, spread, True) * 0.5
+        return MidpointRadius(
+            jnp.where(crosses_zero, half_upper, center.midpoint),
+            jnp.where(crosses_zero, half_upper, spread),
+        )
 
     reciprocal = staticmethod(functools.partial(_midrad_endpoint_operation, reciprocal))
 
@@ -1419,284 +1609,25 @@ class _MidpointRadiusBackend:
             lambda x, y, z: jnp.where(a_inside, x, jnp.where(b_inside, y, z)), a, b, result
         )
 
-    # These algorithms inherently use endpoints or an opaque caller function.
-    pad = staticmethod(functools.partial(_midrad_endpoint_operation, pad))
-    segment_sum = staticmethod(functools.partial(_midrad_endpoint_operation, segment_sum))
+    @staticmethod
+    def sum_window(a, fn, terms):
+        midpoint = fn(a.midpoint)
+        if terms <= 1:
+            return MidpointRadius(midpoint, fn(a.radius))
+        alpha, beta = midpoint_radius_matmul_factors(terms - 1, midpoint.dtype)
+        error = _multiply_bounds(alpha, fn(jnp.abs(a.midpoint))).upper
+        radius = _multiply_bounds(beta, fn(a.radius)).upper
+        return MidpointRadius(midpoint, _add_endpoint(radius, error, True))
+
+    pad = staticmethod(_midrad_pad)
+    segment_sum = staticmethod(_midrad_segment_sum)
     apply_elementwise_fn = staticmethod(
         functools.partial(_midrad_endpoint_operation, apply_elementwise_fn)
     )
     arbitrary_product_bilinear = staticmethod(
-        functools.partial(_midrad_endpoint_operation, arbitrary_product_bilinear)
+        functools.partial(_midrad_bilinear, assume_product=True)
     )
-    arbitrary_bilinear = staticmethod(
-        functools.partial(_midrad_endpoint_operation, arbitrary_bilinear)
-    )
+    arbitrary_bilinear = staticmethod(_midrad_bilinear)
 
 
 register_interval_backend(MidpointRadius, _MidpointRadiusBackend())
-
-
-def _scalar_radius_cast(radius, dtype):
-    """Cast a scalar radius without decreasing its represented magnitude."""
-    rounded = radius.astype(dtype)
-    if jnp.issubdtype(radius.dtype, jnp.floating) and jnp.issubdtype(dtype, jnp.floating):
-        rounded = _step_endpoint(rounded, rounded.astype(radius.dtype) < radius, True)
-    return rounded
-
-
-def scalar_radius_expand(a: ScalarRadius) -> MidpointRadius:
-    """Aligned native view, without an endpoint conversion or numerical change."""
-    return MidpointRadius(a.midpoint, jnp.broadcast_to(a.radius, a.shape))
-
-
-def scalar_radius_compact(a: MidpointRadius, *, vector_axis=-1) -> ScalarRadius:
-    """Enclose aligned radii by their maximum along only the vector axis.
-
-    Use vector_axis=None for scalar-valued query/coefficient batches. This
-    grouping is explicit: no batch or coefficient reduction is performed.
-    """
-    m, r = a.midpoint, jnp.broadcast_to(a.radius, a.shape)
-    if not m.ndim:
-        vector_axis = None
-    if vector_axis is not None:
-        vector_axis = vector_axis % m.ndim - m.ndim
-        r = jnp.max(r, axis=vector_axis, keepdims=True, initial=0)
-    return ScalarRadius(m, r, vector_axis)
-
-
-def _scalar_point(x):
-    if isinstance(x, ScalarRadius):
-        return x
-    x = jnp.asarray(x)
-    shape = (*x.shape[:-1], 1) if x.ndim else ()
-    return ScalarRadius(x, jnp.zeros(shape, x.dtype))
-
-
-def _scalar_axis(args, shape):
-    grouped = [a.vector_axis for a in args if isinstance(a, ScalarRadius) and a.ndim]
-    axes = [a for a in grouped if a is not None]
-    # Ungrouped scalar-output batches must remain independent even when a
-    # point operand broadcasts over them.
-    if not shape:
-        return None
-    if not grouped:
-        return -1
-    if not axes or any(a is None for a in grouped):
-        return None
-    return axes[0] if all(a == axes[0] for a in axes) and -axes[0] <= len(shape) else None
-
-
-def _scalar_native(operation, *args, **kwargs):
-    expanded = tuple(scalar_radius_expand(a) if isinstance(a, ScalarRadius) else a for a in args)
-    expanded_kw = {
-        k: scalar_radius_expand(v) if isinstance(v, ScalarRadius) else v for k, v in kwargs.items()
-    }
-    result = operation(*expanded, **expanded_kw)
-    if not isinstance(result, MidpointRadius):
-        return result
-    return scalar_radius_compact(result, vector_axis=_scalar_axis(args, result.shape))
-
-
-def _scalar_radius_matmul_factors(n: int, dtype: Any) -> tuple[float, float]:
-    """midpoint_radius_matmul_factors with one more rounding: the final product."""
-    u = Fraction(float(np.finfo(dtype).eps)) / 2
-    if n < 0 or 2 * n * u >= 1:
-        raise ValueError("Contraction length outside the rounding-error bound")
-    g, h = n * u / (1 - n * u), 1 - u
-    return (
-        float(_upper_scalar(g / ((1 - g) * h**3), dtype)),
-        float(_upper_scalar(1 / ((1 - g) * h**3), dtype)),
-    )
-
-
-def _scalar_radius_contraction(a: ScalarRadius, b, point_abs, params) -> ScalarRadius:
-    """Contract a's compact vector axis with point b, without a radius GEMM.
-
-    prepared_matmul needs rho_j >= (g*abs(M) + R) @ abs(W) per output j. R is
-    one value r along the contracted vector, so after compaction over j
-
-        max_j ((g*abs(M) + R) @ abs(W))_j <= (g*max abs(M) + r) * c,
-        c = max_j sum_i abs(W_ij),
-
-    exact in the r term; only the rounding term uses max abs(M). With
-    Q = fl(alpha*max abs(M) + beta*r) >= h**2*(...), C = fl(c) >= (1-g)*c
-    (nonnegative sums) and fl(Q*C) >= h*Q*C, the factors
-    alpha >= g/((1-g)*h**3) and beta >= 1/((1-g)*h**3) cover it. Same
-    full-precision RN, finite, no-underflow assumptions as prepared_matmul.
-    """
-    (contract_a, contract_b), _ = params["dimension_numbers"]
-    axis = contract_a[0]
-    alpha, beta = _scalar_radius_matmul_factors(a.shape[axis], a.dtype)
-    midpoint = jax.lax.dot_general(a.midpoint, b, **params)
-    magnitude = jnp.max(jnp.abs(a.midpoint), axis=axis, keepdims=True)
-    q = jnp.squeeze(alpha * magnitude + beta * a.radius, axis)
-    column = jnp.max(jnp.sum(_point_magnitude(b, point_abs), axis=contract_b))
-    radius = (q * column).reshape(q.shape + (1,) * (midpoint.ndim - q.ndim))
-    # dot_general puts b's free axes last; the vector regroups along the last one.
-    return ScalarRadius(midpoint, jnp.broadcast_to(radius, (*midpoint.shape[:-1], 1)), -1)
-
-
-class _ScalarRadiusBackend:
-    """Native midpoint/radius arithmetic followed by vector-local compression.
-
-    Arithmetic inherits the corrected midpoint/radius formulas and their
-    documented finite-normal RN assumptions. Structural transforms expand
-    radii temporarily, preserving selection semantics before compression.
-    """
-
-    @staticmethod
-    def warp_codec():
-        from .warp_kernels.common.io.intervals import SCALAR_RADIUS_CODEC
-
-        return SCALAR_RADIUS_CODEC
-
-    @staticmethod
-    def from_endpoints(lo, hi):
-        return scalar_radius_compact(_midrad_from_endpoints(lo, hi))
-
-    from_point = staticmethod(_scalar_point)
-
-    @staticmethod
-    def endpoints(a):
-        return _midrad_endpoints(scalar_radius_expand(a))
-
-    @staticmethod
-    def map_structure(fn, *intervals):
-        midpoint = fn(*(a.midpoint for a in intervals))
-        radius = fn(*(jnp.broadcast_to(a.radius, a.shape) for a in intervals))
-        # An opaque callable does not identify where it moved the vector
-        # axis. Keep all output entries independent; callers with known layout
-        # can explicitly compact along their output feature axis afterward.
-        return scalar_radius_compact(MidpointRadius(midpoint, radius), vector_axis=None)
-
-    @staticmethod
-    def negative(a):
-        return ScalarRadius(-a.midpoint, a.radius, a.vector_axis)
-
-    @staticmethod
-    def zeros(shape, dtype=None):
-        return _scalar_point(jnp.zeros(shape, dtype))
-
-    @staticmethod
-    def zeros_like(a):
-        return jnp.zeros_like(a.midpoint)
-
-    @staticmethod
-    def ones_like(a):
-        return jnp.ones_like(a.midpoint)
-
-    @staticmethod
-    def zeros_like_interval(a):
-        return ScalarRadius(jnp.zeros_like(a.midpoint), jnp.zeros_like(a.radius), a.vector_axis)
-
-    @staticmethod
-    def sum(a, axis=None, keepdims=False):
-        result = _sum_interval(scalar_radius_expand(a), axis, keepdims)
-        vector_axis = a.vector_axis
-        if vector_axis is not None:
-            axes = (
-                tuple(range(a.ndim))
-                if axis is None
-                else ((axis,) if isinstance(axis, int) else tuple(axis))
-            )
-            axes = tuple(i % a.ndim for i in axes)
-            old = vector_axis % a.ndim
-            if old in axes:
-                vector_axis = None
-            elif not keepdims:
-                vector_axis = old - len([i for i in axes if i < old]) - result.ndim
-        return scalar_radius_compact(result, vector_axis=vector_axis)
-
-    @staticmethod
-    def prod(a, axis=0, unroll=True):
-        result = _MidpointRadiusBackend.prod(scalar_radius_expand(a), axis, unroll)
-        old = a.vector_axis
-        if old is not None:
-            old = old % a.ndim
-            reduced = axis % a.ndim
-            old = None if old == reduced else old - (reduced < old) - result.ndim
-        return scalar_radius_compact(result, vector_axis=old)
-
-    @staticmethod
-    def matrix_multiplication(a, b, *, point_abs=None, **params):
-        (contract_a, _), batches = params["dimension_numbers"]
-        if (
-            isinstance(a, ScalarRadius)
-            and not isinstance(b, ScalarRadius)
-            and a.vector_axis is not None
-            and contract_a == (a.vector_axis % a.ndim,)
-            and batches == ((), ())
-            and b.ndim > len(params["dimension_numbers"][0][1])
-        ):
-            return _scalar_radius_contraction(a, b, point_abs, params)
-        expanded_a = scalar_radius_expand(a) if isinstance(a, ScalarRadius) else a
-        expanded_b = scalar_radius_expand(b) if isinstance(b, ScalarRadius) else b
-        result = _midrad_matmul(expanded_a, expanded_b, point_abs=point_abs, **params)
-        # Track the grouped vector through dot_general's documented output
-        # order: batch dimensions, free lhs dimensions, free rhs dimensions.
-        contracted, batches = params["dimension_numbers"]
-        operands = (a, b)
-        free = [
-            tuple(i for i in range(x.ndim) if i not in contracted[k] and i not in batches[k])
-            for k, x in enumerate(operands)
-        ]
-        grouped_axis = None
-        for k, x in enumerate(operands):
-            if not isinstance(x, ScalarRadius) or x.vector_axis is None:
-                continue
-            old = x.vector_axis % x.ndim
-            if old in free[k]:
-                grouped_axis = len(batches[0]) + (len(free[0]) if k else 0) + free[k].index(old)
-            elif old in contracted[k] and free[1 - k]:
-                other = 1 - k
-                grouped_axis = (
-                    len(batches[0]) + (len(free[0]) if other else 0) + len(free[other]) - 1
-                )
-        return scalar_radius_compact(result, vector_axis=grouped_axis)
-
-    @staticmethod
-    def at_set(a, indices, values):
-        a = _scalar_point(a)
-        axis = a.vector_axis
-        values = (
-            scalar_radius_expand(values)
-            if isinstance(values, ScalarRadius)
-            else _midrad_point(values)
-        )
-        result = _MidpointRadiusBackend.at_set(scalar_radius_expand(a), indices, values)
-        return scalar_radius_compact(result, vector_axis=axis)
-
-    @staticmethod
-    def at_add(a, indices, values):
-        a = _scalar_point(a)
-        values = scalar_radius_expand(values) if isinstance(values, ScalarRadius) else values
-        result = _MidpointRadiusBackend.at_add(scalar_radius_expand(a), indices, values)
-        return scalar_radius_compact(result, vector_axis=a.vector_axis)
-
-    @staticmethod
-    def append(a, b, axis=0):
-        return concatenate((_scalar_point(a), _scalar_point(b)), axis)
-
-
-for _name in (
-    "add",
-    "subtract",
-    "multiply",
-    "multiply_points",
-    "multiply_interval_by_point",
-    "power",
-    "reciprocal",
-    "intersect",
-    "pad",
-    "segment_sum",
-    "apply_elementwise_fn",
-    "arbitrary_product_bilinear",
-    "arbitrary_bilinear",
-):
-    setattr(
-        _ScalarRadiusBackend,
-        _name,
-        staticmethod(functools.partial(_scalar_native, getattr(_MidpointRadiusBackend, _name))),
-    )
-
-register_interval_backend(ScalarRadius, _ScalarRadiusBackend())

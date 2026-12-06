@@ -36,7 +36,7 @@ Otherwise it evaluates the composed enclosure over `X`.
 
 Compositions use the mathematical helpers in `composition/nodes.py` and
 primitive-specific helpers. They restore the input interval representation,
-including compact scalar radii. Use the compiled native JAX value and JVP
+Use the compiled native JAX value and JVP
 rule as the fixed-coefficient reference.
 
 Primitive packages keep scalar numerics and degree declarations in

@@ -74,6 +74,7 @@ if WORKER_FLAG in sys.argv:
             precision_mode=precision_mode,
             composition_implementation=implementation,
             composition_algorithm="specialized" if use_warp else "generic",
+            interval_representation="endpoints",
         )
         x0 = jnp.array([0.1, -0.05, 0.2], dtype=storage_dt)
         ts = jnp.array(0.05, dtype=storage_dt)

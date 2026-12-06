@@ -71,7 +71,7 @@ def warp_batch(group: ScalarGroup, centers, lower, upper):
     dtype = wp.float32 if group.dtype == "float32" else wp.float64
     spec = PRIMITIVES[group.primitive]
     assert spec.primitive is not None
-    kernel = build_enclosure_kernel(spec.primitive, dtype, group.degree, params=spec.params)
+    kernel = build_enclosure_kernel(spec.primitive, dtype, group.degree, params=spec.params, interval_representation="endpoints")
     n = len(centers)
     inputs = [wp.array(x, dtype=dtype, device="cuda:0") for x in (centers, lower, upper)]
     outputs = [

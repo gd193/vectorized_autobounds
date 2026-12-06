@@ -60,8 +60,10 @@ candidate selection and interval arithmetic.
 Composition launches support monomial inputs in dimensions 1–3. One builder
 reads the inputs into registers, applies an affine epilogue when requested,
 calls the composition, and writes the enclosure. The caller can request the
-range output buffer. Bias fusion supports all composition codecs. Prepared
-dot output requires MidpointRadius storage.
+range output buffer. The plan carries the operand shape and ordered axes for a
+prepared dot. Both codecs use the resulting contraction size. The packed writer
+also uses the axis order to store the three endpoint blocks with the contraction
+axis innermost.
 
 ## Composition I/O
 
@@ -72,19 +74,13 @@ axes of coefficient-major buffers for the launch. Coefficient padding,
 slicing and broadcasting stay out of the JAX adapter.
 
 Builders canonicalize the flattened batch count, Warp dtype, interval codec,
-stored layout and active compact-storage arguments before caching. The
+stored layout before caching. The
 builder binds only active FFI buffers, including optional bias, supplied range
 and image buffers. The range reader maps broadcast dimensions to stored
 columns, so a scalar or per-feature range crosses FFI at its stored size.
 Fixed-only inputs have no interval input buffers.
 
-Results follow the input interval representation. For vector `ScalarRadius`
-storage, midpoints retain the feature axis while radii keep a singleton feature
-axis. A thread reduces output radii over the feature vector at the final store,
-and the codec reads compact radii directly. Scalar outputs use aligned radii.
-Standalone `build_enclosure_kernel` accepts
-`interval_representation="scalar_radius", vector_features=H`; launch `N/H`
-threads for `N` centers.
+Results follow the input interval representation.
 
 ## Register stages: products and box ranges
 
@@ -104,7 +100,8 @@ for many boxes).
 - `range_stage` (`polynomial_range_function`, the algorithm of JAX `eval`):
   `polynomial_range`, degrees 1–3, dimensions 1–3, optionally [B, D] boxes.
   Selected through `mixed_polynomials_arithmetic.range_over_box`, which raises
-  for unsupported polynomials under a Warp implementation.
+  for unsupported polynomials under a Warp implementation. The box and
+  coefficients use the same codec, as in composition.
 
 ## Adding an enclosure or embedding a thread
 
@@ -130,7 +127,7 @@ interleaved top endpoints and the box from its lower and upper vectors.
 and `real_root_function(dtype, degree, lower_open)` fuse ray restriction and
 degree 1/2/3 real-root candidates through
 `jnp_bounds.polynomial_roots.ray_envelope_roots(..., implementation="warp")`.
-Dimensions 1–3, f32/f64, endpoint/midpoint-radius/scalar-radius storage, all-fixed polynomials
+Dimensions 1–3, f32/f64, endpoint and midpoint/radius storage, all-fixed polynomials
 and outer vmap are supported. Only the top degree has interval coefficients.
 Cubic solving selects a largest-magnitude Cardano/trigonometric candidate,
 polishes it and deflates to recover small roots. Repeated roots, exact degree
@@ -153,10 +150,6 @@ external kernels. The `build_ray_roots_kernel`, `build_cubic_bound_kernel` and
 FFI-allocated outputs; `False` returns a raw Warp kernel using stride-aware I/O.
 Ray polynomial inputs use `coefficient_reader` and the registered interval codec;
 scalar, vector and result buffers use `array_reader` and `array_writer`.
-For scalar-radius ray inputs, `vector_features=H` reads coefficient midpoints
-with `B*H` columns and independent compact radius rows with `B` columns. This
-applies to both FFI and raw strided launches, including cubic polynomials.
-
 A standalone root query reads the stored composition result in a separate launch.
 For a single composition-to-roots kernel, use `plan.composition.warp` with the ray-restriction and root functions directly in registers.
 The integration regression compares the stored composition result with this
@@ -214,12 +207,12 @@ fixed-coefficient rounding limitations.
 `common/io/intervals.py` obtains codecs from the interval backend registry. A new
 representation supplies `warp_codec()` with two-buffer component extraction,
 reconstruction and register pack/unpack functions. `requires_conversion` selects
-conversion, while `prepared_matmul` declares support for the audited producer
+conversion, while `prepared_components` declares support for the audited producer
 store. Additional storage buffers require an orchestration change. Primitive
 formulas operate on register endpoints and never inspect storage fields.
 
 Registration and factory caches run during Python construction/tracing. GPU work
 uses concrete calls, with one FFI call per composition, including eligible affine
-epilogues. The graph requests the image endpoints for downstream operations and
+epilogues. The graph requests the primitive image in the active codec for downstream operations and
 trace hooks. Terminal TaylorBounds outputs omit those buffers.
 Use offline PTX and register checks when modifying kernels.

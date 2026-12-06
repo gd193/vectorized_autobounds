@@ -35,7 +35,7 @@ import sympy as sp
 jax.config.update("jax_enable_x64", True)
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial, ScalarRadius
+from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from jnp_bounds.utils.dim_degree_coefficients import (
     dim_coeff_len_to_degree_cache,
     dim_degree_to_coeff_len_cache,
@@ -1504,7 +1504,7 @@ def test_eval_with_interval_input_brackets_corners(dim, degree):
     + [
         (1, 3, 2, n, representation)
         for n in range(4)
-        for representation in (Interval, MidpointRadius, ScalarRadius)
+        for representation in (Interval, MidpointRadius)
     ],
 )
 def test_enclose_in_trust_region_with_interval_coeffs_validity(
@@ -1832,9 +1832,10 @@ def test_polynomial_derivative_is_not_a_function_derivative_bound():
     from jnp_bounds import interval_arithmetic as ia
 
     # x^3 in [-1,1]*x^2, but 3*x^2 is not in [-2,2] at x=1.
-    p = MixedIntervalPolynomial(jnp.zeros(2), Interval(jnp.array([-1.0]), jnp.array([1.0])), dim=1)
+    region = Interval(jnp.array([-1.0], jnp.float32), jnp.array([1.0], jnp.float32))
+    p = MixedIntervalPolynomial(jnp.zeros(2, jnp.float32), region, dim=1)
     dp = ipoly.differentiate(p, axis=0)
-    _, high = ia.endpoints(ipoly.range_over_box(dp, jnp.array([-1.0]), jnp.array([1.0])))
+    _, high = ia.endpoints(ipoly.range_over_box(dp, region))
     assert high == 2 and high < 3
     const = MixedIntervalPolynomial(jnp.array([2.0]), Interval(jnp.empty(0), jnp.empty(0)), dim=1)
     assert ipoly.coefficient(ipoly.differentiate(const, axis=0), (0,)) == 0
@@ -1848,20 +1849,37 @@ def test_polynomial_derivative_is_not_a_function_derivative_bound():
 
 
 @pytest.mark.no_required_axes
-@pytest.mark.parametrize("representation", [Interval, MidpointRadius, ScalarRadius])
+def test_degree_zero_reduction_preserves_native_radius():
+    midpoint = jnp.array([1.0], jnp.float32)
+    radius = jnp.array([2**-26], jnp.float32)
+    poly = MixedIntervalPolynomial(midpoint[:0], MidpointRadius(midpoint, radius), dim=1)
+    box = MidpointRadius(jnp.array([0], jnp.float32), jnp.array([0.5], jnp.float32))
+    result = ipoly.enclose_in_trust_region(poly, box, 0).interval_coeffs[0]
+    expected = ipoly.eval(poly, box)
+    assert isinstance(result, MidpointRadius)
+    assert 0 < expected.radius < jnp.spacing(expected.midpoint)
+    jax.tree.map(np.testing.assert_array_equal, result, expected)
+
+
+@pytest.mark.no_required_axes
+@pytest.mark.parametrize("representation", [Interval, MidpointRadius])
 @pytest.mark.parametrize("batched", [False, True])
 def test_range_over_box_uses_coefficient_representation(representation, batched):
-    top = ia.from_endpoints(jnp.array([[1.0, -2.0]]), jnp.array([[2.0, -1.0]]), like=representation)
-    c = jnp.array([1.0, 0.0])
+    low_slope = jnp.array([1.0, -2.0], jnp.float32)
+    high_slope = jnp.array([2.0, -1.0], jnp.float32)
+    top = ia.from_endpoints(low_slope[None], high_slope[None], like=representation)
+    c = jnp.array([1.0, 0.0], jnp.float32)
     poly = MixedIntervalPolynomial(c[None], top, dim=1)
-    lo, hi = jnp.array([[-1.0], [2.0]]), jnp.array([[0.0], [3.0]])
+    lo = jnp.array([[-1.0], [2.0]], jnp.float32)
+    hi = jnp.array([[0.0], [3.0]], jnp.float32)
     if not batched:
         lo, hi = lo[0], hi[0]
-    actual = ipoly.range_over_box(poly, lo, hi, batched=batched)
+    region = ia.from_endpoints(lo, hi, like=representation)
+    actual = ipoly.range_over_box(poly, region, batched=batched)
     assert isinstance(actual, representation)
     lower, upper = ia.endpoints(actual)
     assert lower.shape == ((2, 2) if batched else (2,))
     for x in (lo, hi):
-        for slope in (jnp.array([1.0, -2.0]), jnp.array([2.0, -1.0])):
+        for slope in (low_slope, high_slope):
             value = c + x * slope
             assert jnp.all(lower <= value) and jnp.all(value <= upper)

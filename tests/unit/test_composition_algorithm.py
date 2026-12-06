@@ -25,7 +25,6 @@ from jnp_bounds.types import (
     Interval,
     MidpointRadius,
     MixedIntervalPolynomial,
-    ScalarRadius,
 )
 from tests._containment import ContainmentCheck
 from tests._helpers import polynomial
@@ -42,7 +41,7 @@ _BACKENDS = [
     "jax",
     pytest.param("warp", marks=pytest.mark.warp),
 ]
-_STORAGE = {"endpoints": Interval, "midpoint_radius": MidpointRadius, "scalar_radius": ScalarRadius}
+_STORAGE = {"endpoints": Interval, "midpoint_radius": MidpointRadius}
 _RECIPROCAL_NATIVE = {
     "pow": PRIMITIVES["pow_m1"].native,
     "reciprocal": PRIMITIVES["reciprocal"].native,
@@ -190,7 +189,7 @@ def test_specialized_reciprocal_rejects_quadratic_family_poles(dtype, implementa
     [
         ("endpoints", False),
         ("midpoint_radius", False),
-        ("scalar_radius", False),
+
         ("endpoints", True),
     ],
 )
@@ -248,18 +247,6 @@ def test_reciprocal_restricted_actual_range(dim, implementation):
     assert np.isnan(ia.lower(invalid.interval_coeffs)).all()
 
 
-@pytest.mark.parametrize("vector_axis", [None, 0])
-def test_quadratic_storage_preserves_independent_queries(vector_axis):
-    """Compact storage must retain independent widths when queries are not grouped."""
-    real = jnp.array([[2.0, 2.0], [0.0, 0.0], [0.0, 0.0]])
-    radius = jnp.broadcast_to(jnp.array([[0.01, 0.5]]), (3, 2) if vector_axis is None else (1, 2))
-    top = ScalarRadius(jnp.zeros((3, 2)), radius, vector_axis=vector_axis)
-    compose = _reciprocal_composer("jax", region=Interval(-jnp.ones(2) / 8, jnp.ones(2) / 8))
-    compact = compose(MixedIntervalPolynomial(real, top, dim=2)).interval_coeffs
-    dense = compose(MixedIntervalPolynomial(real, ia.convert(top, Interval), dim=2)).interval_coeffs
-    expected = ia.scalar_radius_compact(ia.convert(dense, MidpointRadius), vector_axis=vector_axis)
-    assert compact.vector_axis == expected.vector_axis
-    np.testing.assert_array_equal(compact.radius, expected.radius)
 
 
 @pytest.mark.parametrize(
@@ -769,7 +756,7 @@ def test_bounded_gate_secant_range(primitive, dtype, compiled):
 
 
 @pytest.mark.parametrize("primitive", ["tanh", "sigmoid", "swish", "gelu", "reciprocal"])
-@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius", "scalar_radius"])
+@pytest.mark.parametrize("representation", ["endpoints", "midpoint_radius"])
 @pytest.mark.parametrize("affine", [False, True])
 def test_quadratic_transfer_dimension_four_and_batch_layout(primitive, representation, affine):
     """JAX transfers support arbitrary dimension and trailing batch axes."""
@@ -1114,6 +1101,21 @@ def test_generic_composition_batches_query_regions_and_features():
     )
     expected = jax.vmap(single, in_axes=(1, 0), out_axes=1)(P, X)
     jax.tree.map(np.testing.assert_array_equal, result, expected)
+
+
+def test_batched_query_boxes_preserve_native_midpoint_radius():
+    from jnp_bounds.jax_enclosures.composition import query_region
+
+    real = jnp.zeros((2, 2, 3), jnp.float32)
+    top = MidpointRadius(jnp.zeros((1, 2, 3), jnp.float32), jnp.ones((1, 2, 3), jnp.float32))
+    inner = MixedIntervalPolynomial(real, top, dim=1)
+    center = jnp.array([[1.0], [2.0]], jnp.float32)
+    radius = jnp.full_like(center, 2**-26)
+    box = MidpointRadius(center, radius)
+    result = jax.jit(query_region)(inner, box)
+    assert isinstance(result, MidpointRadius)
+    np.testing.assert_array_equal(result.midpoint, center.T[..., None])
+    np.testing.assert_array_equal(result.radius, radius.T[..., None])
 
 
 def test_affine_cube_mixed_coefficients(monkeypatch):

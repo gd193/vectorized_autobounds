@@ -39,7 +39,6 @@ from jnp_bounds.types import (
     IntervalRep,
     MidpointRadius,
     MixedIntervalPolynomial,
-    ScalarRadius,
     TaylorEnclosure,
     jax_NDArray,
 )
@@ -49,23 +48,29 @@ from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cac
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class PreparedParameters:
-    """Parameter snapshot and matching absolute matrices; use prepare_parameters."""
+    """Parameter snapshot and the point weights for its interval backend."""
 
     values: Any
-    absolute_matrices: Any
+    point_weights: Any
+    interval_representation: str = dataclasses.field(metadata={"static": True})
 
 
-def prepare_parameters(parameters: Any) -> PreparedParameters:
-    """Prepare shared matrix operands outside the query JIT.
-
-    Pass the result in place of a parameter argument to a taylor_bounds function.
-    Both trees are runtime operands, not embedded XLA constants. Rebuild this
-    snapshot whenever parameters change. Only direct matrix parameter operands
-    reuse these magnitudes; matrices computed inside f retain ordinary arithmetic.
-    """
+def prepare_parameters(
+    parameters: Any, *, interval_representation: Literal["endpoints", "midpoint_radius"]
+) -> PreparedParameters:
+    """Prepare shared point weights outside the query JIT."""
+    backend = interval_arithmetic.get_interval_backend(_interval_type(interval_representation))
     values = jax.tree.map(jnp.asarray, parameters)
-    magnitudes = jax.tree.map(lambda v: jnp.abs(v) if v.ndim >= 2 else None, values)
-    return PreparedParameters(values, magnitudes)
+    weights = jax.tree.map(lambda value: backend.prepare_point(value) if value.ndim >= 2 else None, values)
+    return PreparedParameters(values, weights, interval_representation)
+
+
+def _interval_type(representation: str) -> type[IntervalRep]:
+    types = {"endpoints": Interval, "midpoint_radius": MidpointRadius}
+    try:
+        return types[representation]
+    except KeyError:
+        raise ValueError(f"Unknown interval representation {representation!r}") from None
 
 
 @dataclasses.dataclass
@@ -111,7 +116,7 @@ def taylor_bounds(
     trace_hook: Callable[..., None] | None = None,
     composition_implementation: enclosure_arithmetic.CompositionImplementation | None = None,
     batched: bool = False,
-    interval_representation: Literal["endpoints", "midpoint_radius", "scalar_radius"] | None = None,
+    interval_representation: Literal["endpoints", "midpoint_radius"],
     providers: Mapping[str, str] | None = None,
     optimize: bool = True,
 ) -> Callable[..., Any]:
@@ -131,8 +136,9 @@ def taylor_bounds(
 
         ``params`` may be any pytree; it is flattened to leaves before being
         handed to the bound walk. For repeated queries, pass
-        ``prepare_parameters(params)`` in place of ``params`` to reuse absolute
-        matrices. Prepare outside JIT and rebuild when parameters change.
+        ``prepare_parameters(params, interval_representation=...)`` in place of
+        ``params`` to reuse the representation's point-weight operands. Prepare
+        outside JIT and rebuild when parameters change.
       max_degree: the maximum degree TaylorEnclosure for the returned function
       precision_mode: only meaningful for Warp implementations. One of:
 
@@ -165,11 +171,8 @@ def taylor_bounds(
         or ``[B, D]``. The returned bound evaluates one point per query.
         Supported by JAX and optimized Warp Softplus composition.
 
-      interval_representation: Static storage choice, "endpoints",
-        "midpoint_radius", or "scalar_radius". Scalar-radius boxes share one
-        radius across each output vector, retaining independent queries and
-        coefficients. None preserves an explicit region's representation,
-        or uses endpoints when constructing a region from its width.
+      interval_representation: Required storage choice, "endpoints" or "midpoint_radius".
+        An explicit trust region must use the chosen representation.
       providers: primitive -> provider id for every primitive in this bound;
         primitives left out use their default provider (``primitives.catalog``).
       optimize: enable graph fusion independently of diagnostic observation.
@@ -190,14 +193,7 @@ def taylor_bounds(
       ``jax.config.update('jax_default_matmul_precision', 'highest')``
       when comparing the two parameter-passing forms.
     """
-    representations = {
-        "endpoints": Interval,
-        "midpoint_radius": MidpointRadius,
-        "scalar_radius": ScalarRadius,
-    }
-    if interval_representation is not None and interval_representation not in representations:
-        raise ValueError(f"Unknown interval representation {interval_representation!r}")
-    interval_type = representations.get(interval_representation)
+    interval_type = _interval_type(interval_representation)
     if max_degree < 0:
         raise ValueError(max_degree)
 
@@ -226,16 +222,19 @@ def taylor_bounds(
         )
         flat_magnitudes = []
         for p in supplied_params:
+            if isinstance(p, PreparedParameters) and p.interval_representation != interval_representation:
+                raise ValueError("Prepared parameters must use the chosen interval representation")
             values = p.values if isinstance(p, PreparedParameters) else p
             leaves, structure = jax.tree.flatten(values)
             magnitudes = (
-                structure.flatten_up_to(p.absolute_matrices)
+                structure.flatten_up_to(p.point_weights)
                 if isinstance(p, PreparedParameters)
                 else [None] * len(leaves)
             )
             for value, magnitude in zip(leaves, magnitudes, strict=True):
-                if magnitude is not None and (
-                    magnitude.shape != value.shape or magnitude.dtype != value.dtype
+                if any(
+                    weight.shape != value.shape or weight.dtype != value.dtype
+                    for weight in jax.tree.leaves(magnitude)
                 ):
                     raise ValueError("Prepared matrix must match parameter shape and dtype")
             flat_magnitudes.extend(magnitudes)
@@ -260,8 +259,8 @@ def taylor_bounds(
             interval_arithmetic.validate(x_trust_region)
             if x_trust_region.shape != x0.shape:
                 raise ValueError("x_trust_region must match x0.shape")
-            if interval_type is not None:
-                x_trust_region = interval_arithmetic.convert(x_trust_region, interval_type)
+            if type(x_trust_region) is not interval_type:
+                raise TypeError(f"x_trust_region must use {interval_representation} storage")
             trust_region = interval_arithmetic.subtract(x_trust_region, x0)
         else:
             raise ValueError("Either x_trust_region or trust_region_size must be provided")
@@ -294,7 +293,7 @@ def taylor_bounds(
                 intermediate_enclosures.constant_intermediate_enclosure(
                     jnp.asarray(value), dim=base_arithmetic.dim, like=trust_region
                 ),
-                magnitude=magnitude,
+                point_weights=magnitude,
             )
             for value, magnitude in zip(flat_param_leaves, flat_magnitudes, strict=True)
         )
@@ -331,10 +330,10 @@ def taylor_bounds(
                 interpreter.Value(
                     IntermediateEnclosure(
                         identity_enclosure(x0),
-                        Interval(*interval_arithmetic.endpoints(x_trust_region))
+                        x_trust_region
                         if x_trust_region is not None
                         else interval_arithmetic.add(
-                            Interval(*interval_arithmetic.endpoints(trust_region)), x0
+                            trust_region, x0
                         ),
                     ),
                     mapped=batched,

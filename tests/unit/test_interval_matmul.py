@@ -133,11 +133,11 @@ def test_matmul_layouts(dtype, a_shape, b_shape, axes, representation, prepared)
     dims = (((axes[0],), (axes[1],)), ((), ()))
     fn = jax.jit(
         lambda a, b, magnitude: ia.matrix_multiplication(
-            a, b, point_abs=magnitude, dimension_numbers=dims
+            a, b, point_weights=magnitude, dimension_numbers=dims
         )
     )
     source = ia.from_endpoints(jnp.asarray(lo), jnp.asarray(hi), like=representation)
-    out = fn(source, jnp.asarray(b), jnp.abs(jnp.asarray(b)) if prepared else None)
+    out = fn(source, jnp.asarray(b), ia.get_interval_backend(representation).prepare_point(jnp.asarray(b)) if prepared else None)
     _assert_exact(out, lo, hi, b, axes, source=source)
 
 
@@ -173,7 +173,7 @@ def test_matmul_native_dots_without_endpoint_stepping(dtype, representation):
     b = jnp.ones((32, 4), dtype)
     fn = lambda a, b: ia.matrix_multiplication(a, b, dimension_numbers=_DIMS)
     names = [eq.primitive.name for eq in jax.make_jaxpr(fn)(a, b).jaxpr.eqns]
-    assert names.count("dot_general") == (2 if representation is MidpointRadius else 3)
+    assert names.count("dot_general") == 2
     assert not {"nextafter", "bitcast_convert_type", "select_n", "custom_jvp_call"}.intersection(
         names
     )
@@ -189,9 +189,9 @@ def test_prepared_matmul_contract(dtype):
     r = jnp.full_like(m, 0.01)
     w = jnp.full((n, 3), -0.23, dtype)
     alpha, beta = ia.midpoint_radius_matmul_factors(n, dtype)
-    prepared = ia.PreparedMatmulOperand(m, alpha * jnp.abs(m) + beta * r, n)
+    prepared = ia.MidpointRadiusMatmulOperand(m, alpha * jnp.abs(m) + beta * r, n)
     assert not ia.is_interval(prepared)
-    fn = jax.jit(lambda a, b: ia.prepared_matmul(a, b, dimension_numbers=_DIMS))
+    fn = jax.jit(lambda a, b: ia.get_interval_backend(MidpointRadius).prepared_matmul(a, b, dimension_numbers=_DIMS))
     out = fn(prepared, w)
     source = MidpointRadius(m, r)
     _assert_exact(out, np.asarray(m - r), np.asarray(m + r), np.asarray(w), source=source)
@@ -201,3 +201,28 @@ def test_prepared_matmul_contract(dtype):
     g, h = n * u / (1 - n * u), 1 - u
     assert (1 - g) * h * h * F(float(alpha)) >= g
     assert (1 - g) * h * h * F(float(beta)) >= 1
+
+
+@pytest.mark.no_required_axes
+def test_endpoint_matmul_with_dot_batch_axis():
+    """The packed contraction preserves the dot's batch and free axes."""
+    dtype = np.float32
+    lo = jnp.arange(12, dtype=dtype).reshape(2, 3, 2) * dtype(0.25) - dtype(1.5)
+    hi = lo + dtype(0.5)
+    w = jnp.arange(16, dtype=dtype).reshape(2, 2, 4) * dtype(0.125) - dtype(1)
+    dims = (((2,), (1,)), ((0,), (0,)))
+    result = jax.jit(lambda a, b: ia.matrix_multiplication(a, b, dimension_numbers=dims))(
+        ia.from_endpoints(lo, hi), w
+    )
+    for batch in range(2):
+        _assert_exact(result[batch], lo[batch], hi[batch], w[batch])
+
+
+@pytest.mark.no_required_axes
+def test_endpoint_matmul_rejects_mismatched_contracted_extents():
+    a = jnp.ones((2, 3), jnp.float32)
+    b = jnp.ones((3, 2), jnp.float32)
+    dims = (((0, 1), (0, 1)), ((), ()))
+    for lhs, rhs in ((ia.from_point(a), b), (a, ia.from_point(b))):
+        with pytest.raises(TypeError, match="contracting dimensions to have the same shape"):
+            ia.matrix_multiplication(lhs, rhs, dimension_numbers=dims)

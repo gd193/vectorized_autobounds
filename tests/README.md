@@ -48,13 +48,7 @@ PYTHONPATH=src python -m pytest 'tests/integration/test_primitive_enclosures.py:
 A specialized formula gets a case that exercises its mathematical behavior.
 A new graph test should exercise a distinct interaction. The ordinary suite
 includes a dyadic affine cube with mixed coefficients and a one-dimensional
-compiled generic cubic. The multidimensional nonlinear cubic compiles in
-the slow suite and checks compact storage, native JVP coefficients, and signed
-sample directions.
-
-```bash
-PYTHONPATH=src python -m pytest tests/integration/test_scalar_radius_bounds.py --runslow -k multidimensional_cubic
-```
+compiled generic cubic.
 
 ## Numerical policy
 
@@ -69,9 +63,7 @@ four reference-output ULPs xfail, and larger misses fail. Width and exact
 coefficient checks have separate assertions. Keep regression inputs and their
 diagnostics when they expose a numerical limitation.
 
-Use the representation fixture for shared interval operations. For compact
-storage, check the query and coefficient axes and decode midpoint plus/minus
-radius at sufficient precision to see storage-level misses. For network
+Use the representation fixture for shared interval operations. For network
 coefficients use native JAX forward evaluation and forward-mode AD.
 
 The test process honors `CUDA_VISIBLE_DEVICES` and `JAX_COMPILATION_CACHE_DIR`.

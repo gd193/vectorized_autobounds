@@ -10,7 +10,7 @@ from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.jax_enclosures.composition.parts import _hull, _point
 from jnp_bounds.polynomial_layout import quadratic_layout
-from jnp_bounds.types import Interval, MixedIntervalPolynomial, ScalarRadius
+from jnp_bounds.types import Interval, MixedIntervalPolynomial
 
 
 def choose(condition, yes, no):
@@ -139,10 +139,6 @@ def elemental_remainder(enclose, c, domain, degree=2):
         c.reshape(-1), ia.lower(domain).reshape(-1), ia.upper(domain).reshape(-1)
     )
     top = ia.map_structure(lambda x: x.reshape(1, *c.shape), out)
-    if isinstance(top, ScalarRadius):
-        top = ia.scalar_radius_compact(
-            ia.scalar_radius_expand(top), vector_axis=-1 if c.ndim else None
-        )
     return top[0]
 
 

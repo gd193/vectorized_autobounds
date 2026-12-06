@@ -23,7 +23,7 @@ import pytest
 # before any jax computation; conftest GPU pin still applies.
 jax.config.update("jax_enable_x64", True)
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial, ScalarRadius
+from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from tests._helpers import assert_close, assert_dtype
 
 
@@ -43,16 +43,14 @@ _DTYPES = [jnp.float32, jnp.float64]
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("compiled", [False, True])
-@pytest.mark.parametrize("representation", [Interval, MidpointRadius, ScalarRadius])
+@pytest.mark.parametrize("representation", [Interval, MidpointRadius])
 def test_reciprocal_exact_reference(dtype, compiled, representation):
     """Normal stored endpoints receive an outward elementary division."""
     value = ia.from_endpoints(
         jnp.asarray([-17, -1, -0.3, 0.1, 1, 3, 2.0**-50], dtype),
         jnp.asarray([-3, -1, -0.1, 0.3, 1, 17, 2.0**-49], dtype),
-        like=MidpointRadius if representation is ScalarRadius else representation,
+        like=representation,
     )
-    if representation is ScalarRadius:
-        value = ia.scalar_radius_compact(value, vector_axis=None)
     result = (jax.jit(ia.reciprocal) if compiled else ia.reciprocal)(value)
     assert isinstance(result, representation)
     for lo, hi, result_lo, result_hi in zip(
@@ -213,8 +211,7 @@ def test_multiply_negative_scalar_swaps(representation):
 
 
 def test_arbitrary_bilinear_interval_interval(representation):
-    """Both args interval: 4-corner enumeration of products.
-    [1,3] * [-2,4]: corners {-2, 4, -6, 12} → [-6, 12]."""
+    """The four products of the input endpoints give the hull [-6, 12]."""
     a = _iv([1.0], [3.0], representation=representation)
     b = _iv([-2.0], [4.0], representation=representation)
     bilinear = lambda x, y: x * y
@@ -800,6 +797,9 @@ def test_arbitrary_bilinear_tensordot_array_interval(representation):
     b = ia.from_endpoints(_arr(np.zeros(3)), _arr(np.ones(3)), like=representation)
     bilinear = lambda x, y: jnp.tensordot(x, y, axes=1)
     r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
+    if representation is MidpointRadius:
+        _assert_midrad_point_contraction(a, b, r, 0, 3, n_ulp=4)
+        return
     assert_close(ia.lower(r), np.float32([0.0]), n_ulp=4)
     assert_close(ia.upper(r), np.float32([3.0]), n_ulp=4)
 
@@ -811,6 +811,9 @@ def test_arbitrary_bilinear_tensordot_interval_array(representation):
     b = _arr(np.ones(3))
     bilinear = lambda x, y: jnp.tensordot(x, y, axes=1)
     r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
+    if representation is MidpointRadius:
+        _assert_midrad_point_contraction(b, a, r, 0, 3, n_ulp=4, interval_on_left=True)
+        return
     assert_close(ia.lower(r), np.float32([0.0]), n_ulp=4)
     assert_close(ia.upper(r), np.float32([3.0]), n_ulp=4)
 
@@ -1337,6 +1340,20 @@ def test_pad_reflect_mode(representation):
     )
 
 
+@pytest.mark.no_required_axes
+@pytest.mark.parametrize("mode", ["reflect", "symmetric"])
+def test_pad_odd_reflection_encloses_signed_corners(mode, representation):
+    interval = _iv([0, -1], [0, 1], representation=representation)
+    kwargs = {"pad_width": (2, 2), "mode": mode, "reflect_type": "odd"}
+    actual = jax.jit(lambda x: ia.pad(x, **kwargs))(interval)
+    samples = jax.vmap(lambda x: jnp.pad(x, **kwargs))(_arr([[0, -1], [0, 1]]))
+    lo, hi = ia.endpoints(actual)
+    assert np.all(lo <= samples.min(axis=0))
+    assert np.all(hi >= samples.max(axis=0))
+    if representation is MidpointRadius:
+        assert np.all(actual.radius >= 0)
+
+
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
 def test_pad_constant_nonzero_value(representation):
     """Constant pad with a non-zero value via kwargs. Tests forwarding
@@ -1620,11 +1637,83 @@ def test_prod_dtype_preserved(dtype, representation):
 # because eps is smaller.
 
 
+@pytest.mark.no_required_axes
+def test_arbitrary_bilinear_signed_product(representation):
+    a = _iv([1], [3], representation=representation)
+    negate_product = lambda x, y: -(x * y)
+    result = ia.arbitrary_bilinear(a, a, negate_product, assume_product=True)
+    np.testing.assert_array_equal(ia.lower(result), _arr([-9]))
+    np.testing.assert_array_equal(ia.upper(result), _arr([-1]))
+    direct = ia.arbitrary_product_bilinear(a, a, negate_product)
+    jax.tree.map(np.testing.assert_array_equal, direct, result)
+
+
+def _assert_midrad_point_contraction(
+    point, b, result, exact_lower, exact_upper, *, n_ulp, interval_on_left=False
+):
+    """Point x midpoint/radius contraction against its prepared-matmul formula.
+
+    Radius reference: |P| @ (alpha |Mb| + beta Rb), with alpha and beta from
+    gamma_n for the contraction length n and the two operand roundings.
+    """
+    pm = np.asarray(point)
+    bm, br = map(np.asarray, (b.midpoint, b.radius))
+    u = F(float(np.finfo(bm.dtype).eps)) / 2
+    count = pm.shape[0] if interval_on_left else pm.shape[-1]
+    gamma = count * u / (1 - count * u)
+    alpha = bm.dtype.type(float(gamma / ((1 - gamma) * (1 - u) ** 2)))
+    beta = bm.dtype.type(float(1 / ((1 - gamma) * (1 - u) ** 2)))
+    dot = (lambda x, y: x @ y) if interval_on_left else (lambda x, y: y @ x)
+    reference = dot(alpha * np.abs(bm) + beta * br, np.abs(pm))
+    assert np.all(np.asarray(result.radius) >= dot(br, np.abs(pm)))
+    assert_close(result.radius, reference, n_ulp=n_ulp)
+    np.testing.assert_array_equal(result.midpoint, dot(bm, pm))
+    lo, hi = _exact_interval_endpoints(result)
+    assert np.all(lo <= exact_lower) and np.all(hi >= exact_upper)
+
+
+def _assert_midrad_product_hull(a, b, result):
+    """Scalar midpoint/radius product against the recentred hull formula.
+
+    In reals the multiply returns the exact hull: radius R - min(p, q, t)
+    with p=|ma| rb, q=|mb| ra, t=ra rb, R=p+q+t. Its upward roundings
+    (three products, the k subtraction, three sums) and the midpoint
+    product/shift errors are each at most one ulp of R or |ma mb|, so the
+    radius excess is bounded by 10 u (R + |ma mb|).
+    """
+    (am, ar), (bm, br) = (
+        (F(float(x.midpoint)), F(float(x.radius))) for x in (a, b)
+    )
+    p, q, t = abs(am) * br, abs(bm) * ar, ar * br
+    hull_radius = p + q + t - min(p, q, t)
+    corners = [(am + i * ar) * (bm + j * br) for i in (-1, 1) for j in (-1, 1)]
+    lo, hi = _exact_interval_endpoints(result)
+    assert lo <= min(corners) and hi >= max(corners)
+    u = F(float(np.finfo(np.asarray(a.midpoint).dtype).eps)) / 2
+    assert F(float(result.radius)) - hull_radius <= 10 * u * (p + q + t + abs(am * bm))
+
+
+def _assert_rump_hull(a, b, result, exact_lower, exact_upper, *, n_ulp):
+    am, ar = map(np.asarray, (a.midpoint, a.radius))
+    bm, br = map(np.asarray, (b.midpoint, b.radius))
+    rump_radius = np.abs(am) @ br + ar @ np.abs(bm) + ar @ br
+    # The ideal width is 2*R. Compare with the corrected reference using
+    # gamma for the contracted entries and the final radius addition.
+    u = F(float(np.finfo(am.dtype).eps)) / 2
+    count = am.shape[-1] + 1
+    gamma = count * u / (1 - count * u)
+    correction = am.dtype.type(float(gamma)) * (np.abs(am) @ np.abs(bm))
+    scale = am.dtype.type(float(1 / ((1 - gamma) * (1 - u)**2)))
+    assert np.all(np.asarray(result.radius) >= rump_radius)
+    assert_close(2 * result.radius, 2 * scale * (rump_radius + correction), n_ulp=n_ulp)
+    np.testing.assert_array_equal(result.midpoint, am @ bm)
+    lo, hi = ia.endpoints(result)
+    assert np.all(lo <= exact_lower) and np.all(hi >= exact_upper)
+
+
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_arbitrary_bilinear_dot_intervals_value_correct(dtype, representation):
-    """[2,5] · [3,7] dot [11,17] · [13,19] = [61, 218] for strictly-
-    positive bounds (sign-pattern split is exact). n_ulp=6 (4-corner
-    enumeration + K=2 sum)."""
+    """The endpoint dot has exact hull [61, 218] for these positive bounds."""
     np_dt = _np_dtype_for(dtype)
     a = _iv(
         np.asarray([2, 3], np_dt),
@@ -1642,31 +1731,34 @@ def test_arbitrary_bilinear_dot_intervals_value_correct(dtype, representation):
     r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
     assert_dtype(ia.lower(r), dtype)
     assert_dtype(ia.upper(r), dtype)
-    assert_close(ia.lower(r), np.asarray(61.0, np_dt), n_ulp=6)
-    assert_close(ia.upper(r), np.asarray(218.0, np_dt), n_ulp=6)
+    if representation is MidpointRadius:
+        _assert_rump_hull(a, b, r, 61, 218, n_ulp=6)
+    else:
+        assert_close(ia.lower(r), np.asarray(61.0, np_dt), n_ulp=6)
+        assert_close(ia.upper(r), np.asarray(218.0, np_dt), n_ulp=6)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_arbitrary_bilinear_matmul_diag_intervals_value_correct(dtype, representation):
-    """diag([2,3])..diag([5,7]) @ [11,13]..[17,19]: lower=[22,39],
-    upper=[85,133]. assume_product=False with one array operand → tight
-    sign-aware bound. n_ulp=4."""
+    """The endpoint diagonal matmul has hull [[22, 39], [85, 133]]."""
     np_dt = _np_dtype_for(dtype)
     a_lo = jnp.diag(_arr(np.asarray([2, 3], np_dt), dtype=dtype))
     a_hi = jnp.diag(_arr(np.asarray([5, 7], np_dt), dtype=dtype))
     b_lo = _arr(np.asarray([11, 13], np_dt), dtype=dtype)
     b_hi = _arr(np.asarray([17, 19], np_dt), dtype=dtype)
     bilinear = lambda x, y: jnp.matmul(x, y)
-    r = ia.arbitrary_bilinear(
-        ia.from_endpoints(a_lo, a_hi, like=representation),
-        ia.from_endpoints(b_lo, b_hi, like=representation),
-        bilinear,
-        assume_product=False,
-    )
+    a = ia.from_endpoints(a_lo, a_hi, like=representation)
+    b = ia.from_endpoints(b_lo, b_hi, like=representation)
+    r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
     assert_dtype(ia.lower(r), dtype)
     assert_dtype(ia.upper(r), dtype)
-    assert_close(ia.lower(r), np.asarray([22, 39], np_dt), n_ulp=4)
-    assert_close(ia.upper(r), np.asarray([85, 133], np_dt), n_ulp=4)
+    if representation is MidpointRadius:
+        _assert_rump_hull(
+            a, b, r, np.asarray([22, 39], np_dt), np.asarray([85, 133], np_dt), n_ulp=4
+        )
+    else:
+        assert_close(ia.lower(r), np.asarray([22, 39], np_dt), n_ulp=4)
+        assert_close(ia.upper(r), np.asarray([85, 133], np_dt), n_ulp=4)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -1846,6 +1938,9 @@ def test_arbitrary_bilinear_assume_product_true_scalar_mul_brackets_truth(dtype,
         a = ia.from_endpoints(_arr(a_lo, dtype), _arr(a_hi, dtype), like=representation)
         b = ia.from_endpoints(_arr(b_lo, dtype), _arr(b_hi, dtype), like=representation)
         r = ia.arbitrary_bilinear(a, b, lambda x, y: x * y, assume_product=True)
+        if representation is MidpointRadius:
+            _assert_midrad_product_hull(a, b, r)
+            continue
         # Reference the actual stored inputs, not pre-conversion Python floats.
         al, au = _exact_interval_endpoints(a)
         bl, bu = _exact_interval_endpoints(b)
@@ -1859,9 +1954,9 @@ def test_arbitrary_bilinear_assume_product_true_scalar_mul_brackets_truth(dtype,
 def test_arbitrary_bilinear_assume_product_true_tighter_than_false_for_scalar_mul(
     dtype, representation
 ):
-    """For scalar mul where both operands straddle zero, assume_product=True
-    is exact while assume_product=False is conservative. So the tight
-    result is contained in (and possibly strictly inside) the loose one."""
+    """The single-product result encloses the truth with no excess width
+    relative to the general bilinear route.
+    """
     np_dtype = _np_dtype_for(dtype)
     a = _iv([-2.0], [3.0], dtype=dtype, representation=representation)  # straddles
     b = _iv([-1.0], [4.0], dtype=dtype, representation=representation)  # straddles
@@ -1872,9 +1967,10 @@ def test_arbitrary_bilinear_assume_product_true_tighter_than_false_for_scalar_mu
     tight_hi = np.asarray(ia.upper(r_tight))
     loose_lo = np.asarray(ia.lower(r_loose))
     loose_hi = np.asarray(ia.upper(r_loose))
-    # tight ⊂ loose: per-element tight.lower >= loose.lower, etc.
-    assert np.all(tight_lo >= loose_lo - 4 * eps), f"tight={tight_lo}, loose={loose_lo}"
-    assert np.all(tight_hi <= loose_hi + 4 * eps), f"tight={tight_hi}, loose={loose_hi}"
+    # Compare widths independently of the direction of endpoint rounding.
+    assert np.all(tight_hi - tight_lo <= loose_hi - loose_lo + 4 * eps)
+    for lower, upper in ((tight_lo, tight_hi), (loose_lo, loose_hi)):
+        assert np.all(lower <= -8) and np.all(upper >= 12)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -2641,195 +2737,3 @@ def test_midpoint_radius_conversion(dtype):
         jnp.asarray([1.0], dtype), jnp.asarray([-1.0], dtype), like=MidpointRadius
     )
     assert np.isnan(invalid.midpoint[0]) and np.isnan(invalid.radius[0])
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("compiled", [False, True])
-def test_scalar_radius_native_box_containment(dtype, compiled):
-    """Exact stored-parameter boxes, independently for each query vector."""
-    from jnp_bounds.types import ScalarRadius
-
-    m = jnp.asarray([[0.1, -3.0, 2.0], [17.0, -0.25, 9.0]], dtype)
-    r = jnp.asarray([[0.2], [0.75]], dtype)
-    a = ScalarRadius(m, r)
-    b = ScalarRadius(-m * 0.5, r * 0.25)
-    rational = np.vectorize(lambda x: F(float(x)), otypes=[object])
-    am, ar, bm, br = (rational(np.asarray(x)) for x in (m, r, b.midpoint, b.radius))
-    for operation, reference in (
-        (ia.add, (am + bm - ar - br, am + bm + ar + br)),
-        (ia.multiply, None),
-    ):
-        result = (jax.jit(operation) if compiled else operation)(a, b)
-        ia.validate(result)
-        assert result.radius.shape == (2, 1)
-        lo = rational(np.asarray(result.midpoint)) - rational(np.asarray(result.radius))
-        hi = rational(np.asarray(result.midpoint)) + rational(np.asarray(result.radius))
-        if reference is None:
-            corners = [(am + sa * ar) * (bm + sb * br) for sa in (-1, 1) for sb in (-1, 1)]
-            reference = (np.minimum.reduce(corners), np.maximum.reduce(corners))
-        assert np.all(lo <= reference[0])
-        assert np.all(hi >= reference[1])
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-def test_scalar_radius_structure_and_scalar_queries(dtype):
-    from jnp_bounds.types import ScalarRadius
-
-    a = ScalarRadius(
-        jnp.arange(24, dtype=dtype).reshape(2, 3, 4),
-        jnp.asarray([[[0.1], [0.2], [0.3]], [[1.0], [2.0], [3.0]]], dtype),
-    )
-    ia.validate(a)
-    assert a.radius.size == 6
-    selected = a[:, :, 0]
-    assert selected.vector_axis is None
-    assert selected.radius.shape == (2, 3)
-    np.testing.assert_array_equal(selected.radius, a.radius[..., 0])
-    result = jax.jit(jax.vmap(lambda x: ia.add(x, 1), in_axes=1, out_axes=1))(a)
-    ia.validate(result)
-    assert result.radius.shape == a.radius.shape
-    scalar_result = jax.jit(ia.multiply)(selected, 2)
-    assert scalar_result.vector_axis is None
-    assert scalar_result.radius.shape == (2, 3)
-    promoted = ia.multiply(
-        ScalarRadius(jnp.asarray(2, dtype), 0.25), jnp.asarray([1, -3, 5], dtype)
-    )
-    assert promoted.radius.shape == (1,)
-    assert promoted.vector_axis == -1
-    dynamic = jax.jit(lambda x, i: x[i])(a, jnp.asarray(1))
-    assert dynamic.radius.shape == (3, 1)
-    assert dynamic.vector_axis == -1
-    summed = jax.jit(lambda x: ia.sum(x, axis=-1))(a)
-    assert summed.vector_axis is None
-    assert summed.radius.shape == (2, 3)
-    np.testing.assert_array_less(np.asarray(a.radius[..., 0]) * 3.9, np.asarray(summed.radius))
-    coefficients = MixedIntervalPolynomial(
-        jnp.empty((0,), dtype), ScalarRadius(jnp.ones((3,), dtype), jnp.ones((1,), dtype)), dim=1
-    )
-    assert coefficients.interval_coeffs.vector_axis is None
-    assert coefficients.interval_coeffs.radius.shape == (3,)
-    column = MixedIntervalPolynomial(
-        jnp.empty((0, 1), dtype),
-        ScalarRadius(jnp.ones((3, 1), dtype), jnp.ones((3, 1), dtype)),
-        dim=1,
-    )
-
-    def scalar_coefficients(poly):
-        assert poly.dim == 1 and poly.interval_coeffs.vector_axis is None
-        return poly
-
-    mapped = jax.jit(jax.vmap(scalar_coefficients, in_axes=1, out_axes=1))(column)
-    assert mapped.dim == 1 and mapped.interval_coeffs.radius.shape == (3, 1)
-    for actual, expected in zip(jax.tree.leaves(mapped), jax.tree.leaves(column), strict=True):
-        np.testing.assert_array_equal(actual, expected)
-    template = ScalarRadius(jnp.asarray(0, dtype), jnp.asarray(0, dtype))
-    scalar_box = ia.from_endpoints(
-        jnp.zeros((3,), dtype), jnp.asarray([1, 2, 4], dtype), like=template
-    )
-    assert scalar_box.vector_axis is None
-    np.testing.assert_array_equal(scalar_box.radius, jnp.asarray([0.5, 1, 2], dtype))
-    reshaped = ia.map_structure(lambda x: jnp.swapaxes(x, 1, 2), a)
-    assert reshaped.vector_axis is None
-    np.testing.assert_array_equal(
-        reshaped.radius, jnp.swapaxes(jnp.broadcast_to(a.radius, a.shape), 1, 2)
-    )
-    joined = ia.concatenate((a, a), axis=-1)
-    assert joined.radius.shape == (2, 3, 1)
-    stacked = ia.stack((a, a), axis=-1)
-    assert stacked.vector_axis == -2
-    assert stacked.radius.shape == (2, 3, 1, 2)
-    square = ScalarRadius(jnp.zeros((2, 3, 3), dtype), jnp.arange(6, dtype=dtype).reshape(2, 3, 1))
-    permuted = ia.map_structure(lambda x: jnp.swapaxes(x, 1, 2), square)
-    assert permuted.vector_axis is None
-    np.testing.assert_array_equal(
-        permuted.radius, jnp.swapaxes(jnp.broadcast_to(square.radius, square.shape), 1, 2)
-    )
-    dot = ia.matrix_multiplication(
-        a, jnp.ones((4,), dtype), dimension_numbers=(((2,), (0,)), ((), ()))
-    )
-    assert dot.vector_axis is None
-    assert dot.radius.shape == (2, 3)
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-def test_scalar_radius_endpoint_conversion_and_affine(dtype):
-    from jnp_bounds.types import ScalarRadius
-
-    lo = jnp.asarray([[0.1, -3, 2], [5, -7, 1]], dtype)
-    hi = lo + jnp.asarray([[0.2, 2, 1], [0.5, 0.25, 3]], dtype)
-    a = ia.from_endpoints(lo, hi, like=ScalarRadius)
-    assert a.radius.shape == (2, 1)
-    assert np.all(np.asarray(ia.lower(a)) <= np.asarray(lo))
-    assert np.all(np.asarray(ia.upper(a)) >= np.asarray(hi))
-    weights = jnp.asarray([[1, -2], [-3, 0.25], [2, 5]], dtype)
-    params = {"dimension_numbers": (((1,), (0,)), ((), ())), "precision": jax.lax.Precision.HIGHEST}
-    result = jax.jit(lambda x: ia.matrix_multiplication(x, weights, **params))(a)
-    assert result.radius.shape == (2, 1)
-    expanded = ia.scalar_radius_expand(a)
-    aligned = ia.matrix_multiplication(expanded, weights, **params)
-    np.testing.assert_array_equal(result.midpoint, aligned.midpoint)
-    # The compact contraction skips the radius GEMM: exact in the radius term,
-    # it bounds only the eps-sized midpoint rounding term by max abs(midpoint).
-    np.testing.assert_allclose(
-        result.radius,
-        jnp.max(aligned.radius, axis=-1, keepdims=True),
-        rtol=32 * float(jnp.finfo(dtype).eps),
-    )
-    rational = np.vectorize(lambda x: F(float(x)), otypes=[object])
-    m, radius, w = (rational(np.asarray(x)) for x in (a.midpoint, a.radius, weights))
-    expected_lo = m @ w - radius * np.sum(np.abs(w), axis=0)
-    expected_hi = m @ w + radius * np.sum(np.abs(w), axis=0)
-    actual_lo = rational(np.asarray(result.midpoint)) - rational(np.asarray(result.radius))
-    actual_hi = rational(np.asarray(result.midpoint)) + rational(np.asarray(result.radius))
-    assert np.all(actual_lo <= expected_lo)
-    assert np.all(actual_hi >= expected_hi)
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-def test_scalar_radius_reductions_empty_and_invalid_storage(dtype):
-    from jnp_bounds.types import ScalarRadius
-
-    midpoint = jnp.asarray([[0.5, -2, 4], [7, 1, -3]], dtype)
-    a = ScalarRadius(midpoint, 0.25)
-    constructed = jax.jit(jax.vmap(lambda m: ScalarRadius(m, 0.25)))(midpoint)
-    ia.validate(constructed)
-    np.testing.assert_array_equal(constructed.radius, a.radius)
-    scalar_radius = jnp.asarray(0.1, jnp.float64)
-    from_array = jax.jit(lambda m, r: ScalarRadius(m, r))(midpoint, scalar_radius)
-    ia.validate(from_array)
-    assert np.all(np.asarray(from_array.radius, np.float64) >= float(scalar_radius))
-    rational = np.vectorize(lambda x: F(float(x)), otypes=[object])
-    lo, hi = rational(np.asarray(a.midpoint)) - F(1, 4), rational(np.asarray(a.midpoint)) + F(1, 4)
-    for operation in (ia.sum, ia.prod):
-        result = jax.jit(lambda x: operation(x, axis=-1))(a)
-        actual_lo = rational(np.asarray(result.midpoint)) - rational(np.asarray(result.radius))
-        actual_hi = rational(np.asarray(result.midpoint)) + rational(np.asarray(result.radius))
-        if operation is ia.sum:
-            expected_lo, expected_hi = np.sum(lo, axis=-1), np.sum(hi, axis=-1)
-        else:
-            corners = [
-                np.prod(
-                    np.stack(
-                        [hi[:, i] if bits & (1 << i) else lo[:, i] for i in range(3)], axis=-1
-                    ),
-                    axis=-1,
-                )
-                for bits in range(8)
-            ]
-            expected_lo, expected_hi = np.minimum.reduce(corners), np.maximum.reduce(corners)
-        assert result.vector_axis is None
-        assert np.all(actual_lo <= expected_lo)
-        assert np.all(actual_hi >= expected_hi)
-    for shape in ((2, 0), (0, 3), (0, 2, 3)):
-        empty = ScalarRadius(jnp.empty(shape, dtype), 0.25)
-        ia.validate(empty)
-        result = jax.jit(ia.add)(empty, empty)
-        ia.validate(result)
-        assert result.radius.shape == (*shape[:-1], 1)
-    with pytest.raises(ValueError, match="radius shape"):
-        ia.validate(ScalarRadius(midpoint, jnp.ones_like(midpoint)))
-    with pytest.raises(ValueError, match="vector_axis"):
-        ia.validate(ScalarRadius(midpoint, jnp.ones((2, 1), dtype), vector_axis=-3))
-    other_dtype = jnp.float64 if dtype == jnp.float32 else jnp.float32
-    with pytest.raises(ValueError, match="dtype"):
-        ia.validate(ScalarRadius(midpoint, jnp.ones((2, 1), other_dtype)))

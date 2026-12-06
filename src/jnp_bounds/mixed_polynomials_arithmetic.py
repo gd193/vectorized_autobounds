@@ -52,23 +52,27 @@ def eval(poly: MixedIntervalPolynomial, x: IntervalInput) -> IntervalInput:
 
 def range_over_box(
     poly: MixedIntervalPolynomial,
-    lower: jax_NDArray,
-    upper: jax_NDArray,
+    region: IntervalRep,
     *,
     implementation: str = "jax",
     batched: bool = False,
 ) -> IntervalInput:
-    """Range of poly over the offset box [lower, upper] ([D], or [B, D] batched).
+    """Range of poly over its native offset box ([D], or [B, D] batched).
 
-    JAX uses ``eval``. Warp implementations use the Warp range stage and raise
-    for polynomials it does not support; they never fall back to JAX.
+    JAX uses eval. Warp uses the range stage and raises for polynomials the
+    stage does not support.
     """
     if implementation not in ("jax", "warp"):
         raise ValueError(f"unknown range implementation {implementation!r}")
-    dim = lower.shape[-1] if batched else lower.shape[0]
+    interval_arithmetic.validate(region)
+    if type(region) is not type(poly.interval_coeffs):
+        raise TypeError("Region must use the coefficient interval representation")
+    if region.ndim < 1 or (batched and region.ndim != 2):
+        raise ValueError("Boxes must be [B, D] when batched, or [D, ...] otherwise")
+    dim = region.shape[-1] if batched else region.shape[0]
     if dim != poly.dim:
         raise ValueError("Range box must match the polynomial dimension")
-    if implementation != "jax":
+    if implementation == "warp":
         from jnp_bounds.warp_kernels.api import polynomial_range, supported_range
 
         if not supported_range(poly):
@@ -76,11 +80,8 @@ def range_over_box(
                 f"No {implementation} range for dimension {dim} and coefficient layout "
                 f"{(poly.num_real_coeffs, poly.num_interval_coeffs)} (see supported_range)"
             )
-        return polynomial_range(poly, lower, upper, batched=batched)
-    def evaluate_box(lo, hi):
-        return eval(poly, interval_arithmetic.from_endpoints(lo, hi, like=poly.interval_coeffs))
-
-    return jax.vmap(evaluate_box)(lower, upper) if batched else evaluate_box(lower, upper)
+        return polynomial_range(poly, region, batched=batched)
+    return jax.vmap(lambda box: eval(poly, box))(region) if batched else eval(poly, region)
 
 
 @functools.cache
@@ -488,15 +489,16 @@ def integer_power(
 @functools.partial(
     jax.tree_util.register_dataclass,
     data_fields=("real_coeffs", "top"),
-    meta_fields=("dim",),
+    meta_fields=("dim", "representation"),
 )
 @dataclass(frozen=True)
 class PreparedMatmulPolynomial:
     """Fixed coefficients and a prepared top block; not a polynomial enclosure."""
 
     real_coeffs: jax_NDArray
-    top: interval_arithmetic.PreparedMatmulOperand
+    top: Any
     dim: int
+    representation: type[IntervalRep]
 
 
 def matmul_by_point(
@@ -506,7 +508,7 @@ def matmul_by_point(
     polynomial_on_left: bool,
     output_shape: tuple[int, ...],
     output_dtype: Any,
-    point_abs: jax_NDArray | None = None,
+    point_weights: jax_NDArray | None = None,
     **params: Any,
 ) -> MixedIntervalPolynomial:
     """Apply a point-operand dot to whole coefficient blocks, keeping C first.
@@ -515,9 +517,11 @@ def matmul_by_point(
     a runtime input, not an IR constant. Axis/sharding changes are trace-time metadata. Both fixed and interval
     blocks use the same contraction; interval arithmetic owns endpoint rounding.
     """
-    if isinstance(poly, PreparedMatmulPolynomial):
+    prepared = isinstance(poly, PreparedMatmulPolynomial)
+    if prepared:
         top = poly.top
-        num_top = top.midpoint.shape[0]
+        num_top = jax.tree.leaves(top)[0].shape[0]
+        backend = interval_arithmetic.get_interval_backend(poly.representation)
         basis = "monomial"
     else:
         top = poly.interval_coeffs
@@ -554,20 +558,21 @@ def matmul_by_point(
     )
 
     def contract(
-        block: IntervalInput | interval_arithmetic.PreparedMatmulOperand,
+        block: Any,
         *,
+        prepared_block: bool = False,
         left: bool = polynomial_on_left,
         dot_params: dict[str, Any] = block_params,
         axis: int = coefficient_axis,
     ) -> IntervalInput:
-        if isinstance(block, interval_arithmetic.PreparedMatmulOperand):
-            result = interval_arithmetic.prepared_matmul(
-                block, point, prepared_on_left=left, point_abs=point_abs, **dot_params
+        if prepared_block:
+            result = backend.prepared_matmul(
+                block, point, prepared_on_left=left, point_weights=point_weights, **dot_params
             )
         else:
             lhs, rhs = (block, point) if left else (point, block)
             result = interval_arithmetic.matrix_multiplication(
-                lhs, rhs, point_abs=point_abs, **dot_params
+                lhs, rhs, point_weights=point_weights, **dot_params
             )
 
         def coefficient_first(x: jax_NDArray) -> jax_NDArray:
@@ -608,8 +613,8 @@ def matmul_by_point(
     empty = jnp.empty((0, *output_shape), dtype=output_dtype, out_sharding=output_sharding)
     real = cast(jax_NDArray, contract(poly.real_coeffs)) if poly.real_coeffs.shape[0] else empty
     interval = (
-        cast(IntervalRep, contract(top))
-        if num_top or isinstance(top, interval_arithmetic.PreparedMatmulOperand)
+        cast(IntervalRep, contract(top, prepared_block=prepared))
+        if num_top or prepared
         else interval_arithmetic.from_point(empty, like=top)
     )
     return MixedIntervalPolynomial(real, interval, dim=poly.dim, basis=basis)
@@ -742,16 +747,14 @@ def enclose_in_trust_region(
 
     if max_degree == 0:
         intv = cast(IntervalRep, eval(poly, trust_region))
-        lower, upper = interval_arithmetic.endpoints(intv)
-        lower = jnp.asarray(lower, dtype=poly.dtype)
-        upper = jnp.asarray(upper, dtype=poly.dtype)
         # ``eval`` can promote through interval ``prod`` when x64 is enabled.
         # A narrowing cast can move an endpoint inward, so widen one target-
         # dtype ULP in each direction to preserve containment.
         if intv.dtype != poly.dtype:
-            lower = jnp.nextafter(lower, jnp.asarray(-jnp.inf, dtype=poly.dtype))
-            upper = jnp.nextafter(upper, jnp.asarray(jnp.inf, dtype=poly.dtype))
-        intv = interval_arithmetic.from_endpoints(lower, upper, like=intv)
+            lower, upper = interval_arithmetic.endpoints(intv)
+            lower = jnp.nextafter(jnp.asarray(lower, poly.dtype), jnp.asarray(-jnp.inf, poly.dtype))
+            upper = jnp.nextafter(jnp.asarray(upper, poly.dtype), jnp.asarray(jnp.inf, poly.dtype))
+            intv = interval_arithmetic.from_endpoints(lower, upper, like=intv)
         intv = interval_arithmetic.map_structure(lambda x: x.reshape((1, *x.shape)), intv)
         return MixedIntervalPolynomial(
             real_coeffs=jnp.empty((0, *intv.shape[1:]), dtype=poly.dtype),

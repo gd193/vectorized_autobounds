@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -18,7 +17,7 @@ from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.primitives import bindings, dispatch
 from jnp_bounds.tracing import Graph, Operation
-from jnp_bounds.types import IntermediateEnclosure, Interval
+from jnp_bounds.types import IntermediateEnclosure, IntervalRep
 
 if TYPE_CHECKING:
     from jnp_bounds.interpreter import Context, Value
@@ -113,9 +112,9 @@ def _candidate(
         except NotImplementedError:
             return None
 
-        prepare_size = 0
+        contraction = None
         contract = None
-        image_contract: Callable[[Interval], Interval] | None = None
+        image_contract: Callable[[IntervalRep], IntervalRep] | None = None
         if dot is not None:
             assert point_index is not None
             weight = values[-1]
@@ -130,32 +129,32 @@ def _candidate(
             params = dot.eqns[0].params
             axes = params["dimension_numbers"][0][1 - point_index]
             input_shape = cast(ShapedArray, activation.outvars[0].aval).shape
-            prepare_size = math.prod(input_shape[axis] for axis in axes)
-            if not prepare_size:
+            contraction = ia.ContractionSpec(input_shape, axes)
+            if not contraction.size:
                 return None
             point = point_poly.real_coeffs[0]
             contract = partial(
                 ipoly.matmul_by_point,
                 point=point,
-                point_abs=weight.magnitude,
+                point_weights=weight.point_weights,
                 polynomial_on_left=point_index == 1,
                 output_shape=output.shape,
                 output_dtype=output.dtype,
                 **params,
             )
 
-            def contract_image(image: Interval) -> Interval:
+            def contract_image(image: IntervalRep) -> IntervalRep:
                 lhs, rhs = (image, point) if point_index == 1 else (point, image)
                 return cast(
-                    Interval,
-                    ia.matrix_multiplication(lhs, rhs, point_abs=weight.magnitude, **params),
+                    IntervalRep,
+                    ia.matrix_multiplication(lhs, rhs, point_weights=weight.point_weights, **params),
                 )
 
             image_contract = contract_image
 
         supplied_range = inner_value.intermediate.trust_region
         if bias is not None and supplied_range is not None:
-            supplied_range = ia.add(Interval(*ia.endpoints(supplied_range)), Interval(bias, bias))
+            supplied_range = ia.add(supplied_range, bias)
         try:
             selected = dispatch.plan(
                 binding.primitive,
@@ -164,7 +163,7 @@ def _candidate(
                 binding.params,
                 has_bias=bias is not None,
                 compute_dtype=arithmetic.compute_dtype(inner.dtype),
-                prepare_matmul=prepare_size,
+                contraction=contraction,
             )
         except NotImplementedError:
             return None

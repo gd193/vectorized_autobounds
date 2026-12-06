@@ -37,6 +37,7 @@ def f(params, x):
 
 build = jax.jit(ab.taylor_bounds(
     f, max_degree=2, batched=True,
+    interval_representation="endpoints",
     composition_algorithm="specialized",
     composition_implementation="jax",
 ))
@@ -54,7 +55,6 @@ sample_values = jax.jit(lambda b, xs: jax.vmap(b, in_axes=1, out_axes=1)(xs))(
 | `bounds.x0` | `[B,D]` |
 | fixed coefficients | `[C_real,B,*output_shape]` |
 | interval endpoints or midpoints | `[C_interval,B,*output_shape]` |
-| compact radius for vector output `[H]` | `[C_interval,B,1]` |
 | evaluated logical interval shape | `[B,*output_shape]` |
 
 The coefficient counts may differ, but all coefficient arrays use the same axis
@@ -132,44 +132,22 @@ from jnp_bounds import interval_arithmetic as ia
 lo, hi = ia.endpoints(bounds(points))
 ```
 
-`"endpoints"` selects `Interval(lower, upper)`; `"midpoint_radius"` selects
-`MidpointRadius(midpoint, radius)`, representing [m-r, m+r]. The default
-(`None`) preserves an explicitly supplied region's representation, or uses
-endpoints when a region is constructed from its width. Both retain [C,B,H].
-Use `ia.convert(interval, RepresentationClass)` for explicit conversion.
+`"endpoints"` selects `Interval(lower, upper)`. `"midpoint_radius"` selects
+`MidpointRadius(midpoint, radius)`, representing [m-r, m+r]. The keyword is
+required and an explicit region must match it. Use
+`ia.convert(interval, RepresentationClass)` to convert a region.
 
-`"scalar_radius"` selects `ScalarRadius(midpoint, radius)`: an equal-width
-axis-aligned box with one radius shared across the last feature axis. A midpoint
-of shape `[..., H]` has radius shape `[..., 1]`; a scalar midpoint has a scalar
-radius. Thus coefficient-major storage is `[C,B,H]` for midpoints and `[C,B,1]`
-for radii. Each coefficient and query retains its own radius; radii are never
-shared across those axes. A scalar output retains one radius per query.
+Both affine paths use two JAX contractions. The endpoint path packs the
+lower and upper components with outward rounding padding. The midpoint/radius
+path contracts the midpoint and a corrected radius. Warp writes the prepared
+operands directly and carries supplied ranges and images in the active codec.
 
-```python
-build = ab.taylor_bounds(
-    f, 2, batched=True, interval_representation="scalar_radius",
-    composition_algorithm="specialized", composition_implementation="warp",
-)
-```
-
-This option works with JAX and Warp. Converting a
-nonuniform box takes the maximum component radius within each feature vector,
-so it can widen the box. Affine and nonlinear operations keep this compact
-storage between operations, including Warp launches. Equal-width storage
-reduces radius storage; repeated boxing can widen propagated enclosures.
-
-Midpoint/radius has native addition, multiplication, reductions and
-interval–point matrix multiplication. The affine path uses three optimized
-JAX contractions directly on m/r. Opt-in Warp Softplus loads/stores m/r
-and converts to endpoint formulas only in thread-local registers; it does not
-materialize endpoint arrays between affine and Softplus layers.
-
-Power, intersection and opaque bilinear algorithms explicitly use the existing
-endpoint implementations. Native m/r multiplication recenters to the exact
-product hull in real arithmetic; downward shift and upward radius corrections
-cover floating-point rounding. Endpoint and m/r paths can still differ by
-rounding and conversion, rather than the earlier unshifted-product widening.
-This is an opt-in representation, not an accuracy upgrade.
+Midpoint/radius addition, multiplication, padding, segment and window sums,
+and static nonnegative powers work on their native components. Elementwise
+multiplication recenters to its exact hull in real arithmetic. Direct
+interval-by-interval contractions compute the center and a corrected Rump
+radius in native midpoint/radius storage. The symmetric result can be wider
+than the exact interval hull.
 
 Conversions account for rounding using the existing interval corrections.
 Native midpoint/radius addition and multiplication require finite inputs and
@@ -215,7 +193,7 @@ For enclosure registration and Warp storage/composition protocols, see
   to those modules. See [Primitive providers](src/jnp_bounds/primitives/README.md).
 - **Representation and dtype contracts.** `IntervalRep` in `jnp_bounds.types`
   describes interval pytrees with logical shape/dtype metadata. `Interval`,
-  `MidpointRadius` and `ScalarRadius` implement it; endpoints are extracted
+  `MidpointRadius` implements it; endpoints are extracted
   through `interval_arithmetic`. `MixedIntervalPolynomial` requires a positive
   Python integer `dim`, including for constants in their ambient input domain.
   The dimension and basis tag are static JAX pytree metadata; coefficient arrays

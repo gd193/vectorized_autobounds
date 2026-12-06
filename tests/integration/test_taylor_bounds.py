@@ -40,7 +40,7 @@ def test_public_reciprocal_spellings_and_native_coefficients(spelling, monkeypat
     forward = functions[spelling]
     implementation = Mock(wraps=candidates.reciprocal_quadratic_bounds)
     monkeypatch.setattr(candidates, "reciprocal_quadratic_bounds", implementation)
-    bound_fn = ab.taylor_bounds(forward, degree, composition_algorithm="specialized")
+    bound_fn = ab.taylor_bounds(forward, degree, composition_algorithm="specialized", interval_representation="endpoints")
     build = lambda center: bound_fn(center, trust_region_size=dtype(0.5))
     build = jax.jit(build)
     # Composition uses compiled native JAX even for an eager caller.
@@ -84,6 +84,7 @@ def test_float_pow_fixed_matches_compiled_native_at_reciprocal_centers(degree):
             degree,
             composition_algorithm="specialized",
             composition_implementation=backend,
+            interval_representation="endpoints",
         )
         return lambda x: bounds(x, trust_region_size=jnp.float64(0.5))
 
@@ -109,7 +110,7 @@ def test_specialized_preserves_mixed_reciprocal_activation_composers(dtype, monk
 
     monkeypatch.setattr(nodes, "generic", generic_was_not_selected)
     forward = lambda x: jax.nn.softplus(jax.nn.swish(1 / x))
-    build = ab.taylor_bounds(forward, 2, composition_algorithm="specialized")
+    build = ab.taylor_bounds(forward, 2, composition_algorithm="specialized", interval_representation="endpoints")
     x0 = jnp.asarray([1.25], dtype)
     bound = jax.jit(lambda x: build(x, trust_region_size=dtype(0.5)))(x0)
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
@@ -140,6 +141,7 @@ def test_specialized_reciprocal_public_query_batches(dtype, implementation, dim,
         batched=True,
         composition_algorithm="specialized",
         composition_implementation=implementation,
+        interval_representation="endpoints",
     )
     bound = jax.jit(lambda c, w: build(c, trust_region_size=w))(centers, widths)
     polynomial = bound.polynomial_enclosure
@@ -171,7 +173,7 @@ def test_specialized_reciprocal_public_query_batches(dtype, implementation, dim,
 @pytest.mark.parametrize(
     "dtype,width,batched,compiled,representation",
     [
-        (jnp.float32, 2, True, True, "scalar_radius"),
+
         (jnp.float64, 3, True, False, "midpoint_radius"),
         (jnp.float32, 3, False, True, "endpoints"),
     ],
@@ -190,7 +192,7 @@ def test_scalar_vector_addition_preserves_coefficients(
 
     centers = jnp.asarray([[0.25], [1.25]] if batched else [0.25], dtype)
     region = ia.from_endpoints(centers - dtype(0.25), centers + dtype(0.25), like=representation)
-    build = ab.taylor_bounds(forward, 2, composition_algorithm="generic", batched=batched)
+    build = ab.taylor_bounds(forward, 2, composition_algorithm="generic", batched=batched, interval_representation="endpoints" if representation is Interval else "midpoint_radius")
     native = jax.vmap(forward) if batched else forward
     if compiled:
         build, native = jax.jit(build), jax.jit(native)
@@ -216,7 +218,7 @@ def test_scalar_vector_addition_preserves_coefficients(
 
 @pytest.mark.parametrize(
     "degree,dtype,representation",
-    [(1, jnp.float32, "endpoints"), (2, jnp.float64, "scalar_radius")],
+    [(1, jnp.float32, "endpoints"), (2, jnp.float32, "midpoint_radius")],
     indirect=["representation"],
 )
 def test_scalar_nonlinearity_after_reduction(degree, dtype, representation):
@@ -228,7 +230,13 @@ def test_scalar_nonlinearity_after_reduction(degree, dtype, representation):
     radii = jnp.asarray([[0.125], [0.25]], dtype)
     region = ia.from_endpoints(centers - radii, centers + radii, like=representation)
     build = jax.jit(
-        ab.taylor_bounds(forward, degree, composition_algorithm="generic", batched=True)
+        ab.taylor_bounds(
+            forward,
+            degree,
+            composition_algorithm="generic",
+            batched=True,
+            interval_representation="endpoints" if representation is Interval else "midpoint_radius",
+        )
     )
     bounds = build(centers, x_trust_region=region)
     poly = bounds.polynomial_enclosure
@@ -284,6 +292,7 @@ def test_public_primitive_binding(group, monkeypatch):
         group.degree,
         composition_algorithm="generic",
         composition_implementation=backend,
+        interval_representation="endpoints",
     )
     coefficients = jax.eval_shape(
         lambda center, width: (
@@ -336,6 +345,7 @@ def test_ipow_nested_query_batch_dispatch(implementation, forward, centers):
         batched=True,
         composition_algorithm="specialized",
         composition_implementation=implementation,
+        interval_representation="endpoints",
     )
     bound = jax.jit(lambda x, size: build(x, trust_region_size=size))(points, width)
     value, derivative = jax.jvp(wrapped, (points,), (jnp.ones_like(points),))
@@ -353,7 +363,8 @@ def test_ipow_nested_query_batch_dispatch(implementation, forward, centers):
 def test_ipow_higher_degree_jax(dtype):
     x0 = jnp.array([1.0], dtype=dtype)
     build = ab.taylor_bounds(
-        lambda x: x**5, 4, composition_algorithm="generic", composition_implementation="jax"
+        lambda x: x**5, 4, composition_algorithm="generic", composition_implementation="jax",
+        interval_representation="endpoints",
     )
     bound = build(x0, trust_region_size=jnp.array(0.5, dtype=x0.dtype))
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
@@ -367,13 +378,13 @@ def test_pow_rejects_traced_exponents(compiled):
     """Runtime-parameter and input-dependent exponents are rejected; literals and
     closed-over constants bind."""
     x0, size = jnp.asarray([2.0]), jnp.asarray(0.5)
-    by_argument = ab.taylor_bounds(lambda y, x: x**y, 2, composition_algorithm="generic")
-    by_input = ab.taylor_bounds(lambda x: x**x, 2, composition_algorithm="generic")
-    expected = ab.taylor_bounds(lambda x: x**2.5, 2, composition_algorithm="generic")(
+    by_argument = ab.taylor_bounds(lambda y, x: x**y, 2, composition_algorithm="generic", interval_representation="endpoints")
+    by_input = ab.taylor_bounds(lambda x: x**x, 2, composition_algorithm="generic", interval_representation="endpoints")
+    expected = ab.taylor_bounds(lambda x: x**2.5, 2, composition_algorithm="generic", interval_representation="endpoints")(
         x0, trust_region_size=size
     )
     constant = jnp.full(1, 2.5)
-    closed = ab.taylor_bounds(lambda x: x**constant, 2, composition_algorithm="generic")(
+    closed = ab.taylor_bounds(lambda x: x**constant, 2, composition_algorithm="generic", interval_representation="endpoints")(
         x0, trust_region_size=size
     )
     jax.tree.map(
@@ -396,7 +407,7 @@ def test_pow_negative_region_contains_native(native, center, degree, dtype):
 
     x0 = jnp.asarray([center], dtype)
     bound = jax.jit(
-        lambda x: ab.taylor_bounds(native, degree, composition_algorithm="generic")(
+        lambda x: ab.taylor_bounds(native, degree, composition_algorithm="generic", interval_representation="endpoints")(
             x, trust_region_size=dtype(1)
         )
     )(x0)
@@ -425,6 +436,7 @@ def test_public_bounds_are_nan_outside_the_domain(implementation):
         composition_algorithm="generic",
         batched=True,
         composition_implementation=implementation,
+        interval_representation="endpoints",
     )
     bounds = jax.jit(lambda c, r: build(c, trust_region_size=r))(centers, sizes)
     polynomial = bounds.polynomial_enclosure
@@ -477,6 +489,7 @@ def test_batched_affine_coefficients_use_native_jvp_layout(dtype, lifted):
         2,
         composition_algorithm="generic",
         composition_implementation="jax",
+        interval_representation="endpoints",
     )
 
     def build(w, center, slope, t):
@@ -511,7 +524,8 @@ def test_fp64_nested_calls_are_handled_by_public_bound_api(native, wrapper) -> N
     """Call boundaries preserve the registered primitive or composition route."""
     x0 = jnp.asarray([0.2], dtype=jnp.float64)
     bound_fn = ab.taylor_bounds(
-        wrapper(native), 2, composition_algorithm="generic", composition_implementation="jax"
+        wrapper(native), 2, composition_algorithm="generic", composition_implementation="jax",
+        interval_representation="endpoints",
     )
     bounds = bound_fn(x0, trust_region_size=jnp.asarray(0.06, dtype=jnp.float64))
     evaluated = ipoly.eval(bounds.polynomial_enclosure, jnp.asarray([0.01], dtype=jnp.float64))
@@ -556,6 +570,7 @@ def test_public_primitive_chain_evaluation(
         composition_implementation=implementation,
         composition_algorithm=algorithm,
         batched=True,
+        interval_representation="endpoints",
     )
     build = jax.jit(lambda x0, radius: bound_fn(x0, trust_region_size=2 * radius[:, None]))
 
@@ -661,7 +676,8 @@ def test_public_sin_affine_cos_against_exact_stored_weights(dtype, degree, dim, 
     if implementation != "jax" and jax.default_backend() != "gpu":
         pytest.skip("Warp JAX FFI requires CUDA")
     bound_fn = ab.taylor_bounds(
-        forward, degree, composition_algorithm="generic", composition_implementation=implementation
+        forward, degree, composition_algorithm="generic", composition_implementation=implementation,
+        interval_representation="endpoints",
     )
     build = jax.jit(lambda x0, size: bound_fn(x0, trust_region_size=size))
     check = ContainmentCheck(dtype=np_dtype, ulp_tolerance=4)
@@ -712,7 +728,8 @@ def test_coefficient_major_batched_affine_matches_forward_ad(dtype, dim, width):
                 assert output.enclosure.real_coeffs.shape[1] == centers.shape[0]
 
     build = ab.taylor_bounds(
-        forward, 2, composition_algorithm="generic", batched=True, trace_hook=trace
+        forward, 2, composition_algorithm="generic", batched=True, trace_hook=trace,
+        interval_representation="endpoints",
     )
     bounds = jax.jit(build)(weights, bias, centers, trust_region_size=jnp.asarray(0.125, dtype))
     value = jax.jit(jax.vmap(forward, in_axes=(None, None, 0)))(weights, bias, centers)
@@ -751,7 +768,8 @@ def test_positive_power_chain_width(step, depth, max_width, implementation):
         return y
 
     build = ab.taylor_bounds(
-        forward, 2, composition_algorithm="specialized", composition_implementation=implementation
+        forward, 2, composition_algorithm="specialized", composition_implementation=implementation,
+        interval_representation="endpoints",
     )
     center = jnp.zeros(2, jnp.float64)
     bound = jax.jit(build)(center, trust_region_size=jnp.array(0.5))
@@ -774,7 +792,8 @@ def test_exp_composition_native_cancellation_limit(dtype, implementation):
     """
     forward = lambda x: 0.25 - 0.25 * jnp.exp(x[0])
     build = ab.taylor_bounds(
-        forward, 2, composition_algorithm="specialized", composition_implementation=implementation
+        forward, 2, composition_algorithm="specialized", composition_implementation=implementation,
+        interval_representation="endpoints",
     )
     bound = jax.jit(build)(jnp.zeros(1, dtype), trust_region_size=dtype(0.2))
     point = jnp.array([0.1 / 128], dtype)

@@ -57,7 +57,7 @@
   coefficients in JAX before FFI.
 - Canonicalize all builder and I/O cache keys *before* `@cache`: flattened
   `batch: int`, `as_warp_dtype`, `interval_codec(...).representation`,
-  `stored` layout, and drop compact-only arguments when non-compact. Build
+  `stored` layout. Build
   optional device helpers lazily and expose only active buffers across FFI
   (via `_group_kernel`); never pass zero-row dummy arrays or duplicate kernel
   templates for optional flags.

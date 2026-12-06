@@ -34,7 +34,7 @@ Shared layout eligibility accepts stored fixed coefficients through degree
 `d` or a full mixed layout. Normalization pads missing rows with zero and
 promotes stored fixed top terms to point intervals. Warp normalizes in its
 device reader. JAX normalizes in `parts`. Final interval storage follows the
-input type and ScalarRadius feature grouping.
+input type.
 
 Softplus has a scalar cubic transfer in D=1. Other supported degree-one and
 degree-three cases use generic composition. Approximate GELU follows its

@@ -28,7 +28,6 @@ from jnp_bounds.types import (
     IntervalInput,
     IntervalRep,
     MixedIntervalPolynomial,
-    ScalarRadius,
     TaylorEnclosure,
 )
 
@@ -195,9 +194,6 @@ class TaylorEnclosureArithmetic:
         )
         return self._truncate_if_necessary(bil_result_polynomial)
 
-    def divide(self, a: TaylorEnclosure, b: TaylorEnclosure) -> TaylorEnclosure:
-        raise NotImplementedError("Division is not yet implemented.")
-
     def compute_dtype(self, storage_dtype):
         """Resolve arithmetic precision for the operand being planned."""
         if self.precision_mode is None or self.selection.backend == "jax":
@@ -213,7 +209,7 @@ class TaylorEnclosureArithmetic:
     def value_range(self, enclosure):
         """Polynomial-derived value range when no independent interval is available."""
         result = ipoly.enclose_in_trust_region(enclosure, self.trust_region, 0).interval_coeffs[0]
-        return interval_arithmetic.from_endpoints(*interval_arithmetic.endpoints(result))
+        return result
 
     def get_elementwise_fun(
         self,
@@ -343,11 +339,6 @@ def map_over_enclosure(
         if interval_fun is None
         else jax.vmap(interval_fun)(a.interval_coeffs)
     )
-    if isinstance(new_interval_coeffs, ScalarRadius):
-        new_interval_coeffs = interval_arithmetic.scalar_radius_compact(
-            interval_arithmetic.scalar_radius_expand(new_interval_coeffs),
-            vector_axis=-1 if new_interval_coeffs.ndim > 1 else None,
-        )
     return MixedIntervalPolynomial(
         real_coeffs=mapped_fun(a.real_coeffs),
         interval_coeffs=new_interval_coeffs,

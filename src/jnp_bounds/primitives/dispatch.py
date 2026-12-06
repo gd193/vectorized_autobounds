@@ -10,6 +10,7 @@ from typing import Literal
 
 import numpy as np
 
+from jnp_bounds.interval_arithmetic import ContractionSpec
 from jnp_bounds.primitives import catalog
 from jnp_bounds.primitives.composition import (
     CompositionPlan,
@@ -56,7 +57,7 @@ def plan(
     *,
     has_bias: bool = False,
     compute_dtype=None,
-    prepare_matmul: int = 0,
+    contraction: ContractionSpec | None = None,
 ) -> CompositionPlan:
     """Select how to enclose primitive(inner); unsupported requests raise.
 
@@ -82,7 +83,7 @@ def plan(
     dtype = np.dtype(inner.dtype)
     normalizes = inner.basis == "monomial" and supports_coefficient_layout(stored, target)
     if selection.backend == "jax":
-        if has_bias or prepare_matmul:
+        if has_bias or contraction is not None:
             raise NotImplementedError("Affine epilogues require Warp")
     else:
         from jnp_bounds.warp_kernels.protocols import as_warp_dtype
@@ -90,12 +91,12 @@ def plan(
         wp_dtype = as_warp_dtype(dtype)
         if compute_dtype is not None and as_warp_dtype(compute_dtype) != wp_dtype:
             raise ValueError("Warp composition has not been audited for mixed precision")
-        if prepare_matmul < 0:
-            raise ValueError("Negative matmul contraction size")
-        if prepare_matmul:
+        if contraction is not None:
+            if not contraction.size:
+                raise ValueError("Warp affine epilogues require a nonempty contraction")
             from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
 
-            if not interval_codec(type(inner.interval_coeffs)).prepared_matmul:
+            if interval_codec(type(inner.interval_coeffs)).prepared_components is None:
                 raise NotImplementedError("Unsupported Warp affine epilogue for prepared matmul")
         implementation = (
             catalog.warp_implementation(provider) if provider.warp is not None else None
@@ -126,5 +127,5 @@ def plan(
         backend=selection.backend,
     )
     return CompositionPlan(
-        composition, selection.backend, type(inner.interval_coeffs), has_bias, prepare_matmul
+        composition, selection.backend, type(inner.interval_coeffs), has_bias, contraction
     )
