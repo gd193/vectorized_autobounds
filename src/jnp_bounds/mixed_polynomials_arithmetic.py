@@ -52,23 +52,27 @@ def eval(poly: MixedIntervalPolynomial, x: IntervalInput) -> IntervalInput:
 
 def range_over_box(
     poly: MixedIntervalPolynomial,
-    lower: jax_NDArray,
-    upper: jax_NDArray,
+    region: IntervalRep,
     *,
     implementation: str = "jax",
     batched: bool = False,
 ) -> IntervalInput:
-    """Range of poly over the offset box [lower, upper] ([D], or [B, D] batched).
+    """Range of poly over its native offset box ([D], or [B, D] batched).
 
-    JAX uses ``eval``. Warp implementations use the Warp range stage and raise
-    for polynomials it does not support; they never fall back to JAX.
+    JAX uses eval. Warp uses the range stage and raises for polynomials the
+    stage does not support.
     """
     if implementation not in ("jax", "warp"):
         raise ValueError(f"unknown range implementation {implementation!r}")
-    dim = lower.shape[-1] if batched else lower.shape[0]
+    interval_arithmetic.validate(region)
+    if type(region) is not type(poly.interval_coeffs):
+        raise TypeError("Region must use the coefficient interval representation")
+    if region.ndim < 1 or (batched and region.ndim != 2):
+        raise ValueError("Boxes must be [B, D] when batched, or [D, ...] otherwise")
+    dim = region.shape[-1] if batched else region.shape[0]
     if dim != poly.dim:
         raise ValueError("Range box must match the polynomial dimension")
-    if implementation != "jax":
+    if implementation == "warp":
         from jnp_bounds.warp_kernels.api import polynomial_range, supported_range
 
         if not supported_range(poly):
@@ -76,11 +80,8 @@ def range_over_box(
                 f"No {implementation} range for dimension {dim} and coefficient layout "
                 f"{(poly.num_real_coeffs, poly.num_interval_coeffs)} (see supported_range)"
             )
-        return polynomial_range(poly, lower, upper, batched=batched)
-    def evaluate_box(lo, hi):
-        return eval(poly, interval_arithmetic.from_endpoints(lo, hi, like=poly.interval_coeffs))
-
-    return jax.vmap(evaluate_box)(lower, upper) if batched else evaluate_box(lower, upper)
+        return polynomial_range(poly, region, batched=batched)
+    return jax.vmap(lambda box: eval(poly, box))(region) if batched else eval(poly, region)
 
 
 @functools.cache

@@ -258,8 +258,8 @@ class ConservativeBilinearWarning(UserWarning):
     with two interval operands.
 
     Endpoint storage uses the sign-split extension in AutoBound §3.2.1.
-    Midpoint/radius storage uses a center product and a Rump radius.
-    Both can be wider than the collection of exact componentwise products.
+    Midpoint/radius contractions use a center product and a symmetric Rump
+    radius. Multi-term bounds can be wider than the exact interval hull.
 
     Set the env var ``JNP_BOUNDS_SUPPRESS_CONSERVATIVE_BILINEAR_WARNING=1``
     to silence, or use ``warnings.filterwarnings`` /
@@ -646,7 +646,10 @@ def _direct_bilinear(bilinear, a, b):
 
 
 def _sign_split_bilinear(a, b, bilinear):
-    """Theorem 3 of autobounds.pdf, §3.2.1, for nonnegative bilinear weights."""
+    """Theorem 3 of autobounds.pdf, §3.2.1, for nonnegative bilinear weights.
+
+    Floating-point cancellation can make the summed bounds miss the exact result.
+    """
     al, au = endpoints(a)
     bl, bu = endpoints(b)
     a_pos_lo, a_pos_hi = jnp.maximum(al, 0), jnp.maximum(au, 0)
@@ -664,49 +667,6 @@ def _sign_split_bilinear(a, b, bilinear):
     return Interval(jnp.stack(lower_terms).sum(axis=0), jnp.stack(upper_terms).sum(axis=0))
 
 
-def _bilinear_basis(x):
-    return jnp.eye(x.size, dtype=x.dtype).reshape(x.size, *x.shape)
-
-
-def _signed_bilinear(a, b, bilinear):
-    """Separate the terms of an opaque bilinear with potentially signed weights.
-
-    Applying the map to coordinate basis pairs gives the coefficient of each
-    scalar product. Four corners per product enclose it regardless of the sign
-    of that coefficient. Summing those bounds allows independent variation of
-    the products. With a point operand, only the varying coordinates need a
-    basis. The rounding accuracy of the opaque map itself is caller-dependent.
-    """
-    al, au = endpoints(a)
-    bl, bu = endpoints(b)
-    if not isinstance(a, Interval):
-        terms = jax.vmap(lambda y: bilinear(a, y))(_bilinear_basis(bl))
-        shape = (bl.size,) + (1,) * (terms.ndim - 1)
-        varying = Interval(bl.reshape(shape), bu.reshape(shape))
-        bounds = arbitrary_product_bilinear(varying, terms, jnp.multiply)
-        return Interval(bounds.lower.sum(axis=0), bounds.upper.sum(axis=0))
-    if not isinstance(b, Interval):
-        return _signed_bilinear(b, a, lambda x, y: bilinear(y, x))
-
-    terms = jax.vmap(jax.vmap(bilinear, in_axes=(None, 0)), in_axes=(0, None))(
-        _bilinear_basis(al), _bilinear_basis(bl)
-    )
-    trailing = (1,) * (terms.ndim - 2)
-    lhs = Interval(al.reshape(-1, 1, *trailing), au.reshape(-1, 1, *trailing))
-    rhs = Interval(bl.reshape(1, -1, *trailing), bu.reshape(1, -1, *trailing))
-    products = arbitrary_product_bilinear(lhs, rhs, jnp.multiply)
-    bounds = arbitrary_product_bilinear(products, terms, jnp.multiply)
-    return Interval(bounds.lower.sum(axis=(0, 1)), bounds.upper.sum(axis=(0, 1)))
-
-
-def _endpoint_bilinear(a, b, bilinear, *, nonnegative):
-    if isinstance(a, Interval) and isinstance(b, Interval):
-        _warn_conservative_bilinear()
-    if nonnegative:
-        return _sign_split_bilinear(a, b, bilinear)
-    return _signed_bilinear(a, b, bilinear)
-
-
 @_dispatch
 @functools.partial(jax.jit, static_argnames=("bilinear", "assume_product"))
 def arbitrary_bilinear(
@@ -717,18 +677,21 @@ def arbitrary_bilinear(
 ) -> IntervalInput:
     """Enclose a bilinear map over point or interval operands.
 
-    Single-product outputs use four endpoint corners. For multi-term maps,
-    known nonnegative weights permit the sign-split extension. Opaque maps
-    use four corners for each individual term before summing the bounds.
-    With two interval operands, multi-term bounds can be conservative and
-    emit `ConservativeBilinearWarning` once per trace.
+    With assume_product=True, each output must be a fixed multiple of one
+    product of input entries. With assume_product=False, the bilinear map must
+    have nonnegative weights. Endpoint storage uses the sign-split extension.
+    Midpoint/radius storage requires a direct multiply or dot for this route
+    and uses Rump's symmetric bound for contractions. Multi-term bounds can
+    be conservative, and two interval operands emit ConservativeBilinearWarning
+    once per trace when assume_product=False.
     """
     if assume_product:
         return arbitrary_product_bilinear(a, b, bilinear)
     if not isinstance(a, Interval) and not isinstance(b, Interval):
         return bilinear(a, b)
-    direct = _direct_bilinear(bilinear, lower(a), lower(b))
-    return _endpoint_bilinear(a, b, bilinear, nonnegative=direct is not None)
+    if isinstance(a, Interval) and isinstance(b, Interval):
+        _warn_conservative_bilinear()
+    return _sign_split_bilinear(a, b, bilinear)
 
 
 @overload
@@ -824,7 +787,7 @@ def zeros_like_interval(a: IntervalInput) -> IntervalRep:
 
 
 def _odd_reflection_pad(a, pad_width, mode):
-    """Apply odd reflection to endpoints using 2*edge minus the reflected interval."""
+    """Apply odd reflection using native interval arithmetic for 2*edge - mirror."""
     widths = np.broadcast_to(np.asarray(pad_width), (a.ndim, 2))
     if not np.issubdtype(widths.dtype, np.integer) or np.any(widths < 0):
         raise ValueError("pad_width must contain nonnegative integers")
@@ -841,7 +804,7 @@ def _odd_reflection_pad(a, pad_width, mode):
             continue
 
         def flip(x):
-            return map_structure(lambda endpoint: jnp.flip(endpoint, axis), x)
+            return map_structure(lambda component: jnp.flip(component, axis), x)
 
         offset = int(mode == "reflect")
         axis_prefix = (slice(None),) * axis
@@ -1426,7 +1389,7 @@ def _midrad_endpoint_operation(operation, *args, **kwargs):
 
 
 def _midrad_pad(a, pad_width, mode="constant", **kwargs):
-    """Keep the radius in native storage when padding copies elements."""
+    """Pad by a constant, copying elements, or reflecting intervals natively."""
     if mode == "constant":
         return MidpointRadius(
             jnp.pad(a.midpoint, pad_width, mode, **kwargs),
@@ -1436,7 +1399,9 @@ def _midrad_pad(a, pad_width, mode="constant", **kwargs):
         mode in ("reflect", "symmetric") and kwargs.get("reflect_type", "even") == "even"
     ):
         return map_structure(lambda x: jnp.pad(x, pad_width, mode, **kwargs), a)
-    return _midrad_endpoint_operation(pad, a, pad_width, mode, **kwargs)
+    if mode in ("reflect", "symmetric") and kwargs == {"reflect_type": "odd"}:
+        return _odd_reflection_pad(a, pad_width, mode)
+    raise ValueError(f"Unsupported midpoint/radius pad mode or options: {mode!r}")
 
 
 def _midrad_segment_sum(a, segment_ids, num_segments, indices_are_sorted=False, unique_indices=False):
@@ -1458,6 +1423,30 @@ def _midrad_segment_sum(a, segment_ids, num_segments, indices_are_sorted=False, 
     return jax.lax.scan(accumulate, initial, (segment_ids, a))[0]
 
 
+def _midrad_interval_dot(a, b, **params):
+    """Rump's midpoint-radius product with the prepared matmul error factors.
+
+    Group the radius from Rump, Fast Interval Matrix Multiplication, §4.3,
+    equation (4.15), as (|Ma| + Ra) Rb + Ra |Mb|. Put the center-dot
+    error term in the second contraction. Each positive dot has at most two
+    operand roundings, as in the prepared point contraction. Use gamma_(n+1)
+    to cover the final radius addition too: (1 - gamma_n)(1 - u) is at least
+    1 - gamma_(n+1). The full-precision finite arithmetic assumptions of the
+    prepared matmul apply.
+    """
+    axes = params["dimension_numbers"][0][0]
+    n = math.prod(a.shape[axis] for axis in axes)
+    alpha, beta = midpoint_radius_matmul_factors(n + 1, a.dtype)
+
+    def dot(x, y):
+        return jax.lax.dot_general(x, y, **params)
+
+    magnitude_a = jnp.abs(a.midpoint)
+    radius_b = dot(magnitude_a + a.radius, beta * b.radius)
+    radius_a = dot(alpha * magnitude_a + beta * a.radius, jnp.abs(b.midpoint))
+    return MidpointRadius(dot(a.midpoint, b.midpoint), radius_a + radius_b)
+
+
 @functools.partial(jax.jit, static_argnames=("bilinear", "assume_product"))
 def _midrad_bilinear(a, b, bilinear, assume_product):
     a_interval, b_interval = isinstance(a, MidpointRadius), isinstance(b, MidpointRadius)
@@ -1465,14 +1454,17 @@ def _midrad_bilinear(a, b, bilinear, assume_product):
         bilinear, a.midpoint if a_interval else a, b.midpoint if b_interval else b
     )
     if direct is not None:
-        if direct.primitive is jax.lax.mul_p and (assume_product or a_interval != b_interval):
+        if not assume_product and a_interval and b_interval:
+            _warn_conservative_bilinear()
+        if direct.primitive is jax.lax.mul_p:
             return _midrad_multiply(a, b)
-        if direct.primitive is jax.lax.dot_general_p and a_interval != b_interval:
-            return _midrad_matmul(a, b, **direct.params)
+        if a_interval and b_interval:
+            return _midrad_interval_dot(a, b, **direct.params)
+        return _midrad_matmul(a, b, **direct.params)
     if assume_product:
         return _midrad_endpoint_operation(arbitrary_product_bilinear, a, b, bilinear)
-    return _midrad_endpoint_operation(
-        _endpoint_bilinear, a, b, bilinear, nonnegative=direct is not None
+    raise TypeError(
+        "Midpoint/radius bilinear maps with assume_product=False require a direct multiply or dot"
     )
 
 

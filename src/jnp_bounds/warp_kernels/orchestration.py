@@ -10,7 +10,6 @@ import warp as wp
 from jnp_bounds.primitives.composition import (
     working_coefficient_layout,
 )
-from jnp_bounds.types import Interval
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 from jnp_bounds.warp_kernels.common.ffi import wrap_ffi
 from jnp_bounds.warp_kernels.common.io.arrays import array_reader, array_writer
@@ -94,7 +93,6 @@ def build_composition_kernel(
     return_jax_ffi_flag: bool = True,
     region_features: int = 1,
     bias_size: int = 0,
-    region_representation: str | type | None = None,
     range_layout: tuple[tuple[int, int], ...] | None = None,
     return_value_range: bool = False,
 ):
@@ -104,7 +102,6 @@ def build_composition_kernel(
     composition = plan.composition
     dtype = as_warp_dtype(composition.dtype)
     codec = interval_codec(plan.representation)
-    region_codec = codec if region_representation is None else interval_codec(region_representation)
     if bool(bias_size) != plan.has_bias:
         raise ValueError("Bias buffer must match the composition plan")
     batch = int(batch)
@@ -129,7 +126,6 @@ def build_composition_kernel(
         codec.representation,
         int(bias_size),
         contraction_size,
-        region_codec.representation,
         range_layout,
         return_value_range,
         addressing,
@@ -149,7 +145,6 @@ def _build_composition_kernel(
     interval_representation,
     bias_size,
     contraction_size,
-    region_representation,
     range_layout,
     return_value_range,
     prepared_addressing,
@@ -181,7 +176,7 @@ def _build_composition_kernel(
             dtype,
             dim,
             region_batch,
-            interval_representation=region_representation,
+            interval_representation=interval_representation,
             contiguous=contiguous,
         )
         read_range = (
@@ -252,7 +247,6 @@ def _build_composition_kernel(
         al: arr,
         au: arr,
         out_top_a: arr,
-        out_top_b: arr,
         out_y_l: arr,
         out_y_u: arr,
         tid: wp.int32,
@@ -262,7 +256,10 @@ def _build_composition_kernel(
         store_fixed(out_r, output.fixed, tid)
         if wp.static(return_value_range):
             store_range(out_y_l, out_y_u, value_range, tid)
-        store_top(out_top_a, out_top_b, output.remainder, tid)
+        if wp.static(packed_output):
+            store_top(out_top_a, output.remainder, tid)
+        else:
+            store_top(out_top_a, au, output.remainder, tid)
 
     separate_real = stored[0] != num_real
     argnames = shared
@@ -288,11 +285,11 @@ def _build_composition_kernel(
         k: "zl" for k in ("bias", "actual_l", "actual_u", "out_y_l", "out_y_u") if k not in argnames
     }
     if packed_output:
-        aliases.update(out_top_a="packed", out_top_b="zl")
+        aliases["out_top_a"] = "packed"
         if not stored[1]:
             aliases.update(al="zl", au="zl")
     else:
-        aliases.update(out_top_a="al", out_top_b="au")
+        aliases["out_top_a"] = "al"
     if not separate_real:
         aliases.update(in_r="r", out_r="r")
     kernel = _group_kernel("compose_kernel", compose_one, argnames, aliases)
@@ -327,11 +324,9 @@ def build_stage_kernel(
     *,
     interval_representation: str | type,
     return_jax_ffi_flag: bool = True,
-    region_representation: str | type | None = None,
 ) -> Any:
     """Build an array kernel for one register stage."""
     codec = interval_codec(interval_representation)
-    region_codec = codec if region_representation is None else interval_codec(region_representation)
     return _build_stage_kernel(
         stage,
         as_warp_dtype(dtype),
@@ -342,7 +337,6 @@ def build_stage_kernel(
         region_columns,
         interval_representation=codec.representation,
         return_jax_ffi_flag=return_jax_ffi_flag,
-        region_representation=region_codec.representation,
     )
 
 
@@ -358,7 +352,6 @@ def _build_stage_kernel(
     *,
     interval_representation: str | type,
     return_jax_ffi_flag: bool = True,
-    region_representation: type = Interval,
 ) -> Any:
     """Array kernel for one register stage: read operands and box, apply, write.
 
@@ -392,7 +385,7 @@ def _build_stage_kernel(
         dtype,
         dim,
         count,
-        interval_representation=region_representation,
+        interval_representation=interval_representation,
         contiguous=return_jax_ffi_flag,
     )
     apply = stage.function

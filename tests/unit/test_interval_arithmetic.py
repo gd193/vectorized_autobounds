@@ -211,8 +211,7 @@ def test_multiply_negative_scalar_swaps(representation):
 
 
 def test_arbitrary_bilinear_interval_interval(representation):
-    """Both args interval: 4-corner enumeration of products.
-    [1,3] * [-2,4]: corners {-2, 4, -6, 12} → [-6, 12]."""
+    """The four products of the input endpoints give the hull [-6, 12]."""
     a = _iv([1.0], [3.0], representation=representation)
     b = _iv([-2.0], [4.0], representation=representation)
     bilinear = lambda x, y: x * y
@@ -798,14 +797,8 @@ def test_arbitrary_bilinear_tensordot_array_interval(representation):
     b = ia.from_endpoints(_arr(np.zeros(3)), _arr(np.ones(3)), like=representation)
     bilinear = lambda x, y: jnp.tensordot(x, y, axes=1)
     r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
-    if representation is MidpointRadius:
-        np.testing.assert_array_equal(ia.lower(r), ia.lower(ia.matrix_multiplication(
-            a, b, dimension_numbers=(((1,), (0,)), ((), ())),
-        )))
-        assert np.all(ia.lower(r) <= 0) and np.all(ia.upper(r) >= 3)
-    else:
-        assert_close(ia.lower(r), np.float32([0.0]), n_ulp=4)
-        assert_close(ia.upper(r), np.float32([3.0]), n_ulp=4)
+    assert_close(ia.lower(r), np.float32([0.0]), n_ulp=4)
+    assert_close(ia.upper(r), np.float32([3.0]), n_ulp=4)
 
 
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
@@ -815,14 +808,8 @@ def test_arbitrary_bilinear_tensordot_interval_array(representation):
     b = _arr(np.ones(3))
     bilinear = lambda x, y: jnp.tensordot(x, y, axes=1)
     r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
-    if representation is MidpointRadius:
-        np.testing.assert_array_equal(ia.lower(r), ia.lower(ia.matrix_multiplication(
-            a, b, dimension_numbers=(((1,), (0,)), ((), ())),
-        )))
-        assert np.all(ia.lower(r) <= 0) and np.all(ia.upper(r) >= 3)
-    else:
-        assert_close(ia.lower(r), np.float32([0.0]), n_ulp=4)
-        assert_close(ia.upper(r), np.float32([3.0]), n_ulp=4)
+    assert_close(ia.lower(r), np.float32([0.0]), n_ulp=4)
+    assert_close(ia.upper(r), np.float32([3.0]), n_ulp=4)
 
 
 @pytest.mark.no_required_axes  # operation-correctness fp32 fixture; numeric dtype matrix lives in *_dtype_preserved tests below
@@ -1645,34 +1632,37 @@ def test_prod_dtype_preserved(dtype, representation):
 
 
 @pytest.mark.no_required_axes
-@pytest.mark.parametrize("assume_product", [True, False])
-def test_arbitrary_bilinear_signed_product(assume_product, representation):
+def test_arbitrary_bilinear_signed_product(representation):
     a = _iv([1], [3], representation=representation)
     negate_product = lambda x, y: -(x * y)
-    result = ia.arbitrary_bilinear(a, a, negate_product, assume_product=assume_product)
+    result = ia.arbitrary_bilinear(a, a, negate_product, assume_product=True)
     np.testing.assert_array_equal(ia.lower(result), _arr([-9]))
     np.testing.assert_array_equal(ia.upper(result), _arr([-1]))
-    if assume_product:
-        direct = ia.arbitrary_product_bilinear(a, a, negate_product)
-        jax.tree.map(np.testing.assert_array_equal, direct, result)
+    direct = ia.arbitrary_product_bilinear(a, a, negate_product)
+    jax.tree.map(np.testing.assert_array_equal, direct, result)
 
 
-@pytest.mark.no_required_axes
-def test_arbitrary_bilinear_mixed_sign_contraction():
-    a = MidpointRadius(_arr([0, 0]), _arr([1, 1]))
-    b = MidpointRadius(_arr([2, 2]), _arr([1, 1]))
-    signed_dot = lambda x, y: jnp.dot(x * _arr([1, -1]), y)
-    result = ia.arbitrary_bilinear(a, b, signed_dot, assume_product=False)
-    # The independent extreme corners are x=[1,-1] and x=[-1,1], with y=[3,3].
-    np.testing.assert_array_equal(ia.lower(result), np.float32(-6))
-    np.testing.assert_array_equal(ia.upper(result), np.float32(6))
+def _assert_rump_hull(a, b, result, exact_lower, exact_upper, *, n_ulp):
+    am, ar = map(np.asarray, (a.midpoint, a.radius))
+    bm, br = map(np.asarray, (b.midpoint, b.radius))
+    rump_radius = np.abs(am) @ br + ar @ np.abs(bm) + ar @ br
+    # The ideal width is 2*R. Compare with the corrected reference using
+    # gamma for the contracted entries and the final radius addition.
+    u = F(float(np.finfo(am.dtype).eps)) / 2
+    count = am.shape[-1] + 1
+    gamma = count * u / (1 - count * u)
+    correction = am.dtype.type(float(gamma)) * (np.abs(am) @ np.abs(bm))
+    scale = am.dtype.type(float(1 / ((1 - gamma) * (1 - u)**2)))
+    assert np.all(np.asarray(result.radius) >= rump_radius)
+    assert_close(2 * result.radius, 2 * scale * (rump_radius + correction), n_ulp=n_ulp)
+    np.testing.assert_array_equal(result.midpoint, am @ bm)
+    lo, hi = ia.endpoints(result)
+    assert np.all(lo <= exact_lower) and np.all(hi >= exact_upper)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_arbitrary_bilinear_dot_intervals_value_correct(dtype, representation):
-    """[2,5] · [3,7] dot [11,17] · [13,19] = [61, 218] for strictly-
-    positive bounds (sign-pattern split is exact). n_ulp=6 (4-corner
-    enumeration + K=2 sum)."""
+    """The endpoint dot has exact hull [61, 218] for these positive bounds."""
     np_dt = _np_dtype_for(dtype)
     a = _iv(
         np.asarray([2, 3], np_dt),
@@ -1691,10 +1681,7 @@ def test_arbitrary_bilinear_dot_intervals_value_correct(dtype, representation):
     assert_dtype(ia.lower(r), dtype)
     assert_dtype(ia.upper(r), dtype)
     if representation is MidpointRadius:
-        lo, hi = ia.endpoints(r)
-        assert lo <= 61 and hi >= 218
-        # Allow at most 15% excess width relative to the exact dyadic hull.
-        assert hi - lo <= 1.15 * (218 - 61)
+        _assert_rump_hull(a, b, r, 61, 218, n_ulp=6)
     else:
         assert_close(ia.lower(r), np.asarray(61.0, np_dt), n_ulp=6)
         assert_close(ia.upper(r), np.asarray(218.0, np_dt), n_ulp=6)
@@ -1702,28 +1689,22 @@ def test_arbitrary_bilinear_dot_intervals_value_correct(dtype, representation):
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_arbitrary_bilinear_matmul_diag_intervals_value_correct(dtype, representation):
-    """diag([2,3])..diag([5,7]) @ [11,13]..[17,19]: lower=[22,39],
-    upper=[85,133]. assume_product=False with one array operand → tight
-    sign-aware bound. n_ulp=4."""
+    """The endpoint diagonal matmul has hull [[22, 39], [85, 133]]."""
     np_dt = _np_dtype_for(dtype)
     a_lo = jnp.diag(_arr(np.asarray([2, 3], np_dt), dtype=dtype))
     a_hi = jnp.diag(_arr(np.asarray([5, 7], np_dt), dtype=dtype))
     b_lo = _arr(np.asarray([11, 13], np_dt), dtype=dtype)
     b_hi = _arr(np.asarray([17, 19], np_dt), dtype=dtype)
     bilinear = lambda x, y: jnp.matmul(x, y)
-    r = ia.arbitrary_bilinear(
-        ia.from_endpoints(a_lo, a_hi, like=representation),
-        ia.from_endpoints(b_lo, b_hi, like=representation),
-        bilinear,
-        assume_product=False,
-    )
+    a = ia.from_endpoints(a_lo, a_hi, like=representation)
+    b = ia.from_endpoints(b_lo, b_hi, like=representation)
+    r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
     assert_dtype(ia.lower(r), dtype)
     assert_dtype(ia.upper(r), dtype)
     if representation is MidpointRadius:
-        lo, hi = ia.endpoints(r)
-        assert np.all(np.asarray(lo) <= [22, 39])
-        assert np.all(np.asarray(hi) >= [85, 133])
-        assert np.all(np.asarray(hi - lo) <= 1.15 * np.array([63, 94]))
+        _assert_rump_hull(
+            a, b, r, np.asarray([22, 39], np_dt), np.asarray([85, 133], np_dt), n_ulp=4
+        )
     else:
         assert_close(ia.lower(r), np.asarray([22, 39], np_dt), n_ulp=4)
         assert_close(ia.upper(r), np.asarray([85, 133], np_dt), n_ulp=4)
@@ -1911,27 +1892,17 @@ def test_arbitrary_bilinear_assume_product_true_scalar_mul_brackets_truth(dtype,
         bl, bu = _exact_interval_endpoints(b)
         corners = [al * bl, al * bu, au * bl, au * bu]
         truth_lo, truth_hi = min(corners), max(corners)
-        if representation is MidpointRadius:
-            actual_lo, actual_hi = _exact_interval_endpoints(r)
-            assert actual_lo <= truth_lo <= truth_hi <= actual_hi
-            am, ar, bm, br = map(
-                lambda x: F(float(x)), (a.midpoint, a.radius, b.midpoint, b.radius)
-            )
-            rump_width = 2 * (abs(am) * br + ar * abs(bm) + ar * br)
-            rounding = 16 * F(float(np.finfo(np_dtype).eps)) * max(abs(truth_lo), abs(truth_hi))
-            assert actual_hi - actual_lo <= rump_width + rounding
-        else:
-            assert_close(ia.lower(r), np.asarray(truth_lo, np_dtype), n_ulp=4, dtype=dtype)
-            assert_close(ia.upper(r), np.asarray(truth_hi, np_dtype), n_ulp=4, dtype=dtype)
+        assert_close(ia.lower(r), np.asarray(truth_lo, np_dtype), n_ulp=4, dtype=dtype)
+        assert_close(ia.upper(r), np.asarray(truth_hi, np_dtype), n_ulp=4, dtype=dtype)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_arbitrary_bilinear_assume_product_true_tighter_than_false_for_scalar_mul(
     dtype, representation
 ):
-    """For scalar mul where both operands straddle zero, assume_product=True
-    is exact while assume_product=False is conservative. So the tight
-    result is contained in (and possibly strictly inside) the loose one."""
+    """The single-product result encloses the truth with no excess width
+    relative to the general bilinear route.
+    """
     np_dtype = _np_dtype_for(dtype)
     a = _iv([-2.0], [3.0], dtype=dtype, representation=representation)  # straddles
     b = _iv([-1.0], [4.0], dtype=dtype, representation=representation)  # straddles

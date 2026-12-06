@@ -100,8 +100,8 @@ for many boxes).
 - `range_stage` (`polynomial_range_function`, the algorithm of JAX `eval`):
   `polynomial_range`, degrees 1–3, dimensions 1–3, optionally [B, D] boxes.
   Selected through `mixed_polynomials_arithmetic.range_over_box`, which raises
-  for unsupported polynomials under a Warp implementation. The range stage
-  accepts the box endpoints with either coefficient codec.
+  for unsupported polynomials under a Warp implementation. The box and
+  coefficients use the same codec, as in composition.
 
 ## Adding an enclosure or embedding a thread
 

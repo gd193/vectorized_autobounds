@@ -218,7 +218,7 @@ def test_scalar_vector_addition_preserves_coefficients(
 
 @pytest.mark.parametrize(
     "degree,dtype,representation",
-    [(1, jnp.float32, "endpoints")],
+    [(1, jnp.float32, "endpoints"), (2, jnp.float32, "midpoint_radius")],
     indirect=["representation"],
 )
 def test_scalar_nonlinearity_after_reduction(degree, dtype, representation):
@@ -230,7 +230,13 @@ def test_scalar_nonlinearity_after_reduction(degree, dtype, representation):
     radii = jnp.asarray([[0.125], [0.25]], dtype)
     region = ia.from_endpoints(centers - radii, centers + radii, like=representation)
     build = jax.jit(
-        ab.taylor_bounds(forward, degree, composition_algorithm="generic", batched=True, interval_representation="endpoints")
+        ab.taylor_bounds(
+            forward,
+            degree,
+            composition_algorithm="generic",
+            batched=True,
+            interval_representation="endpoints" if representation is Interval else "midpoint_radius",
+        )
     )
     bounds = build(centers, x_trust_region=region)
     poly = bounds.polynomial_enclosure

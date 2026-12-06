@@ -529,7 +529,7 @@ def test_fixed_only_ffi_inputs(kind):
         call = lambda p: api.multiply_enclosures(p, p, region, degree=2)
         expected = [(1, 1)] * 2 + [(3, width)] * 2
     elif kind == "range":
-        call = lambda p: api.polynomial_range(p, region.lower, region.upper)
+        call = lambda p: api.polynomial_range(p, region)
         expected = [(1, 1)] * 2 + [(3, width)]
     else:
         call = lambda p: api.ray_envelope_roots(
@@ -880,7 +880,8 @@ def test_dispatch_rejects_unsupported_composition_layout(stored_degree, has_inte
         dispatch.plan("exp", inner, dispatch.Selection(degree, dim, "generic", "warp"))
 
 
-def test_builder_cache_keys_are_canonical():
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_builder_cache_keys_are_canonical(dtype):
     from math import prod
 
     from jnp_bounds.warp_kernels import registry
@@ -895,77 +896,71 @@ def test_builder_cache_keys_are_canonical():
 
     batch = prod((64, 1024))
     layout = (2, 1)
-    for dtype, native in [(jnp.float32, wp.float32), (jnp.float64, wp.float64)]:
-        inner = _layout_polynomial(2, 1, dtype, layout)
-        plan = warp_plan(inner, primitive="softplus", algorithm="specialized")
-        options = {"return_jax_ffi_flag": False}
-        kernel = build_composition_kernel(
-            plan, batch, **options
-        )
-        assert kernel is build_composition_kernel(
-            warp_plan(inner, primitive="softplus", algorithm="specialized"),
-            prod((1024, 64)),
-            region_representation="endpoints",
-            **options,
-        )
-        assert kernel is not build_composition_kernel(plan, batch + 1, **options)
-        assert kernel is not build_composition_kernel(
-            plan, batch, region_representation=MidpointRadius, **options
-        )
+    native = wp.dtype_from_jax(dtype)
+    inner = _layout_polynomial(2, 1, dtype, layout)
+    plan = warp_plan(inner, primitive="softplus", algorithm="specialized")
+    options = {"return_jax_ffi_flag": False}
+    kernel = build_composition_kernel(
+        plan, batch, **options
+    )
+    assert kernel is build_composition_kernel(
+        warp_plan(inner, primitive="softplus", algorithm="specialized"),
+        prod((1024, 64)),
+        **options,
+    )
+    assert kernel is not build_composition_kernel(plan, batch + 1, **options)
 
-        stage_args = (1, batch, (layout,), (("shared", 1),))
-        stage = range_stage(native, 1, 2)
-        assert build_stage_kernel(
-            stage,
-            dtype,
-            *stage_args,
-            interval_representation="midpoint_radius",
-            region_representation="endpoints",
-            return_jax_ffi_flag=False,
-        ) is build_stage_kernel(
-            stage,
-            native,
-            *stage_args,
-            interval_representation=MidpointRadius,
-            region_representation=Interval,
-            return_jax_ffi_flag=False,
+    stage_args = (1, batch, (layout,), (("shared", 1),))
+    stage = range_stage(native, 1, 2)
+    assert build_stage_kernel(
+        stage,
+        dtype,
+        *stage_args,
+        interval_representation="midpoint_radius",
+        return_jax_ffi_flag=False,
+    ) is build_stage_kernel(
+        stage,
+        native,
+        *stage_args,
+        interval_representation=MidpointRadius,
+        return_jax_ffi_flag=False,
+    )
+    power = (("exponent", 0.5), ("native", "sqrt"))
+    provider = catalog.get("pow").id
+    binding = registry.get_enclosure("pow", native, 2, params=power)
+    misses = registry._bind_enclosure.cache_info().misses
+    assert registry.get_enclosure("pow", native, 2, provider, power[::-1]) is binding
+    assert registry._bind_enclosure.cache_info().misses == misses
+    assert build_enclosure_kernel("pow", dtype, 2, params=power, interval_representation=Interval) is build_enclosure_kernel(
+        "pow", native, 2, provider, power[::-1], interval_representation=Interval
+    )
+    assert build_ray_roots_kernel(
+        dtype, 1, 2, batch, layout, 1, "endpoints", False, return_jax_ffi_flag=False
+    ) is build_ray_roots_kernel(
+        native,
+        1,
+        2,
+        batch,
+        layout,
+        1,
+        Interval,
+        False,
+        return_jax_ffi_flag=False,
+    )
+    for alias, representation in (("endpoints", Interval), ("midpoint_radius", MidpointRadius)):
+        assert build_enclosure_kernel(
+            "softplus", dtype, 2, interval_representation=alias
+        ) is build_enclosure_kernel(
+            "softplus", native, 2, interval_representation=representation
         )
-        power = (("exponent", 0.5), ("native", "sqrt"))
-        provider = catalog.get("pow").id
-        binding = registry.get_enclosure("pow", native, 2, params=power)
-        misses = registry._bind_enclosure.cache_info().misses
-        assert registry.get_enclosure("pow", native, 2, provider, power[::-1]) is binding
-        assert registry._bind_enclosure.cache_info().misses == misses
-        assert build_enclosure_kernel("pow", dtype, 2, params=power, interval_representation=Interval) is build_enclosure_kernel(
-            "pow", native, 2, provider, power[::-1], interval_representation=Interval
-        )
-        assert build_ray_roots_kernel(
-            dtype, 1, 2, batch, layout, 1, "endpoints", False, return_jax_ffi_flag=False
-        ) is build_ray_roots_kernel(
-            native,
-            1,
-            2,
-            batch,
-            layout,
-            1,
-            Interval,
-            False,
-            return_jax_ffi_flag=False,
-        )
-        for alias, representation in (("endpoints", Interval), ("midpoint_radius", MidpointRadius)):
-            assert build_enclosure_kernel(
-                "softplus", dtype, 2, interval_representation=alias
-            ) is build_enclosure_kernel(
-                "softplus", native, 2, interval_representation=representation
-            )
-        assert build_cubic_bound_kernel(
-            dtype, batch, 6, return_jax_ffi_flag=False
-        ) is build_cubic_bound_kernel(native, np.array(batch), 6, return_jax_ffi_flag=False)
-        assert build_quadratic_distance_kernel(
-            dtype, 1, batch, 24, return_jax_ffi_flag=False
-        ) is build_quadratic_distance_kernel(
-            native, 1, np.array(batch), 24, return_jax_ffi_flag=False
-        )
+    assert build_cubic_bound_kernel(
+        dtype, batch, 6, return_jax_ffi_flag=False
+    ) is build_cubic_bound_kernel(native, np.array(batch), 6, return_jax_ffi_flag=False)
+    assert build_quadratic_distance_kernel(
+        dtype, 1, batch, 24, return_jax_ffi_flag=False
+    ) is build_quadratic_distance_kernel(
+        native, 1, np.array(batch), 24, return_jax_ffi_flag=False
+    )
 
 
 def test_enclosure_io_cache_keys_are_canonical():

@@ -9,7 +9,6 @@ from jnp_bounds.primitives.composition import (
     supports_coefficient_layout,
     working_coefficient_layout,
 )
-from jnp_bounds.types import Interval
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
 from .common.io.enclosures import value_range_layout
@@ -154,50 +153,44 @@ def supported_range(poly) -> bool:
     return poly.dim in STAGE_DIMENSIONS and degree in RANGE_DEGREES and _readable(poly, degree)
 
 
-def polynomial_range(poly, lower, upper, *, batched=False):
-    """Interval range of each coefficient column over an offset box; JAX only reshapes.
+def polynomial_range(poly, region, *, batched=False):
+    """Range of each coefficient column over a box in the polynomial's codec.
 
-    Box endpoints are [D] (or [D, ...] broadcasting over the data shape), or
-    [B, D] with batched=True: every column over every box, [B, *data_shape],
-    without broadcasting the polynomial.
+    Boxes are [D] or [D, ...] broadcasting over the data shape. With
+    batched=True, [B, D] boxes yield [B, *data_shape] without broadcasting
+    the polynomial.
     """
+    from jnp_bounds import interval_arithmetic as ia
+
     from .common.degree_reduction import range_stage
 
-    if lower.shape != upper.shape or lower.ndim < 1 or (batched and lower.ndim != 2):
-        raise ValueError("Box endpoints must match, as [B, D] when batched")
+    ia.validate(region)
+    if region.ndim < 1 or (batched and region.ndim != 2):
+        raise ValueError("Boxes must be [B, D] when batched, or [D, ...] otherwise")
     dim = poly.dim
-    if (lower.shape[-1] if batched else lower.shape[0]) != dim:
+    if (region.shape[-1] if batched else region.shape[0]) != dim:
         raise ValueError("Polynomial and box dimensions must match")
     if not supported_range(poly):
         raise ValueError("Unsupported Warp range polynomial; check supported_range first")
-    if lower.dtype != poly.dtype or upper.dtype != poly.dtype:
+    if region.dtype != poly.dtype:
         raise TypeError("Coefficients and box must share a dtype")
     shape, columns = poly.data_shape, prod(poly.data_shape)
     codec = interval_codec(type(poly.interval_coeffs))
-    if batched:
-        batch, poly_columns, region = (
-            lower.shape[0] * columns,
-            ("tiled", columns),
-            ("shared", columns),
-        )
-        zl, zu = lower.T, upper.T
-    else:
-        region_features, zl, zu = _region_columns(lower, upper, shape)
-        batch, poly_columns, region = columns, ("shared", 1), ("shared", region_features)
+    out_shape = (region.shape[0], *shape) if batched else shape
+    region_features, zl, zu = _region_storage(codec, region, out_shape, batched=batched)
+    poly_columns = ("tiled", columns) if batched else ("shared", 1)
     arrays, layout = _operand(poly, codec, columns)
     kernel = build_stage_kernel(
         range_stage(wp.dtype_from_jax(poly.dtype), dim, _degree(poly)),
         poly.dtype,
         dim,
-        batch,
+        prod(out_shape),
         (layout,),
         (poly_columns,),
-        region,
+        ("shared", region_features),
         interval_representation=codec.representation,
-        region_representation=Interval,
     )
     lo, hi = kernel(zl, zu, *arrays)
-    out_shape = (lower.shape[0], *shape) if batched else shape
     return codec.rebuild(lo.reshape(out_shape), hi.reshape(out_shape))
 
 

@@ -1832,9 +1832,10 @@ def test_polynomial_derivative_is_not_a_function_derivative_bound():
     from jnp_bounds import interval_arithmetic as ia
 
     # x^3 in [-1,1]*x^2, but 3*x^2 is not in [-2,2] at x=1.
-    p = MixedIntervalPolynomial(jnp.zeros(2), Interval(jnp.array([-1.0]), jnp.array([1.0])), dim=1)
+    region = Interval(jnp.array([-1.0], jnp.float32), jnp.array([1.0], jnp.float32))
+    p = MixedIntervalPolynomial(jnp.zeros(2, jnp.float32), region, dim=1)
     dp = ipoly.differentiate(p, axis=0)
-    _, high = ia.endpoints(ipoly.range_over_box(dp, jnp.array([-1.0]), jnp.array([1.0])))
+    _, high = ia.endpoints(ipoly.range_over_box(dp, region))
     assert high == 2 and high < 3
     const = MixedIntervalPolynomial(jnp.array([2.0]), Interval(jnp.empty(0), jnp.empty(0)), dim=1)
     assert ipoly.coefficient(ipoly.differentiate(const, axis=0), (0,)) == 0
@@ -1864,17 +1865,21 @@ def test_degree_zero_reduction_preserves_native_radius():
 @pytest.mark.parametrize("representation", [Interval, MidpointRadius])
 @pytest.mark.parametrize("batched", [False, True])
 def test_range_over_box_uses_coefficient_representation(representation, batched):
-    top = ia.from_endpoints(jnp.array([[1.0, -2.0]]), jnp.array([[2.0, -1.0]]), like=representation)
-    c = jnp.array([1.0, 0.0])
+    low_slope = jnp.array([1.0, -2.0], jnp.float32)
+    high_slope = jnp.array([2.0, -1.0], jnp.float32)
+    top = ia.from_endpoints(low_slope[None], high_slope[None], like=representation)
+    c = jnp.array([1.0, 0.0], jnp.float32)
     poly = MixedIntervalPolynomial(c[None], top, dim=1)
-    lo, hi = jnp.array([[-1.0], [2.0]]), jnp.array([[0.0], [3.0]])
+    lo = jnp.array([[-1.0], [2.0]], jnp.float32)
+    hi = jnp.array([[0.0], [3.0]], jnp.float32)
     if not batched:
         lo, hi = lo[0], hi[0]
-    actual = ipoly.range_over_box(poly, lo, hi, batched=batched)
+    region = ia.from_endpoints(lo, hi, like=representation)
+    actual = ipoly.range_over_box(poly, region, batched=batched)
     assert isinstance(actual, representation)
     lower, upper = ia.endpoints(actual)
     assert lower.shape == ((2, 2) if batched else (2,))
     for x in (lo, hi):
-        for slope in (jnp.array([1.0, -2.0]), jnp.array([2.0, -1.0])):
+        for slope in (low_slope, high_slope):
             value = c + x * slope
             assert jnp.all(lower <= value) and jnp.all(value <= upper)

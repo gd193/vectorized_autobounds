@@ -143,10 +143,11 @@ path contracts the midpoint and a corrected radius. Warp writes the prepared
 operands directly and carries supplied ranges and images in the active codec.
 
 Midpoint/radius addition, multiplication, padding, segment and window sums,
-and static nonnegative powers work on their native components. The single
-product recenters to its exact hull in real arithmetic. General nonnegative
-bilinear forms use a symmetric Rump radius, which can be wider than the
-endpoint sign-split enclosure.
+and static nonnegative powers work on their native components. Elementwise
+multiplication recenters to its exact hull in real arithmetic. Direct
+interval-by-interval contractions compute the center and a corrected Rump
+radius in native midpoint/radius storage. The symmetric result can be wider
+than the exact interval hull.
 
 Conversions account for rounding using the existing interval corrections.
 Native midpoint/radius addition and multiplication require finite inputs and

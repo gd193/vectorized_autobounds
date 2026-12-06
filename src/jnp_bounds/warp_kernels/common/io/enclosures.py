@@ -216,7 +216,7 @@ def _packed_coefficient_writer(dtype, layout, batch, n, addressing, pack, compon
     put = _contiguous_2d_store(dtype) if contiguous else None
 
     @wp.func
-    def write(packed: arr, unused: arr, top: top_t, tid: wp.int32):
+    def write(packed: arr, top: top_t, tid: wp.int32):
         query = tid / wp.int32(wp.static(batch))
         idx = tid % wp.int32(wp.static(batch))
         if wp.static(len(addressing) > 0):
@@ -255,7 +255,11 @@ def coefficient_writer(
     contraction_size: int = 0,
     addressing: tuple = (),
 ) -> Any:
-    """Return separate writers for fixed and codec-packed coefficients."""
+    """Return fixed and interval writers for this output layout.
+
+    The interval writer takes one output buffer for packed storage and two
+    for separate components.
+    """
     codec = interval_codec(interval_representation)
     contraction_size = int(contraction_size)
     addressing = (
