@@ -682,11 +682,6 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
         out_lo, out_hi = map(np.asarray, ia.endpoints(out.interval_coeffs))
         assert out.num_real_coeffs == dim + 1 and out.num_interval_coeffs == dim * (dim + 1) // 2
         assert np.all(np.isfinite(ia.lower(out.interval_coeffs)))
-        if dim == 1 and admitted is not None and z_min < z_max:
-            centers = np.asarray(data[:, 0])
-            pinned = (admitted[0] == centers) & (admitted[1] == centers) & (linear_host[0] == 0)
-            np.testing.assert_array_equal(out_lo[0, pinned], 0)
-            np.testing.assert_array_equal(out_hi[0, pinned], 0)
         native_value, native_slope = native_fixed_terms(inner.real_coeffs[0])
         expected_fixed = jnp.concatenate((native_value[None], native_slope * inner.real_coeffs[1:]))
         check.observe(

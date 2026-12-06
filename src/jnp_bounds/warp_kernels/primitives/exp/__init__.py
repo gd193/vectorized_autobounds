@@ -9,6 +9,7 @@ def implementation():
     """Describe this primitive without importing launch orchestration."""
     from ...composition.hooks import monotone_path
     from .hooks import any_domain
+    from .stationary import stationary
 
     return EXP.implementation(
         path=lambda dtype, dim: monotone_path(
@@ -19,5 +20,6 @@ def implementation():
             any_domain(dtype),
             increasing=True,
         ),
+        stationary=stationary,
         value_range=value_range,
     )

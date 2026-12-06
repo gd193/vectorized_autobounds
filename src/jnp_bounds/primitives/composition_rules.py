@@ -10,14 +10,7 @@ QUADRATIC_PATH = (Rule(2, PATH),)
 LOG = (Rule(2, CompositionFactory(jax_math.log, hook="path", candidates=("centered",))),)
 SHARP_SCALAR = CompositionFactory(jax_math.sharp_scalar, hook="stationary")
 
-
-def _multivariate(dim):
-    return dim > 1
-
-
-def _wide(dim):
-    return dim > 3
-
+EXP = (Rule(2, SHARP_SCALAR, (1,)), Rule(2, PATH))
 
 SOFTPLUS = (
     Rule(2, SHARP_SCALAR, (1,)),
@@ -26,7 +19,7 @@ SOFTPLUS = (
         CompositionFactory(jax_math.softplus_convex, hook="path", candidates=("softplus_convex",)),
         (2, 3),
     ),
-    Rule(2, PATH, _wide),
+    Rule(2, PATH),
     Rule(3, CompositionFactory(jax_math.cubic), (1,)),
 )
 
@@ -48,7 +41,7 @@ def _positive_noninteger(dtype, items):
 _RECIPROCAL = (
     Rule(2, SHARP_SCALAR, (1,), when=_reciprocal),
     Rule(
-        2, CompositionFactory(jax_math.reciprocal, hook="reciprocal_valid"), _multivariate,
+        2, CompositionFactory(jax_math.reciprocal, hook="reciprocal_valid"),
         when=_reciprocal,
     ),
 )

@@ -85,7 +85,8 @@ def transfer_function(
         at_upper = preimages(g, a, yu - c)
         return cuts_type(at_lower[0], at_lower[1], at_upper[0], at_upper[1])
 
-    @wp.func
+    # CUDA would otherwise be free to return the hull through a stack slot.
+    @wp.func(inline=True)
     def candidate_hull(
         c: dtype,
         g: dtype,

@@ -59,9 +59,10 @@ value and derivative rules. Each composition owns its mathematical helpers,
 candidate selection and interval arithmetic.
 
 `composition/sharp.py` streams the box endpoints, center limits, clip cuts
-and constant branch extrema for scalar quadratics. Softplus and reciprocal
-supply private register functions for the remainder ratio, center slope and
-polynomial branch stationary candidates.
+and constant branch extrema for scalar quadratics. Softplus, reciprocal and
+exp supply private register functions for the remainder ratio, center slope
+and polynomial branch stationary candidates. Exp provides a closed-form
+curvature cut to the register-local root solver in `composition/sharp_roots.py`.
 
 Composition launches support monomial inputs in dimensions 1–3. One builder
 reads the inputs into registers, applies an affine epilogue when requested,

@@ -247,6 +247,7 @@ def test_warp_register_composition_cache_excludes_epilogue():
     "primitive,params",
     [
         ("softplus", ()),
+        ("exp", ()),
         pytest.param("pow", (("exponent", -1.0), ("native", "reciprocal")), id="reciprocal"),
     ],
 )

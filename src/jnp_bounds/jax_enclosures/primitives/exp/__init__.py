@@ -15,6 +15,7 @@ from jnp_bounds.jax_enclosures.primitives.exp.enclosures import (
     exp_linear_ratio_bounds,
     value_range,
 )
+from jnp_bounds.jax_enclosures.primitives.exp.stationary import stationary
 from jnp_bounds.jax_enclosures.protocols import CompositionHooks, JaxImplementation
 
 
@@ -32,6 +33,7 @@ IMPLEMENTATION = JaxImplementation(
     enclosures=SPECS,
     hooks=CompositionHooks(
         partial(native_coefficients, jnp.exp),
+        stationary=stationary,
         path=monotone_path(exp_coefficient_bounds, _slope, _domain_valid),
     ),
     value_range=value_range,

@@ -221,7 +221,7 @@ register(
     default=True,
 )
 register(
-    Provider("exp", "exp", exp.IMPLEMENTATION, _warp("exp"), rules.QUADRATIC_PATH), default=True
+    Provider("exp", "exp", exp.IMPLEMENTATION, _warp("exp"), rules.EXP), default=True
 )
 register(
     Provider("tanh", "tanh", tanh.IMPLEMENTATION, _warp("tanh"), rules.QUADRATIC_PATH), default=True

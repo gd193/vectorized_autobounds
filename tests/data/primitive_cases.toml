@@ -634,7 +634,7 @@ ratio_points = [[1.0, 0.0], [1.0, -1.0], [0.0, 1.0], [0.0, 0.0], [-1.0, -2.0], [
 # Degree-2 composition quotients against the mathematical reference.
 # Compare explicit generic composition with the registered specializations.
 [quadratic_composition]
-sharp_scalar = ["softplus", "reciprocal"]
+sharp_scalar = ["softplus", "exp", "reciprocal"]
 cases = ["softplus", "tanh", "sigmoid", "sin", "cos", "swish", "gelu", "exp", "log", "reciprocal", "pow_m1", "sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m5_2", "pow_third", "pow_2", "pow_3", "ipow_2", "ipow_7", "ipow_m2"]
 centers = [-120.0, -100.0, -40.0, -2.0, 0.0, 2.0, 40.0, 100.0, 120.0]
 # Each state is (linear coefficient, quadratic lower coefficient, quadratic width).
@@ -651,6 +651,11 @@ samples = 25
 centers = [-2.0, 0.0, 2.0]
 states = [[0.0, 0.0, 0.0], [0.0, -0.125, 0.25], [0.125, 0.03125, 0.03125]]
 boxes = [[-0.25, 0.25], [0.0, 0.0]]
+
+[quadratic_composition.primitives.exp.clipped]
+states = [[0.0, -2.0, 4.0], [1.0, -8.0, 16.0]]
+boxes = [[-0.25, 0.25]]
+clip_radii = [0.05, 0.1]
 
 [quadratic_composition.primitives.log]
 centers = [0.5, 1.0, 2.0]
