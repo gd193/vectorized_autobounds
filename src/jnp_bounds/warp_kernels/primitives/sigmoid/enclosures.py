@@ -6,6 +6,8 @@ native JAX: s = 1/(1 + exp(-c)), s*(1 - s), and the product rule.
 See ``common.primitive`` for ``Real``, ``Interval`` and the bound names.
 """
 
+from functools import cache
+
 import warp as wp
 
 from jnp_bounds.warp_kernels.common.native_jax import native_jax
@@ -70,3 +72,22 @@ def derivative_range_function(dtype: type) -> wp.Function:
     from ...common.scalar_enclosures import derivative_range_function as from_endpoints
 
     return from_endpoints(dtype, SIGMOID.ratio(dtype, 1), ((0.0, 0.25),), 0.0, 0.25)
+
+
+@cache
+def value_range(dtype):
+    """Outward endpoint image of the admitted argument interval."""
+    from jnp_bounds.warp_kernels.common.interval_arithmetic import outward_step_function
+    from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
+
+    interval = dtype_to_vec2_map[dtype]
+    evaluate = SIGMOID.functions(dtype, 1)["native"]
+    outward = outward_step_function(dtype)
+
+    @wp.func
+    def image(region: interval) -> interval:
+        lower, _, _ = evaluate(region[0])
+        upper, _, _ = evaluate(region[1])
+        return outward(interval(lower, upper))
+
+    return image

@@ -248,6 +248,7 @@ def test_warp_register_composition_cache_excludes_epilogue():
     [
         ("softplus", ()),
         ("exp", ()),
+        ("sigmoid", ()),
         pytest.param("pow", (("exponent", -1.0), ("native", "reciprocal")), id="reciprocal"),
     ],
 )
@@ -658,6 +659,7 @@ def test_composition_ffi_active_inputs(fixed_only, with_bias, with_supplied, pri
     [
         ("exp", "generic", ()),
         ("exp", "specialized", ()),
+        ("sigmoid", "specialized", ()),
         ("log", "specialized", ()),
         ("pow", "specialized", (("exponent", 0.5), ("native", "sqrt"))),
         ("pow", "specialized", (("exponent", -1.0), ("native", "reciprocal"))),

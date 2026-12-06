@@ -40,10 +40,12 @@ and use the compiled native JAX value and JVP as the fixed-coefficient
 reference.
 
 `composition/sharp.py` evaluates the admitted endpoint and clip branches in
-dimension one at degree two. Softplus, reciprocal and exp supply their own
+dimension one at degree two. Softplus, reciprocal, exp and sigmoid supply their own
 remainder ratios, center slopes and stationary candidates. Reciprocal uses
 closed-form roots on the admitted nonzero branch. Exp computes the curvature
 cut in closed form and isolates stationary points with fixed-step bisection.
+Sigmoid uses direct stationary brackets, including a center-only separator
+bracket when the left arm can contain a pair of extrema.
 
 Primitive packages keep scalar numerics and degree declarations in
 `enclosures.py`. Cos shares sin's module.

@@ -10,7 +10,7 @@ QUADRATIC_PATH = (Rule(2, PATH),)
 LOG = (Rule(2, CompositionFactory(jax_math.log, hook="path", candidates=("centered",))),)
 SHARP_SCALAR = CompositionFactory(jax_math.sharp_scalar, hook="stationary")
 
-EXP = (Rule(2, SHARP_SCALAR, (1,)), Rule(2, PATH))
+SHARP_SCALAR_PATH = (Rule(2, SHARP_SCALAR, (1,)), Rule(2, PATH))
 
 SOFTPLUS = (
     Rule(2, SHARP_SCALAR, (1,)),
