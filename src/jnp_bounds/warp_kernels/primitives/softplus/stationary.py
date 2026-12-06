@@ -17,8 +17,7 @@ def stationary(dtype, dim):
         raise ValueError("Sharp Softplus requires one-dimensional float32 or float64 quadratics")
     single = dtype == wp.float32
     divide = fast_divide_f32 if single else wp.div
-    # The stationary-value allowance scales as 4**(-steps). Fifteen more
-    # halvings compensate for the 29 extra significand bits in float64.
+    # Keep 31 float64 steps because smaller tested counts exceeded 4 ULPs of width.
     steps = 16 if single else 31
     # The first omitted term of b' scales as d**6. The smaller float64
     # cutoff keeps the same eighth-derivative expansion below roundoff.
