@@ -30,6 +30,31 @@ def interval_hull_function(dtype):
 
 
 @cache
+def outward_step_function(dtype):
+    """Widen each endpoint by one representable step, like JAX's nextafter."""
+    ctype, suffix = ("float", "f") if dtype == wp.float32 else ("double", "")
+    interval = dtype_to_vec2_map[dtype]
+
+    @wp.func_native(
+        f"""
+        {ctype} target = static_cast<{ctype}>(upper ? INFINITY : -INFINITY);
+        #ifdef __CUDA_ARCH__
+        return nextafter{suffix}(x, target);
+        #else
+        return __builtin_nextafter{suffix}(x, target);
+        #endif
+        """
+    )
+    def step(x: dtype, upper: bool) -> dtype: ...
+
+    @wp.func(module="unique")
+    def outward(value: interval) -> interval:
+        return interval(step(value[0], False), step(value[1], True))
+
+    return outward
+
+
+@cache
 def corrected_interval_arithmetic(dtype):
     """Directed endpoint operations; no final-enclosure padding.
 

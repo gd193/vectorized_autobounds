@@ -994,17 +994,11 @@ def test_winning_composition_formula(
     assert int(jnp.argmin(scores)) == winner
     reference = jax.jit(plan.composition.jax)(inner, region, supplied)
     jax.tree.map(np.testing.assert_array_equal, observed, reference)
-    # Softplus propagates a primitive image in JAX and a polynomial range in Warp.
-    compare_image = primitive != "softplus"
     actual = jax.jit(
-        lambda p, x, y: compose_enclosure(
-            plan, p, x, supplied_range=y, return_value_range=compare_image
-        )
+        lambda p, x, y: compose_enclosure(plan, p, x, supplied_range=y, return_value_range=True)
     )(inner, region, supplied)
     jax.tree.map(
-        lambda got, want: assert_close(got, want, n_ulp=32, abs_floor=1),
-        actual,
-        reference if compare_image else (reference[0], None),
+        lambda got, want: assert_close(got, want, n_ulp=32, abs_floor=1), actual, reference
     )
 
 

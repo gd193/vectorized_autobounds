@@ -1,6 +1,6 @@
 """Softplus Warp enclosures and composition hooks."""
 
-from .enclosures import SOFTPLUS
+from .enclosures import SOFTPLUS, value_range
 
 
 def implementation():
@@ -12,4 +12,5 @@ def implementation():
         path=lambda dtype, dim: path_hooks(dtype),
         stationary=stationary,
         candidates=(("softplus_convex", softplus_convex),),
+        value_range=value_range,
     )

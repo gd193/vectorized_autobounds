@@ -7,6 +7,7 @@ are JAX's softplus and its repeated JVPs. See ``common.primitive`` for ``Real``,
 ``Interval`` and the bound names.
 """
 
+from functools import cache
 from math import factorial
 
 import numpy as np
@@ -200,3 +201,23 @@ SOFTPLUS = WarpPrimitive(
     helpers=(linear_ratio, quadratic_ratio, cubic_ratio, peak_upper, derivative_ratio),
     setup=setup,
 )
+
+
+@cache
+def value_range(dtype):
+    """Softplus image of the admitted range, the same rule as the JAX provider."""
+    from jnp_bounds.warp_kernels.common.interval_arithmetic import outward_step_function
+    from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
+
+    interval = dtype_to_vec2_map[dtype]
+    native = SOFTPLUS.functions(dtype, 1)["native"]
+    outward = outward_step_function(dtype)
+
+    @wp.func
+    def image(region: interval) -> interval:
+        lo, _, _ = native(region[0])
+        hi, _, _ = native(region[1])
+        bounds = outward(interval(lo, hi))
+        return interval(wp.max(dtype(0), bounds[0]), bounds[1])
+
+    return image
