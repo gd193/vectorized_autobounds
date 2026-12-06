@@ -797,6 +797,9 @@ def test_arbitrary_bilinear_tensordot_array_interval(representation):
     b = ia.from_endpoints(_arr(np.zeros(3)), _arr(np.ones(3)), like=representation)
     bilinear = lambda x, y: jnp.tensordot(x, y, axes=1)
     r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
+    if representation is MidpointRadius:
+        _assert_midrad_point_contraction(a, b, r, 0, 3, n_ulp=4)
+        return
     assert_close(ia.lower(r), np.float32([0.0]), n_ulp=4)
     assert_close(ia.upper(r), np.float32([3.0]), n_ulp=4)
 
@@ -808,6 +811,9 @@ def test_arbitrary_bilinear_tensordot_interval_array(representation):
     b = _arr(np.ones(3))
     bilinear = lambda x, y: jnp.tensordot(x, y, axes=1)
     r = ia.arbitrary_bilinear(a, b, bilinear, assume_product=False)
+    if representation is MidpointRadius:
+        _assert_midrad_point_contraction(b, a, r, 0, 3, n_ulp=4, interval_on_left=True)
+        return
     assert_close(ia.lower(r), np.float32([0.0]), n_ulp=4)
     assert_close(ia.upper(r), np.float32([3.0]), n_ulp=4)
 
@@ -1642,6 +1648,51 @@ def test_arbitrary_bilinear_signed_product(representation):
     jax.tree.map(np.testing.assert_array_equal, direct, result)
 
 
+def _assert_midrad_point_contraction(
+    point, b, result, exact_lower, exact_upper, *, n_ulp, interval_on_left=False
+):
+    """Point x midpoint/radius contraction against its prepared-matmul formula.
+
+    Radius reference: |P| @ (alpha |Mb| + beta Rb), with alpha and beta from
+    gamma_n for the contraction length n and the two operand roundings.
+    """
+    pm = np.asarray(point)
+    bm, br = map(np.asarray, (b.midpoint, b.radius))
+    u = F(float(np.finfo(bm.dtype).eps)) / 2
+    count = pm.shape[0] if interval_on_left else pm.shape[-1]
+    gamma = count * u / (1 - count * u)
+    alpha = bm.dtype.type(float(gamma / ((1 - gamma) * (1 - u) ** 2)))
+    beta = bm.dtype.type(float(1 / ((1 - gamma) * (1 - u) ** 2)))
+    dot = (lambda x, y: x @ y) if interval_on_left else (lambda x, y: y @ x)
+    reference = dot(alpha * np.abs(bm) + beta * br, np.abs(pm))
+    assert np.all(np.asarray(result.radius) >= dot(br, np.abs(pm)))
+    assert_close(result.radius, reference, n_ulp=n_ulp)
+    np.testing.assert_array_equal(result.midpoint, dot(bm, pm))
+    lo, hi = _exact_interval_endpoints(result)
+    assert np.all(lo <= exact_lower) and np.all(hi >= exact_upper)
+
+
+def _assert_midrad_product_hull(a, b, result):
+    """Scalar midpoint/radius product against the recentred hull formula.
+
+    In reals the multiply returns the exact hull: radius R - min(p, q, t)
+    with p=|ma| rb, q=|mb| ra, t=ra rb, R=p+q+t. Its upward roundings
+    (three products, the k subtraction, three sums) and the midpoint
+    product/shift errors are each at most one ulp of R or |ma mb|, so the
+    radius excess is bounded by 10 u (R + |ma mb|).
+    """
+    (am, ar), (bm, br) = (
+        (F(float(x.midpoint)), F(float(x.radius))) for x in (a, b)
+    )
+    p, q, t = abs(am) * br, abs(bm) * ar, ar * br
+    hull_radius = p + q + t - min(p, q, t)
+    corners = [(am + i * ar) * (bm + j * br) for i in (-1, 1) for j in (-1, 1)]
+    lo, hi = _exact_interval_endpoints(result)
+    assert lo <= min(corners) and hi >= max(corners)
+    u = F(float(np.finfo(np.asarray(a.midpoint).dtype).eps)) / 2
+    assert F(float(result.radius)) - hull_radius <= 10 * u * (p + q + t + abs(am * bm))
+
+
 def _assert_rump_hull(a, b, result, exact_lower, exact_upper, *, n_ulp):
     am, ar = map(np.asarray, (a.midpoint, a.radius))
     bm, br = map(np.asarray, (b.midpoint, b.radius))
@@ -1887,6 +1938,9 @@ def test_arbitrary_bilinear_assume_product_true_scalar_mul_brackets_truth(dtype,
         a = ia.from_endpoints(_arr(a_lo, dtype), _arr(a_hi, dtype), like=representation)
         b = ia.from_endpoints(_arr(b_lo, dtype), _arr(b_hi, dtype), like=representation)
         r = ia.arbitrary_bilinear(a, b, lambda x, y: x * y, assume_product=True)
+        if representation is MidpointRadius:
+            _assert_midrad_product_hull(a, b, r)
+            continue
         # Reference the actual stored inputs, not pre-conversion Python floats.
         al, au = _exact_interval_endpoints(a)
         bl, bu = _exact_interval_endpoints(b)
