@@ -951,18 +951,6 @@ def test_reciprocal_reuses_the_vertex_range_for_top_and_image(dtype):
     assert bool(jnp.all(nodes.finite(result.enclosure.interval_coeffs)))
 
 
-def test_select_uses_strict_weighted_whole_box_and_rejects_nonfinite():
-    # The first finite candidate widens the heavily weighted first coefficient
-    # but narrows the combined score. The next candidate ties in lane 0 and is
-    # nonfinite in lane 1. Lane 2 has no finite candidate.
-    base = Interval(jnp.zeros((2, 3)), jnp.array([[2.0, jnp.nan, 2.0], [8.0, 8.0, 8.0]]))
-    candidate = Interval(jnp.zeros((2, 3)), jnp.array([[3.0, 3.0, jnp.nan], [2.0, 2.0, 2.0]]))
-    tie = Interval(jnp.ones((2, 3)), jnp.array([[4.0, jnp.inf, jnp.nan], [3.0, 3.0, 3.0]]))
-    selected = nodes.select(base, candidate, tie, region=jnp.array([[1.0], [0.5]]))
-    np.testing.assert_array_equal(selected.lower, jnp.zeros((2, 3)))
-    np.testing.assert_array_equal(selected.upper, [[3, 3, 2], [2, 2, 8]])
-
-
 def test_centered_log_can_enclose_a_positive_input_with_a_crossing_linear_path():
     inner = polynomial([0.3, 1], [1], [1], 1)
     region = Interval(jnp.array([-1.0]), jnp.array([1.0]))

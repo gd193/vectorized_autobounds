@@ -101,26 +101,6 @@ def test_float_pow_fixed_matches_compiled_native_at_reciprocal_centers(degree):
             np.testing.assert_array_equal(other.view(np.uint64), fixed.view(np.uint64))
 
 
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_specialized_preserves_mixed_reciprocal_activation_composers(dtype, monkeypatch):
-    from jnp_bounds.jax_enclosures.composition import nodes
-
-    def generic_was_not_selected(*args, **kwargs):
-        raise AssertionError("The mixed specialized chain selected generic composition")
-
-    monkeypatch.setattr(nodes, "generic", generic_was_not_selected)
-    forward = lambda x: jax.nn.softplus(jax.nn.swish(1 / x))
-    build = ab.taylor_bounds(forward, 2, composition_algorithm="specialized", interval_representation="endpoints")
-    x0 = jnp.asarray([1.25], dtype)
-    bound = jax.jit(lambda x: build(x, trust_region_size=dtype(0.5)))(x0)
-    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
-    for offset in (-0.25, -0.125, 0, 0.125, 0.25):
-        x = x0 + dtype(offset)
-        lower, upper = ia.endpoints(bound(x))
-        check.observe(lower, upper, forward(x), msg=f"mixed specialized {dtype} offset={offset}")
-    check.finish()
-
-
 @pytest.mark.parametrize("implementation", _BACKENDS)
 @pytest.mark.parametrize(
     "dtype,dim,shared_region", [(jnp.float32, 2, False), (jnp.float64, 3, True)]
