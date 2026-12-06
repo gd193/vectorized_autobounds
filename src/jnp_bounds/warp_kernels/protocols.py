@@ -53,6 +53,7 @@ class CompositionHooks:
     centered: Callable | None = None
     reciprocal_valid: Callable[..., wp.Function] | None = None
     candidates: tuple[tuple[str, Callable], ...] = ()
+    stationary: Callable[..., wp.Function] | None = None
 
 
 @dataclass(frozen=True)

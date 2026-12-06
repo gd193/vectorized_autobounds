@@ -8,13 +8,44 @@ import jax
 import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic as ia
+from jnp_bounds.jax_enclosures.primitives._numerics import _contains
 from jnp_bounds.jax_enclosures.protocols import JaxEnclosureSpec
 from jnp_bounds.types import (
     ElementwiseTaylorEnclosure,
+    Interval,
     IntervalRep,
     MixedIntervalPolynomial,
     jax_NDArray,
 )
+
+
+def endpoint_image(function, region):
+    """Outward endpoint evaluation of a monotone activation."""
+    lo, hi = function(region.lower), function(region.upper)
+    return Interval(jnp.nextafter(lo, -jnp.inf), jnp.nextafter(hi, jnp.inf))
+
+
+def image_with_minimum(bounds, region, minimum):
+    """Image of an activation decreasing to its sole minimum then increasing."""
+    lo, hi = region.lower, region.upper
+    left, right = bounds(lo), bounds(hi)
+    lower = jnp.minimum(left.lower, right.lower)
+    at_minimum = bounds(jnp.full_like(lo, minimum)).lower
+    return Interval(
+        jnp.where(_contains(lo, hi, minimum), jnp.minimum(lower, at_minimum), lower),
+        jnp.maximum(left.upper, right.upper),
+    )
+
+
+def reflected_slope_change(slope_on_negative, c, y):
+    """Difference of slopes with f'(x) = 1 - f'(-x), including both tails."""
+    left = slope_on_negative(-jnp.abs(c))
+    right = slope_on_negative(-jnp.abs(y))
+    return jnp.where(
+        c >= 0,
+        jnp.where(y >= 0, left - right, (left + right) - 1),
+        jnp.where(y >= 0, 1 - (left + right), right - left),
+    )
 
 
 def native_coefficients(

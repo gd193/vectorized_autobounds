@@ -19,6 +19,8 @@ _K_SWISH_COMBINE = 4
 _SWISH_A = 2.3993572805154675
 _SWISH_SLOPE_PEAK = 1.099839320128867
 _SWISH_SLOPE_TROUGH = -0.09983932012886691
+# Zero of 1 + y*(1-sigmoid(y)), rounded from a high-precision root.
+_SWISH_MINIMUM = -1.2784645427610738
 
 # Degree 2: zeros of f''' are 0 and +/- b. f''/2 peaks at 1/4 at 0 and has
 # minimum _SWISH_HESSIAN_TROUGH at +/- b. f'' is even and decreasing on [0, b],

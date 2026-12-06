@@ -9,6 +9,7 @@ from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.jax_enclosures.composition import nodes
 from jnp_bounds.jax_enclosures.composition.parts import parts, restore_storage
+from jnp_bounds.jax_enclosures.composition.sharp_scalar import sharp_scalar as sharp_scalar
 from jnp_bounds.types import (
     Interval,
     IntervalRep,
@@ -70,14 +71,6 @@ def log(math, P, X, Y):
     p, native = math.prepare(P, X, Y, specialized=True, representation=math.hooks.path.representation)
     fixed, top = _path(math, p, native)
     proposed = math.alternatives["centered"](p, native, fixed)
-    top = nodes.select(top, proposed, region=p.weights)
-    return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
-
-
-def softplus_scalar(math, P, X, Y):
-    p, native = math.prepare(P, X, Y, specialized=True, representation=math.hooks.path.representation)
-    fixed, top = _path(math, p, native)
-    proposed = math.alternatives["softplus_scalar"](p, math.enclose, native)
     top = nodes.select(top, proposed, region=p.weights)
     return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
 

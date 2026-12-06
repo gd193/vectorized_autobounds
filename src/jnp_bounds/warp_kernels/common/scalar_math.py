@@ -1,13 +1,36 @@
-"""Small device functions shared by the scalar primitive enclosures.
-
-Each is the exact expression the primitives wrote inline, so using it changes
-no rounding: Warp inlines device functions and the arithmetic is unchanged.
-"""
+"""Small device functions shared by the scalar primitive enclosures."""
 
 from functools import cache
 from typing import Any
 
 import warp as wp
+
+
+@wp.func_native("""
+    #ifdef __CUDA_ARCH__
+    return __fdividef(a, b);
+    #else
+    return a / b;
+    #endif
+""")
+def fast_divide_f32(a: wp.float32, b: wp.float32) -> wp.float32: ...
+
+
+@cache
+def fused_multiply_add(dtype: type):
+    """Round a scalar multiply-add once on CUDA and the host."""
+    cuda, host = ("__fmaf_rn", "fmaf") if dtype == wp.float32 else ("__fma_rn", "fma")
+
+    @wp.func_native(f"""
+        #ifdef __CUDA_ARCH__
+        return {cuda}(a, b, c);
+        #else
+        return {host}(a, b, c);
+        #endif
+    """)
+    def multiply_add(a: dtype, b: dtype, c: dtype) -> dtype: ...
+
+    return multiply_add
 
 
 def horner_function(dtype: type, table) -> wp.Function:

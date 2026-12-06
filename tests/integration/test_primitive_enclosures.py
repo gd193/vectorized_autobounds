@@ -580,13 +580,19 @@ def test_invalid_domain_lanes_are_nan(case, dtype, degree, backend, representati
         assert np.all(np.isnan(ratio)), f"ratio bounds off the domain: {ratio}"
 
 
-@pytest.mark.parametrize("primitive", _COMPOSITION["cases"])
 @pytest.mark.parametrize(
-    "dtype,dim,implementation,storage",
+    "primitive,dtype,dim,implementation,storage",
     [
-        (jnp.float64, 1, "jax", None),
-        (jnp.float32, 2, "jax", MidpointRadius),
-        pytest.param(jnp.float64, 2, "warp", Interval, marks=pytest.mark.warp),
+        case
+        for name in _COMPOSITION["cases"]
+        for case in (
+            (name, jnp.float64, 1, "jax", None),
+            (name, jnp.float32, 2, "jax", MidpointRadius),
+            pytest.param(name, jnp.float64, 2, "warp", Interval, marks=pytest.mark.warp),
+        )
+    ] + [
+        pytest.param("softplus", jnp.float32, 1, "warp", storage, marks=pytest.mark.warp)
+        for storage in (None, MidpointRadius)
     ],
 )
 def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, storage):

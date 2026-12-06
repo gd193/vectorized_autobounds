@@ -12,6 +12,7 @@ from jnp_bounds.types import ElementwiseTaylorEnclosure, IntervalRep, jax_NDArra
 
 if TYPE_CHECKING:
     from jnp_bounds.jax_enclosures.composition.nodes import PathHooks
+    from jnp_bounds.jax_enclosures.composition.sharp_scalar import StationaryHooks
 
 ScalarEnclosure = Callable[[jax_NDArray, IntervalRep], ElementwiseTaylorEnclosure]
 
@@ -30,7 +31,7 @@ class JaxEnclosureSpec:
     """Scalar enclosure(center, region, **params) of one degree.
 
     params names the static parameters the enclosure requires, passed by name.
-    ratio, for audits, bounds the degree's remainder ratio directly:
+    ratio bounds the degree's remainder ratio directly:
     ratio(x0, x, **params) -> Interval.
     """
 
@@ -59,6 +60,7 @@ class CompositionHooks:
     centered: Callable | None = None
     reciprocal_valid: Callable | None = None
     candidates: tuple[tuple[str, Callable], ...] = ()
+    stationary: Callable[..., StationaryHooks] | None = None
 
 
 @dataclass(frozen=True)

@@ -189,6 +189,38 @@ def test_registered_composition_signatures(case, backend, verified_compositions)
             verified_compositions.add(key)
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["exp", "log", "sqrt", "pow_5_2", "reciprocal", "sigmoid", "tanh", "gelu", "swish"],
+)
+def test_sharp_scalar_uses_uniform_jax_signature_and_skips_warp(case):
+    from jnp_bounds.jax_enclosures.composition import sharp_scalar
+
+    ref = PRIMITIVES[case]
+    inner = _layout_polynomial(2, 1, jnp.float32)
+    region = ia.from_point(jnp.zeros(1, inner.dtype))
+    admitted = ia.from_point(jnp.ones(inner.data_shape, inner.dtype))
+
+    jax_plan = dispatch.plan(
+        ref.primitive, inner, dispatch.Selection(2, 1, "specialized"), ref.params
+    )
+    selected = jax_plan.composition
+    assert selected.factory.jax is sharp_scalar
+    assert selected.factory.hook == "stationary" and selected.factory.warp is None
+    assert tuple(inspect.signature(selected.jax).parameters) == ("P", "X", "Y")
+    for supplied in (None, admitted):
+        poly, image = jax.eval_shape(selected.jax, inner, region, supplied)
+        assert isinstance(poly, MixedIntervalPolynomial) and poly.dim == 1
+        assert (poly.num_real_coeffs, poly.num_interval_coeffs) == (2, 1)
+        assert isinstance(image, Interval) and image.shape == inner.data_shape
+
+    warp = dispatch.Selection(2, 1, "specialized", "warp")
+    assert (
+        dispatch.plan(ref.primitive, inner, warp, ref.params).composition.factory
+        is not selected.factory
+    )
+
+
 @pytest.mark.parametrize("representation", [Interval, MidpointRadius])
 def test_storage_codec_uses_interval_backend(representation):
     codec = interval_codec(representation)
@@ -240,6 +272,52 @@ def test_warp_register_composition_cache_excludes_epilogue():
     assert plan.composition.warp is dispatch.plan("sin", inner, choice).composition.warp
     other = dispatch.plan("sin", inner, choice, has_bias=True)
     assert plan.composition.warp is other.composition.warp
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_sharp_softplus_warp_capability_and_protocol(dtype):
+    from jnp_bounds.jax_enclosures.composition import sharp_scalar
+    from jnp_bounds.warp_kernels.composition import sharp_scalar as device_sharp
+    from jnp_bounds.warp_kernels.orchestration import build_composition_kernel
+
+    choice = dispatch.Selection(2, 1, "specialized", "warp")
+    inner = _layout_polynomial(2, 1, dtype)
+    warp_plan = dispatch.plan("softplus", inner, choice)
+    jax_plan = dispatch.plan("softplus", inner, dispatch.Selection(2, 1, "specialized"))
+    composition = warp_plan.composition
+    assert jax_plan.composition == composition
+    assert composition.factory.jax is sharp_scalar
+    assert composition.factory.warp is device_sharp
+    assert composition.factory.hook == "stationary"
+    assert tuple(inspect.signature(composition.jax).parameters) == ("P", "X", "Y")
+    assert tuple(inspect.signature(composition.warp.func).parameters) == ("P", "X", "Y")
+
+    box = ia.from_point(jnp.zeros(1, dtype))
+    admitted = ia.from_point(jnp.ones(inner.data_shape, dtype))
+    for bound in (jax_plan, warp_plan):
+        launch = partial(bound.launch, return_value_range=True)
+        for supplied in (None, admitted):
+            poly, image = jax.eval_shape(launch, inner, box, supplied)
+            assert isinstance(poly, MixedIntervalPolynomial) and poly.dim == 1
+            assert (poly.num_real_coeffs, poly.num_interval_coeffs) == (2, 1)
+            assert isinstance(image, Interval) and image.shape == inner.data_shape
+            assert poly.dtype == image.dtype == dtype
+
+    for degree, dim in ((2, 2), (3, 1)):
+        other = _layout_polynomial(degree, dim, dtype)
+        selection = dispatch.Selection(degree, dim, "specialized", "warp")
+        factory = dispatch.plan("softplus", other, selection).composition.factory
+        assert factory.warp is not device_sharp
+
+    for has_bias in (False, True):
+        bound = dispatch.plan("softplus", inner, choice, has_bias=has_bias)
+        assert bound.composition.warp is composition.warp
+        opts = dict(bias_size=int(has_bias), return_jax_ffi_flag=False)
+        kernel = build_composition_kernel(bound, 7, **opts)
+        assert kernel is build_composition_kernel(
+            bound, np.int64(7), region_representation="endpoints",
+            vector_features=7, region_radius_dim=1, region_radius_features=7, **opts,
+        )
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
@@ -544,14 +622,16 @@ def test_fixed_only_ffi_inputs(kind):
 
 @pytest.mark.parametrize("fixed_only", [False, True])
 @pytest.mark.parametrize("with_bias,with_supplied", list(product((False, True), repeat=2)))
-def test_composition_ffi_active_inputs(fixed_only, with_bias, with_supplied):
+@pytest.mark.parametrize("primitive,dim", [("exp", 2), ("softplus", 1)])
+def test_composition_ffi_active_inputs(fixed_only, with_bias, with_supplied, primitive, dim):
     from jnp_bounds.warp_kernels import compose_enclosure
 
     batch = 7
-    real = jnp.ones((3, batch), jnp.float32)
-    top = jnp.ones((0 if fixed_only else 3, batch), real.dtype)
-    inner = MixedIntervalPolynomial(real, Interval(top, top), dim=2)
-    region = Interval(-jnp.ones(2, real.dtype), jnp.ones(2, real.dtype))
+    n_top = dim * (dim + 1) // 2
+    real = jnp.ones((dim + 1, batch), jnp.float32)
+    top = jnp.ones((0 if fixed_only else n_top, batch), real.dtype)
+    inner = MixedIntervalPolynomial(real, Interval(top, top), dim=dim)
+    region = Interval(-jnp.ones(dim, real.dtype), jnp.ones(dim, real.dtype))
     bias = jnp.zeros(batch, real.dtype) if with_bias else None
     actual = Interval(real[0], real[0]) if with_supplied else None
 
@@ -559,7 +639,7 @@ def test_composition_ffi_active_inputs(fixed_only, with_bias, with_supplied):
         return compose_enclosure(
             warp_plan(
                 p,
-                primitive="exp",
+                primitive=primitive,
                 algorithm="specialized",
                 bias=b,
             ),
@@ -571,8 +651,8 @@ def test_composition_ffi_active_inputs(fixed_only, with_bias, with_supplied):
         )
 
     program = jax.make_jaxpr(call)(inner, region, bias, actual).jaxpr
-    shared = [(2, 1)] * 2 + [(batch,)] * with_bias + [(1, batch)] * (2 * with_supplied)
-    coefficients = [(3, batch)] * (1 if fixed_only else 3)
+    shared = [(dim, 1)] * 2 + [(batch,)] * with_bias + [(1, batch)] * (2 * with_supplied)
+    coefficients = [(dim + 1, batch)] + [(n_top, batch)] * (0 if fixed_only else 2)
     expected = [shared + coefficients]
     calls = [eq for eq in program.eqns if eq.primitive.name == "ffi_call"]
     assert [[v.aval.shape for v in eq.invars] for eq in calls] == expected

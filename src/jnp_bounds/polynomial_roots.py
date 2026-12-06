@@ -29,6 +29,44 @@ class RootResult(NamedTuple):
     status: jnp.ndarray
 
 
+def bracketed_root(fun, lo, hi):
+    """Bisect independent finite monotone brackets in floating-point bit order.
+
+    Returns the final two offsets and a mask for a sign change or endpoint
+    equality. The sign of a rounded residual is used as given by the caller.
+    """
+    unsigned = jnp.uint32 if lo.dtype == jnp.float32 else jnp.uint64
+    width = jnp.iinfo(unsigned).bits
+    sign = unsigned(1 << (width - 1))
+
+    def key(x):
+        bits = lax.bitcast_convert_type(x, unsigned)
+        return jnp.where(bits & sign != 0, ~bits, bits ^ sign)
+
+    def offset(bits):
+        raw = jnp.where(bits & sign != 0, bits ^ sign, ~bits)
+        return lax.bitcast_convert_type(raw, lo.dtype)
+
+    fl, fh = fun(lo), fun(hi)
+    rising = fl < 0
+    valid = (lo <= hi) & (((fl < 0) & (fh > 0)) | ((fl > 0) & (fh < 0)) | (fl == 0) | (fh == 0))
+    a = key(jnp.where(fl == 0, lo, jnp.where(fh == 0, hi, lo)))
+    b = key(jnp.where(fl == 0, lo, hi))
+
+    def step(_, bracket):
+        left, right = bracket
+        mid = left + ((right - left) >> unsigned(1))
+        value = fun(offset(mid))
+        active = (right - left > unsigned(1)) & valid
+        move_left = active & ((value < 0) == rising)
+        left = jnp.where(move_left | (active & (value == 0)), mid, left)
+        right = jnp.where((active & ~move_left) | (active & (value == 0)), mid, right)
+        return left, right
+
+    a, b = lax.fori_loop(0, width, step, (a, b))
+    return offset(a), offset(b), valid
+
+
 def _safe_divide(a, b):
     return a / jnp.where(b != 0, b, jnp.ones_like(b))
 

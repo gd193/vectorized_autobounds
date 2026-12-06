@@ -9,6 +9,7 @@ from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.polynomial_roots import (
     RootResult,
     RootStatus,
+    bracketed_root,
     envelope_roots,
     first_root,
     real_roots,
@@ -17,6 +18,23 @@ from jnp_bounds.polynomial_roots import (
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 
 jax.config.update("jax_enable_x64", True)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_bracketed_root_resolves_adjacent_offsets_in_both_signs(dtype):
+    lo = jnp.asarray([-1e25, 0, -2, 0], dtype)
+    hi = jnp.asarray([0, 1e25, 0, 0.5], dtype)
+    target = jnp.asarray([-2, 2, 0, 2], dtype)
+
+    def solve(lo, hi):
+        return bracketed_root(lambda x: jnp.where(target == 0, x, x * jnp.abs(x) - target), lo, hi)
+
+    left, right, valid = jax.jit(solve)(lo, hi)
+    np.testing.assert_array_equal(valid, [True, True, True, False])
+    expected = np.asarray([-np.sqrt(2), np.sqrt(2), 0])
+    assert np.all(np.asarray(left[:3], np.float64) <= expected)
+    assert np.all(np.asarray(right[:3], np.float64) >= expected)
+    assert np.all(right[:3] <= jnp.nextafter(left[:3], jnp.inf))
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
