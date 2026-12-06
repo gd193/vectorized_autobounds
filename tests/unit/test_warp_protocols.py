@@ -273,26 +273,40 @@ def test_warp_register_composition_cache_excludes_epilogue():
     assert plan.composition.warp is other.composition.warp
 
 
-def test_sharp_softplus_warp_capability_and_protocol():
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_sharp_softplus_warp_capability_and_protocol(dtype):
     from jnp_bounds.jax_enclosures.composition import sharp_scalar
     from jnp_bounds.warp_kernels.composition import sharp_scalar as device_sharp
-    from jnp_bounds.warp_kernels.composition import softplus_scalar as device_path
     from jnp_bounds.warp_kernels.orchestration import build_composition_kernel
 
     choice = dispatch.Selection(2, 1, "specialized", "warp")
-    inner = _layout_polynomial(2, 1, jnp.float32)
-    plan = dispatch.plan("softplus", inner, choice)
-    composition = plan.composition
+    inner = _layout_polynomial(2, 1, dtype)
+    warp_plan = dispatch.plan("softplus", inner, choice)
+    jax_plan = dispatch.plan("softplus", inner, dispatch.Selection(2, 1, "specialized"))
+    composition = warp_plan.composition
+    assert jax_plan.composition == composition
     assert composition.factory.jax is sharp_scalar
     assert composition.factory.warp is device_sharp
+    assert composition.factory.hook == "stationary"
+    assert tuple(inspect.signature(composition.jax).parameters) == ("P", "X", "Y")
     assert tuple(inspect.signature(composition.warp.func).parameters) == ("P", "X", "Y")
-    for degree, dim, dtype in ((2, 1, jnp.float64), (2, 2, jnp.float32), (3, 1, jnp.float32)):
+
+    box = ia.from_point(jnp.zeros(1, dtype))
+    admitted = ia.from_point(jnp.ones(inner.data_shape, dtype))
+    for bound in (jax_plan, warp_plan):
+        launch = partial(bound.launch, return_value_range=True)
+        for supplied in (None, admitted):
+            poly, image = jax.eval_shape(launch, inner, box, supplied)
+            assert isinstance(poly, MixedIntervalPolynomial) and poly.dim == 1
+            assert (poly.num_real_coeffs, poly.num_interval_coeffs) == (2, 1)
+            assert isinstance(image, Interval) and image.shape == inner.data_shape
+            assert poly.dtype == image.dtype == dtype
+
+    for degree, dim in ((2, 2), (3, 1)):
         other = _layout_polynomial(degree, dim, dtype)
         selection = dispatch.Selection(degree, dim, "specialized", "warp")
         factory = dispatch.plan("softplus", other, selection).composition.factory
         assert factory.warp is not device_sharp
-        if dtype == jnp.float64:
-            assert factory.warp is device_path
 
     for has_bias in (False, True):
         bound = dispatch.plan("softplus", inner, choice, has_bias=has_bias)

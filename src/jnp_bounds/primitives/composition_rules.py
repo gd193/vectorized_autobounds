@@ -1,7 +1,5 @@
 """Composition registrations and capability predicates for built-in providers."""
 
-import numpy as np
-
 from jnp_bounds.jax_enclosures import composition as jax_math
 from jnp_bounds.primitive_constants.pow import inverse_parameters, validate
 from jnp_bounds.primitives.composition import CompositionFactory, Rule
@@ -20,12 +18,7 @@ LOG = (
 SOFTPLUS = (
     Rule(
         2,
-        CompositionFactory(jax_math.sharp_scalar, hook="stationary", warp_dtypes=(np.float32,)),
-        (1,),
-    ),
-    Rule(
-        2,
-        CompositionFactory(jax_math.softplus_scalar, hook="path", candidates=("softplus_scalar",)),
+        CompositionFactory(jax_math.sharp_scalar, hook="stationary"),
         (1,),
     ),
     Rule(

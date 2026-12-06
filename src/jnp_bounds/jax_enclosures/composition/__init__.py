@@ -77,14 +77,6 @@ def log(math, P, X, Y):
     return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
 
 
-def softplus_scalar(math, P, X, Y):
-    p, native = math.prepare(P, X, Y, specialized=True, representation=math.hooks.path.representation)
-    fixed, top = _path(math, p, native)
-    proposed = math.alternatives["softplus_scalar"](p, math.enclose, native)
-    top = nodes.select(top, proposed, region=p.weights)
-    return MixedIntervalPolynomial(fixed, top, dim=p.inner.dim), p.U
-
-
 def softplus_convex(math, P, X, Y):
     p, native = math.prepare(P, X, Y, specialized=True, representation=math.hooks.path.representation)
     fixed, top = _path(math, p, native)

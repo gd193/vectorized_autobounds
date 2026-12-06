@@ -395,49 +395,6 @@ def test_specialized_reciprocal_reports_unsafe_intermediate_products(
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_specialized_formula_and_upper_cap(dtype):
-    from jnp_bounds.jax_enclosures.composition import nodes
-    from jnp_bounds.jax_enclosures.composition.parts import parts
-    from jnp_bounds.jax_enclosures.primitives.softplus.candidates import softplus_scalar
-    from tests._helpers import assert_close
-
-    inner = MixedIntervalPolynomial(
-        jnp.array([[0.0, 0.0], [2.0, 2.0]], dtype),
-        Interval(
-            jnp.array([[-1.0, 1.0]], dtype),
-            jnp.array([[-0.5, 2.0]], dtype),
-        ),
-        dim=1,
-    )
-    outer = MixedIntervalPolynomial(
-        jnp.array([[0.0, 0.0], [0.5, 0.5]], dtype),
-        Interval(jnp.array([[0.125, 0.125]], dtype), jnp.array([[0.125, 0.125]], dtype)),
-        dim=1,
-    )
-    region = Interval(jnp.array([0.0], dtype), jnp.array([1.0], dtype))
-    prepared = parts(inner, region, None, degree=2, specialized=True)
-
-    def enclose(center, domain, degree):
-        return MixedIntervalPolynomial(
-            jnp.array([0, 0.5], dtype),
-            ia.from_endpoints(outer.interval_coeffs.lower[:, 0], outer.interval_coeffs.upper[:, 0]),
-            dim=1,
-        )
-
-    out = softplus_scalar(prepared, enclose, outer.real_coeffs)
-    expected_lower = np.asarray([-0.375, 1.0], dtype=np.dtype(dtype))
-    # First state selects UT=.25; second selects UC=2.5 rather than UT=3.
-    expected_upper = np.asarray([0.25, 2.5], dtype=np.dtype(dtype))
-    assert_close(np.asarray(out.lower[0]), expected_lower, n_ulp=8, dtype=np.dtype(dtype))
-    assert_close(np.asarray(out.upper[0]), expected_upper, n_ulp=8, dtype=np.dtype(dtype))
-    result = MixedIntervalPolynomial(
-        nodes.fixed(outer.real_coeffs, prepared, 2), out, dim=inner.dim
-    )
-    assert result.dtype == np.dtype(dtype)
-    assert (result.num_real_coeffs, result.num_interval_coeffs) == (2, 1)
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 def test_softplus_secant_limits(dtype):
     """Audit the new scalar operation against real Softplus, using shared ULP policy."""
 
@@ -459,38 +416,6 @@ def test_softplus_secant_limits(dtype):
         check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
         check.observe(value, value, truth, msg="Softplus secant point accuracy")
     check.finish()
-
-
-def test_specialized_cap_avoids_square_first_overflow():
-    from jnp_bounds.jax_enclosures.composition.parts import parts
-    from jnp_bounds.jax_enclosures.primitives.softplus.candidates import softplus_scalar
-
-    dtype = jnp.float32
-    g = jnp.asarray(2.0**66, dtype)
-    inner = MixedIntervalPolynomial(
-        jnp.stack((jnp.zeros(1, dtype=dtype), g[None])),
-        Interval(jnp.zeros((1, 1), dtype), jnp.zeros((1, 1), dtype)),
-        dim=1,
-    )
-    outer = MixedIntervalPolynomial(
-        jnp.array([[0.0], [0.5]], dtype),
-        Interval(jnp.zeros((1, 1), dtype), jnp.full((1, 1), 2.0**-10, dtype)),
-        dim=1,
-    )
-    region = Interval(jnp.zeros(1, dtype), jnp.zeros(1, dtype))
-    prepared = parts(inner, region, None, degree=2, specialized=True)
-
-    def enclose(center, domain, degree):
-        return MixedIntervalPolynomial(
-            jnp.array([0, 0.5], dtype),
-            ia.from_endpoints(outer.interval_coeffs.lower[:, 0], outer.interval_coeffs.upper[:, 0]),
-            dim=1,
-        )
-
-    out = softplus_scalar(prepared, enclose, outer.real_coeffs)
-    expected = np.float64(2.0**-10) * np.float64(2.0**66) ** 2
-    assert np.isfinite(np.asarray(out.upper)).all()
-    assert float(out.upper[0, 0]) >= expected
 
 
 @pytest.mark.parametrize("dim", [1, 2, 3])
@@ -961,7 +886,7 @@ def test_log_quadratic_linear_domain_and_fixed_layout(gradient, implementation):
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_softplus_scalar_supplied_range_width(dtype):
+def test_sharp_softplus_supplied_range_width(dtype):
     region = Interval(jnp.array([-1], dtype), jnp.array([1], dtype))
     inner = MixedIntervalPolynomial(
         jnp.array([3, 5], dtype), Interval(jnp.array([8], dtype), jnp.array([8], dtype)), dim=1

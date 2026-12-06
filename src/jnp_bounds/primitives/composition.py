@@ -47,13 +47,6 @@ class CompositionFactory:
     needs_working_layout: bool = True
     hook: str | None = None
     candidates: tuple[str, ...] = ()
-    # An empty tuple inherits the provider's scalar Warp dtype capabilities.
-    warp_dtypes: tuple[type, ...] = ()
-
-    def supports_warp(self, dtype) -> bool:
-        return self.has_warp and (
-            not self.warp_dtypes or np.dtype(dtype).type in self.warp_dtypes
-        )
 
     @cached_property
     def warp(self):
@@ -87,7 +80,7 @@ class Composition:
 
     @cached_property
     def warp(self):
-        if not self.factory.supports_warp(self.dtype):
+        if not self.factory.has_warp:
             raise NotImplementedError(f"Composition has no Warp implementation for {self.dtype}")
         from jnp_bounds.warp_kernels.composition import bind
 

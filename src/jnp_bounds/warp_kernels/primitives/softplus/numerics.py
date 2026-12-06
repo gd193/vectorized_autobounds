@@ -12,6 +12,7 @@ from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 
 @cache
 def _softplus_quadratic_core(dtype: type, *, fast_division: bool = False) -> wp.Function:
+    """Share the ratio formula with the enclosure's IEEE division path."""
     log1p, _ = transcendentals(dtype)
     divide = fast_divide_f32 if fast_division else wp.div
     info = np.finfo(np.float32 if dtype == wp.float32 else np.float64)

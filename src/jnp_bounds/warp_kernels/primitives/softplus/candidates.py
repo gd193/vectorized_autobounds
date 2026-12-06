@@ -6,7 +6,7 @@ import warp as wp
 
 from jnp_bounds.warp_kernels.common.interval_arithmetic import corrected_interval_arithmetic
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
-from jnp_bounds.warp_kernels.composition.nodes import PathHooks, layout
+from jnp_bounds.warp_kernels.composition.nodes import PathHooks
 
 from .numerics import softplus_secant_function
 
@@ -43,33 +43,6 @@ def path_hooks(dtype):
         )
 
     return PathHooks(slope, point, nonneg_mul, add, curvature=clip)
-
-
-@cache
-def softplus_scalar(dtype, dim):
-    if dim != 1:
-        raise ValueError("The scalar Softplus candidate requires one dimension")
-    types = layout(dtype, dim, 2)
-    prepared, top, interval = types.prepared, types.top, types.interval
-    add, points, point, _, square, _, _, _ = corrected_interval_arithmetic(
-        dtype
-    )
-    clip = clip_curvature(dtype)
-
-    @wp.func(module="unique")
-    def candidate(p: prepared, scalar_top: interval, slope: dtype) -> top:
-        q = clip(scalar_top)
-        g = p.r[1]
-        z = interval(p.lo[0], p.hi[0])
-        left = square(add(interval(g, g), point(z, p.a[0])))
-        right = square(add(interval(g, g), point(z, p.a[1])))
-        lo = add(points(slope, p.a[0]), points(q[0], left[0]))
-        hi = add(points(slope, p.a[1]), points(q[1], right[1]))
-        upper = wp.max(p.a[1], dtype(0))
-        cap = add(point(points(q[1], g), g), interval(upper, upper))
-        return top(lo[0], wp.min(hi[1], cap[1]))
-
-    return candidate
 
 
 @cache

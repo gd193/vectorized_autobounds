@@ -115,32 +115,6 @@ def sharp_scalar(math):
     return evaluate
 
 
-def softplus_scalar(math):
-    prepared = math.types.prepared
-    native, fixed = math.native, math.fixed
-    hooks = math.hooks.path(math.dtype, math.dim, **math.params)
-    slope = hooks.slope
-    transfer = nodes.path(math.dtype, math.dim, hooks)
-    centered_curve = math.centered_curve
-    weights = nodes.extents(math.dtype, math.dim, math.degree)
-    select = nodes.select(math.dtype, math.dim, math.degree)
-    softplus_scalar = math.alternative("softplus_scalar")
-
-    @wp.func
-    def evaluate(p: prepared):
-        secant = slope(p.V, p.U)
-        curve = centered_curve(p.r[0], p.V)
-        other_curve = centered_curve(p.r[0], p.U)
-        f, s, k = native(p.r[0])
-        output = fixed(p.r, f, s, k)
-        top = transfer(p, curve, secant, s, output)
-        proposed = softplus_scalar(p, other_curve, s)
-        top = select(top, proposed, weights(p.lo, p.hi))
-        return output, top
-
-    return evaluate
-
-
 def softplus_convex(math):
     prepared = math.types.prepared
     native, fixed = math.native, math.fixed

@@ -125,7 +125,7 @@ def select_composition(
                 continue
             if is_jax and provider.jax is None:
                 continue
-            if not is_jax and not candidate.supports_warp(dtype):
+            if not is_jax and not candidate.has_warp:
                 continue
             if rule.supports(degree, dim, dtype, params):
                 factory = candidate

@@ -11,18 +11,24 @@ from jnp_bounds.warp_kernels.composition.nodes import layout
 from .numerics import _softplus_quadratic_core
 
 
-_BISECTION_STEPS = 16
-
-
 @cache
 def stationary(dtype, dim):
-    if dtype != wp.float32 or dim != 1:
-        raise ValueError("Sharp Softplus requires one-dimensional float32 quadratics")
+    if dim != 1 or dtype not in (wp.float32, wp.float64):
+        raise ValueError("Sharp Softplus requires one-dimensional float32 or float64 quadratics")
+    single = dtype == wp.float32
+    divide = fast_divide_f32 if single else wp.div
+    # The stationary-value allowance scales as 4**(-steps). Fifteen more
+    # halvings compensate for the 29 extra significand bits in float64.
+    steps = 16 if single else 31
+    # The first omitted term of b' scales as d**6. The smaller float64
+    # cutoff keeps the same eighth-derivative expansion below roundoff.
+    series_cutoff = 0.125 if single else 1.0 / 256
+    cuts_type = wp.types.vector(length=4, dtype=dtype)
     types = layout(dtype, dim, 2)
     prepared, top = types.prepared, types.top
     log1p, _ = transcendentals(dtype)
     fma = fused_multiply_add(dtype)
-    ratio = _softplus_quadratic_core(dtype, fast_division=True)
+    ratio = _softplus_quadratic_core(dtype, fast_division=single)
 
     @wp.struct
     class Branch:
@@ -38,8 +44,8 @@ def stationary(dtype, dim):
         q_prime = fma(p.a, t, h)
         reflect = wp.where(p.c > dtype(0), dtype(-1), dtype(1))
         d = t * (reflect * h)
-        inv_c = fast_divide_f32(dtype(1), dtype(1) + p.e)
-        if wp.abs(d) <= dtype(0.125):
+        inv_c = divide(dtype(1), dtype(1) + p.e)
+        if wp.abs(d) <= dtype(wp.static(series_cutoff)):
             # Taylor-expand b and b' through the eighth derivative at the
             # reflected center. Cancel the common positive S''(c) before
             # evaluating H, so even the deep tail preserves the sign.
@@ -50,17 +56,17 @@ def stationary(dtype, dim):
             p6 = fma(k, fma(dtype(120), k, dtype(-30)), dtype(1))
             p7 = skew * fma(k, fma(dtype(360), k, dtype(-60)), dtype(1))
             p8 = fma(k, fma(k, fma(dtype(-5040), k, dtype(1680)), dtype(-126)), dtype(1))
-            b = fma(d, fast_divide_f32(p8, dtype(40320)), fast_divide_f32(p7, dtype(5040)))
-            b = fma(d, b, fast_divide_f32(p6, dtype(720)))
-            b = fma(d, b, fast_divide_f32(p5, dtype(120)))
-            b = fma(d, b, fast_divide_f32(p4, dtype(24)))
-            b = fma(d, b, fast_divide_f32(skew, dtype(6)))
+            b = fma(d, divide(p8, dtype(40320)), divide(p7, dtype(5040)))
+            b = fma(d, b, divide(p6, dtype(720)))
+            b = fma(d, b, divide(p5, dtype(120)))
+            b = fma(d, b, divide(p4, dtype(24)))
+            b = fma(d, b, divide(skew, dtype(6)))
             b = fma(d, b, dtype(0.5))
-            db = fma(d, fast_divide_f32(p8, dtype(6720)), fast_divide_f32(p7, dtype(1008)))
-            db = fma(d, db, fast_divide_f32(p6, dtype(180)))
-            db = fma(d, db, fast_divide_f32(p5, dtype(40)))
-            db = fma(d, db, fast_divide_f32(p4, dtype(12)))
-            db = fma(d, db, fast_divide_f32(skew, dtype(6)))
+            db = fma(d, divide(p8, dtype(6720)), divide(p7, dtype(1008)))
+            db = fma(d, db, divide(p6, dtype(180)))
+            db = fma(d, db, divide(p5, dtype(40)))
+            db = fma(d, db, divide(p4, dtype(12)))
+            db = fma(d, db, divide(skew, dtype(6)))
             H = fma(h * (reflect * db), q_prime, p.a * (dtype(2) * b))
             return wp.copysign(dtype(1), h) * H
 
@@ -73,43 +79,43 @@ def stationary(dtype, dim):
         center = -wp.abs(p.c)
         y = fma(t, reflect * h, center)
         e = wp.exp(-wp.abs(y))
-        tail = fast_divide_f32(e, dtype(1) + e)
+        tail = divide(e, dtype(1) + e)
         correction = log1p((e - p.e) * inv_c)
         if y >= dtype(0):
             return fma(-reflect * p.g, inv_c, fma(
-                -reflect * q_prime, tail, -dtype(2) * fast_divide_f32(center + correction, t),
+                -reflect * q_prime, tail, -dtype(2) * divide(center + correction, t),
             ))
         return fma(reflect * p.g, p.e * inv_c, fma(
-            reflect * q_prime, tail, -dtype(2) * fast_divide_f32(correction, t),
+            reflect * q_prime, tail, -dtype(2) * divide(correction, t),
         ))
 
     @wp.func
-    def preimages(g: dtype, a: dtype, delta: dtype) -> wp.vec2f:
+    def preimages(g: dtype, a: dtype, delta: dtype) -> top:
         if a == dtype(0):
             if g == dtype(0):
-                return wp.vec2f(wp.inf)
-            return wp.vec2f(fast_divide_f32(delta, g), wp.inf)
+                return top(dtype(wp.inf))
+            return top(divide(delta, g), dtype(wp.inf))
         if delta == dtype(0):
-            return wp.vec2f(dtype(0), fast_divide_f32(-g, a))
+            return top(dtype(0), divide(-g, a))
         disc = fma(dtype(4) * a, delta, g * g)
         if disc < dtype(0):
-            return wp.vec2f(wp.inf)
+            return top(dtype(wp.inf))
         # The far root uses a sum of like signs. Use the root product for the near root.
         q = dtype(0.5) * (g + wp.copysign(wp.sqrt(disc), g))
-        return wp.vec2f(fast_divide_f32(delta, q), fast_divide_f32(-q, a))
+        return top(divide(delta, q), divide(-q, a))
 
     @wp.func
     def clip_cuts(g: dtype, a: dtype, c: dtype, yl: dtype, yu: dtype):
         at_lower = preimages(g, a, yl - c)
         at_upper = preimages(g, a, yu - c)
-        return wp.vec4f(at_lower[0], at_lower[1], at_upper[0], at_upper[1])
+        return cuts_type(at_lower[0], at_lower[1], at_upper[0], at_upper[1])
 
     @wp.func
-    def maximum(p: Branch, lo: dtype, hi: dtype, yl: dtype, yu: dtype, clip: bool, cuts: wp.vec4f):
+    def maximum(p: Branch, lo: dtype, hi: dtype, yl: dtype, yu: dtype, clip: bool, cuts: cuts_type):
         # The other arm contains the minimum (-g/a). H is nonzero at
         # the vertex and minimum with the same sign at both. The common
         # sign of R' at both tails puts the sole maximum on this arm.
-        vertex = fast_divide_f32(-dtype(0.5) * p.g, p.a)
+        vertex = divide(-dtype(0.5) * p.g, p.a)
         if (p.g > dtype(0)) == (p.a > dtype(0)):
             lo = wp.max(lo, vertex)
         else:
@@ -134,8 +140,7 @@ def stationary(dtype, dim):
             fr = stationary_sign(p, hi)
             if fl > dtype(0) and fr < dtype(0):
                 l, u = lo, hi
-                steps = wp.static(_BISECTION_STEPS)
-                for _iteration in range(steps):
+                for _iteration in range(wp.static(steps)):
                     mid = dtype(0.5) * l + dtype(0.5) * u
                     fm = stationary_sign(p, mid)
                     l = wp.where(fm > dtype(0), mid, l)
@@ -178,7 +183,7 @@ def stationary(dtype, dim):
         yu: dtype,
         clip: bool,
     ):
-        upper_cuts = wp.vec4f(wp.inf)
+        upper_cuts = cuts_type(dtype(wp.inf))
         if clip:
             upper_cuts = clip_cuts(p.g, p.a, p.c, yl, yu)
         peak, peak_error = dtype(wp.inf), dtype(0)
@@ -186,15 +191,15 @@ def stationary(dtype, dim):
             if p.a != dtype(0):
                 peak, peak_error = maximum(p, lo, hi, yl, yu, clip, upper_cuts)
             elif yl <= -p.c and -p.c <= yu:
-                peak = fast_divide_f32(-dtype(2) * p.c, p.g)
+                peak = divide(-dtype(2) * p.c, p.g)
         lower, upper = dtype(wp.inf), dtype(-wp.inf)
         reflect = wp.where(p.c > dtype(0), dtype(-1), dtype(1))
-        tail = fast_divide_f32(p.e, dtype(1) + p.e)
+        tail = divide(p.e, dtype(1) + p.e)
         normalizer = log1p(p.e)
         # Fold the stationary candidates before opening the stream so the
         # root bracket and its allowance die before the lower cuts are live.
         if p.g != dtype(0) and al != dtype(0):
-            minimum = fast_divide_f32(-p.g, al)
+            minimum = divide(-p.g, al)
             if lo <= minimum and minimum <= hi:
                 lower = inherited(al, tail, reflect)
         if lo <= peak and peak <= hi:
@@ -203,7 +208,7 @@ def stationary(dtype, dim):
             r, _ = ratio(tail, normalizer, (peak * h) * reflect, y)
             upper = coefficient(p.a, h, r, tail, reflect) + peak_error
 
-        lower_cuts = wp.vec4f(wp.inf)
+        lower_cuts = cuts_type(dtype(wp.inf))
         if clip:
             lower_cuts = clip_cuts(p.g, al, p.c, yl, yu)
         # Stream the center, box endpoints, clip cuts and stationary points
@@ -267,7 +272,7 @@ def stationary(dtype, dim):
                         # The derivative vanishes at 2*(S(level)-S(c))/(S'(c)*g).
                         slope = inherited(dtype(1), tail, reflect)
                         linear = slope * p.g
-                        t = fast_divide_f32((dtype(2) * delta) * fma(delta, r, slope), linear)
+                        t = divide((dtype(2) * delta) * fma(delta, r, slope), linear)
                         active = (
                             t != dtype(0) and lo <= t and t <= hi
                             and t * fma(al, t, p.g) <= delta
@@ -275,7 +280,7 @@ def stationary(dtype, dim):
                         )
                     if active:
                         if constant or cut:
-                            inverse = fast_divide_f32(dtype(1), t)
+                            inverse = divide(dtype(1), t)
                             h = delta * inverse
                             if constant:
                                 a = (fma(-t, p.g, delta) * inverse) * inverse
