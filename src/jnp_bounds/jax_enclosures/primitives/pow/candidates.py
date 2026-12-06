@@ -5,6 +5,7 @@ import jax.numpy as jnp
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.composition.nodes import (
     CenteredHooks,
+    mask,
     packed_square,
 )
 from jnp_bounds.jax_enclosures.composition.nodes import (
