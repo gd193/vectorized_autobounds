@@ -224,7 +224,7 @@ register(
     Provider("exp", "exp", exp.IMPLEMENTATION, _warp("exp"), rules.SHARP_SCALAR_PATH), default=True
 )
 register(
-    Provider("tanh", "tanh", tanh.IMPLEMENTATION, _warp("tanh"), rules.QUADRATIC_PATH), default=True
+    Provider("tanh", "tanh", tanh.IMPLEMENTATION, _warp("tanh"), rules.SHARP_SCALAR_PATH), default=True
 )
 register(
     Provider("sigmoid", "sigmoid", sigmoid.IMPLEMENTATION, _warp("sigmoid"), rules.SHARP_SCALAR_PATH),

@@ -13,7 +13,9 @@ select the same transfer rows from normalized layouts.
 
 | Degree-two family | Base | Candidates |
 | --- | --- | --- |
-| exp and the activation families | Path | Softplus scalar in D=1, Softplus convex in D=2–3 |
+| exp, sigmoid, tanh | Sharp scalar in D=1, path in D>=2 | |
+| Softplus | Sharp scalar in D=1, path in D>=2 | Softplus convex in D=2–3 |
+| sin, cos, GELU, swish | Path | |
 | log | Path | Centered |
 | Reciprocal (native pow, reciprocal and integer power) | Rational | Extrema in D=1 |
 | Other supported powers | Centered | Inverse map and endpoint curvature when available |

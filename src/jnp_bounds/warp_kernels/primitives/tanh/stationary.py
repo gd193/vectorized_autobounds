@@ -1,4 +1,4 @@
-"""Register-local sharp scalar quadratic composition for sigmoid."""
+"""Register-local sharp scalar quadratic composition for sigmoid and tanh."""
 
 from functools import cache
 
@@ -7,11 +7,12 @@ import warp as wp
 from jnp_bounds.primitive_constants.tanh import _TANH_T_SERIES
 from jnp_bounds.warp_kernels.common.scalar_math import fast_divide_f32, fused_multiply_add
 from jnp_bounds.warp_kernels.composition.sharp import bisection_function, preimages_function, transfer_function
-from jnp_bounds.warp_kernels.primitives.tanh.numerics import change_parts_function, series_terms_function
+
+from .numerics import change_parts_function, series_terms_function
 
 
 @cache
-def stationary(dtype, dim):
+def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
     divide = fast_divide_f32 if dtype == wp.float32 else wp.div
     fma = fused_multiply_add(dtype)
     state_type = wp.types.vector(length=4, dtype=dtype)
@@ -84,7 +85,19 @@ def stationary(dtype, dim):
             if sign_c != sign_y:
                 remainder = fma(-sign_c * p, factor, dtype(0.5) * (sign_c - sign_y)) + tail
             return divide(divide(remainder, t), t)
-        return fma(ratio(state, d, y) * h, h, linear(state, a))
+        c, e, k, p = state[0], state[1], state[2], state[3]
+        sign_c = wp.where(c <= dtype(0), dtype(1), dtype(-1))
+        x = dtype(0.5) * d
+        _, A, G = series_terms(x)
+        den = fma(-k, x * G, dtype(1))
+        half_g = dtype(0.5) * g
+        half_gh = half_g * h
+        # h²/2 - a*x = g*h/2. Split a+k*g*h/2 into
+        # a*(1-|k|) + |k|*(a+sign_c*g*h/2), using 1-|k| = 2e/(1+e).
+        base = fma(sign_c * half_g, a * t, fma(sign_c * half_g, g, a))
+        base = fma(wp.abs(k), base, a * divide(dtype(2) * e, dtype(1) + e))
+        near = fma(A, fma(k * half_gh, x, (dtype(0.5) * h) * h), base)
+        return p * divide(near, den)
 
     @wp.func
     def tangent(c: dtype, e: dtype, p: dtype, y: dtype, w: dtype) -> dtype:
@@ -272,4 +285,7 @@ def stationary(dtype, dim):
             upper = wp.where(upper_branch, value, upper)
         return lower, upper, state
 
-    return transfer_function(dtype, dim, linear, ratio, extrema, evaluate=coefficient)
+    return transfer_function(
+        dtype, dim, linear, ratio, extrema, evaluate=coefficient,
+        argument_scale=argument_scale, image_scale=image_scale,
+    )

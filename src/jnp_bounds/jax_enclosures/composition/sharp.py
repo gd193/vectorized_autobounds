@@ -132,12 +132,16 @@ def _candidate_hull(
     return jnp.where(valid, lower, jnp.nan), jnp.where(valid, cap(g, au, upper), jnp.nan)
 
 
-def transfer(p, linear, ratio, stationary, *, evaluate=None, cap=uncapped, domain=everywhere, increasing=True):
+def transfer(
+    p, linear, ratio, stationary, *, evaluate=None, cap=uncapped, domain=everywhere,
+    increasing=True, argument_scale=1, image_scale=1,
+):
     """Fold private stationary extrema into the admitted endpoint and clip hull.
 
     The stationary hook returns the two bounds and the primitive's center
     state for linear(state, a) and ratio(state, delta, y). The optional
     evaluation hook computes the composed coefficient at one candidate.
+    Positive scales let affinely related primitives use the same hooks.
     """
     if evaluate is None:
         def evaluate(state, g, a, h, t, delta, y):
@@ -152,13 +156,15 @@ def transfer(p, linear, ratio, stationary, *, evaluate=None, cap=uncapped, domai
     nl, nu = (jnp.broadcast_to(x, c.shape) for x in ia.endpoints(p.natural_range))
     valid = (al <= au) & (lo <= 0) & (0 <= hi) & (yl <= c) & (c <= yu)
     clip = (yl > nl) | (yu < nu)
+    c, g, al, au, yl, yu = (argument_scale * x for x in (c, g, al, au, yl, yu))
     valid &= domain(c, yl, yu)
     upper_cuts = _clip_cuts(g, au, c, yl, yu)
     upper_cuts = tuple(jnp.where(clip, t, _INF) for t in upper_cuts)
     lower, upper, state = stationary(c, g, al, au, lo, hi, yl, yu, clip, upper_cuts)
     lower_cuts = _clip_cuts(g, al, c, yl, yu)
     lower_cuts = tuple(jnp.where(clip, t, _INF) for t in lower_cuts)
-    return _candidate_hull(
+    lower, upper = _candidate_hull(
         state, c, g, al, au, lo, hi, yl, yu, clip, lower_cuts, upper_cuts, lower, upper,
         linear, ratio, evaluate, cap, increasing, valid,
     )
+    return image_scale * lower, image_scale * upper

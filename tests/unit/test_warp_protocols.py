@@ -249,6 +249,7 @@ def test_warp_register_composition_cache_excludes_epilogue():
         ("softplus", ()),
         ("exp", ()),
         ("sigmoid", ()),
+        ("tanh", ()),
         pytest.param("pow", (("exponent", -1.0), ("native", "reciprocal")), id="reciprocal"),
     ],
 )

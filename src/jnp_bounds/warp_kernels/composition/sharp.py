@@ -54,13 +54,14 @@ def preimages_function(dtype):
 @cache
 def transfer_function(
     dtype, dim, linear, ratio, stationary, *,
-    evaluate=None, cap=None, domain=None, increasing=True,
+    evaluate=None, cap=None, domain=None, increasing=True, argument_scale=1, image_scale=1,
 ):
     """Fold private register-local stationary extrema into the admitted candidate hull.
 
     The stationary hook returns the bounds and the primitive's register
     state for linear(state, a) and ratio(state, delta, y). The optional
     evaluation hook computes the composed coefficient at one candidate.
+    Positive scales let affinely related primitives use the same hooks.
     """
     if dim != 1 or dtype not in (wp.float32, wp.float64):
         raise ValueError("Sharp scalar composition requires one-dimensional float32 or float64 quadratics")
@@ -205,9 +206,12 @@ def transfer_function(
         if not (al <= au and lo <= dtype(0) and dtype(0) <= hi and yl <= c and c <= yu):
             return top(dtype(wp.nan))
         clip = yl > p.natural_range[0] or yu < p.natural_range[1]
+        scale = dtype(wp.static(argument_scale))
+        c, g, al, au, yl, yu = c * scale, g * scale, al * scale, au * scale, yl * scale, yu * scale
         if not check_domain(c, yl, yu):
             return top(dtype(wp.nan))
         lower, upper = candidate_hull(c, g, al, au, lo, hi, yl, yu, clip)
-        return top(lower, cap_upper(g, au, upper))
+        gain = dtype(wp.static(image_scale))
+        return top(gain * lower, gain * cap_upper(g, au, upper))
 
     return transfer

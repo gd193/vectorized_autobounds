@@ -13,6 +13,23 @@ import warp as wp
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, enclosure_type
 
 
+@cache
+def endpoint_image_function(dtype, native):
+    """Outward endpoint image for an increasing primitive."""
+    from jnp_bounds.warp_kernels.common.interval_arithmetic import outward_step_function
+
+    interval = dtype_to_vec2_map[dtype]
+    outward = outward_step_function(dtype)
+
+    @wp.func
+    def image(region: interval) -> interval:
+        lower, _, _ = native(region[0])
+        upper, _, _ = native(region[1])
+        return outward(interval(lower, upper))
+
+    return image
+
+
 def numpy_dtype(dtype: type) -> np.dtype:
     return np.dtype(np.float32 if dtype == wp.float32 else np.float64)
 

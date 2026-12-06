@@ -1,10 +1,11 @@
-"""Sharp scalar quadratic composition for sigmoid."""
+"""Direct sharp scalar quadratic composition for sigmoid and tanh."""
 
 import jax.numpy as jnp
 
 from jnp_bounds.jax_enclosures.composition.sharp import bisect, preimages, transfer
-from jnp_bounds.jax_enclosures.primitives.tanh.numerics import change_parts, series_terms
 from jnp_bounds.primitive_constants.tanh import _TANH_T_SERIES
+
+from .numerics import change_parts, series_terms
 
 
 def _center(c):
@@ -51,7 +52,7 @@ def _linear(state, a):
 
 def _coefficient(state, g, a, h, t, d, y):
     far = jnp.abs(d) > 2 * _TANH_T_SERIES
-    c, e, _, p = state
+    c, e, k, p = state
     offset = jnp.where(far, t, 1)
     sign_c = jnp.where(c <= 0, 1, -1)
     sign_y = jnp.where(y <= 0, 1, -1)
@@ -63,7 +64,18 @@ def _coefficient(state, g, a, h, t, d, y):
     same = tail - (sign_c * p) * factor
     crosses = ((sign_c - sign_y) * 0.5 - (sign_c * p) * factor) + tail
     direct = (jnp.where(sign_c == sign_y, same, crosses) / offset) / offset
-    return jnp.where(far, direct, (_ratio(state, d, y) * h) * h + _linear(state, a))
+
+    x = jnp.where(far, 0, 0.5 * d)
+    _, A, G = series_terms(x)
+    den = 1 - k * x * G
+    half_g = 0.5 * g
+    half_gh = half_g * h
+    # h²/2 - a*x = g*h/2. Split a+k*g*h/2 into
+    # a*(1-|k|) + |k|*(a+sign_c*g*h/2), using 1-|k| = 2e/(1+e).
+    base = (a + (sign_c * half_g) * g) + (sign_c * half_g) * (a * t)
+    base = a * ((2 * e) / (1 + e)) + jnp.abs(k) * base
+    near = p * ((base + A * (0.5 * h * h + k * half_gh * x)) / den)
+    return jnp.where(far, direct, near)
 
 
 def _residual(state, g, a, t):
@@ -213,5 +225,8 @@ def _extrema(c, g, al, au, lo, hi, yl, yu, clip, upper_cuts):
     return lower, upper, state
 
 
-def stationary(p):
-    return transfer(p, _linear, _ratio, _extrema, evaluate=_coefficient)
+def stationary(p, *, argument_scale=1, image_scale=1):
+    return transfer(
+        p, _linear, _ratio, _extrema, evaluate=_coefficient,
+        argument_scale=argument_scale, image_scale=image_scale,
+    )

@@ -10,7 +10,7 @@ from jnp_bounds.jax_enclosures.primitives.sigmoid.enclosures import (
     SPECS,
     sigmoid_derivative_range,
 )
-from jnp_bounds.jax_enclosures.primitives.sigmoid.stationary import stationary
+from jnp_bounds.jax_enclosures.primitives.tanh.stationary import stationary
 from jnp_bounds.jax_enclosures.protocols import CompositionHooks, JaxImplementation
 
 IMPLEMENTATION = JaxImplementation(

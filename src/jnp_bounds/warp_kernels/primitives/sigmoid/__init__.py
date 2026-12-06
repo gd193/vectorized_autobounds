@@ -8,7 +8,7 @@ __all__ = ["implementation"]
 def implementation():
     """Describe this primitive without importing launch orchestration."""
     from ...composition.hooks import derivative_path
-    from .stationary import stationary
+    from ..tanh.stationary import stationary
 
     return SIGMOID.implementation(
         path=lambda dtype, dim: derivative_path(

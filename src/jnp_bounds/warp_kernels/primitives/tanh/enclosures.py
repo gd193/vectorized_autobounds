@@ -21,7 +21,7 @@ from jnp_bounds.warp_kernels.common.primitive import (
     bound_in_setup,
     lower,
 )
-from jnp_bounds.warp_kernels.common.scalar_enclosures import stored_neighbors
+from jnp_bounds.warp_kernels.common.scalar_enclosures import endpoint_image_function, stored_neighbors
 from jnp_bounds.warp_kernels.common.scalar_math import endpoint_rule, reflect
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 
@@ -205,3 +205,7 @@ def derivative_range_function(dtype: type) -> wp.Function:
     from ...common.scalar_enclosures import derivative_range_function as from_endpoints
 
     return from_endpoints(dtype, TANH.ratio(dtype, 1), ((0.0, 1.0),), 0.0, 1.0)
+
+
+def value_range(dtype):
+    return endpoint_image_function(dtype, TANH.functions(dtype, 1)["native"])
