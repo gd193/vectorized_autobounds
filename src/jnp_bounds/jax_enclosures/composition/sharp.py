@@ -52,7 +52,7 @@ def _clip_cuts(g, a, c, yl, yu):
 
 def _candidate_hull(
     state, c, g, al, au, lo, hi, yl, yu, clip, lower_cuts, upper_cuts, lower, upper,
-    linear, ratio, cap, increasing, valid,
+    linear, ratio, evaluate, cap, increasing, valid,
 ):
     # Evaluate the center, box endpoints, clip cuts and stationary points of
     # the constant clip branches, mirroring the Warp slot stream.
@@ -104,8 +104,8 @@ def _candidate_hull(
         else:
             delta = jnp.where(constant, level - c, delta)
             y = jnp.where(constant, level, y)
-        r = ratio(state, delta, y)
         if slot == 7:
+            r = ratio(state, delta, y)
             # The derivative vanishes at 2*(f(level)-f(c))/(f'(c)*g).
             slope = linear(state, jnp.ones_like(c))
             prefix_slope = slope * g
@@ -121,7 +121,7 @@ def _candidate_hull(
             on_level = jnp.asarray(cut) | constant
             h = jnp.where(on_level, fixed_h, h)
             a = jnp.where(constant, ((-t * g + delta) * inverse) * inverse, a)
-        bound = r * h * h + linear(state, a)
+        bound = evaluate(state, g, a, h, t, delta, y)
         # At an opposite-branch cut, the admitted value is a singleton.
         upper_bound = upper_argument == increasing
         singleton = cut and (upper_argument == low_level)
@@ -132,12 +132,17 @@ def _candidate_hull(
     return jnp.where(valid, lower, jnp.nan), jnp.where(valid, cap(g, au, upper), jnp.nan)
 
 
-def transfer(p, linear, ratio, stationary, *, cap=uncapped, domain=everywhere, increasing=True):
+def transfer(p, linear, ratio, stationary, *, evaluate=None, cap=uncapped, domain=everywhere, increasing=True):
     """Fold private stationary extrema into the admitted endpoint and clip hull.
 
     The stationary hook returns the two bounds and the primitive's center
-    state for linear(state, a) and ratio(state, delta, y).
+    state for linear(state, a) and ratio(state, delta, y). The optional
+    evaluation hook computes the composed coefficient at one candidate.
     """
+    if evaluate is None:
+        def evaluate(state, g, a, h, t, delta, y):
+            return ratio(state, delta, y) * h * h + linear(state, a)
+
     if p.inner.dim != 1 or p.c.dtype not in (jnp.float32, jnp.float64):
         raise ValueError("Sharp scalar composition requires one-dimensional float32 or float64 quadratics")
     c, g = p.c, p.g[0]
@@ -155,5 +160,5 @@ def transfer(p, linear, ratio, stationary, *, cap=uncapped, domain=everywhere, i
     lower_cuts = tuple(jnp.where(clip, t, _INF) for t in lower_cuts)
     return _candidate_hull(
         state, c, g, al, au, lo, hi, yl, yu, clip, lower_cuts, upper_cuts, lower, upper,
-        linear, ratio, cap, increasing, valid,
+        linear, ratio, evaluate, cap, increasing, valid,
     )

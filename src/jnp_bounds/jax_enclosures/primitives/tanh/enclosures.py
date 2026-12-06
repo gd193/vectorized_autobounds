@@ -40,7 +40,7 @@ from __future__ import annotations
 import jax.numpy as jnp
 
 from jnp_bounds.jax_enclosures.primitives import _scalar
-from jnp_bounds.jax_enclosures.primitives._numerics import _horner
+from jnp_bounds.jax_enclosures.primitives.tanh.numerics import change_parts, series_terms
 from jnp_bounds.primitive_constants.tanh import (
     _K_TANH_DIRECT,
     _K_TANH_SERIES,
@@ -50,7 +50,6 @@ from jnp_bounds.primitive_constants.tanh import (
     _TANH_CUBIC_TROUGH,
     _TANH_PEAK,
     _TANH_T_SERIES,
-    _series,
 )
 from jnp_bounds.types import Interval, jax_NDArray
 
@@ -88,9 +87,7 @@ def _tanh_ratio(x0: jax_NDArray, x: jax_NDArray, degree: int) -> Interval:
     # Both arms of a select may execute. Keep the unused Horner chain in its
     # fitted domain and the unused direct arm on finite, benign arguments.
     ts = jnp.where(big, jnp.zeros_like(t), t)
-    pt = _horner(_series(t.dtype), ts * ts)
-    a = ts * pt
-    g = 1 + ts * a
+    pt, a, g = series_terms(ts)
     den = 1 + T * (ts * g)
     if degree == 1:
         series = S * g / den
@@ -109,10 +106,8 @@ def _tanh_ratio(x0: jax_NDArray, x: jax_NDArray, degree: int) -> Interval:
     # or q, so no further exponential is needed and nothing overflows.
     td = jnp.where(big, t, jnp.ones_like(t))
     xd = jnp.where(big, endpoint, c + 1)
-    p = jnp.exp(-2 * jnp.abs(xd))
-    m = -jnp.expm1(-2 * jnp.abs(td))
-    scale = jnp.where(xd > 0, jnp.ones_like(p), jnp.where(xd > c, p, q))
-    d = 2 * jnp.sign(td) * m * scale / ((1 + p) * (1 + q))
+    numerator, weight, denominator = change_parts(c, xd, td, q)
+    d = (2 * numerator * weight) / denominator
     # Separate divisions avoid overflowing t**d. An overflowed t gives 0, which
     # the absolute guard covers: there |R| <= 2/t**2 + S/|t| is below tiny.
     slope = d / td

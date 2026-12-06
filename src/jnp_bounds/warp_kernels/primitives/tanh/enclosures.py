@@ -21,11 +21,14 @@ from jnp_bounds.warp_kernels.common.primitive import (
     bound_in_setup,
     lower,
 )
-from jnp_bounds.warp_kernels.common.scalar_enclosures import numpy_dtype, stored_neighbors
-from jnp_bounds.warp_kernels.common.scalar_math import endpoint_rule, horner_function, reflect
+from jnp_bounds.warp_kernels.common.scalar_enclosures import stored_neighbors
+from jnp_bounds.warp_kernels.common.scalar_math import endpoint_rule, reflect
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 
-series = bound_in_setup("series")  # Horner over the tanh series table
+from .numerics import change_parts_function, series_terms_function
+
+series_terms = bound_in_setup("series_terms")
+change_parts = bound_in_setup("change_parts")
 ALPHA = bound_in_setup("ALPHA")  # stored neighbors (below, above) of the f'' turning point
 BETA = bound_in_setup("BETA")  # stored neighbors (below, above) of the f''' turning point
 expm1 = bound_in_setup("expm1")
@@ -53,10 +56,7 @@ def ratio(x0: Real, x: Real) -> Interval:
     scale = Real(0)
     k = Real(source._K_TANH_SERIES)
     if wp.abs(t) <= Real(source._TANH_T_SERIES):
-        t2 = t * t
-        pt = series(t2)
-        a = t * pt
-        g = Real(1) + t * a
+        pt, a, g = series_terms(t)
         den = Real(1) + T * (t * g)
         if wp.static(D == 1):
             value = S * g / den
@@ -68,17 +68,8 @@ def ratio(x0: Real, x: Real) -> Interval:
             value = S * (pt * (Real(1) - T * t) + T * T * g) / den
             scale = S * (wp.abs(pt) * (Real(1) + wp.abs(T * t)) + T * T * g) / den
     else:
-        p = wp.exp(Real(-2) * wp.abs(endpoint))
-        m = -expm1(Real(-2) * wp.abs(t))
-        weight = q
-        if endpoint > Real(0):
-            weight = Real(1)
-        elif endpoint > c:
-            weight = p
-        sign = Real(1)
-        if t < Real(0):
-            sign = Real(-1)
-        d = Real(2) * sign * m * weight / ((Real(1) + p) * (Real(1) + q))
+        numerator, weight, denominator = change_parts(c, endpoint, t, q)
+        d = (Real(2) * numerator * weight) / denominator
         slope = d / t
         if wp.static(D == 1):
             value = slope
@@ -187,7 +178,8 @@ def native(c: Real):
 def setup(dtype, degree):
     native_mul, native_add, _, native_tanh = native_jax(dtype)
     return {
-        "series": horner_function(dtype, source._series(numpy_dtype(dtype))),
+        "series_terms": series_terms_function(dtype),
+        "change_parts": change_parts_function(dtype),
         "ALPHA": stored_neighbors(source._TANH_ALPHA, dtype),
         "BETA": stored_neighbors(source._TANH_BETA, dtype),
         "expm1": transcendentals(dtype)[1],

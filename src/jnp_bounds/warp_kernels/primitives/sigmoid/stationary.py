@@ -4,10 +4,10 @@ from functools import cache
 
 import warp as wp
 
-from jnp_bounds.primitive_constants.tanh import _TANH_T_SERIES, _series
-from jnp_bounds.warp_kernels.common.scalar_enclosures import numpy_dtype
-from jnp_bounds.warp_kernels.common.scalar_math import fast_divide_f32, fused_multiply_add, horner_function
+from jnp_bounds.primitive_constants.tanh import _TANH_T_SERIES
+from jnp_bounds.warp_kernels.common.scalar_math import fast_divide_f32, fused_multiply_add
 from jnp_bounds.warp_kernels.composition.sharp import bisection_function, preimages_function, transfer_function
+from jnp_bounds.warp_kernels.primitives.tanh.numerics import change_parts_function, series_terms_function
 
 
 @cache
@@ -17,8 +17,8 @@ def stationary(dtype, dim):
     state_type = wp.types.vector(length=4, dtype=dtype)
     preimages = preimages_function(dtype)
     cuts_type = wp.types.vector(length=4, dtype=dtype)
-    table = _series(numpy_dtype(dtype))
-    series = horner_function(dtype, table)
+    series_terms = series_terms_function(dtype)
+    change_parts = change_parts_function(dtype)
 
     @wp.func
     def center(c: dtype) -> state_type:
@@ -31,14 +31,12 @@ def stationary(dtype, dim):
     def linear(state: state_type, a: dtype) -> dtype:
         return state[3] * a
 
-    @wp.func
+    @wp.func(inline=True)
     def terms(state: state_type, d: dtype, y: dtype):
         c, ec, k, m = state[0], state[1], state[2], state[3]
         if wp.abs(d) <= dtype(wp.static(2 * _TANH_T_SERIES)):
             x = dtype(0.5) * d
-            P = series(x * x)
-            A = x * P
-            G = fma(x, A, dtype(1))
+            P, A, G = series_terms(x)
             Ap = fma(-G, G, dtype(-2) * P)
             u = x * G
             den = fma(-k, u, dtype(1))
@@ -49,16 +47,15 @@ def stationary(dtype, dim):
             bp = divide(dtype(0.25) * prime_numerator, den * den)
             return b, bp, m
 
-        ey = wp.exp(-wp.abs(y))
+        numerator, scale, denominator = change_parts(dtype(0.5) * c, dtype(0.5) * y, dtype(0.5) * d, ec)
         same_tail = (c <= dtype(0)) == (y <= dtype(0))
-        scale, relative_center = dtype(1), ec
+        relative_center = ec
         if same_tail:
-            scale = wp.max(ec, ey)
             # Cancel scale analytically, including where both exponentials underflow.
             relative_center = wp.exp(wp.min(wp.where(c <= dtype(0), -d, d), dtype(0)))
         den_c = dtype(1) + ec
         scaled_slope = divide(relative_center, den_c * den_c)
-        difference = divide(wp.copysign(dtype(1) - wp.exp(-wp.abs(d)), d), den_c * (dtype(1) + ey))
+        difference = divide(numerator, denominator)
         inverse = divide(dtype(1), d)
         secant = difference * inverse
         b = (secant - scaled_slope) * inverse
@@ -69,6 +66,25 @@ def stationary(dtype, dim):
     def ratio(state: state_type, d: dtype, y: dtype) -> dtype:
         b, _, scale = terms(state, d, y)
         return b * scale
+
+    @wp.func(inline=True)
+    def coefficient(
+        state: state_type, g: dtype, a: dtype, h: dtype, t: dtype, d: dtype, y: dtype,
+    ) -> dtype:
+        if wp.abs(d) > dtype(wp.static(2 * _TANH_T_SERIES)):
+            c, e, p = state[0], state[1], state[3]
+            sign_c = wp.where(c <= dtype(0), dtype(1), dtype(-1))
+            sign_y = wp.where(y <= dtype(0), dtype(1), dtype(-1))
+            ey = wp.exp(-wp.abs(y))
+            # The center tail is p*(1+e). Combine it with the composed
+            # linear term before scaling by p and restore the asymptote.
+            factor = fma(sign_c * g, t, dtype(1)) + e
+            tail = sign_y * divide(ey, dtype(1) + ey)
+            remainder = fma(-sign_c * p, factor, tail)
+            if sign_c != sign_y:
+                remainder = fma(-sign_c * p, factor, dtype(0.5) * (sign_c - sign_y)) + tail
+            return divide(divide(remainder, t), t)
+        return fma(ratio(state, d, y) * h, h, linear(state, a))
 
     @wp.func
     def tangent(c: dtype, e: dtype, p: dtype, y: dtype, w: dtype) -> dtype:
@@ -114,9 +130,7 @@ def stationary(dtype, dim):
     def candidate(p: Branch, l: dtype, u: dtype, direction: dtype) -> dtype:
         t = dtype(0.5) * l + dtype(0.5) * u
         h = fma(p.a, t, p.g)
-        # Far into a tail, b can underflow before scaling by h², and the two
-        # coefficient terms can nearly cancel even when both are normal.
-        value = fma(ratio(p.state, t * h, fma(t, h, p.state[0])) * h, h, linear(p.state, p.a))
+        value = coefficient(p.state, p.g, p.a, h, t, t * h, fma(t, h, p.state[0]))
         if l == u:
             return direction * value
         radius = wp.max(t - l, u - t)
@@ -258,4 +272,4 @@ def stationary(dtype, dim):
             upper = wp.where(upper_branch, value, upper)
         return lower, upper, state
 
-    return transfer_function(dtype, dim, linear, ratio, extrema)
+    return transfer_function(dtype, dim, linear, ratio, extrema, evaluate=coefficient)

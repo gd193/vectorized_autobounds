@@ -3,8 +3,8 @@
 import jax.numpy as jnp
 
 from jnp_bounds.jax_enclosures.composition.sharp import bisect, preimages, transfer
-from jnp_bounds.jax_enclosures.primitives._numerics import _horner
-from jnp_bounds.primitive_constants.tanh import _TANH_T_SERIES, _series
+from jnp_bounds.jax_enclosures.primitives.tanh.numerics import change_parts, series_terms
+from jnp_bounds.primitive_constants.tanh import _TANH_T_SERIES
 
 
 def _center(c):
@@ -18,9 +18,7 @@ def _terms(state, d, y):
     c, ec, k, m = state
     small = jnp.abs(d) <= 2 * _TANH_T_SERIES
     x = jnp.where(small, 0.5 * d, 0)
-    P = _horner(_series(d.dtype), x * x)
-    A = x * P
-    G = 1 + x * A
+    P, A, G = series_terms(x)
     Ap = -G * G - 2 * P
     u = x * G
     den = 1 - k * u
@@ -29,13 +27,12 @@ def _terms(state, d, y):
     near = 0.5 * numerator / den
     near_prime = 0.25 * ((Ap + k * (A + x * Ap)) * den + numerator * k * (1 - u * u)) / (den * den)
 
-    ey = jnp.exp(-jnp.abs(y))
+    numerator, scale, denominator = change_parts(0.5 * c, 0.5 * y, 0.5 * d, ec)
     same_tail = (c <= 0) == (y <= 0)
-    scale = jnp.where(same_tail, jnp.maximum(ec, ey), 1)
     # Cancel scale analytically, including where both exponentials underflow.
     relative_center = jnp.where(same_tail, jnp.exp(jnp.minimum(jnp.where(c <= 0, -d, d), 0)), ec)
     scaled_slope = relative_center / (1 + ec)**2
-    difference = jnp.copysign(1 - jnp.exp(-jnp.abs(d)), d) / ((1 + ec) * (1 + ey))
+    difference = numerator / denominator
     inverse = 1 / jnp.where(small, 1, d)
     secant = difference * inverse
     far = (secant - scaled_slope) * inverse
@@ -50,6 +47,23 @@ def _ratio(state, d, y):
 
 def _linear(state, a):
     return state[3] * a
+
+
+def _coefficient(state, g, a, h, t, d, y):
+    far = jnp.abs(d) > 2 * _TANH_T_SERIES
+    c, e, _, p = state
+    offset = jnp.where(far, t, 1)
+    sign_c = jnp.where(c <= 0, 1, -1)
+    sign_y = jnp.where(y <= 0, 1, -1)
+    ey = jnp.exp(-jnp.abs(y))
+    # Write S(x) as its tail plus its asymptote. At the center the
+    # tail is p*(1+e), so combine it with p*g*t before scaling by p.
+    factor = (1 + (sign_c * g) * offset) + e
+    tail = sign_y * (ey / (1 + ey))
+    same = tail - (sign_c * p) * factor
+    crosses = ((sign_c - sign_y) * 0.5 - (sign_c * p) * factor) + tail
+    direct = (jnp.where(sign_c == sign_y, same, crosses) / offset) / offset
+    return jnp.where(far, direct, (_ratio(state, d, y) * h) * h + _linear(state, a))
 
 
 def _residual(state, g, a, t):
@@ -134,9 +148,7 @@ def _select(state, g, a, lo, hi, yl, yu, upper, separator_l, separator_u, steps)
         error = scale * (0.5 * da * da + ((2 * da * db + da * dh) * h) / 6 + (h * db)**2 / 24)
         h = g + a * midpoint
         delta = midpoint * h
-        # Far into a tail, b can underflow before scaling by h², and the two
-        # coefficient terms can nearly cancel even when both are normal.
-        value = (_ratio(state, delta, c + delta) * h) * h + _linear(state, a)
+        value = _coefficient(state, g, a, h, midpoint, delta, c + delta)
         return combine(hull, jnp.where(take, (value + direction * error) * flip, identity))
 
     def solve(hull, l, u, active, left_arm):
@@ -202,4 +214,4 @@ def _extrema(c, g, al, au, lo, hi, yl, yu, clip, upper_cuts):
 
 
 def stationary(p):
-    return transfer(p, _linear, _ratio, _extrema)
+    return transfer(p, _linear, _ratio, _extrema, evaluate=_coefficient)

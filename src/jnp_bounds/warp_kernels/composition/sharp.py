@@ -1,6 +1,7 @@
 """Shared degree-two scalar composition geometry and candidate hull."""
 
 from functools import cache
+from typing import Any
 
 import warp as wp
 
@@ -12,7 +13,8 @@ from jnp_bounds.warp_kernels.composition.nodes import layout
 def bisection_function(dtype, state_type, residual):
     steps = 15 if dtype == wp.float32 else 30
 
-    @wp.func
+    # Keep both bracket endpoints in registers across the caller.
+    @wp.func(inline=True)
     def bisect(state: state_type, lo: dtype, hi: dtype, left_positive: bool):
         l, u = lo, hi
         for _iteration in range(wp.static(steps)):
@@ -52,12 +54,13 @@ def preimages_function(dtype):
 @cache
 def transfer_function(
     dtype, dim, linear, ratio, stationary, *,
-    cap=None, domain=None, increasing=True,
+    evaluate=None, cap=None, domain=None, increasing=True,
 ):
     """Fold private register-local stationary extrema into the admitted candidate hull.
 
     The stationary hook returns the bounds and the primitive's register
-    state for linear(state, a) and ratio(state, delta, y).
+    state for linear(state, a) and ratio(state, delta, y). The optional
+    evaluation hook computes the composed coefficient at one candidate.
     """
     if dim != 1 or dtype not in (wp.float32, wp.float64):
         raise ValueError("Sharp scalar composition requires one-dimensional float32 or float64 quadratics")
@@ -78,6 +81,12 @@ def transfer_function(
 
     check_domain = domain or everywhere
     cap_upper = cap or uncapped
+
+    @wp.func
+    def from_ratio(state: Any, g: dtype, a: dtype, h: dtype, t: dtype, delta: dtype, y: dtype) -> dtype:
+        return fma(ratio(state, delta, y) * h, h, linear(state, a))
+
+    coefficient = evaluate or from_ratio
 
     @wp.func
     def clip_cuts(g: dtype, a: dtype, c: dtype, yl: dtype, yu: dtype):
@@ -161,8 +170,8 @@ def transfer_function(
                     if constant or cut:
                         delta = level - c
                         y = level
-                    r = ratio(state, delta, y)
                     if slot == 7:
+                        r = ratio(state, delta, y)
                         # The derivative vanishes at 2*(f(level)-f(c))/(f'(c)*g).
                         slope = linear(state, dtype(1))
                         prefix_slope = slope * g
@@ -178,7 +187,7 @@ def transfer_function(
                             h = delta * inverse
                             if constant:
                                 a = (fma(-t, g, delta) * inverse) * inverse
-                        bound = fma(r * h, h, linear(state, a))
+                        bound = coefficient(state, g, a, h, t, delta, y)
                         # At an opposite-branch cut, the admitted value is a singleton.
                         upper_bound = upper_argument == wp.static(increasing)
                         if upper_bound or (cut and (low_level != wp.static(increasing))):
