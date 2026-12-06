@@ -12,7 +12,6 @@ from jnp_bounds.types import ElementwiseTaylorEnclosure, IntervalRep, jax_NDArra
 
 if TYPE_CHECKING:
     from jnp_bounds.jax_enclosures.composition.nodes import PathHooks
-    from jnp_bounds.jax_enclosures.composition.sharp_scalar import StationaryHooks
 
 ScalarEnclosure = Callable[[jax_NDArray, IntervalRep], ElementwiseTaylorEnclosure]
 
@@ -60,7 +59,8 @@ class CompositionHooks:
     centered: Callable | None = None
     reciprocal_valid: Callable | None = None
     candidates: tuple[tuple[str, Callable], ...] = ()
-    stationary: Callable[..., StationaryHooks] | None = None
+    # stationary(parts, **params) returns the sharp quadratic coefficient endpoints.
+    stationary: Callable | None = None
 
 
 @dataclass(frozen=True)
