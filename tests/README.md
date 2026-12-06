@@ -39,7 +39,7 @@ PYTHONPATH=src python -m pytest 'tests/integration/test_primitive_enclosures.py:
 | Behavior | Suite |
 |---|---|
 | Scalar domain, center, remainder ratios, width | Shared scalar profiles and primitive enclosure integration tests |
-| Composition coefficients, signed mixed terms, candidate validity | Unit composition mathematics and polynomial tests |
+| Composition coefficients, signed mixed terms, candidate validity | Composition quotient profiles in the primitive enclosure integration tests |
 | Uniform composition signature, cache keys, range demand, active FFI buffers | Warp protocol unit tests |
 | Public spellings, batching, nested calls, and numerical graph regressions | Public Taylor bounds integration tests |
 | Warp launch, embedding, graph fusion, and candidate selection on device | Warp enclosure integration tests |
