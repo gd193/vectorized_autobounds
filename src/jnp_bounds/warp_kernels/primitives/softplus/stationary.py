@@ -17,8 +17,9 @@ def stationary(dtype, dim):
         raise ValueError("Sharp Softplus requires one-dimensional float32 or float64 quadratics")
     single = dtype == wp.float32
     divide = fast_divide_f32 if single else wp.div
-    # Keep 31 float64 steps because smaller tested counts exceeded 4 ULPs of width.
-    steps = 16 if single else 31
+    # The midpoint's distance to either endpoint is half the span in real
+    # arithmetic, so one fewer halving attains the previous distance bound.
+    steps = 15 if single else 30
     # The first omitted term of b' scales as d**6. The smaller float64
     # cutoff keeps the same eighth-derivative expansion below roundoff.
     series_cutoff = 0.125 if single else 1.0 / 256
@@ -69,24 +70,18 @@ def stationary(dtype, dim):
             H = fma(h * (reflect * db), q_prime, p.a * (dtype(2) * b))
             return wp.copysign(dtype(1), h) * H
 
-        # Substitute b' = ((S'(q)-S'(c))/d - 2*b)/d into H and
-        # evaluate t²*R' = q'*(S'(q)-S'(c)) - 2*h*d*b. After
-        # canceling the symbolic linear tails this needs one exponential
-        # and shares its result between the log increment and the slope.
-        # Forming b and b' separately here would repeat that work and lose
-        # the cancellation in the positive-tail affine term.
+        # After canceling the linear tails, multiply the residual t²*R'
+        # by |t|*(1+e). Both factors are positive outside the center series.
         center = -wp.abs(p.c)
         y = fma(t, reflect * h, center)
         e = wp.exp(-wp.abs(y))
-        tail = divide(e, dtype(1) + e)
         correction = log1p((e - p.e) * inv_c)
-        if y >= dtype(0):
-            return fma(-reflect * p.g, inv_c, fma(
-                -reflect * q_prime, tail, -dtype(2) * divide(center + correction, t),
-            ))
-        return fma(reflect * p.g, p.e * inv_c, fma(
-            reflect * q_prime, tail, -dtype(2) * divide(correction, t),
-        ))
+        side = wp.where(y >= dtype(0), -reflect, reflect)
+        base_slope = wp.where(y >= dtype(0), inv_c, p.e * inv_c)
+        increment = wp.where(y >= dtype(0), center + correction, correction)
+        one_plus_e = dtype(1) + e
+        slope = fma(q_prime, e, (one_plus_e * base_slope) * p.g)
+        return wp.copysign(dtype(1), t) * fma(side * t, slope, -dtype(2) * one_plus_e * increment)
 
     @wp.func
     def preimages(g: dtype, a: dtype, delta: dtype) -> top:
@@ -142,19 +137,20 @@ def stationary(dtype, dim):
                 for _iteration in range(wp.static(steps)):
                     mid = dtype(0.5) * l + dtype(0.5) * u
                     fm = stationary_sign(p, mid)
-                    l = wp.where(fm > dtype(0), mid, l)
-                    u = wp.where(fm < dtype(0), mid, u)
+                    positive = fm >= dtype(0)
+                    l = wp.where(positive, mid, l)
+                    u = wp.where(positive, u, mid)
                 t = dtype(0.5) * l + dtype(0.5) * u
                 # At the root R' = 0. Taylor's theorem bounds the loss by
-                # half the supremum of |R''| times the squared bracket span
-                # (also valid with zero halvings). For h = g+a*t, q' = h+a*t,
+                # half the supremum of |R''| times the squared distance to
+                # the farther bracket endpoint. For h = g+a*t, q' = h+a*t,
                 # R'' = 2*a²*b + (4*a*h*q' + 2*a*h²)*b' + h²*q'²*b''.
                 # Integrating the softplus derivative bounds gives
                 # |b| <= 1/8, |b'| <= 1/24, |b''| <= 1/48.
                 h = wp.max(wp.abs(fma(p.a, l, p.g)), wp.abs(fma(p.a, u, p.g)))
                 b = h + wp.abs(p.a) * wp.max(wp.abs(l), wp.abs(u))
-                span = u - l
-                da, dh, db = wp.abs(p.a) * span, h * span, b * span
+                radius = wp.max(t - l, u - t)
+                da, dh, db = wp.abs(p.a) * radius, h * radius, b * radius
                 error = dtype(0.125) * da * da + (
                     (dtype(2) * da * db + da * dh) * h
                 ) * dtype(0.042) + (h * db) * (h * db) * dtype(0.011)
