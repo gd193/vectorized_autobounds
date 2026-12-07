@@ -94,7 +94,8 @@ Fixed-only inputs have no interval input buffers.
 
 Results follow the input interval representation. FP32 kernels perform all
 floating-point operations in FP32, including stationary candidates and device
-math library calls. The protocol suite checks compiled PTX for FP64 instructions.
+math library calls. The protocol suite checks the sharp scalar composition PTX for FP64
+instructions.
 
 ## Register stages: products and box ranges
 
