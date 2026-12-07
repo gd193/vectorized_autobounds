@@ -205,12 +205,11 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
 
     @wp.func(inline=True)
     def branch(
-        state: state_type, g: dtype, a: dtype, lo: dtype, hi: dtype, yl: dtype, yu: dtype,
-        direction: dtype, clip: bool,
+        state: state_type, g: dtype, a: dtype, lo: dtype, hi: dtype, yl: dtype,
+        direction: dtype, clip: bool, cuts: cuts_type,
     ) -> dtype:
         p = Branch(state, g, a)
         c = state[0]
-        dl, du = yl - c, yu - c
         quadratic = a != dtype(0)
         v = dtype(-wp.inf)
         m = dtype(-wp.inf)
@@ -239,85 +238,80 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
             low_vertex = B <= dtype(0)
             zero_vertex = B == dtype(0)
             pair = B > dtype(0)
-        if zero_vertex and lo <= v and v <= hi and yl <= m and m <= yu:
+        if zero_vertex and lo <= v and v <= hi and yl <= m:
             bound = wp.max(bound, candidate(p, v, v, direction))
+
+        # In normalized coordinates the vertex is the minimum. The
+        # lower clip level splits the two arms only above that vertex.
+        left_end, right_start = v, v
+        if clip:
+            if quadratic:
+                lo = wp.max(lo, cuts[3])
+            hi = wp.min(hi, cuts[2])
+            # Near tangency the rounded level can clear the vertex while
+            # the discriminant rounds negative. Keep both arms searchable
+            # when the preimage solver reports a missing cut.
+            if yl - c > dv and wp.isfinite(cuts[0]):
+                left_end = wp.min(v, cuts[1])
+                right_start = wp.max(v, cuts[0])
 
         for arm in range(2):
             left_arm = arm == 0
-            l, u = lo, wp.min(hi, v)
+            l, u = lo, wp.min(hi, left_end)
             if not left_arm:
-                l, u = wp.max(lo, v), hi
-            active = l < u
-            if left_arm:
-                active = active and (c < dtype(0) or low_vertex or pair)
-            if active:
-                if clip:
-                    # In these coordinates the vertex is the minimum and
-                    # the admitted displacement contains zero. Only a
-                    # lower level above the vertex can split the arms.
-                    at_upper = preimages(g, a, du)
-                    if left_arm:
-                        l = wp.max(l, at_upper[1])
+                l, u = wp.max(lo, right_start), hi
+            if left_arm and pair:
+                l = wp.max(l, preimages(g, a, reflected)[1])
+            if l < u and (not left_arm or c < dtype(0) or low_vertex or pair):
+                # On the right arm h >= 0. At the reflected
+                # argument y=-c, S'(y)=S'(c) and H=-2*h²*b/d < 0
+                # (by continuity at c=0). Each side has at most one
+                # root. Only the left side can maximize R, only the
+                # right side can minimize it.
+                if not left_arm and (c <= dtype(0) or low_vertex or not quadratic):
+                    cut = preimages(g, a, reflected)[0]
+                    if direction > dtype(0):
+                        u = wp.min(u, cut)
                     else:
-                        u = wp.min(u, at_upper[0])
-                    if dl > dv:
-                        at_lower = preimages(g, a, dl)
-                        if left_arm:
-                            u = wp.min(u, at_lower[1])
-                        else:
-                            l = wp.max(l, at_lower[0])
+                        l = wp.max(l, cut)
                 if left_arm and pair:
-                    l = wp.max(l, preimages(g, a, reflected)[1])
+                    # From y=-c to the vertex, h>0 and H is negative
+                    # at both ends. The separator splits a possible
+                    # rising/falling pair, in increasing offset order.
+                    sl, su = bisect_separator(state, dtype(-2) * c - dtype(5), -c, True)
+                    before = wp.clamp(preimages(g, a, wp.clamp(su - c, dv, reflected))[1], l, u)
+                    after = wp.clamp(preimages(g, a, wp.clamp(sl - c, dv, reflected))[1], l, u)
+                    if before < after:
+                        bound = wp.max(bound, candidate(p, before, after, direction))
+                    if direction > dtype(0):
+                        l = after
+                    else:
+                        u = before
                 if l < u:
-                    # On the right arm h >= 0. At the reflected
-                    # argument y=-c, S'(y)=S'(c) and H=-2*h²*b/d < 0
-                    # (by continuity at c=0). Each side has at most one
-                    # root. Only the left side can maximize R, only the
-                    # right side can minimize it.
-                    if not left_arm and (c <= dtype(0) or low_vertex or not quadratic):
-                        cut = preimages(g, a, reflected)[0]
-                        if direction > dtype(0):
-                            u = wp.min(u, cut)
+                    fl, fu = H(p, l), H(p, u)
+                    if zero_vertex and not left_arm and l == v:
+                        fl = dtype(-1)
+                    if zero_vertex and left_arm and u == v:
+                        fu = dtype(1)
+                    # R' = h*H up to a positive scale. The sign of
+                    # h may change on the unrestricted left arm.
+                    hl, hu = direction * fma(a, l, g), direction * fma(a, u, g)
+                    rising = fl < dtype(0) and fu > dtype(0) and wp.min(hl, hu) <= dtype(0)
+                    falling = fl > dtype(0) and fu < dtype(0) and wp.max(hl, hu) >= dtype(0)
+                    endpoint = fl == dtype(0) or fu == dtype(0)
+                    if rising or falling or endpoint:
+                        if endpoint:
+                            l = wp.where(fl == dtype(0), l, u)
+                            u = l
                         else:
-                            l = wp.max(l, cut)
-                    if left_arm and pair:
-                        # From y=-c to the vertex, h>0 and H is negative
-                        # at both ends. The separator splits a possible
-                        # rising/falling pair, in increasing offset order.
-                        sl, su = bisect_separator(state, dtype(-2) * c - dtype(5), -c, True)
-                        before = wp.clamp(preimages(g, a, wp.clamp(su - c, dv, reflected))[1], l, u)
-                        after = wp.clamp(preimages(g, a, wp.clamp(sl - c, dv, reflected))[1], l, u)
-                        if before < after:
-                            bound = wp.max(bound, candidate(p, before, after, direction))
-                        if direction > dtype(0):
-                            l = after
-                        else:
-                            u = before
-                    if l < u:
-                        fl, fu = H(p, l), H(p, u)
-                        if zero_vertex and not left_arm and l == v:
-                            fl = dtype(-1)
-                        if zero_vertex and left_arm and u == v:
-                            fu = dtype(1)
-                        # R' = h*H up to a positive scale. The sign of
-                        # h may change on the unrestricted left arm.
-                        hl, hu = direction * fma(a, l, g), direction * fma(a, u, g)
-                        rising = fl < dtype(0) and fu > dtype(0) and wp.min(hl, hu) <= dtype(0)
-                        falling = fl > dtype(0) and fu < dtype(0) and wp.max(hl, hu) >= dtype(0)
-                        endpoint = fl == dtype(0) or fu == dtype(0)
-                        if rising or falling or endpoint:
-                            if endpoint:
-                                l = wp.where(fl == dtype(0), l, u)
-                                u = l
-                            else:
-                                l, u = bisect(p, l, u, fl >= dtype(0))
-                            bound = wp.max(bound, candidate(p, l, u, direction))
+                            l, u = bisect(p, l, u, fl >= dtype(0))
+                        bound = wp.max(bound, candidate(p, l, u, direction))
         return bound
 
     @wp.func(inline=True)
     def extrema(
         c: dtype, g: dtype, al: dtype, au: dtype, lo: dtype, hi: dtype,
-        yl: dtype, yu: dtype, clip: bool, upper_cuts: cuts_type,
+        yl: dtype, yu: dtype, clip: bool, lower_cuts: cuts_type, upper_cuts: cuts_type,
     ):
         state = center(c)
         lower, upper = dtype(wp.inf), dtype(-wp.inf)
@@ -325,12 +319,18 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
             upper_branch = i != 0
             a = wp.where(upper_branch, au, al)
             flip = wp.where(a < dtype(0), dtype(-1), dtype(1))
-            reverse = g * flip < dtype(0)
+            # For zero slope the quadratic is even; the sign bit identifies
+            # which original root folds onto the positive normalized offset.
+            offset_sign = wp.copysign(dtype(1), g * flip)
+            reverse = offset_sign < dtype(0)
             normalized = state_type(c * flip, state[1], state[2] * flip, state[3])
             l, u = wp.where(reverse, -hi, lo), wp.where(reverse, -lo, hi)
-            vl, vu = wp.where(a < dtype(0), -yu, yl), wp.where(a < dtype(0), -yl, yu)
+            lower_level = wp.where(a < dtype(0), -yu, yl)
             direction = wp.where(upper_branch, flip, -flip)
-            value = branch(normalized, wp.abs(g), wp.abs(a), l, u, vl, vu, direction, clip)
+            cuts = wp.where(upper_branch, upper_cuts, lower_cuts)
+            # Reflecting the argument swaps levels but preserves near/far order.
+            cuts = offset_sign * wp.where(a < dtype(0), cuts_type(cuts[2], cuts[3], cuts[0], cuts[1]), cuts)
+            value = branch(normalized, wp.abs(g), wp.abs(a), l, u, lower_level, direction, clip, cuts)
             lower = wp.where(upper_branch, lower, -value)
             upper = wp.where(upper_branch, value, upper)
         return lower, upper, state

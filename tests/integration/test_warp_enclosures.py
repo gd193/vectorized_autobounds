@@ -796,6 +796,62 @@ def test_sharp_sigmoid_family_directed_roots(primitive, scale, paired):
         check.finish()
 
 
+@pytest.mark.parametrize("primitive,scale", [("sigmoid", 1), ("tanh", 2)])
+def test_sharp_sigmoid_clipped_even_quadratic(primitive, scale):
+    import mpmath as mp
+
+    # In sigmoid coordinates y=-2+t². The maximum secant from -2 is
+    # tangent at an interior y. Reflecting the argument makes it a minimum.
+    sign = np.array([1, 1, -1, -1], dtype=np.float32)
+    g = np.array([0.0, -0.0, 0.0, -0.0], dtype=np.float32)
+    real = jnp.asarray(np.stack((-2 * sign / scale, g)))
+    a = jnp.asarray(sign[None, :] / scale)
+    inner = MixedIntervalPolynomial(real, ia.from_point(a), dim=1)
+    box = Interval(jnp.array([-1.0], real.dtype), jnp.array([3.0], real.dtype))
+    end = jnp.asarray(3 * sign / scale)
+    supplied = Interval(jnp.minimum(real[0], end), jnp.maximum(real[0], end))
+    plan = warp_plan(inner, primitive=primitive, algorithm="specialized")
+    out, _ = jax.jit(plan.launch)(inner, box, supplied)
+    low, high = map(np.asarray, ia.endpoints(out.interval_coeffs))
+    with mp.workdps(55):
+        def secant(y):
+            return (mp.sigmoid(y) - mp.sigmoid(-2)) / (y + 2)
+
+        y = mp.findroot(lambda x: mp.diff(mp.sigmoid, x) - secant(x), (0, 2))
+        peak = scale * secant(y)
+        got = np.where(sign > 0, high[0], -low[0])
+        assert all(abs(float(v) - peak) <= 4 * abs(np.spacing(np.float32(peak))) for v in got)
+        check = ContainmentCheck(dtype=real.dtype, ulp_tolerance=4)
+        check.observe(low, high, np.asarray([[int(s) * peak for s in sign]], dtype=object))
+        check.finish()
+
+
+@pytest.mark.parametrize("primitive,offset", [("sigmoid", 0.0625), ("tanh", 0.5)])
+def test_sharp_sigmoid_clip_at_rounded_vertex(primitive, offset):
+    import mpmath as mp
+
+    # The lower level is 5.53e-8 above the exact vertex on the stored
+    # FP32 inputs. Its rounded discriminant is negative. The near arm
+    # still contains the witness and must contribute to the coefficient.
+    real = jnp.array([3.4642243, -4.303601], jnp.float32)
+    a = jnp.array([2.5413582], real.dtype)
+    inner = MixedIntervalPolynomial(real, ia.from_point(a), dim=1)
+    box = Interval(jnp.array([-0.07658819], real.dtype), jnp.array([2.5994759], real.dtype))
+    supplied = Interval(jnp.float32(1.6422676), jnp.float32(3.5299191))
+    plan = warp_plan(inner, primitive=primitive, algorithm="specialized")
+    out, _ = jax.jit(plan.launch)(inner, box, supplied)
+    with mp.workdps(55):
+        c, g = (mp.mpf(float(x)) for x in real)
+        t = mp.mpf(offset)
+        y = c + t * (g + t * float(a[0]))
+        assert float(supplied.lower) <= y <= float(supplied.upper)
+        f = mp.sigmoid if primitive == "sigmoid" else mp.tanh
+        witness = (f(y) - f(c) - t * g * mp.diff(f, c)) / t**2
+        check = ContainmentCheck(dtype=real.dtype, ulp_tolerance=4)
+        check.observe(*ia.endpoints(out.interval_coeffs), [witness])
+        check.finish()
+
+
 def test_log_stationary_point_on_disconnected_clipped_arm():
     # y=1+5t+2t² leaves the positive domain and reenters it on the far arm.
     # log(y) <= y-1 gives R(t) <= 2, attained at t=-5/2 where y=1.

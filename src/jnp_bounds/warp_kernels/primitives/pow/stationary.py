@@ -57,7 +57,7 @@ def _reciprocal(dtype, dim):
     @wp.func
     def extrema(
         c: dtype, g: dtype, al: dtype, au: dtype, lo: dtype, hi: dtype,
-        yl: dtype, yu: dtype, clip: bool, upper_cuts: cuts_type,
+        yl: dtype, yu: dtype, clip: bool, lower_cuts: cuts_type, upper_cuts: cuts_type,
     ):
         lower = branch(c, g, al, lo, hi, yl, yu, False)
         upper = branch(c, g, au, lo, hi, yl, yu, True)
@@ -455,7 +455,7 @@ def stationary(dtype, dim, *, exponent, native="ipow"):
         @wp.func(inline=True)
         def solve(
             c: dtype, g: dtype, al: dtype, au: dtype, lo: dtype, hi: dtype,
-            yl: dtype, yu: dtype, clip: bool, upper_cuts: cuts_type,
+            yl: dtype, yu: dtype, clip: bool, lower_cuts: cuts_type, upper_cuts: cuts_type,
         ):
             lower = branch(c, g, al, lo, hi, yl, yu, False)
             upper = branch(c, g, au, lo, hi, yl, yu, True)

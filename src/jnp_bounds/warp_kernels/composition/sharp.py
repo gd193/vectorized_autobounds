@@ -63,7 +63,8 @@ def transfer_function(
     """Fold private register-local stationary extrema into the admitted candidate hull.
 
     The stationary hook returns the bounds and the primitive's register
-    state for linear(state, a) and ratio(state, delta, y). The optional
+    state for linear(state, a) and ratio(state, delta, y). Each branch
+    receives its clip offsets in (lower near/far, upper near/far) order. The optional
     evaluation hook computes the composed coefficient at one candidate.
     Positive scales let affinely related primitives use the same hooks.
     A partition supplies monotone bands with shared boundaries at turning levels.
@@ -125,8 +126,9 @@ def transfer_function(
             lower_cuts = clip_cuts(g, al, c, yl, yu)
             upper_cuts = clip_cuts(g, au, c, yl, yu)
         amin, amax = wp.where(rises, al, au), wp.where(rises, au, al)
+        low_cuts = wp.where(rises, lower_cuts, upper_cuts)
         high_cuts = wp.where(rises, upper_cuts, lower_cuts)
-        lower, upper, state = stationary(c, g, amin, amax, lo, hi, yl, yu, clip, high_cuts)
+        lower, upper, state = stationary(c, g, amin, amax, lo, hi, yl, yu, clip, low_cuts, high_cuts)
         # Stream the center, box endpoints, clip cuts and stationary points
         # of the constant clip branches. Unroll the slots to keep the
         # preimages in registers and specialize the geometry of each slot.

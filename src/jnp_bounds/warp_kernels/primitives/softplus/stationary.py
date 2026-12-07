@@ -155,6 +155,7 @@ def stationary(dtype, dim):
         yl: dtype,
         yu: dtype,
         clip: bool,
+        lower_cuts: cuts_type,
         upper_cuts: cuts_type,
     ):
         e = wp.exp(-wp.abs(c))

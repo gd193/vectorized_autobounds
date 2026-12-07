@@ -80,7 +80,7 @@ def extrema_function(
     @wp.func(inline=True)
     def extrema(
         c: dtype, g: dtype, al: dtype, au: dtype, lo: dtype, hi: dtype,
-        yl: dtype, yu: dtype, clip: bool, upper_cuts: cuts_type,
+        yl: dtype, yu: dtype, clip: bool, lower_cuts: cuts_type, upper_cuts: cuts_type,
     ):
         state = center(c)
         lower, upper = dtype(wp.inf), dtype(-wp.inf)

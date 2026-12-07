@@ -69,7 +69,7 @@ def stationary(dtype, dim):
     @wp.func(inline=True)
     def extrema(
         c: dtype, g: dtype, al: dtype, au: dtype, lo: dtype, hi: dtype,
-        yl: dtype, yu: dtype, clip: bool, upper_cuts: cuts_type,
+        yl: dtype, yu: dtype, clip: bool, lower_cuts: cuts_type, upper_cuts: cuts_type,
     ):
         lower, upper = dtype(wp.inf), dtype(-wp.inf)
         # R = exp(c)*a + h²*ratio, h = g+a*t, ratio > 0. Its minimum

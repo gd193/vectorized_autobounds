@@ -309,6 +309,21 @@ def test_sharp_scalar_warp_capability_and_protocol(dtype, primitive, params):
         assert kernel is build_composition_kernel(bound, np.int64(7), **opts)
 
 
+def test_sigmoid_family_uses_shared_clip_preimages():
+    import ast
+
+    from jnp_bounds.warp_kernels.primitives.tanh.stationary import stationary
+
+    # Other levels (e.g. the reflected center) still need private preimages.
+    # A clip block may only consume the cuts already computed by the hull.
+    tree = ast.parse(inspect.getsource(stationary))
+    clip_blocks = [n for n in ast.walk(tree) if isinstance(n, ast.If) and ast.unparse(n.test) == "clip"]
+    assert clip_blocks
+    for block in clip_blocks:
+        names = {node.id for node in ast.walk(block) if isinstance(node, ast.Name)}
+        assert "cuts" in names and "preimages" not in names
+
+
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("degree,dim", [(1, 3), (2, 1), (2, 2), (3, 3)])
 def test_warp_plan_owns_affine_eligibility(dtype, degree, dim):

@@ -66,7 +66,8 @@ stationary minimum at the return to the center argument and brackets at most
 one maximum before the reflected quadratic vertex.
 Sigmoid and tanh select the side of each stationary partition that can
 improve the requested bound, retaining the separator bracket for a possible
-left-arm pair.
+left-arm pair. Their stationary search reuses the candidate hull’s lower- and
+upper-level intersections for each quadratic endpoint branch.
 
 Composition launches support monomial inputs in dimensions 1–3. One builder
 reads the inputs into registers, applies an affine epilogue when requested,
