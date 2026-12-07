@@ -92,7 +92,9 @@ and image buffers. The range reader maps broadcast dimensions to stored
 columns, so a scalar or per-feature range crosses FFI at its stored size.
 Fixed-only inputs have no interval input buffers.
 
-Results follow the input interval representation.
+Results follow the input interval representation. FP32 kernels perform all
+floating-point operations in FP32, including stationary candidates and device
+math library calls. The protocol suite checks compiled PTX for FP64 instructions.
 
 ## Register stages: products and box ranges
 

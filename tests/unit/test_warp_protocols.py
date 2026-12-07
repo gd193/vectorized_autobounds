@@ -1,6 +1,7 @@
 """Static extension contracts and shared primitive input/reference profiles."""
 
 import inspect
+import re
 from functools import cache, partial
 from itertools import product
 from typing import Any
@@ -27,7 +28,7 @@ from jnp_bounds.warp_kernels import (
 from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, enclosure_type
 from tests._helpers import assert_close, warp_plan
-from tests._primitive_cases import check_scalar_degrees, scalar_groups
+from tests._primitive_cases import check_scalar_degrees, scalar_groups, settings
 from tests._primitive_references import PRIMITIVES
 
 pytestmark = pytest.mark.warp
@@ -307,6 +308,60 @@ def test_sharp_scalar_warp_capability_and_protocol(dtype, primitive, params):
         opts = dict(bias_size=int(has_bias), return_jax_ffi_flag=False)
         kernel = build_composition_kernel(bound, 7, **opts)
         assert kernel is build_composition_kernel(bound, np.int64(7), **opts)
+
+
+def _assert_fp32_device_math(kernel, tmp_path):
+    paths = wp.compile_aot_module(
+        kernel.module, arch=wp.get_device("cuda:0").arch, use_ptx=True, module_dir=tmp_path,
+    )
+    ptx = next(path for path in paths if path.suffix == ".ptx").read_text()
+    # Check opcodes including conversions and predicated instructions. Warp
+    # also declares unused FP64 constants. Address calculations use 64-bit integers.
+    instructions = re.findall(r"^\s*(?:@!?%\w+\s+)?([a-z][\w.]*\.f64\b[\w.]*)\s", ptx, re.M)
+    assert not instructions, f"{kernel.key} emitted {sorted(set(instructions))}"
+
+
+@pytest.mark.parametrize("name", settings()["quadratic_composition"]["sharp_scalar"])
+@pytest.mark.parametrize("supplied", [False, True])
+def test_sharp_fp32_device_math(name, supplied, tmp_path):
+    from jnp_bounds.warp_kernels import build_composition_kernel
+
+    ref = PRIMITIVES[name]
+    plan = warp_plan(
+        _layout_polynomial(2, 1, jnp.float32), primitive=ref.primitive, params=ref.params,
+        algorithm="specialized",
+    )
+    ffi = build_composition_kernel(
+        plan, 7, range_layout=((1, 7),) if supplied else None, return_value_range=True,
+    )
+    _assert_fp32_device_math(ffi.kernel, tmp_path)
+
+
+@pytest.mark.parametrize("name,degree", sorted({
+    (group.primitive, group.degree) for group in scalar_groups()
+    if group.dtype == "float32" and group.backend == "warp"
+}))
+def test_enclosure_fp32_device_math(name, degree, tmp_path):
+    ref = PRIMITIVES[name]
+    kernel = build_enclosure_kernel(
+        ref.primitive, wp.float32, degree, params=ref.params, interval_representation=Interval,
+    )
+    _assert_fp32_device_math(kernel, tmp_path)
+
+
+@pytest.mark.parametrize("degree", [1, 2, 3])
+def test_ray_root_fp32_device_math(degree, tmp_path):
+    from jnp_bounds.warp_kernels import build_ray_roots_kernel
+
+    ffi = build_ray_roots_kernel(wp.float32, 1, degree, 7, (degree, 1), 1, Interval, False)
+    _assert_fp32_device_math(ffi.kernel, tmp_path)
+
+
+def test_radius_fp32_device_math(tmp_path):
+    from jnp_bounds.warp_kernels import build_cubic_bound_kernel, build_quadratic_distance_kernel
+
+    _assert_fp32_device_math(build_cubic_bound_kernel(wp.float32, 7, 10).kernel, tmp_path)
+    _assert_fp32_device_math(build_quadratic_distance_kernel(wp.float32, 2, 7, 10).kernel, tmp_path)
 
 
 def test_sigmoid_family_uses_shared_clip_preimages():
