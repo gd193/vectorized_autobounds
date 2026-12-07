@@ -115,3 +115,41 @@ def inverse_extent_scale(dtype: type):
     def reciprocal_scale(scale: dtype) -> dtype: ...
 
     return reciprocal_scale
+
+
+@cache
+def binary_scaling_functions(dtype: type):
+    """Binary fraction, exponent, and power-of-two scaling (frexp/ldexp)."""
+    suffix = "f" if dtype == wp.float32 else ""
+
+    @wp.func_native(f"""
+        int e;
+        #ifdef __CUDA_ARCH__
+        return frexp{suffix}(x, &e);
+        #else
+        return __builtin_frexp{suffix}(x, &e);
+        #endif
+    """)
+    def fraction(x: dtype) -> dtype: ...
+
+    @wp.func_native(f"""
+        int e;
+        #ifdef __CUDA_ARCH__
+        frexp{suffix}(x, &e);
+        #else
+        __builtin_frexp{suffix}(x, &e);
+        #endif
+        return e;
+    """)
+    def exponent(x: dtype) -> int: ...
+
+    @wp.func_native(f"""
+        #ifdef __CUDA_ARCH__
+        return ldexp{suffix}(x, e);
+        #else
+        return __builtin_ldexp{suffix}(x, e);
+        #endif
+    """)
+    def scale(x: dtype, e: int) -> dtype: ...
+
+    return fraction, exponent, scale

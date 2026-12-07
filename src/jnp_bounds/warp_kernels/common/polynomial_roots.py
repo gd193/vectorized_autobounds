@@ -15,6 +15,8 @@ from jnp_bounds.utils.dim_degree_coefficients import (
 )
 
 from .interval_arithmetic import corrected_interval_arithmetic
+from .scalar_math import binary_scaling_functions
+from .trigonometry import cos_small
 from .types import dtype_to_vec2_map
 
 
@@ -181,9 +183,9 @@ def real_root_function(dtype, degree: int, lower_open: bool):
                                 divide(-q / dtype(2), radius * radius * radius), dtype(-1), dtype(1)
                             )
                         )
-                        root = dtype(2) * radius * wp.cos(angle / dtype(3)) - B / dtype(3)
+                        root = dtype(2) * radius * cos_small(angle / dtype(3)) - B / dtype(3)
                         for k in range(1, 3):
-                            candidate = dtype(2) * radius * wp.cos(
+                            candidate = dtype(2) * radius * cos_small(
                                 (angle + dtype(2) * dtype(k) * dtype(wp.pi)) / dtype(3)
                             ) - B / dtype(3)
                             if wp.abs(candidate) > wp.abs(root):
@@ -258,27 +260,7 @@ def real_root_function(dtype, degree: int, lower_open: bool):
 def cubic_bound_function(dtype, steps: int):
     """Nonnegative cubic radius equation, with the JAX fixed-budget correction."""
 
-    suffix = "f" if dtype == wp.float32 else ""
-
-    @wp.func_native(f"""
-        int e;
-        #ifdef __CUDA_ARCH__
-        frexp{suffix}(x, &e);
-        #else
-        __builtin_frexp{suffix}(x, &e);
-        #endif
-        return e;
-    """)
-    def exponent(x: dtype) -> int: ...
-
-    @wp.func_native(f"""
-        #ifdef __CUDA_ARCH__
-        return ldexp{suffix}(x, e);
-        #else
-        return __builtin_ldexp{suffix}(x, e);
-        #endif
-    """)
-    def scale(x: dtype, e: int) -> dtype: ...
+    fraction, exponent, scale = binary_scaling_functions(dtype)
 
     @wp.func
     def solve(k0: dtype, k1: dtype, k2: dtype, k3: dtype):
@@ -306,7 +288,7 @@ def cubic_bound_function(dtype, steps: int):
         if shift == 4096:
             return dtype(wp.inf)
         # Solve for t = r / 2**shift in the equation divided by 2**e0.
-        m0 = scale(k0, -e0)
+        m0 = fraction(k0)
         a = scale(k1, shift - e0) / m0
         b = scale(k2, 2 * shift - e0) / m0
         c = scale(k3, 3 * shift - e0) / m0

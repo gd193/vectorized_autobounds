@@ -63,20 +63,22 @@ def jax_scalar(primitive: str, degree: int, dtype: str):
     return catalog.jax_enclosure(catalog.get(spec.primitive), degree, np.dtype(dtype), spec.params)
 
 
-def warp_batch(group: ScalarGroup, centers, lower, upper):
+def warp_batch(primitive, degree, centers, lower, upper):
     import warp as wp
 
     from jnp_bounds.warp_kernels import build_enclosure_kernel
 
-    dtype = wp.float32 if group.dtype == "float32" else wp.float64
-    spec = PRIMITIVES[group.primitive]
+    dtype = wp.dtype_from_numpy(centers.dtype)
+    spec = PRIMITIVES[primitive]
     assert spec.primitive is not None
-    kernel = build_enclosure_kernel(spec.primitive, dtype, group.degree, params=spec.params, interval_representation="endpoints")
+    kernel = build_enclosure_kernel(
+        spec.primitive, dtype, degree, params=spec.params, interval_representation="endpoints"
+    )
     n = len(centers)
     inputs = [wp.array(x, dtype=dtype, device="cuda:0") for x in (centers, lower, upper)]
     outputs = [
         wp.empty(shape, dtype=dtype, device="cuda:0")
-        for shape in ((group.degree, n), (1, n), (1, n))
+        for shape in ((degree, n), (1, n), (1, n))
     ]
     wp.launch(kernel, dim=n, inputs=inputs, outputs=outputs, device="cuda:0")
     fixed, lo, hi = (x.numpy() for x in outputs)
@@ -117,7 +119,7 @@ def scalar_batch(groups):
         jnp.asarray(lower), jnp.asarray(upper), like=REPRESENTATIONS[representation]
     )
     if backend == "warp":
-        fixed, top = warp_batch(groups[0], centers, lower, upper)
+        fixed, top = warp_batch(primitive, degree, centers, lower, upper)
     else:
         batched = jax.vmap(jax_scalar(primitive, degree, dtype))
         if backend == "jax_jit":
@@ -299,6 +301,24 @@ def native_coefficients(primitive: str, degree: int):
         return jnp.stack(values, axis=-1)
 
     return jax.jit(evaluate)
+
+
+@pytest.mark.warp
+@pytest.mark.parametrize("primitive", ["sin", "cos"])
+def test_warp_sincos_fixed_terms_large_angles(primitive):
+    # Exercise both sides of the native reduction threshold and every large
+    # binary32 exponent. Singleton regions isolate the native fixed terms.
+    threshold = np.float32(105615)
+    positive = np.r_[
+        np.nextafter(threshold, np.float32(0)),
+        threshold,
+        np.ldexp(np.float32(1.75), np.arange(17, 128)),
+        np.finfo(np.float32).max,
+    ]
+    centers = np.concatenate((positive, -positive)).astype(np.float32)
+    fixed, _ = warp_batch(primitive, 3, centers, centers, centers)
+    expected = np.asarray(native_coefficients(primitive, 3)(jnp.asarray(centers)))
+    np.testing.assert_array_equal(fixed.view(np.uint32), expected.view(np.uint32))
 
 
 @pytest.mark.parametrize(
@@ -551,8 +571,7 @@ def test_invalid_domain_lanes_are_nan(case, dtype, degree, backend, representati
     invalid, valid = case["regions"], case.get("valid", [])
     centers, lower, upper = np.asarray(invalid + valid, dtype=dtype).T
     if backend == "warp":
-        group = ScalarGroup("invalid", case["primitive"], dtype, degree, backend, "endpoints", ())
-        fixed, top = warp_batch(group, centers, lower, upper)
+        fixed, top = warp_batch(case["primitive"], degree, centers, lower, upper)
     else:
         region = ia.from_endpoints(
             jnp.asarray(lower), jnp.asarray(upper), like=REPRESENTATIONS[representation]

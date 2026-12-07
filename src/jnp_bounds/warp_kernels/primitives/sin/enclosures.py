@@ -29,6 +29,7 @@ from jnp_bounds.warp_kernels.common.primitive import (
 )
 from jnp_bounds.warp_kernels.common.scalar_enclosures import numpy_dtype
 from jnp_bounds.warp_kernels.common.scalar_math import horner_function
+from jnp_bounds.warp_kernels.common.trigonometry import sincos
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
 
 cos_series = bound_in_setup("cos_series")  # (cos(t) - 1)/t**2 in u = t**2
@@ -160,19 +161,13 @@ def endpoint(s: Real, k: Real, t: Real, fx: Real):
 
 
 def offset(s: Real, k: Real, t: Real):
-    """Ratio and term scale at t from the sinc forms at t itself (the Theorem 2 point)."""
+    """Quadratic ratio and term scale at the Theorem 2 point."""
     if wp.abs(t) <= Real(source._SINCOS_T_SERIES):
         return series(s, k, t)
-    half = wp.sin(t / Real(2)) / t
-    sinc = wp.sin(t) / t
+    half = sincos(t / Real(2))[0] / t
+    sinc = sincos(t)[0] / t
     c = Real(-2) * half * half
-    if wp.static(D == 1):
-        return s * (t * c) + k * sinc, wp.abs(s * t * c) + wp.abs(k * sinc)
     sr = (sinc - Real(1)) / t
-    if wp.static(D == 3):
-        value = (s * c + k * sr + s / Real(2)) / t
-        scale = (wp.abs(s * c) + wp.abs(k * sr) + wp.abs(s) / Real(2)) / wp.abs(t)
-        return value, scale
     return s * c + k * sr, wp.abs(s * c) + wp.abs(k * sr)
 
 
@@ -187,8 +182,11 @@ def padded(value: Real, scale: Real) -> Interval:
 
 def ratio(c: Real, x: Real) -> Interval:
     """Outward bound for the remainder ratio of sin^(ORDER)."""
-    s0, c0 = wp.sin(c), wp.cos(c)
-    value, scale = endpoint(f(s0, c0), df(s0, c0), x - c, f(wp.sin(x), wp.cos(x)))
+    center = sincos(c)
+    edge = sincos(x)
+    value, scale = endpoint(
+        f(center[0], center[1]), df(center[0], center[1]), x - c, f(edge[0], edge[1])
+    )
     return padded(value, scale)
 
 
@@ -197,13 +195,10 @@ def top(c: Real, lo: Real, hi: Real, s: Real, k: Real, unused: Real) -> Interval
 
     s = f(c) and k = f'(c) come from ``native`` (top_takes_native).
     """
-    sa, ca, sb, cb = wp.sin(lo), wp.cos(lo), wp.sin(hi), wp.cos(hi)
+    a_values, b_values = sincos(lo), sincos(hi)
+    sa, ca = a_values[0], a_values[1]
+    sb, cb = b_values[0], b_values[1]
     ta, tb = lo - c, hi - c
-    va, ka = endpoint(s, k, ta, f(sa, ca))
-    vb, kb = endpoint(s, k, tb, f(sb, cb))
-    a, b = padded(va, ka), padded(vb, kb)
-    bounds = Interval(wp.min(lower(a), lower(b)), wp.max(upper(a), upper(b)))
-    sharp = False
     if wp.static(D == 1 or D == 3):
         # f'' = -f and f'''' = f: equal signs over width < pi exclude a zero.
         ga, gb = g(sa, ca), g(sb, cb)
@@ -216,23 +211,27 @@ def top(c: Real, lo: Real, hi: Real, s: Real, k: Real, unused: Real) -> Interval
         tp = delta + j * Real(wp.static(math.pi))
         window = Real(wp.static(source._PI_LOWER))
         sharp = ta >= tp - window and tb <= tp + window
-        if sharp:
-            vr, kr = offset(s, k, wp.clamp(Real(2) * tp, ta, tb))
-            r = padded(vr, kr)
-            bounds = Interval(wp.min(lower(bounds), lower(r)), wp.max(upper(bounds), upper(r)))
-    if sharp:
-        return bounds
-    return fallback(lo, hi, sa, ca, sb, cb)
+    if not sharp:
+        return fallback(lo, hi, sa, ca, sb, cb)
+    va, ka = endpoint(s, k, ta, f(sa, ca))
+    vb, kb = endpoint(s, k, tb, f(sb, cb))
+    a, b = padded(va, ka), padded(vb, kb)
+    bounds = Interval(wp.min(lower(a), lower(b)), wp.max(upper(a), upper(b)))
+    if wp.static(D == 2):
+        vr, kr = offset(s, k, wp.clamp(Real(2) * tp, ta, tb))
+        r = padded(vr, kr)
+        bounds = Interval(wp.min(lower(bounds), lower(r)), wp.max(upper(bounds), upper(r)))
+    return bounds
 
 
 def native(c: Real):
     """Native f(c), f'(c), and (for cubic enclosures) f''(c)/2."""
-    s0, c0 = wp.sin(c), wp.cos(c)
-    s = f(s0, c0)
+    center = sincos(c)
+    s = f(center[0], center[1])
     if wp.static(D == 3):
-        return s, df(s0, c0), -s / Real(2)
+        return s, df(center[0], center[1]), -s / Real(2)
     else:
-        return s, df(s0, c0), Real(0)
+        return s, df(center[0], center[1]), Real(0)
 
 
 def setup(dtype, degree, *, order):
@@ -272,6 +271,7 @@ def slope_range_function(dtype: type, order: int) -> wp.Function:
 
     @wp.func(module="unique")
     def slope_range(lo: dtype, hi: dtype) -> interval:
-        return derivative_range(lo, hi, wp.sin(lo), wp.cos(lo), wp.sin(hi), wp.cos(hi))
+        a, b = sincos(lo), sincos(hi)
+        return derivative_range(lo, hi, a[0], a[1], b[0], b[1])
 
     return slope_range
