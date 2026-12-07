@@ -733,6 +733,59 @@ def test_generalized_activation_graph_fusion(
     jax.tree.map(np.testing.assert_array_equal, got.trust_region, want.trust_region)
 
 
+def test_log_stationary_point_on_disconnected_clipped_arm():
+    # y=1+5t+2t² leaves the positive domain and reenters it on the far arm.
+    # log(y) <= y-1 gives R(t) <= 2, attained at t=-5/2 where y=1.
+    inner = MixedIntervalPolynomial(
+        jnp.array([1.0, 5.0], jnp.float32), ia.from_point(jnp.array([2.0], jnp.float32)), dim=1
+    )
+    box = Interval(jnp.array([-3.0], jnp.float32), jnp.array([0.125], jnp.float32))
+    supplied = Interval(jnp.float32(0.125), jnp.float32(2))
+    plan = warp_plan(inner, primitive="log", algorithm="specialized")
+    result, _ = jax.jit(plan.launch)(inner, box, supplied)
+    upper = float(ia.upper(result.interval_coeffs)[0])
+    assert 2.0 <= upper <= 2.0 + 4 * np.spacing(np.float32(2))
+
+
+def test_log_derivative_cuts_bracket_fp32_roots():
+    from mpmath import mp
+
+    from jnp_bounds.warp_kernels.primitives.log.stationary import _derivative_cuts_f32
+
+    cuts = _derivative_cuts_f32()
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def bracket(rows: wp.array(dtype=wp.vec3f), out: wp.array(dtype=wp.vec4f)):
+        i = wp.tid()
+        c, g, a = rows[i][0], rows[i][1], rows[i][2]
+        out[i] = cuts(c, g, a)
+
+    # For c=a=1 the two cuts coalesce at |g|=2. For c=g=3 and a=1
+    # one root is at the center, where the direct quadratic formula cancels.
+    def near(x, y):
+        return np.nextafter(np.float32(x), np.float32(y))
+
+    rows = np.array([
+        [1, 2, 1], [1, -2, 1], [1, near(2, 1), 1], [1, near(2, 3), 1],
+        [3, 3, 1], [3, near(3, 2), 1], [3, -near(3, 4), 1], [1, -1, -1],
+    ], dtype=np.float32)
+    out = wp.empty(len(rows), dtype=wp.vec4f, device="cuda:0")
+    wp.launch(bracket, len(rows), [wp.array(rows, dtype=wp.vec3f, device="cuda:0"), out], device="cuda:0")
+
+    with mp.workdps(80):
+        for row, bounds in zip(rows, out.numpy(), strict=True):
+            c, g, a = (mp.mpf(float(x)) for x in row)
+            # N'/t² has the sign of g*h² - 4ac*h + acg, h = g + a*t.
+            disc = (2 * a * c) ** 2 - a * c * g**2
+            if disc < 0:
+                assert np.isposinf(bounds).all()
+                continue
+            roots = sorted(((2 * a * c + sign * mp.sqrt(disc)) / g - g) / a for sign in (-1, 1))
+            for root, (lo, hi) in zip(roots, bounds.reshape(2, 2), strict=True):
+                assert float(lo) <= root <= float(hi)
+                assert np.isfinite(hi) and near(near(lo, np.inf), np.inf) >= hi
+
+
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 def test_external_kernel_composes_affine_square(dtype):
     """An external kernel gets both Taylor coefficients and the admitted image."""

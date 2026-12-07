@@ -11,7 +11,7 @@ from jnp_bounds.warp_kernels.common.scalar_enclosures import numpy_dtype
 from jnp_bounds.warp_kernels.common.scalar_math import fast_divide_f32, fused_multiply_add, horner_function
 from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 from jnp_bounds.warp_kernels.composition.sharp import preimages_function, transfer_function
-from jnp_bounds.warp_kernels.composition.sharp_roots import extrema_function
+from jnp_bounds.warp_kernels.composition.sharp_roots import curvature_search, extrema_function
 
 from .enclosures import INTEGER_POW, POW, _native_integer_power, native_roots
 
@@ -67,9 +67,69 @@ def _reciprocal(dtype, dim):
 
 
 @cache
+def _integer_stationary_signs(dtype, exponent):
+    fma = fused_multiply_add(dtype)
+    if exponent == -2:
+        divide = fast_divide_f32 if dtype == wp.float32 else wp.div
+
+        @wp.func
+        def residual(state: dtype, c: dtype, g: dtype, a: dtype, t: dtype) -> dtype:
+            h = fma(a, t, g)
+            q = divide(fma(t, h, c), c)
+            # q=y/c>0. Clearing the positive denominator of R' leaves
+            # the linear factor h times a cubic in t.
+            return h * fma(divide(h, c), fma(-g, q + dtype(2), h), dtype(3) * a)
+
+        @wp.func
+        def prime(state: dtype, c: dtype, g: dtype, a: dtype, t: dtype) -> dtype:
+            h = fma(a, t, g)
+            q = divide(fma(t, h, c), c)
+            # Scale by y**4/2. The reverse second difference of -2/y**3
+            # contributes -(3+2q+q²)/c after scaling.
+            reverse = fma(q, q + dtype(2), dtype(3))
+            return fma(-g * h, divide(h, c) * reverse, dtype(3) * a * fma(dtype(4) * a, t, dtype(3) * g))
+
+    else:
+        factors = _integer_factors(dtype, exponent)
+        backward = _integer_factors(dtype, exponent - 1)
+        second = _native_integer_power(dtype, exponent - 2)
+
+        @wp.func
+        def residual(state: dtype, c: dtype, g: dtype, a: dtype, t: dtype) -> dtype:
+            h = fma(a, t, g)
+            b, bp = factors(c, t * h, fma(t, h, c))
+            return h * fma(h * fma(a, t, h), bp, dtype(2) * a * b)
+
+        @wp.func
+        def prime(state: dtype, c: dtype, g: dtype, a: dtype, t: dtype) -> dtype:
+            h = fma(a, t, g)
+            y = fma(t, h, c)
+            b, _ = backward(y, -t * h, c)
+            ypp = dtype(wp.static(float(exponent * (exponent - 1)))) * second(y)
+            reverse = dtype(wp.static(float(exponent))) * b
+            return fma(a * fma(dtype(4) * a, t, dtype(3) * g), ypp, g * h * h * reverse)
+
+    return residual, prime
+
+
+@cache
 def _integer_factors(dtype, exponent):
     divide = fast_divide_f32 if dtype == wp.float32 else wp.div
     fma = fused_multiply_add(dtype)
+    if 4 <= exponent <= 7:
+        # B_n(c,y) = sum_{j=0}^{n-2}(j+1)c^j y^(n-2-j).
+        # Differentiate the same Horner recurrence with respect to y.
+        @wp.func(inline=True)
+        def polynomial(c: dtype, delta: dtype, y: dtype):
+            b, bp, cp = dtype(1), dtype(0), dtype(1)
+            for j in range(wp.static(exponent - 2)):
+                cp = cp * c
+                bp = fma(bp, y, b)
+                b = fma(b, y, dtype(j + 2) * cp)
+            return b, bp
+
+        return polynomial
+
     bits = tuple(bit == "1" for bit in f"{abs(exponent):b}"[1:])
     values = wp.types.vector(length=7, dtype=dtype)
 
@@ -85,10 +145,10 @@ def _integer_factors(dtype, exponent):
         )
 
     @wp.func(inline=True)
-    def factors(c: dtype, delta: dtype, y: dtype) -> values:
+    def factors(c: dtype, delta: dtype, y: dtype):
         zero, one = dtype(0), dtype(1)
         if wp.static(exponent == 0):
-            return values(one, zero, one, zero, zero, zero, zero)
+            return zero, zero
         if wp.static(exponent > 0):
             base = values(c, one, y, one, one, zero, zero)
         else:
@@ -101,7 +161,7 @@ def _integer_factors(dtype, exponent):
             result = multiply(result, result, delta)
             if wp.static(bits[i]):
                 result = multiply(base, result, delta)
-        return result
+        return result[5], result[6]
 
     return factors
 
@@ -121,12 +181,146 @@ def _fractional_factors(dtype, exponent):
         x = divide(delta, c)
         if wp.abs(x) <= dtype(wp.static(radius)):
             return series(x), series_prime(x)
-        log_ratio = wp.log(divide(y, c))
-        b = divide(divide(expm1(dtype(wp.static(p)) * log_ratio), x) - dtype(wp.static(p)), x)
-        bp = divide(fma(dtype(wp.static(p)), divide(expm1(dtype(wp.static(p - 1)) * log_ratio), x), dtype(-2) * b), x)
+        r = divide(y, c)
+        log_ratio = wp.log(r)
+        diff = expm1(dtype(wp.static(p)) * log_ratio)
+        # r^(p-1)-1 = (r^p-1-x)/r. Near p=1 the subtraction can
+        # cancel; for r close to zero it can lose the entire numerator.
+        if wp.static(abs(p - 1) >= 0.25) and r >= dtype(0.5):
+            slope_diff = divide(diff - x, r)
+        else:
+            slope_diff = expm1(dtype(wp.static(p - 1)) * log_ratio)
+        b = divide(divide(diff, x) - dtype(wp.static(p)), x)
+        bp = divide(fma(dtype(wp.static(p)), divide(slope_diff, x), dtype(-2) * b), x)
         return b, bp
 
     return factors
+
+
+@cache
+def _fractional_stationary(dtype, exponent, kind, root_ratio):
+    """Use a fixed center scale and dimensionless divided differences on one sign arm."""
+    divide = fast_divide_f32 if dtype == wp.float32 else wp.div
+    fma = fused_multiply_add(dtype)
+    sqrt, _, cbrt, power = native_roots(dtype)
+    p = float(exponent)
+    half_integer = abs(p) == 2.5
+    radical = kind in ("cbrt", "rsqrt") or half_integer
+    root = cbrt if kind == "cbrt" else sqrt
+    state_len = 3 if half_integer or kind == "rsqrt" else 2
+    state_type = wp.types.vector(length=state_len, dtype=dtype)
+
+    @wp.func
+    def center(c: dtype) -> state_type:
+        if wp.static(state_len == 3):
+            return state_type(c, root(c), power(c, dtype(wp.static(p))))
+        elif wp.static(kind == "cbrt"):
+            return state_type(c, root(c))
+        else:
+            return state_type(c, power(c, dtype(wp.static(p))))
+
+    @wp.func
+    def linear(state: state_type, a: dtype) -> dtype:
+        value = state[wp.static(state_len - 1)]
+        return divide(dtype(wp.static(p)) * value, state[0]) * a
+
+    if kind in ("rsqrt", "cbrt"):
+        @wp.func
+        def ratio(state: state_type, delta: dtype, y: dtype) -> dtype:
+            return root_ratio(state[0], y)
+    else:
+        direct = _fractional_factors(dtype, exponent)
+
+        @wp.func
+        def ratio(state: state_type, delta: dtype, y: dtype) -> dtype:
+            # The series retains the displacement even if y rounds to c.
+            b, _ = direct(state[0], delta, y)
+            value = state[wp.static(state_len - 1)]
+            return divide(divide(value, state[0]), state[0]) * b
+
+    if radical:
+        @wp.func(inline=True)
+        def weights(state: state_type, y: dtype):
+            # q and s are nonnegative on either admissible cbrt arm.
+            u, v = root(y), state[1]
+            inv = divide(dtype(1), u + v)
+            return u * inv, v * inv
+
+        # With r = root(y)/root(c), q=r/(1+r), s=1/(1+r), B is
+        # ((y/c)^p - 1 - p*(y/c-1))/(y/c-1)^2. Cancel (r-1)^2
+        # before evaluation. The following polynomials have bounded inputs.
+        if p == -2.5:
+            # Write the polynomials in w=s-q so Horner evaluation is
+            # well conditioned near q=s. The log derivative is even in w.
+            neg5_b = horner_function(dtype, tuple(v / 32 for v in (35, -35, 70, -14, 7, 1)))
+            neg5_d = horner_function(dtype, tuple(v / 64 for v in (105, 189, 27, -1)))
+            neg5_e = horner_function(dtype, tuple(v / 128 for v in (63, 105, 315, 189, 189, 27, 9, -1)))
+
+        @wp.func(inline=True)
+        def log_derivative(q: dtype, s: dtype):
+            k = q * s
+            if wp.static(kind == "rsqrt"):
+                return -(dtype(1) + k), dtype(1) + s
+            if wp.static(kind == "cbrt"):
+                return -q * (dtype(1) + k), (dtype(1) + s) * (dtype(1) - k)
+            if wp.static(p == 2.5):
+                num = fma(s, dtype(1) + k, fma(dtype(-3), k, dtype(2)))
+                return q * q * (dtype(1) + k), num
+            if wp.static(p == -2.5):
+                w = s - q
+                return -neg5_d(w * w), neg5_b(w)
+
+        @wp.func(inline=True)
+        def reverse(q: dtype, s: dtype):
+            # Numerator/denominator of c * f'[y,y,c] / f''(y).
+            k = q * s
+            if wp.static(kind == "rsqrt"):
+                num = fma(s, dtype(1) + k, fma(dtype(-3), k, dtype(2)))
+                return -num, dtype(3) * s
+            if wp.static(kind == "cbrt"):
+                z = dtype(1) - k
+                num = fma(-s, dtype(1) + k, fma(dtype(-2), k, dtype(3)))
+                return -s * num, dtype(2) * z * z
+            if wp.static(p == 2.5):
+                return s * s * (dtype(1) + s), dtype(3) * q
+            if wp.static(p == -2.5):
+                s2 = s * s
+                return -neg5_e(s - q), dtype(7) * s * s2 * s2
+
+        @wp.func
+        def residual(state: state_type, c: dtype, g: dtype, a: dtype, t: dtype) -> dtype:
+            h = fma(a, t, g)
+            y = fma(t, h, c)
+            q, s = weights(state, y)
+            num, den = log_derivative(q, s)
+            # num/den = y * B'(y)/B(y). B/y has constant sign on this arm.
+            return h * fma(h * fma(a, t, h), num, dtype(2) * a * (y * den))
+
+        @wp.func
+        def prime(state: state_type, c: dtype, g: dtype, a: dtype, t: dtype) -> dtype:
+            h = fma(a, t, g)
+            q, s = weights(state, fma(t, h, c))
+            num, den = reverse(q, s)
+            return fma(a * fma(dtype(4) * a, t, dtype(3) * g), c * den, (g * h) * h * num)
+    else:
+        backward = _fractional_factors(dtype, exponent - 1)
+
+        @wp.func
+        def residual(state: state_type, c: dtype, g: dtype, a: dtype, t: dtype) -> dtype:
+            h = fma(a, t, g)
+            b, bp = direct(c, t * h, fma(t, h, c))
+            # Divide out c^(p-3), positive throughout the admitted range.
+            return h * fma(h * fma(a, t, h), bp, dtype(2) * a * c * b)
+
+        @wp.func
+        def prime(state: state_type, c: dtype, g: dtype, a: dtype, t: dtype) -> dtype:
+            h = fma(a, t, g)
+            y = fma(t, h, c)
+            b, _ = backward(y, -t * h, c)
+            # The common p*y^(p-3) has fixed sign.
+            return fma(a * fma(dtype(4) * a, t, dtype(3) * g), dtype(wp.static(p - 1)) * y, g * h * h * b)
+
+    return state_type, center, linear, ratio, residual, prime
 
 
 @cache
@@ -139,7 +333,7 @@ def stationary(dtype, dim, *, exponent, native="ipow"):
     preimages = preimages_function(dtype)
     cuts_type = wp.types.vector(length=4, dtype=dtype)
     derivative_type = wp.types.vector(length=3, dtype=dtype)
-    sqrt, _, cbrt, power = native_roots(dtype)
+    sqrt, _, _, power = native_roots(dtype)
     exact = Fraction(1, 3) if plan.kind == "cbrt" else Fraction(plan.exponent)
     p = float(exact)
     integer = exact.denominator == 1
@@ -151,6 +345,8 @@ def stationary(dtype, dim, *, exponent, native="ipow"):
     funcs = primitive.functions(dtype, 2, **params)
     valid = funcs["valid"]
 
+    state_type = dtype
+
     @wp.func
     def center(c: dtype) -> dtype:
         return c
@@ -158,81 +354,41 @@ def stationary(dtype, dim, *, exponent, native="ipow"):
     if integer:
         n = int(exact)
         slope = _native_integer_power(dtype, n - 1)
-        second = _native_integer_power(dtype, n - 2)
-        direct = _integer_factors(dtype, n)
-        backward = _integer_factors(dtype, n - 1)
-
         @wp.func
         def linear(c: dtype, a: dtype) -> dtype:
             if wp.static(n == 0):
                 return dtype(0)
             return (dtype(wp.static(p)) * slope(c)) * a
 
-        @wp.func(inline=True)
-        def factors(c: dtype, delta: dtype, y: dtype):
-            terms = direct(c, delta, y)
-            return terms[5], terms[6]
+        if n == -2:
+            @wp.func
+            def ratio(c: dtype, delta: dtype, y: dtype) -> dtype:
+                ic, iy = divide(dtype(1), c), divide(dtype(1), y)
+                return ((ic * iy) * ic) * fma(dtype(2), ic, iy)
+        else:
+            factors = _integer_factors(dtype, n)
 
-        @wp.func(inline=True)
-        def prime_terms(c: dtype, delta: dtype, y: dtype):
-            return dtype(wp.static(powers[0])) * second(y), dtype(wp.static(p)) * backward(y, -delta, c)[5]
+            @wp.func
+            def ratio(c: dtype, delta: dtype, y: dtype) -> dtype:
+                b, _ = factors(c, delta, y)
+                return b
 
-    else:
+        if not closed:
+            residual, prime = _integer_stationary_signs(dtype, n)
+    elif plan.kind == "sqrt":
         root_ratio = funcs["root_quotient"]
 
         @wp.func
-        def value(y: dtype) -> dtype:
-            if wp.static(plan.kind == "cbrt"):
-                return cbrt(y)
-            return power(y, dtype(wp.static(p)))
+        def linear(c: dtype, a: dtype) -> dtype:
+            return divide(dtype(0.5) * power(c, dtype(0.5)), c) * a
 
         @wp.func
-        def linear(c: dtype, a: dtype) -> dtype:
-            return divide(dtype(wp.static(p)) * value(c), c) * a
-
-        if plan.kind == "sqrt":
-            @wp.func(inline=True)
-            def factors(c: dtype, delta: dtype, y: dtype):
-                return root_ratio(c, y), dtype(0)
-        elif plan.kind == "rsqrt":
-            @wp.func(inline=True)
-            def factors(c: dtype, delta: dtype, y: dtype):
-                b = root_ratio(c, y)
-                u, v = sqrt(y), sqrt(c)
-                bp = -divide(b, u) * (divide(v, u * (u + dtype(2) * v)) + divide(dtype(1), u + v))
-                return b, bp
-        elif plan.kind == "cbrt":
-            @wp.func(inline=True)
-            def factors(c: dtype, delta: dtype, y: dtype):
-                b = root_ratio(c, y)
-                u, v = cbrt(y), cbrt(c)
-                s = fma(u, u + v, v * v)
-                bp = divide(b, dtype(3) * u * u) * (
-                    divide(dtype(1), u + dtype(2) * v) - divide(dtype(2) * (dtype(2) * u + v), s)
-                )
-                return b, bp
-        else:
-            direct = _fractional_factors(dtype, exact)
-
-            @wp.func(inline=True)
-            def factors(c: dtype, delta: dtype, y: dtype):
-                b, bp = direct(c, delta, y)
-                scale = divide(divide(value(c), c), c)
-                return scale * b, divide(scale, c) * bp
-
-        if not closed:
-            backward = _fractional_factors(dtype, exact - 1)
-
-            @wp.func(inline=True)
-            def prime_terms(c: dtype, delta: dtype, y: dtype):
-                yp = divide(dtype(wp.static(p)) * value(y), y)
-                factor, _ = backward(y, -delta, c)
-                return divide(dtype(wp.static(p - 1)) * yp, y), divide(divide(factor * yp, y), y)
-
-    @wp.func
-    def ratio(c: dtype, delta: dtype, y: dtype) -> dtype:
-        b, _ = factors(c, delta, y)
-        return b
+        def ratio(c: dtype, delta: dtype, y: dtype) -> dtype:
+            return root_ratio(c, y)
+    else:
+        state_type, center, linear, ratio, residual, prime = _fractional_stationary(
+            dtype, exact, plan.kind, funcs["root_quotient"]
+        )
 
     sqrt_coefficient = None
     if plan.kind == "sqrt":
@@ -306,18 +462,6 @@ def stationary(dtype, dim, *, exponent, native="ipow"):
             return lower, upper, c
     else:
         @wp.func
-        def residual(state: dtype, c: dtype, g: dtype, a: dtype, t: dtype) -> dtype:
-            h = fma(a, t, g)
-            b, bp = factors(c, t * h, fma(t, h, c))
-            return h * fma(h * fma(a, t, h), bp, dtype(2) * a * b)
-
-        @wp.func
-        def prime(state: dtype, c: dtype, g: dtype, a: dtype, t: dtype) -> dtype:
-            h = fma(a, t, g)
-            ypp, reverse = prime_terms(c, t * h, fma(t, h, c))
-            return fma(a * fma(dtype(4) * a, t, dtype(3) * g), ypp, g * h * h * reverse)
-
-        @wp.func
         def curvature(c: dtype, g: dtype, a: dtype, lo: dtype, hi: dtype):
             if a != dtype(0):
                 level = divide(
@@ -339,7 +483,9 @@ def stationary(dtype, dim, *, exponent, native="ipow"):
                 result[i] = dtype(wp.static(abs(powers[i]))) * power(x, dtype(wp.static(p - k)))
             return result[0], result[1], result[2]
 
-        solve = extrema_function(dtype, dtype, center, linear, ratio, residual, prime, curvature, derivatives)
+        solve = extrema_function(
+            dtype, state_type, center, linear, ratio, residual, derivatives, curvature_search(prime, curvature)
+        )
     return transfer_function(
         dtype, dim, linear, ratio, solve, domain=valid, bands=bands, partition=partition,
         evaluate=sqrt_coefficient,

@@ -165,7 +165,7 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
     @wp.func(inline=True)
     def branch(
         state: state_type, g: dtype, a: dtype, lo: dtype, hi: dtype, yl: dtype, yu: dtype,
-        direction: dtype, sl: dtype, su: dtype,
+        direction: dtype, has_separator: bool,
     ) -> dtype:
         p = Branch(state, g, a)
         c = state[0]
@@ -228,6 +228,11 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
                 if active and l < u:
                     first_cut, last_cut = u, u
                     if left_arm and pair:
+                        sl, su = -c, -c
+                        # The normalized center is positive on this arm.
+                        # The separator sign changes from positive at -2c-5 to negative at -c.
+                        if has_separator:
+                            sl, su = bisect_separator(state, dtype(-2) * c - dtype(5), -c, True)
                         first_cut = preimages(g, a, wp.clamp(su - c, dv, reflected))[1]
                         last_cut = preimages(g, a, wp.clamp(sl - c, dv, reflected))[1]
                         first_cut = wp.clamp(first_cut, l, u)
@@ -260,16 +265,11 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
         yl: dtype, yu: dtype, clip: bool, upper_cuts: cuts_type,
     ):
         state = center(c)
-        abs_c = wp.abs(c)
-        sl, su = -abs_c, -abs_c
-        if c != dtype(0) and g != dtype(0):
-            al_c, au_c = al * c, au * c
-            if (al_c > dtype(0) and dtype(8) * al_c < g * g) or (
-                au_c > dtype(0) and dtype(8) * au_c < g * g
-            ):
-                pos_state = state_type(abs_c, state[1], -wp.abs(state[2]), state[3])
-                # The sign is positive at -2c-5 and negative at -c.
-                sl, su = bisect_separator(pos_state, dtype(-2) * abs_c - dtype(5), -abs_c, True)
+        al_c, au_c = al * c, au * c
+        has_separator = c != dtype(0) and g != dtype(0) and (
+            (al_c > dtype(0) and dtype(8) * al_c < g * g)
+            or (au_c > dtype(0) and dtype(8) * au_c < g * g)
+        )
         lower, upper = dtype(wp.inf), dtype(-wp.inf)
         for i in range(2):
             upper_branch = i != 0
@@ -280,7 +280,7 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
             l, u = wp.where(reverse, -hi, lo), wp.where(reverse, -lo, hi)
             vl, vu = wp.where(a < dtype(0), -yu, yl), wp.where(a < dtype(0), -yl, yu)
             direction = wp.where(upper_branch, flip, -flip)
-            value = branch(normalized, wp.abs(g), wp.abs(a), l, u, vl, vu, direction, sl, su)
+            value = branch(normalized, wp.abs(g), wp.abs(a), l, u, vl, vu, direction, has_separator)
             lower = wp.where(upper_branch, lower, -value)
             upper = wp.where(upper_branch, value, upper)
         return lower, upper, state
