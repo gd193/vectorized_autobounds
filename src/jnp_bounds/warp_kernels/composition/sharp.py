@@ -17,11 +17,14 @@ def bisection_function(dtype, state_type, residual):
     @wp.func(inline=True)
     def bisect(state: state_type, lo: dtype, hi: dtype, left_positive: bool):
         l, u = lo, hi
-        for _iteration in range(wp.static(steps)):
+        # A counted while loop emits a single residual evaluation in the loop body.
+        remaining = int(wp.static(steps))
+        while remaining > 0:
             mid = dtype(0.5) * l + dtype(0.5) * u
             left = (residual(state, mid) >= dtype(0)) == left_positive
             l = wp.where(left, mid, l)
             u = wp.where(left, u, mid)
+            remaining -= 1
         return l, u
 
     return bisect

@@ -80,6 +80,8 @@ def extrema_function(
             return candidate(p, t, t, upper, hull)
         return hull
 
+    # Keep the four nested search loops rolled. Warp expands short range loops,
+    # which duplicates the residual and candidate code at every subdivision.
     @wp.func(inline=True)
     def isolate(p: Branch, l: dtype, u: dtype, upper: bool, hull: dtype) -> dtype:
         if l >= u:
@@ -90,9 +92,11 @@ def extrema_function(
             pl, pu = bisect_prime(p, l, u, fl >= dtype(0))
             # The unresolved N' cut can contain a stationary point.
             hull = candidate(p, pl, pu, upper, hull)
-        for i in range(2):
+        i = int(0)
+        while i < 2:
             sl, su = wp.where(i == 0, l, pu), wp.where(i == 0, pl, u)
             hull = solve(p, sl, su, upper, hull)
+            i += 1
         return hull
 
     @wp.func
@@ -113,7 +117,8 @@ def extrema_function(
         if p.a != dtype(0):
             vertex = wp.clamp(divide(dtype(-0.5) * p.g, p.a), lo, hi)
         lo_vertex, hi_vertex = wp.min(vertex, dtype(0)), wp.max(vertex, dtype(0))
-        for i in range(3):
+        i = int(0)
+        while i < 3:
             left = wp.where(i == 0, lo, wp.where(i == 1, lo_vertex, hi_vertex))
             right = wp.where(i == 0, lo_vertex, wp.where(i == 1, hi_vertex, hi))
             if left < right:
@@ -127,10 +132,13 @@ def extrema_function(
                     tu = offset(p, end, dl, du, left, right, near)
                     tcut = offset(p, cut, dl, du, left, right, near)
                     l, u = wp.min(tl, tu), wp.max(tl, tu)
-                    for k in range(2):
+                    k = int(0)
+                    while k < 2:
                         sl = wp.where(k == 0, l, tcut)
                         su = wp.where(k == 0, tcut, u)
                         hull = isolate(p, sl, su, upper, hull)
+                        k += 1
+            i += 1
         return hull
 
     # Keep the tuple result in registers when NVRTC would outline this helper.
@@ -141,12 +149,14 @@ def extrema_function(
     ):
         state = center(c)
         lower, upper = dtype(wp.inf), dtype(-wp.inf)
-        for i in range(2):
+        i = int(0)
+        while i < 2:
             upper_branch = i != 0
             a = wp.where(upper_branch, au, al)
             bound = branch(Branch(state, c, g, a), lo, hi, yl, yu, upper_branch)
             lower = wp.where(upper_branch, lower, bound)
             upper = wp.where(upper_branch, bound, upper)
+            i += 1
         return lower, upper, state
 
     return extrema
