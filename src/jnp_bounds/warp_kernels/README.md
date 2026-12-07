@@ -61,10 +61,12 @@ candidate selection and interval arithmetic.
 `composition/sharp.py` streams the box endpoints, center limits, clip cuts
 and constant branch extrema for scalar quadratics. Softplus, reciprocal,
 exp and sigmoid supply private register functions for the remainder ratio,
-center slope and polynomial branch stationary candidates. Exp provides a
-closed-form curvature cut to the root solver in `composition/sharp_roots.py`.
-Sigmoid uses direct brackets and a center-only separator bracket for its
-possible left-arm pair.
+center slope and polynomial branch stationary candidates. Exp takes its
+stationary minimum at the return to the center argument and brackets at most
+one maximum before the reflected quadratic vertex.
+Sigmoid and tanh select the side of each stationary partition that can
+improve the requested bound, retaining the separator bracket for a possible
+left-arm pair.
 
 Composition launches support monomial inputs in dimensions 1–3. One builder
 reads the inputs into registers, applies an affine epilogue when requested,

@@ -733,6 +733,69 @@ def test_generalized_activation_graph_fusion(
     jax.tree.map(np.testing.assert_array_equal, got.trust_region, want.trust_region)
 
 
+@pytest.mark.parametrize("reflected", [False, True])
+@pytest.mark.parametrize("clipped", [False, True])
+def test_exp_sharp_quadratic_extrema(reflected, clipped):
+    import mpmath as mp
+
+    # q(s)=2s-s²/2 attains the analytic minimum of R at s=4.
+    # The upper clip splits the feasible offsets and removes the maximum.
+    g = -2 if reflected else 2
+    real = jnp.array([0, g], jnp.float32)
+    inner = MixedIntervalPolynomial(real, ia.from_point(jnp.array([-0.5], real.dtype)), dim=1)
+    lo, hi = (-5, 1) if reflected else (-1, 5)
+    box = Interval(jnp.array([lo], real.dtype), jnp.array([hi], real.dtype))
+    supplied = Interval(jnp.float32(-3), jnp.float32(0.5)) if clipped else None
+    plan = warp_plan(inner, primitive="exp", algorithm="specialized")
+    out, _ = jax.jit(plan.launch)(inner, box, supplied)
+    low, high = map(float, (ia.lower(out.interval_coeffs)[0], ia.upper(out.interval_coeffs)[0]))
+    with mp.workdps(55):
+        def quotient(s):
+            return (mp.expm1(s * (2 - s / 2)) - 2 * s) / (s * s)
+
+        peak = 2 - mp.sqrt(3) if clipped else mp.findroot(lambda s: mp.diff(quotient, s), (0.4, 0.6))
+        reference = quotient(peak)
+        assert low == -0.5
+        assert abs(high - reference) <= 4 * np.spacing(np.float32(reference))
+        check = ContainmentCheck(dtype=real.dtype, ulp_tolerance=4)
+        check.observe([low], [high], [reference])
+        check.finish()
+
+
+@pytest.mark.parametrize("primitive,scale", [("sigmoid", 1), ("tanh", 2)])
+@pytest.mark.parametrize("paired", [False, True])
+def test_sharp_sigmoid_family_directed_roots(primitive, scale, paired):
+    import mpmath as mp
+
+    # The affine case has a minimum and a maximum on opposite sides
+    # of y=-c. The quadratic case exposes the left-arm pair's maximum.
+    c, g, a, lo, hi = (1, 3.35, 1, -2.2, 0) if paired else (-1, 1, 0, -12, 16)
+    real = jnp.array([c / scale, g / scale], jnp.float32)
+    inner = MixedIntervalPolynomial(real, ia.from_point(jnp.array([a / scale], real.dtype)), dim=1)
+    box = Interval(jnp.array([lo], real.dtype), jnp.array([hi], real.dtype))
+    plan = warp_plan(inner, primitive=primitive, algorithm="specialized")
+    out, _ = jax.jit(plan.launch)(inner, box, None)
+    low, high = map(float, (ia.lower(out.interval_coeffs)[0], ia.upper(out.interval_coeffs)[0]))
+    with mp.workdps(55):
+        slope = mp.diff(mp.sigmoid, c)
+        g = scale * mp.mpf(float(real[1]))
+
+        def quotient(t):
+            return (mp.sigmoid(c + t * (g + a * t)) - mp.sigmoid(c) - slope * g * t) / t**2
+
+        def extremum(bracket):
+            return quotient(mp.findroot(lambda s: mp.diff(quotient, s), bracket))
+
+        minimum = slope * a + mp.diff(mp.sigmoid, c, 2) * g**2 / 2 if paired else extremum((7, 8))
+        maximum = extremum((-2.1, -2.0) if paired else (-0.7, -0.6))
+        minimum, maximum = scale * minimum, scale * maximum
+        for got, ref in ((low, minimum), (high, maximum)):
+            assert abs(got - ref) <= 4 * abs(np.spacing(np.float32(ref)))
+        check = ContainmentCheck(dtype=real.dtype, ulp_tolerance=4)
+        check.observe([low, low], [high, high], [minimum, maximum])
+        check.finish()
+
+
 def test_log_stationary_point_on_disconnected_clipped_arm():
     # y=1+5t+2t² leaves the positive domain and reenters it on the far arm.
     # log(y) <= y-1 gives R(t) <= 2, attained at t=-5/2 where y=1.

@@ -4,8 +4,9 @@ from functools import cache
 
 import warp as wp
 
+from jnp_bounds.primitive_constants._exact import coth_series
 from jnp_bounds.primitive_constants.tanh import _TANH_T_SERIES
-from jnp_bounds.warp_kernels.common.scalar_math import fast_divide_f32, fused_multiply_add
+from jnp_bounds.warp_kernels.common.scalar_math import fast_divide_f32, fused_multiply_add, horner_function
 from jnp_bounds.warp_kernels.composition.sharp import bisection_function, preimages_function, transfer_function
 
 from .numerics import change_parts_function, series_terms_function
@@ -17,6 +18,9 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
     fma = fused_multiply_add(dtype)
     state_type = wp.types.vector(length=4, dtype=dtype)
     preimages = preimages_function(dtype)
+    table = coth_series(single=dtype == wp.float32)
+    coth = horner_function(dtype, table)
+    coth_derivative = horner_function(dtype, [(2 * j + 1) * b for j, b in enumerate(table)])
     cuts_type = wp.types.vector(length=4, dtype=dtype)
     series_terms = series_terms_function(dtype)
     change_parts = change_parts_function(dtype)
@@ -32,41 +36,24 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
     def linear(state: state_type, a: dtype) -> dtype:
         return state[3] * a
 
-    @wp.func(inline=True)
-    def terms(state: state_type, d: dtype, y: dtype):
+    @wp.func
+    def ratio(state: state_type, d: dtype, y: dtype) -> dtype:
         c, ec, k, m = state[0], state[1], state[2], state[3]
         if wp.abs(d) <= dtype(wp.static(2 * _TANH_T_SERIES)):
             x = dtype(0.5) * d
-            P, A, G = series_terms(x)
-            Ap = fma(-G, G, dtype(-2) * P)
-            u = x * G
-            den = fma(-k, u, dtype(1))
-            numerator = fma(k, G, A)
-            # Differentiate the tanh addition formula in x=d/2.
-            b = divide(dtype(0.5) * numerator, den)
-            prime_numerator = fma(fma(k, fma(x, Ap, A), Ap), den, numerator * k * fma(-u, u, dtype(1)))
-            bp = divide(dtype(0.25) * prime_numerator, den * den)
-            return b, bp, m
+            _, A, G = series_terms(x)
+            return m * divide(dtype(0.5) * fma(k, G, A), fma(-k, x * G, dtype(1)))
 
         numerator, scale, denominator = change_parts(dtype(0.5) * c, dtype(0.5) * y, dtype(0.5) * d, ec)
         same_tail = (c <= dtype(0)) == (y <= dtype(0))
         relative_center = ec
         if same_tail:
-            # Cancel scale analytically, including where both exponentials underflow.
             relative_center = wp.exp(wp.min(wp.where(c <= dtype(0), -d, d), dtype(0)))
         den_c = dtype(1) + ec
         scaled_slope = divide(relative_center, den_c * den_c)
-        difference = divide(numerator, denominator)
         inverse = divide(dtype(1), d)
-        secant = difference * inverse
-        b = (secant - scaled_slope) * inverse
-        bp = fma(secant, fma(-scale, difference, k), dtype(-2) * b) * inverse
-        return b, bp, scale
-
-    @wp.func
-    def ratio(state: state_type, d: dtype, y: dtype) -> dtype:
-        b, _, scale = terms(state, d, y)
-        return b * scale
+        secant = divide(numerator, denominator) * inverse
+        return ((secant - scaled_slope) * inverse) * scale
 
     @wp.func(inline=True)
     def coefficient(
@@ -130,8 +117,31 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
     @wp.func
     def H(p: Branch, t: dtype) -> dtype:
         h = fma(p.a, t, p.g)
-        b, bp, _ = terms(p.state, t * h, fma(t, h, p.state[0]))
-        return fma(h * fma(p.a, t, h), bp, dtype(2) * p.a * b)
+        d = t * h
+        slope = fma(p.a, t, h)
+        c, ec, k = p.state[0], p.state[1], p.state[2]
+        if wp.abs(d) <= dtype(2):
+            # Let A=k/2-((d/2)coth(d/2)-1)/d. The second divided
+            # difference b = S'(c)*A/(1-d*A). Clear its positive
+            # denominator squared in H, using h*q'-2*a*d = g*h.
+            dd = d * d
+            A = fma(-d, coth(dd), dtype(0.5) * k)
+            return fma(h, fma(p.g, A * A, -slope * coth_derivative(dd)), dtype(2) * p.a * A)
+
+        # t³R' = t*(q'*S'(y)+g*S'(c)) - 2*(S(y)-S(c)).
+        # Remove the common tail exponential, then multiply by sign(d)
+        # and both squared sigmoid denominators to get the sign of R'/h.
+        y = fma(t, h, c)
+        ey = wp.exp(-wp.abs(y))
+        decay = wp.exp(-wp.abs(d))
+        rc, ry = ec, ey
+        if (c <= dtype(0)) == (y <= dtype(0)):
+            toward_zero = (c <= dtype(0)) == (d > dtype(0))
+            rc = wp.where(toward_zero, decay, dtype(1))
+            ry = wp.where(toward_zero, dtype(1), decay)
+        dc, dy = dtype(1) + ec, dtype(1) + ey
+        slopes = fma(slope * ry, dc * dc, (p.g * rc) * (dy * dy))
+        return fma(wp.copysign(dtype(1), d) * t, slopes, (dtype(2) * (decay - dtype(1))) * (dc * dy))
 
     bisect = bisection_function(dtype, Branch, H)
 
@@ -139,11 +149,42 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
     def displacement(p: Branch, t: dtype) -> dtype:
         return t * fma(p.a, t, p.g)
 
+    @wp.func
+    def reciprocal_wide(x: wp.float64) -> wp.float64:
+        # One Newton correction retains the extra bits in the denominator
+        # while keeping the hardware division in the coefficient dtype.
+        estimate = wp.float64(divide(dtype(1), dtype(x)))
+        return estimate * (wp.float64(2) - x * estimate)
+
     @wp.func(inline=True)
     def candidate(p: Branch, l: dtype, u: dtype, direction: dtype) -> dtype:
         t = dtype(0.5) * l + dtype(0.5) * u
         h = fma(p.a, t, p.g)
-        value = coefficient(p.state, p.g, p.a, h, t, t * h, fma(t, h, p.state[0]))
+        d = t * h
+        value = dtype(0)
+        if wp.abs(d) > dtype(wp.static(2 * _TANH_T_SERIES)):
+            # Retain the low bits of the quadratic argument and tail
+            # difference at the stationary offset.
+            tw, cw = wp.float64(t), wp.float64(p.state[0])
+            gw, aw = wp.float64(p.g), wp.float64(p.a)
+            yw = cw + tw * (gw + tw * aw)
+            y = dtype(yw)
+            tail = wp.exp(-wp.abs(y))
+            correction = wp.where(tail > dtype(0), wp.float64(wp.abs(y)) - wp.abs(yw), wp.float64(0))
+            ey = wp.float64(tail) * (wp.float64(1) + correction)
+            ec = wp.float64(p.state[1])
+            # Clear both sigmoid denominators before subtracting the
+            # tangent. The signed change has numerator ey-ec in a
+            # common tail, or 1-ec*ey across the origin.
+            dc, dy = wp.float64(1) + ec, wp.float64(1) + ey
+            same_tail = (cw <= wp.float64(0)) == (yw <= wp.float64(0))
+            difference = wp.where(same_tail, ey - ec, wp.float64(1) - ec * ey)
+            signed = wp.where(cw <= wp.float64(0), difference, -difference)
+            remainder = signed * dc - (ec * dy) * (gw * tw)
+            inv = reciprocal_wide(tw)
+            value = dtype(((remainder * inv) * inv) * reciprocal_wide(dc * dc * dy))
+        else:
+            value = coefficient(p.state, p.g, p.a, h, t, d, fma(t, h, p.state[0]))
         if l == u:
             return direction * value
         radius = wp.max(t - l, u - t)
@@ -165,7 +206,7 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
     @wp.func(inline=True)
     def branch(
         state: state_type, g: dtype, a: dtype, lo: dtype, hi: dtype, yl: dtype, yu: dtype,
-        direction: dtype, has_separator: bool,
+        direction: dtype, clip: bool,
     ) -> dtype:
         p = Branch(state, g, a)
         c = state[0]
@@ -210,53 +251,67 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
             if left_arm:
                 active = active and (c < dtype(0) or low_vertex or pair)
             if active:
-                ql, qu = displacement(p, l), displacement(p, u)
-                if left_arm:
-                    active = qu <= du and dl <= ql
-                    if ql > du:
-                        l = preimages(g, a, du)[1]
-                    if qu < dl:
-                        u = preimages(g, a, dl)[1]
-                    if pair:
-                        l = wp.max(l, preimages(g, a, reflected)[1])
-                else:
-                    active = ql <= du and dl <= qu
-                    if ql < dl:
-                        l = preimages(g, a, dl)[0]
-                    if qu > du:
-                        u = preimages(g, a, du)[0]
-                if active and l < u:
-                    first_cut, last_cut = u, u
-                    if left_arm and pair:
-                        sl, su = -c, -c
-                        # The normalized center is positive on this arm.
-                        # The separator sign changes from positive at -2c-5 to negative at -c.
-                        if has_separator:
-                            sl, su = bisect_separator(state, dtype(-2) * c - dtype(5), -c, True)
-                        first_cut = preimages(g, a, wp.clamp(su - c, dv, reflected))[1]
-                        last_cut = preimages(g, a, wp.clamp(sl - c, dv, reflected))[1]
-                        first_cut = wp.clamp(first_cut, l, u)
-                        last_cut = wp.clamp(last_cut, l, u)
-                        if first_cut < last_cut:
-                            bound = wp.max(bound, candidate(p, first_cut, last_cut, direction))
+                if clip:
+                    # In these coordinates the vertex is the minimum and
+                    # the admitted displacement contains zero. Only a
+                    # lower level above the vertex can split the arms.
+                    at_upper = preimages(g, a, du)
+                    if left_arm:
+                        l = wp.max(l, at_upper[1])
+                    else:
+                        u = wp.min(u, at_upper[0])
+                    if dl > dv:
+                        at_lower = preimages(g, a, dl)
+                        if left_arm:
+                            u = wp.min(u, at_lower[1])
+                        else:
+                            l = wp.max(l, at_lower[0])
+                if left_arm and pair:
+                    l = wp.max(l, preimages(g, a, reflected)[1])
+                if l < u:
+                    # On the right arm h >= 0. At the reflected
+                    # argument y=-c, S'(y)=S'(c) and H=-2*h²*b/d < 0
+                    # (by continuity at c=0). Each side has at most one
+                    # root. Only the left side can maximize R, only the
+                    # right side can minimize it.
                     if not left_arm and (c <= dtype(0) or low_vertex or not quadratic):
-                        first_cut = wp.clamp(preimages(g, a, reflected)[0], l, u)
-                        last_cut = first_cut
-                    for part in range(2):
-                        bl = wp.where(part == 0, l, last_cut)
-                        bu = wp.where(part == 0, first_cut, u)
-                        if bl < bu:
-                            fl, fu = H(p, bl), H(p, bu)
-                            if zero_vertex and not left_arm and bl == v:
-                                fl = dtype(-1)
-                            if zero_vertex and left_arm and bu == v:
-                                fu = dtype(1)
-                            if (fl < dtype(0) and fu > dtype(0)) or (fl > dtype(0) and fu < dtype(0)):
-                                bl, bu = bisect(p, bl, bu, fl >= dtype(0))
-                                bound = wp.max(bound, candidate(p, bl, bu, direction))
-                            elif fl == dtype(0) or fu == dtype(0):
-                                t = wp.where(fl == dtype(0), bl, bu)
-                                bound = wp.max(bound, candidate(p, t, t, direction))
+                        cut = preimages(g, a, reflected)[0]
+                        if direction > dtype(0):
+                            u = wp.min(u, cut)
+                        else:
+                            l = wp.max(l, cut)
+                    if left_arm and pair:
+                        # From y=-c to the vertex, h>0 and H is negative
+                        # at both ends. The separator splits a possible
+                        # rising/falling pair, in increasing offset order.
+                        sl, su = bisect_separator(state, dtype(-2) * c - dtype(5), -c, True)
+                        before = wp.clamp(preimages(g, a, wp.clamp(su - c, dv, reflected))[1], l, u)
+                        after = wp.clamp(preimages(g, a, wp.clamp(sl - c, dv, reflected))[1], l, u)
+                        if before < after:
+                            bound = wp.max(bound, candidate(p, before, after, direction))
+                        if direction > dtype(0):
+                            l = after
+                        else:
+                            u = before
+                    if l < u:
+                        fl, fu = H(p, l), H(p, u)
+                        if zero_vertex and not left_arm and l == v:
+                            fl = dtype(-1)
+                        if zero_vertex and left_arm and u == v:
+                            fu = dtype(1)
+                        # R' = h*H up to a positive scale. The sign of
+                        # h may change on the unrestricted left arm.
+                        hl, hu = direction * fma(a, l, g), direction * fma(a, u, g)
+                        rising = fl < dtype(0) and fu > dtype(0) and wp.min(hl, hu) <= dtype(0)
+                        falling = fl > dtype(0) and fu < dtype(0) and wp.max(hl, hu) >= dtype(0)
+                        endpoint = fl == dtype(0) or fu == dtype(0)
+                        if rising or falling or endpoint:
+                            if endpoint:
+                                l = wp.where(fl == dtype(0), l, u)
+                                u = l
+                            else:
+                                l, u = bisect(p, l, u, fl >= dtype(0))
+                            bound = wp.max(bound, candidate(p, l, u, direction))
         return bound
 
     @wp.func(inline=True)
@@ -265,11 +320,6 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
         yl: dtype, yu: dtype, clip: bool, upper_cuts: cuts_type,
     ):
         state = center(c)
-        al_c, au_c = al * c, au * c
-        has_separator = c != dtype(0) and g != dtype(0) and (
-            (al_c > dtype(0) and dtype(8) * al_c < g * g)
-            or (au_c > dtype(0) and dtype(8) * au_c < g * g)
-        )
         lower, upper = dtype(wp.inf), dtype(-wp.inf)
         for i in range(2):
             upper_branch = i != 0
@@ -280,7 +330,7 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
             l, u = wp.where(reverse, -hi, lo), wp.where(reverse, -lo, hi)
             vl, vu = wp.where(a < dtype(0), -yu, yl), wp.where(a < dtype(0), -yl, yu)
             direction = wp.where(upper_branch, flip, -flip)
-            value = branch(normalized, wp.abs(g), wp.abs(a), l, u, vl, vu, direction, has_separator)
+            value = branch(normalized, wp.abs(g), wp.abs(a), l, u, vl, vu, direction, clip)
             lower = wp.where(upper_branch, lower, -value)
             upper = wp.where(upper_branch, value, upper)
         return lower, upper, state
