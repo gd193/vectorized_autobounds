@@ -6,7 +6,9 @@ import warp as wp
 
 from jnp_bounds.primitive_constants._exact import coth_series
 from jnp_bounds.primitive_constants.tanh import _TANH_T_SERIES
+from jnp_bounds.warp_kernels.common.interval_arithmetic import upper_fma_function
 from jnp_bounds.warp_kernels.common.scalar_math import fast_divide_f32, fused_multiply_add, horner_function
+from jnp_bounds.warp_kernels.common.transcendentals import transcendentals
 from jnp_bounds.warp_kernels.composition.sharp import bisection_function, preimages_function, transfer_function
 
 from .numerics import change_parts_function, series_terms_function
@@ -16,6 +18,8 @@ from .numerics import change_parts_function, series_terms_function
 def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
     divide = fast_divide_f32 if dtype == wp.float32 else wp.div
     fma = fused_multiply_add(dtype)
+    upper_fma = upper_fma_function(dtype)
+    _, expm1 = transcendentals(dtype)
     state_type = wp.types.vector(length=4, dtype=dtype)
     preimages = preimages_function(dtype)
     table = coth_series(single=dtype == wp.float32)
@@ -87,23 +91,25 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
         return p * divide(near, den)
 
     @wp.func
-    def tangent(c: dtype, e: dtype, p: dtype, y: dtype, w: dtype) -> dtype:
-        return divide(dtype(1), dtype(1) + e) - divide(w, dtype(1) + w) - p * (c - y)
+    def tangent(c: dtype, e: dtype, y: dtype, w: dtype) -> dtype:
+        # Positive multiple (1+e)^2*(1+w) of S(c)-S(y)-(c-y)*S'(c).
+        return fma(-e * (c - y), dtype(1) + w, (dtype(1) + e) * fma(-e, w, dtype(1)))
 
     @wp.func
     def separator_sign(state: state_type, y: dtype) -> dtype:
-        c, e, p = state[0], state[1], state[3]
+        c, e = state[0], state[1]
         w = wp.exp(y)
-        B = tangent(c, e, p, y, w)
+        B = tangent(c, e, y, w)
         if B <= dtype(0):
             return dtype(1)
-        # sign M' = sign((p-S'(y))²*(B+T)-2*B²*S''(y)), T=(c-y)*(p-S'(y)).
-        denom_c, denom_y = dtype(1) + e, dtype(1) + w
-        dp = divide(dtype(1), denom_c * denom_c) - divide(wp.exp(y + c), denom_y * denom_y)
+        # dp = (S'(c)-S'(y))*dc²*dy²/e. Clearing the positive
+        # denominators in the separator derivative gives left and right.
+        dc, dy = dtype(1) + e, dtype(1) + w
+        dp = fma(-wp.exp(y + c), dc * dc, dy * dy)
+        left = dp * dp * fma((c - y) * e, dp, B * dy)
+        right = ((dtype(2) * B) * B) * ((dc * dc) * fma(-w, w, dtype(1)))
         argument = y + dtype(2) * c
         scale = wp.exp(-wp.abs(argument))
-        left = dp * dp * fma(c - y, e * dp, B)
-        right = divide(dtype(2) * B * B * (dtype(1) - w), denom_y * denom_y * denom_y)
         return wp.where(argument > dtype(0), left * scale - right, fma(-right, scale, left))
 
     bisect_separator = bisection_function(dtype, state_type, separator_sign)
@@ -114,7 +120,9 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
         g: dtype
         a: dtype
 
-    @wp.func
+    # The same residual runs at both endpoints and in the bisection loop.
+    # A device call keeps its exponential temporaries out of the caller.
+    @wp.func(inline=False)
     def H(p: Branch, t: dtype) -> dtype:
         h = fma(p.a, t, p.g)
         d = t * h
@@ -149,44 +157,48 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
     def displacement(p: Branch, t: dtype) -> dtype:
         return t * fma(p.a, t, p.g)
 
-    @wp.func
-    def reciprocal_wide(x: wp.float64) -> wp.float64:
-        # One Newton correction retains the extra bits in the denominator
-        # while keeping the hardware division in the coefficient dtype.
-        estimate = wp.float64(divide(dtype(1), dtype(x)))
-        return estimate * (wp.float64(2) - x * estimate)
-
     @wp.func(inline=True)
     def candidate(p: Branch, l: dtype, u: dtype, direction: dtype) -> dtype:
         t = dtype(0.5) * l + dtype(0.5) * u
         h = fma(p.a, t, p.g)
         d = t * h
+        c, ec, k = p.state[0], p.state[1], p.state[2]
         value = dtype(0)
-        if wp.abs(d) > dtype(wp.static(2 * _TANH_T_SERIES)):
-            # Retain the low bits of the quadratic argument and tail
-            # difference at the stationary offset.
-            tw, cw = wp.float64(t), wp.float64(p.state[0])
-            gw, aw = wp.float64(p.g), wp.float64(p.a)
-            yw = cw + tw * (gw + tw * aw)
-            y = dtype(yw)
-            tail = wp.exp(-wp.abs(y))
-            correction = wp.where(tail > dtype(0), wp.float64(wp.abs(y)) - wp.abs(yw), wp.float64(0))
-            ey = wp.float64(tail) * (wp.float64(1) + correction)
-            ec = wp.float64(p.state[1])
-            # Clear both sigmoid denominators before subtracting the
-            # tangent. The signed change has numerator ey-ec in a
-            # common tail, or 1-ec*ey across the origin.
-            dc, dy = wp.float64(1) + ec, wp.float64(1) + ey
-            same_tail = (cw <= wp.float64(0)) == (yw <= wp.float64(0))
-            difference = wp.where(same_tail, ey - ec, wp.float64(1) - ec * ey)
-            signed = wp.where(cw <= wp.float64(0), difference, -difference)
-            remainder = signed * dc - (ec * dy) * (gw * tw)
-            inv = reciprocal_wide(tw)
-            value = dtype(((remainder * inv) * inv) * reciprocal_wide(dc * dc * dy))
+        if wp.abs(d) <= dtype(4):
+            # R = secant * (a+g*h*A), A=k/2-d*C(d). The shared coth
+            # series handles |d/2| <= 2; duplicate its argument once.
+            v = dtype(0.5) * d
+            small = coth(v * v)
+            cd = fma(dtype(0.25), small, divide(dtype(0.0625), fma(v * v, small, dtype(1))))
+            sign_c = wp.copysign(dtype(1), -c)
+            half_g = dtype(0.5) * p.g * sign_c
+            dc = dtype(1) + ec
+            base = fma(half_g, p.a * t, fma(half_g, p.g, p.a))
+            base = fma(wp.abs(k), base, p.a * divide(dtype(2) * ec, dc))
+            factor = upper_fma(-direction * p.g * h, d * cd, direction * base)
+            # Use the same tail reference for both arguments. |d| <= 4
+            # bounds exp(sign_c*d), including across the sigmoid midpoint.
+            x = sign_c * d
+            delta = expm1(x)
+            dy = fma(ec, delta, dc)
+            secant = divide(ec * wp.where(x == dtype(0), dtype(1), divide(delta, x)), dc * dy)
+            value = upper_fma(secant, factor, dtype(0))
         else:
-            value = coefficient(p.state, p.g, p.a, h, t, d, fma(t, h, p.state[0]))
+            y = fma(t, h, c)
+            ey = wp.exp(-wp.abs(y))
+            # Clear both sigmoid denominators before subtracting the tangent.
+            sign = wp.where(c <= dtype(0), direction, -direction)
+            if (c <= dtype(0)) == (y <= dtype(0)):
+                change = sign * (ey - ec)
+            else:
+                change = sign * fma(-ec, ey, dtype(1))
+            gt = p.g * t
+            base = fma(-direction * ec, gt, change) - direction * ec * fma(p.g, t, -gt)
+            numerator = upper_fma(ec, change, fma(-direction * ey, ec * gt, base))
+            dc, dy = dtype(1) + ec, dtype(1) + ey
+            value = divide(divide(divide(numerator, dc * dc * dy), wp.abs(t)), wp.abs(t))
         if l == u:
-            return direction * value
+            return value
         radius = wp.max(t - l, u - t)
         h = wp.max(wp.abs(fma(p.a, l, p.g)), wp.abs(fma(p.a, u, p.g)))
         twice_a = dtype(2) * p.a
@@ -201,7 +213,7 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
         # covers the lost extremum for either a root or a separator bracket.
         error = dtype(0.5) * da * da + ((dtype(2) * da * db + da * dh) * h) * dtype(1.0 / 6.0)
         error += (h * db) * (h * db) * dtype(1.0 / 24.0)
-        return fma(scale, error, direction * value)
+        return fma(scale, error, value)
 
     @wp.func(inline=True)
     def branch(
@@ -234,7 +246,7 @@ def stationary(dtype, dim, *, argument_scale=1, image_scale=1):
         zero_vertex = bool(False)
         pair = bool(False)
         if c > dtype(0) and quadratic and m < -c:
-            B = tangent(c, state[1], state[3], m, wp.exp(m))
+            B = tangent(c, state[1], m, wp.exp(m))
             low_vertex = B <= dtype(0)
             zero_vertex = B == dtype(0)
             pair = B > dtype(0)

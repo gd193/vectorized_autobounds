@@ -762,6 +762,36 @@ def test_exp_sharp_quadratic_extrema(reflected, clipped):
         check.finish()
 
 
+@pytest.mark.parametrize("name,c,g,a,lo,hi,seed", [
+    ("exp", -5.522028, -3.6434722, -1.1691966, -1.0174068, 0.75873184, -0.77),
+    ("sigmoid", -3.368826, 3.7883818, -0.9135404, -0.07628169, 0.77819043, 0.66),
+    ("tanh", -4.973702, -2.724331, -1.6475239, -0.83123726, 0.9031069, -0.29),
+])
+def test_sharp_fp32_stationary_tail(name, c, g, a, lo, hi, seed):
+    import mpmath as mp
+
+    # These interior maxima exposed inward rounding in the stationary value.
+    real = jnp.array([c, g], jnp.float32)
+    top = jnp.array([a], real.dtype)
+    inner = MixedIntervalPolynomial(real, ia.from_point(top), dim=1)
+    box = Interval(jnp.array([lo], real.dtype), jnp.array([hi], real.dtype))
+    plan = warp_plan(inner, primitive=name, algorithm="specialized")
+    out, _ = jax.jit(plan.launch)(inner, box, None)
+    with mp.workdps(65):
+        c, g, a = (mp.mpf(float(x)) for x in (*real, top[0]))
+        f = {"exp": mp.exp, "sigmoid": mp.sigmoid, "tanh": mp.tanh}[name]
+        slope = g * mp.diff(f, c)
+
+        def quotient(t):
+            return (f(c + t * (g + a * t)) - f(c) - slope * t) / t**2
+
+        t = mp.findroot(lambda x: mp.diff(quotient, x), seed)
+        assert lo < t < hi and mp.diff(quotient, t, 2) < 0
+        check = ContainmentCheck(dtype=real.dtype, ulp_tolerance=4)
+        check.observe(*ia.endpoints(out.interval_coeffs), [quotient(t)])
+        check.finish()
+
+
 @pytest.mark.parametrize("primitive,scale", [("sigmoid", 1), ("tanh", 2)])
 @pytest.mark.parametrize("paired", [False, True])
 def test_sharp_sigmoid_family_directed_roots(primitive, scale, paired):
@@ -852,13 +882,15 @@ def test_sharp_sigmoid_clip_at_rounded_vertex(primitive, offset):
         check.finish()
 
 
-def test_log_stationary_point_on_disconnected_clipped_arm():
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_log_stationary_point_on_disconnected_clipped_arm(direction):
     # y=1+5t+2t² leaves the positive domain and reenters it on the far arm.
-    # log(y) <= y-1 gives R(t) <= 2, attained at t=-5/2 where y=1.
+    # log(y) <= y-1 gives R(t) <= 2, attained at t=-5/2 where y=1. Reflection swaps the two arms.
     inner = MixedIntervalPolynomial(
-        jnp.array([1.0, 5.0], jnp.float32), ia.from_point(jnp.array([2.0], jnp.float32)), dim=1
+        jnp.array([1.0, direction * 5.0], jnp.float32), ia.from_point(jnp.array([2.0], jnp.float32)), dim=1
     )
-    box = Interval(jnp.array([-3.0], jnp.float32), jnp.array([0.125], jnp.float32))
+    lo, hi = sorted((direction * -3.0, direction * 0.125))
+    box = Interval(jnp.array([lo], jnp.float32), jnp.array([hi], jnp.float32))
     supplied = Interval(jnp.float32(0.125), jnp.float32(2))
     plan = warp_plan(inner, primitive="log", algorithm="specialized")
     result, _ = jax.jit(plan.launch)(inner, box, supplied)
@@ -903,6 +935,103 @@ def test_log_derivative_cuts_bracket_fp32_roots():
             for root, (lo, hi) in zip(roots, bounds.reshape(2, 2), strict=True):
                 assert float(lo) <= root <= float(hi)
                 assert np.isfinite(hi) and near(near(lo, np.inf), np.inf) >= hi
+
+
+def test_log_derivative_cut_brackets():
+    from mpmath import mp
+
+    from jnp_bounds.warp_kernels.primitives.log.stationary import _derivative_cuts_f32
+
+    cuts = _derivative_cuts_f32()
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def collect(params: wp.array(dtype=wp.vec3f), brackets: wp.array(dtype=wp.vec4f)):
+        i = wp.tid()
+        p = params[i]
+        brackets[i] = cuts(p[0], p[1], p[2])
+
+    # Sweep through the double root, the root at zero, opposite signs of
+    # ag, and exponents where products underflow or overflow in binary32.
+    params = []
+    for c, a in [(1, 1), (3, 1), (1.1, 1.1), (1, -1)]:
+        for exponent in (-90, -30, 0, 30, 90):
+            for slope in (2, 3):
+                g = np.float32(slope * abs(a))
+                for v in (np.nextafter(g, -np.inf), g, np.nextafter(g, np.inf)):
+                    for sign in (-1, 1):
+                        params.append(np.ldexp([c, sign * v, a], exponent))
+    # Unequal exponents change both the discriminant scale and the root
+    # scale. Include a cancellation case with nonzero FMA product tails.
+    params.extend([
+        [51.224693, 378.86658, 934.0539],
+        [12000002, 12000001, 4000000],  # g² - 3ac = 1
+        [4006003, 8008003, 4002001],  # 4ac - g² = 3
+        [12000002, 12000001, 3000000],  # 4ac - g² = -1
+        [2.0**100, 2.0, 2.0**-100], [2.0**-100, -2.0, 2.0**100],
+        [2.0**90, 1.0, 1.0], [1.0, 2.0**60, -1.0], [1.0, 2.0**60, 1.0],
+    ])
+    params = np.array(params, np.float32)
+    result = wp.empty(len(params), dtype=wp.vec4f, device="cuda:0")
+    wp.launch(
+        collect, len(params), inputs=[wp.array(params, dtype=wp.vec3f, device="cuda:0"), result],
+        device="cuda:0",
+    )
+    with mp.workprec(200):
+        for row, bounds in zip(params, result.numpy(), strict=True):
+            c, g, a = (mp.mpf(float(x)) for x in row)
+            ac, gg = a * c, g * g
+            disc = ac * (4 * ac - gg)
+            if disc < 0:
+                assert np.isposinf(bounds).all(), row
+            else:
+                b = gg - 2 * ac
+                q = -b - (mp.sqrt(disc) if b >= 0 else -mp.sqrt(disc))
+                roots = sorted((q / (a * g), (gg - 3 * ac) * g / (a * q)))
+                for root, (lo, hi) in zip(roots, bounds.reshape(2, 2), strict=True):
+                    assert float(lo) <= root <= float(hi), (row, root, lo, hi)
+                    neighbor = np.nextafter(lo, np.float32(np.inf))
+                    assert np.nextafter(neighbor, np.float32(np.inf)) >= hi, (row, root, lo, hi)
+
+
+@pytest.mark.parametrize("at_center", [False, True])
+def test_log_stationary_near_degenerate_roots(at_center):
+    from mpmath import mp
+
+    # At (c,g,a)=(1,2,1) two roots of N' coalesce at the log singularity.
+    # At (3,3,1) one root reaches the center, where R has its minimum.
+    c, base = (3, 3) if at_center else (1, 2)
+    g = np.array([base], dtype=np.float32)
+    g = np.concatenate((np.nextafter(g, -np.inf), g, np.nextafter(g, np.inf)))
+    real = jnp.asarray(np.stack((np.full_like(g, c), g)))
+    inner = MixedIntervalPolynomial(real, ia.from_point(jnp.ones_like(real[:1])), dim=1)
+    lo, hi = (-0.25, 0.25) if at_center else (-2.5, 0.25)
+    box = Interval(jnp.array([lo], real.dtype), jnp.array([hi], real.dtype))
+    supplied = None if at_center else Interval(jnp.float32(0.125), jnp.float32(4))
+    plan = warp_plan(inner, primitive="log", algorithm="specialized")
+    out, _ = jax.jit(plan.launch)(inner, box, supplied)
+    low, high = map(np.asarray, ia.endpoints(out.interval_coeffs))
+    with mp.workdps(65):
+        check = ContainmentCheck(dtype=real.dtype, ulp_tolerance=4)
+        for slope, lower, upper in zip(g, low[0], high[0], strict=True):
+            m = mp.mpf(float(slope))
+
+            def quotient(t):
+                if t == 0:
+                    return 1 / mp.mpf(c) - (m / c)**2 / 2
+                return (mp.log1p(t * (m + t) / c) - t * m / c) / t**2
+
+            if at_center:
+                t = 0 if slope == base else mp.findroot(lambda x: mp.diff(quotient, x), (-0.01, 0.01))
+                minimum, maximum = quotient(t), max(quotient(lo), quotient(hi))
+            else:
+                # The near preimage of the lower clip sets the minimum.
+                # On the far arm y=c at t=-m, attaining log(y/c) <= y/c-1.
+                t = (-m + mp.sqrt(m * m + 4 * (mp.mpf("0.125") - c))) / 2
+                minimum, maximum = quotient(t), quotient(-m)
+            got, ref = (lower, minimum) if at_center else (upper, maximum)
+            assert abs(float(got) - ref) <= 4 * abs(np.spacing(np.float32(ref)))
+            check.observe([lower, lower], [upper, upper], [minimum, maximum])
+        check.finish()
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])

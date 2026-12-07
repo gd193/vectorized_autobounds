@@ -55,6 +55,23 @@ def outward_step_function(dtype):
 
 
 @cache
+def upper_fma_function(dtype):
+    """Upper bound on a*b+c with one directed instruction on CUDA."""
+    scalar, op, suffix = ("float", "__fmaf_ru", "f") if dtype == wp.float32 else ("double", "__fma_ru", "")
+
+    @wp.func_native(f"""
+        #ifdef __CUDA_ARCH__
+        return {op}(a, b, c);
+        #else
+        return __builtin_nextafter{suffix}(__builtin_fma{suffix}(a, b, c), static_cast<{scalar}>(INFINITY));
+        #endif
+    """)
+    def upper_fma(a: dtype, b: dtype, c: dtype) -> dtype: ...
+
+    return upper_fma
+
+
+@cache
 def corrected_interval_arithmetic(dtype):
     """Directed endpoint operations; no final-enclosure padding.
 

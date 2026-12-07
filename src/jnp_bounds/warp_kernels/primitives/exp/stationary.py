@@ -6,15 +6,21 @@ import warp as wp
 
 from jnp_bounds.primitive_constants._exact import coth_series
 from jnp_bounds.primitive_constants.exp import _EXP_T_SERIES, _series
+from jnp_bounds.warp_kernels.common.interval_arithmetic import upper_fma_function
 from jnp_bounds.warp_kernels.common.scalar_enclosures import numpy_dtype
 from jnp_bounds.warp_kernels.common.scalar_math import fast_divide_f32, fused_multiply_add, horner_function
 from jnp_bounds.warp_kernels.composition.sharp import bisection_function, transfer_function
 
 
 @cache
-def _ratio(dtype):
+def stationary(dtype, dim):
     divide = fast_divide_f32 if dtype == wp.float32 else wp.div
+    fma = fused_multiply_add(dtype)
+    upper_fma = upper_fma_function(dtype)
     series2 = horner_function(dtype, _series(2, numpy_dtype(dtype)))
+    coth = horner_function(dtype, coth_series(single=dtype == wp.float32))
+    cuts_type = wp.types.vector(length=4, dtype=dtype)
+    branch_type = wp.types.vector(length=2, dtype=dtype)
 
     @wp.func
     def ratio(c: dtype, d: dtype, y: dtype) -> dtype:
@@ -31,18 +37,6 @@ def _ratio(dtype):
             anchor = wp.max(c, y)
         scale = wp.exp(dtype(0.5) * anchor)
         return (scale * b) * scale
-
-    return ratio
-
-
-@cache
-def stationary(dtype, dim):
-    divide = fast_divide_f32 if dtype == wp.float32 else wp.div
-    fma = fused_multiply_add(dtype)
-    ratio, wide_ratio = _ratio(dtype), _ratio(wp.float64)
-    coth = horner_function(dtype, coth_series(single=dtype == wp.float32))
-    cuts_type = wp.types.vector(length=4, dtype=dtype)
-    branch_type = wp.types.vector(length=2, dtype=dtype)
 
     @wp.func
     def linear(c: dtype, a: dtype) -> dtype:
@@ -111,14 +105,27 @@ def stationary(dtype, dim):
                     else:
                         l, u = bisect(branch, l, u, True)
                     t = dtype(0.5) * l + dtype(0.5) * u
-                    # Accumulate the stationary value once in binary64.
-                    # R combines two rounded terms of opposite sign.
-                    tw = wp.float64(t)
-                    gw, aw, cw = wp.float64(slope), wp.float64(au), wp.float64(c)
-                    hw = aw * tw + gw
-                    d = tw * hw
-                    r = wide_ratio(cw, d, cw + d)
-                    upper = dtype(wp.exp(cw) * aw + (r * hw) * hw)
+                    h = fma(au, t, slope)
+                    d = t * h
+                    if wp.abs(d) <= dtype(4):
+                        # E2(d)=(2*E2(d/2)+E1(d/2)²)/4. Two doublings
+                        # keep the Taylor evaluation at |d/4| <= 1.
+                        x = dtype(0.25) * d
+                        b = series2(x)
+                        for i in range(2):
+                            e1 = fma(x, b, dtype(1))
+                            b = fma(dtype(0.25) * e1, e1, dtype(0.5) * b)
+                            x = dtype(2) * x
+                        square = upper_fma(h, h, dtype(0))
+                        upper = upper_fma(wp.exp(c), upper_fma(square, b, au), dtype(0))
+                    else:
+                        decay = wp.exp(-wp.abs(d))
+                        weight = wp.where(d > dtype(0), decay, dtype(1))
+                        gt = slope * t
+                        change = wp.copysign(dtype(1) - decay, d)
+                        remainder = fma(-weight, gt, change) - weight * fma(slope, t, -gt)
+                        scale = wp.exp(dtype(0.5) * wp.max(c, fma(t, h, c)))
+                        upper = divide(remainder * scale, t) * divide(scale, t)
                     # On the increasing arm the largest argument is at u.
                     # Bound half |R''| times the squared bracket radius.
                     radius = wp.max(t - l, u - t)
