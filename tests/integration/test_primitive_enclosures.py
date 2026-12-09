@@ -601,7 +601,7 @@ def test_invalid_domain_lanes_are_nan(case, dtype, degree, backend, representati
             jnp.float32, 1, "warp", storage, name, storage is not None,
             id=f"{name}-float32-1-warp-{label}", marks=pytest.mark.warp,
         )
-        for name in _COMPOSITION["sharp_scalar"]
+        for name in _COMPOSITION["sharp_scalar"] + _COMPOSITION["warp_sharp_providers"]
         for storage, label in ((None, "None"), (MidpointRadius, "MidpointRadius"))
     ],
 )
@@ -612,6 +612,9 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
     from jnp_bounds.types import MixedIntervalPolynomial
     from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
 
+    implementation_case = primitive
+    primitive, separator, _ = implementation_case.partition("/")
+    providers = {primitive: implementation_case} if separator else None
     spec = PRIMITIVES[primitive]
     profiles = _COMPOSITION["primitives"]
     profile = _COMPOSITION | profiles.get(spec.primitive, {}) | profiles.get(primitive, {})
@@ -636,6 +639,7 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
             region,
             composition_algorithm="specialized",
             composition_implementation=implementation,
+            providers=providers,
         )
         return arithmetic.get_elementwise_fun(spec.primitive, params=spec.params)(inner, actual)
 

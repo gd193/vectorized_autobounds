@@ -73,7 +73,7 @@ def layout(dtype, dim, degree):
         offset: interval
         V: interval
         U: interval
-        natural_range: interval
+        restriction: interval
 
     return Layout(
         real,
@@ -170,10 +170,16 @@ def parts(dtype, dim, degree, *, supplied_range):
         v = add(interval(r[0], r[0]), offset)
         u = evaluate(r, a, lo, hi, offset, v)
         natural_range = u
+        # Only endpoints tightened by the caller introduce clipping levels.
+        restriction = interval(dtype(-wp.inf), dtype(wp.inf))
         if wp.static(supplied_range):
             if admitted[0] != dtype(-wp.inf) or admitted[1] != dtype(wp.inf):
                 u = intersect(u, admitted)
-        return prepared(r, a, lo, hi, offset, v, u, natural_range)
+                restriction = interval(
+                    wp.where(u[0] <= natural_range[0], dtype(-wp.inf), u[0]),
+                    wp.where(u[1] >= natural_range[1], dtype(wp.inf), u[1]),
+                )
+        return prepared(r, a, lo, hi, offset, v, u, restriction)
 
     return prepare
 

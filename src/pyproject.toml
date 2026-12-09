@@ -29,3 +29,6 @@ test = ["pytest>=9", "pytest-xdist", "mpmath", "sympy", "equinox"]
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["jnp_bounds*"]
+
+[tool.setuptools.package-data]
+"jnp_bounds.warp_kernels.primitives.swish" = ["stationary.inc"]

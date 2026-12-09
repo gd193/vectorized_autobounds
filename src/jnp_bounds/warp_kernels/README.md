@@ -69,6 +69,11 @@ improve the requested bound, retaining the separator bracket for a possible
 left-arm pair. Their stationary search reuses the candidate hull’s lower- and
 upper-level intersections for each quadratic endpoint branch.
 
+For float32 scalar quadratic Swish, select `providers={"swish": "swish/sharp"}`
+with `composition_implementation="warp"` and `composition_algorithm="specialized"`.
+Its stationary search includes both quadratic coefficient endpoints, the Swish
+minimum, and supplied-range cuts. Other quadratic layouts use the path transfer.
+
 Composition launches support monomial inputs in dimensions 1–3. One builder
 reads the inputs into registers, applies an affine epilogue when requested,
 calls the composition, and writes the enclosure. The caller can request the

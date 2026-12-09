@@ -28,22 +28,21 @@ from jnp_bounds.warp_kernels.common.scalar_enclosures import (
     stored_neighbors,
     turning_point_range_function,
 )
-from jnp_bounds.warp_kernels.common.scalar_math import logistic_tail
 from jnp_bounds.warp_kernels.primitives.sigmoid.enclosures import SIGMOID
 
 sigmoid_ratio = bound_in_setup("sigmoid_ratio")  # R_sigmoid,D
 sigmoid_below = bound_in_setup("sigmoid_below")  # R_sigmoid,D-1 for D > 1
 sigmoid_native = bound_in_setup("sigmoid_native")
 TOP = bound_in_setup("TOP")
+native_div = bound_in_setup("native_div")
 native_mul = bound_in_setup("native_mul")
 native_add = bound_in_setup("native_add")
 
 
 def sigmoid_value(x0: Real, x: Real) -> Interval:
     """R_sigmoid,0 = sigmoid(x), from exp(-|x|) so neither tail cancels."""
-    s, e = logistic_tail(x)
-    if x >= Real(0):
-        s = Real(1) / (Real(1) + e)
+    e = wp.exp(-wp.abs(x))
+    s = native_div(wp.where(x >= Real(0), Real(1), e), Real(1) + e)
     pad = Real(wp.static(source._K_SWISH_SIGMOID * EPS)) * s + Real(wp.static(GUARD))
     return Interval(s - pad, s + pad)
 
@@ -90,13 +89,14 @@ def native(c: Real):
 
 
 def setup(dtype, degree):
-    native_mul, native_add, _, _ = native_jax(dtype)
+    native_mul, native_add, native_div, _ = native_jax(dtype)
     sigmoid = SIGMOID.functions(dtype, degree)
     return {
         "sigmoid_ratio": sigmoid["ratio"],
         # Bound for every degree; D = 1 uses sigmoid_value instead.
         "sigmoid_below": SIGMOID.ratio(dtype, max(degree - 1, 1)),
         "sigmoid_native": sigmoid["native"],
+        "native_div": native_div,
         "native_mul": native_mul,
         "native_add": native_add,
     }
@@ -153,3 +153,31 @@ def secant_range_function(dtype: type) -> wp.Function:
     from ...composition.hooks import bounded_gate_secant_range_function
 
     return bounded_gate_secant_range_function(dtype, 0.25)
+
+
+def value_range(dtype):
+    """Image on the admitted interval, including Swish's unique minimum."""
+    from ...common.interval_arithmetic import corrected_interval_arithmetic
+    from ...common.types import dtype_to_vec2_map
+
+    interval = dtype_to_vec2_map[dtype]
+    gate = SWISH.functions(dtype, 1)["sigmoid_value"]
+    _, _, point, *_ = corrected_interval_arithmetic(dtype)
+    minimum_lo, minimum_hi = stored_neighbors(source._SWISH_MINIMUM, dtype)
+
+    @wp.func
+    def endpoint(x: dtype):
+        if wp.isinf(x):
+            return interval(wp.max(x, dtype(0)))
+        return point(gate(x, x), x)
+
+    @wp.func
+    def image(region: interval):
+        left, right = endpoint(region[0]), endpoint(region[1])
+        low = wp.min(left[0], right[0])
+        if region[0] <= dtype(minimum_hi) and region[1] >= dtype(minimum_lo):
+            # At the critical point m, SiLU(m) = m + 1.
+            low = wp.min(low, dtype(minimum_lo) + dtype(1))
+        return interval(low, wp.max(left[1], right[1]))
+
+    return image

@@ -634,6 +634,7 @@ ratio_points = [[1.0, 0.0], [1.0, -1.0], [0.0, 1.0], [0.0, 0.0], [-1.0, -2.0], [
 # Degree-2 composition quotients against the mathematical reference.
 # Compare explicit generic composition with the registered specializations.
 [quadratic_composition]
+warp_sharp_providers = ["swish/sharp"]
 sharp_scalar = ["softplus", "exp", "sigmoid", "tanh", "log", "reciprocal", "pow_m1", "sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m5_2", "pow_third", "pow_2", "pow_3", "ipow_2", "ipow_7", "ipow_m2"]
 cases = ["softplus", "tanh", "sigmoid", "sin", "cos", "swish", "gelu", "exp", "log", "reciprocal", "pow_m1", "sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m5_2", "pow_third", "pow_2", "pow_3", "ipow_2", "ipow_7", "ipow_m2"]
 centers = [-120.0, -100.0, -40.0, -2.0, 0.0, 2.0, 40.0, 100.0, 120.0]

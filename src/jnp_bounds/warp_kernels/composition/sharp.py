@@ -220,7 +220,7 @@ def transfer_function(
         al, au = p.a[0], p.a[1]
         if not (al <= au and lo <= dtype(0) and dtype(0) <= hi and yl <= c and c <= yu):
             return top(dtype(wp.nan))
-        clip = yl > p.natural_range[0] or yu < p.natural_range[1]
+        clip = p.restriction[0] != dtype(-wp.inf) or p.restriction[1] != dtype(wp.inf)
         scale = dtype(wp.static(argument_scale))
         c, g, al, au, yl, yu = c * scale, g * scale, al * scale, au * scale, yl * scale, yu * scale
         if not check_domain(c, yl, yu):

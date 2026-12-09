@@ -240,6 +240,12 @@ register(
     Provider("swish", "swish", swish.IMPLEMENTATION, _warp("swish"), rules.QUADRATIC_PATH),
     default=True,
 )
+register(
+    Provider(
+        "swish", "swish/sharp", warp=_warp("swish", "sharp_implementation"),
+        compositions=rules.SWISH_SHARP,
+    )
+)
 register(Provider("pow", "pow", power.IMPLEMENTATION, _warp("pow"), rules.POWER), default=True)
 register(
     Provider(

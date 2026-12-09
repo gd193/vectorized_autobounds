@@ -10,6 +10,10 @@ QUADRATIC_PATH = (Rule(2, PATH),)
 SHARP_SCALAR = CompositionFactory(jax_math.sharp_scalar, hook="stationary")
 
 SHARP_SCALAR_PATH = (Rule(2, SHARP_SCALAR, (1,)), Rule(2, PATH))
+SWISH_SHARP = (
+    Rule(2, SHARP_SCALAR, (1,), when=lambda dtype, _: dtype.name == "float32"),
+    *QUADRATIC_PATH,
+)
 LOG = (
     Rule(2, SHARP_SCALAR, (1,)),
     Rule(2, CompositionFactory(jax_math.log, hook="path", candidates=("centered",))),

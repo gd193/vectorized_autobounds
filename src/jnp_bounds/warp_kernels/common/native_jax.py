@@ -22,6 +22,8 @@ from functools import cache
 
 import warp as wp
 
+from .scalar_math import fast_divide_f32
+
 
 @cache
 def native_jax(dtype: type) -> tuple:
@@ -47,15 +49,6 @@ def native_jax(dtype: type) -> tuple:
             #endif
             """)
         def add(a: wp.float32, b: wp.float32) -> wp.float32: ...
-
-        @wp.func_native("""
-            #ifdef __CUDA_ARCH__
-            return __fdividef(a, b);
-            #else
-            return a / b;
-            #endif
-            """)
-        def div(a: wp.float32, b: wp.float32) -> wp.float32: ...
 
         @wp.func_native("""
             #ifdef __CUDA_ARCH__
@@ -89,7 +82,7 @@ def native_jax(dtype: type) -> tuple:
             """)
         def tanh(x: wp.float32) -> wp.float32: ...
 
-        return mul, add, div, tanh
+        return mul, add, fast_divide_f32, tanh
 
     @wp.func_native("""
         #ifdef __CUDA_ARCH__
