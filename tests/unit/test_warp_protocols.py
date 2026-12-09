@@ -28,7 +28,7 @@ from jnp_bounds.warp_kernels import (
 from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, enclosure_type
 from tests._helpers import assert_close, warp_plan
-from tests._primitive_cases import check_scalar_degrees, scalar_groups
+from tests._primitive_cases import check_scalar_degrees, scalar_groups, settings
 from tests._primitive_references import PRIMITIVES
 
 pytestmark = pytest.mark.warp
@@ -157,12 +157,15 @@ def verified_compositions():
         (name, backend)
         for name, ref in PRIMITIVES.items()
         for backend in sorted(catalog.get(ref.primitive).backends)
-    ],
+    ] + [(name, "warp") for name in settings()["quadratic_composition"]["warp_sharp_providers"]],
 )
 def test_registered_composition_signatures(case, backend, verified_compositions):
+    provider_id = case if "/" in case else None
+    case = case.partition("/")[0]
     reference = PRIMITIVES[case]
     primitive, params = reference.primitive, reference.params
-    provider = catalog.get(primitive)
+    provider = catalog.get(primitive, provider_id)
+    providers = ((primitive, provider.id),)
     warp = backend == "warp"
     specs = (catalog.warp_implementation(provider) if warp else provider.jax).enclosures
     check_scalar_degrees(scalar_groups(), case, backend, specs)
@@ -172,7 +175,7 @@ def test_registered_composition_signatures(case, backend, verified_compositions)
         for dim, stored_dtype, algorithm in product((1, 2, 3), spec.dtypes, dispatch.ALGORITHMS):
             dtype = wp.dtype_to_jax(stored_dtype) if warp else stored_dtype
             inner = _layout_polynomial(spec.degree, dim, dtype)
-            selection = dispatch.Selection(spec.degree, dim, algorithm, backend)
+            selection = dispatch.Selection(spec.degree, dim, algorithm, backend, providers)
             plan = dispatch.plan(primitive, inner, selection, params)
             composition = plan.composition
             key = (provider, backend, composition.factory)

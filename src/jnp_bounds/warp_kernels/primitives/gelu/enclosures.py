@@ -47,44 +47,52 @@ _ERFC_F32 = """
     #define NJ_ADD(a, b) ((a) + (b))
     #define NJ_DIV(a, b) ((a) / (b))
     #endif
+// Keep the XLA polynomial temporaries local across the three image/prefix calls.
+struct NativeErfc {
+  static WP_NOINLINE float eval(float y) {
     float a = fabsf(y);
     float x2 = NJ_MUL(y, y);
-    float p = NJ_ADD(NJ_MUL(x2, 7.85386146e-05f), -0.000801019371f);
-    p = NJ_ADD(NJ_MUL(p, x2), 0.00518832775f);
-    p = NJ_ADD(NJ_MUL(p, x2), -0.0268538129f);
-    p = NJ_ADD(NJ_MUL(p, x2), 0.112835854f);
-    p = NJ_ADD(NJ_MUL(p, x2), -0.37612626f);
-    p = NJ_ADD(NJ_MUL(p, x2), 1.12837911f);
-    float small = NJ_ADD(1.0f, -NJ_MUL(y, p));
+    if (a < 1.f) {
+      float p = NJ_ADD(NJ_MUL(x2, 7.85386146e-05f), -0.000801019371f);
+      p = NJ_ADD(NJ_MUL(p, x2), 0.00518832775f);
+      p = NJ_ADD(NJ_MUL(p, x2), -0.0268538129f);
+      p = NJ_ADD(NJ_MUL(p, x2), 0.112835854f);
+      p = NJ_ADD(NJ_MUL(p, x2), -0.37612626f);
+      p = NJ_ADD(NJ_MUL(p, x2), 1.12837911f);
+      return NJ_ADD(1.0f, -NJ_MUL(y, p));
+    }
     float n = -x2;
     float ea = NJ_MUL(expf(n), NJ_DIV(1.0f, a));
     float q = NJ_DIV(1.0f, x2);
     float r;
     if (a < 2.0f) {
-        r = NJ_ADD(NJ_MUL(q, 0.0232682f), -0.138703942f);
-        r = NJ_ADD(NJ_MUL(r, q), 0.368742466f);
-        r = NJ_ADD(NJ_MUL(r, q), -0.582473278f);
-        r = NJ_ADD(NJ_MUL(r, q), 0.621000469f);
-        r = NJ_ADD(NJ_MUL(r, q), -0.494451523f);
-        r = NJ_ADD(NJ_MUL(r, q), 0.340488f);
-        r = NJ_ADD(NJ_MUL(r, q), -0.274112701f);
-        r = NJ_ADD(NJ_MUL(r, q), 0.563825965f);
+      r = NJ_ADD(NJ_MUL(q, 0.0232682f), -0.138703942f);
+      r = NJ_ADD(NJ_MUL(r, q), 0.368742466f);
+      r = NJ_ADD(NJ_MUL(r, q), -0.582473278f);
+      r = NJ_ADD(NJ_MUL(r, q), 0.621000469f);
+      r = NJ_ADD(NJ_MUL(r, q), -0.494451523f);
+      r = NJ_ADD(NJ_MUL(r, q), 0.340488f);
+      r = NJ_ADD(NJ_MUL(r, q), -0.274112701f);
+      r = NJ_ADD(NJ_MUL(r, q), 0.563825965f);
     } else {
-        r = NJ_ADD(NJ_MUL(q, -10.477664f), 12.9772f);
-        r = NJ_ADD(NJ_MUL(r, q), -7.49551868f);
-        r = NJ_ADD(NJ_MUL(r, q), 2.92101908f);
-        r = NJ_ADD(NJ_MUL(r, q), -1.01526523f);
-        r = NJ_ADD(NJ_MUL(r, q), 0.42184633f);
-        r = NJ_ADD(NJ_MUL(r, q), -0.282076746f);
-        r = NJ_ADD(NJ_MUL(r, q), 0.564189494f);
+      r = NJ_ADD(NJ_MUL(q, -10.477664f), 12.9772f);
+      r = NJ_ADD(NJ_MUL(r, q), -7.49551868f);
+      r = NJ_ADD(NJ_MUL(r, q), 2.92101908f);
+      r = NJ_ADD(NJ_MUL(r, q), -1.01526523f);
+      r = NJ_ADD(NJ_MUL(r, q), 0.42184633f);
+      r = NJ_ADD(NJ_MUL(r, q), -0.282076746f);
+      r = NJ_ADD(NJ_MUL(r, q), 0.564189494f);
     }
     r = NJ_MUL(ea, r);
     r = n < -88.7228394f ? 0.0f : r;
     r = y < 0.0f ? NJ_ADD(2.0f, -r) : r;
+    return r;
+  }
+};
+return NativeErfc::eval(y);
     #undef NJ_MUL
     #undef NJ_ADD
     #undef NJ_DIV
-    return a < 1.0f ? small : r;
 """
 
 _ERFC_F64 = """
@@ -407,3 +415,35 @@ def secant_range_function(dtype: type) -> wp.Function:
 
     # The shared peak constant is above Phi'(0) in both supported dtypes.
     return bounded_gate_secant_range_function(dtype, source._GELU_HESSIAN_PEAK)
+
+
+def value_range(dtype):
+    """Image of exact GELU on the admitted interval, including its unique minimum."""
+    from ...common.scalar_enclosures import stored_neighbors
+    from ...common.types import dtype_to_vec2_map
+
+    info = np.finfo(numpy_dtype(dtype))
+    roundoff, tiny = float(2 * info.eps), float(info.tiny)
+    interval = dtype_to_vec2_map[dtype]
+    tail_bound = GELU.functions(dtype, 1)["tail"]
+    minimum_lo, minimum_hi = stored_neighbors(source._GELU_MINIMUM, dtype)
+    minimum_value, _ = stored_neighbors(source._GELU_MINIMUM_VALUE, dtype)
+
+    @wp.func
+    def endpoint(x: dtype):
+        if wp.isinf(x):
+            return interval(wp.max(x, dtype(0)))
+        q, err = tail_bound(x)
+        v = x * wp.where(x > dtype(0), dtype(1) - q, q)
+        pad = wp.abs(x) * err + dtype(roundoff) * wp.abs(v) + dtype(tiny)
+        return interval(v - pad, v + pad)
+
+    @wp.func
+    def image(y: interval):
+        left, right = endpoint(y[0]), endpoint(y[1])
+        low = wp.min(left[0], right[0])
+        if y[0] <= dtype(minimum_hi) and y[1] >= dtype(minimum_lo):
+            low = wp.min(low, dtype(minimum_value))
+        return interval(low, wp.max(left[1], right[1]))
+
+    return image

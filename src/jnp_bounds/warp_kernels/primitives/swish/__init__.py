@@ -20,9 +20,10 @@ def implementation():
 
 def sharp_implementation():
     """Add the scalar float32 stationary search to the Swish path provider."""
-    from dataclasses import replace
+    from jnp_bounds.primitive_constants import swish as constants
+    from ...composition.gate_stationary import sharp_gate
 
-    from .stationary import stationary
-
-    base = implementation()
-    return replace(base, hooks=replace(base.hooks, stationary=stationary), value_range=value_range)
+    return sharp_gate(
+        implementation(), value_range, __file__,
+        constants._SWISH_A, constants._SWISH_B, constants._SWISH_MINIMUM, 12,
+    )

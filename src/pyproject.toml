@@ -32,3 +32,5 @@ include = ["jnp_bounds*"]
 
 [tool.setuptools.package-data]
 "jnp_bounds.warp_kernels.primitives.swish" = ["stationary.inc"]
+"jnp_bounds.warp_kernels.primitives.gelu" = ["stationary.inc"]
+"jnp_bounds.warp_kernels.composition" = ["gate_stationary.inc"]

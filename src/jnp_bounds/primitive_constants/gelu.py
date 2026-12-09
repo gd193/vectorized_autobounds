@@ -52,6 +52,7 @@ _GELU_SLOPE_PEAK = 1.1289041451851547
 _GELU_SLOPE_TROUGH = -0.12890414518515478
 # Zero of Phi(y) + y*phi(y), rounded from a high-precision root.
 _GELU_MINIMUM = -0.7517915246935645
+_GELU_MINIMUM_VALUE = -0.16997120747990366  # m*Phi(m) at this root
 
 # Degree 2: zeros of f''' = x*(x**2 - 4)*phi are 0 and +/- 2. f''/2 peaks at
 # phi(0) = 1/sqrt(2*pi) at 0 and has minimum -phi(2) at +/- 2. f'' is even and
