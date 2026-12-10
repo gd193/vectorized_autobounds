@@ -11,7 +11,12 @@ warp_kernels/
 ├── registry.py               # binds catalog providers to device functions, cached
 ├── orchestration.py          # composition, product, range, enclosure and root launchers
 ├── composition/              # register compositions and mathematical helpers
+│   ├── stationary.py        # binds scalar quadratic native searches
+│   └── native/*.h           # shared gate stationary search
 ├── common/
+│   ├── headers.py            # package-local native include dependencies
+│   ├── trigonometry.py       # register-local sine and cosine
+│   ├── native/*.h            # stationary search and trigonometry helpers
 │   ├── composition.py        # register-local multiply/reduce
 │   ├── degree_reduction.py   # monomial factoring, polynomial box range
 │   ├── polynomial_roots.py   # ray restriction, real roots and radius solvers
@@ -28,6 +33,7 @@ warp_kernels/
 │       ├── enclosures.py     # layout-normalizing readers, region reader, writer
 │       └── intervals.py      # native interval storage codecs
 └── primitives/
+    ├── {gelu,sin,swish}/native/*.h  # primitive-specific stationary searches
     ├── softplus/
     │   ├── enclosures.py      # degree 1–3 scalar formulas
     │   ├── numerics.py        # shared transcendental/secant helpers

@@ -1,5 +1,7 @@
 # Autobounds tracer design
 
+Historical plan for the completed tracer refactor.
+
 Design baseline: main at `07f1543`, inspected with JAX 0.11.0 on CPU.
 The problem table and source anchors below describe that pre-refactor baseline.
 
@@ -212,7 +214,7 @@ Long aggregate GPU runs intermittently stalled in XLA
 the baseline. All focused cases passed when remaining IDs were run in small
 subprocess groups with per-case coverage tracked; an uninterrupted aggregate
 pass is not claimed. Logs and coverage are in
-`/local00/bioinf/volkmann/autobounds-refactor/gpu/`.
+`autobounds-refactor/gpu/`.
 
 The wider public-bound integration checks also expose existing numerical
 limitations in depth-eight float64 Softplus chains at center 20. Against the
@@ -275,8 +277,8 @@ from the table; instrumented and ordinary runs have identical coefficients and
 StableHLO.
 
 Temporary harnesses, JSON measurements, coefficient arrays, StableHLO and logs
-are retained on gorilla under
-`/local00/bioinf/volkmann/autobounds-refactor/performance/`. `measure.py` and
+are retained in the external artifact archive under
+`autobounds-refactor/performance/`. `measure.py` and
 `run.sh` reproduce the workload; `normal-results/` holds ordinary trace/compile
 JAX measurements and `long-results/` holds the reported Warp measurements. These
 are diagnostic artifacts, not a new benchmark framework.
@@ -332,4 +334,4 @@ A warm-capture, CPU planning-only smoke measured 4.04 ms before and 4.22 ms
 after for 50 sin/cos equations (20-run medians). This excludes lowering,
 compilation and runtime and is not a general performance claim.
 Follow-up logs and temporary probes are under
-`/local00/bioinf/volkmann/autobounds-review-fixes/`.
+`autobounds-review-fixes/`.

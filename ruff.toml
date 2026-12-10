@@ -5,8 +5,6 @@ target-version = "py314"   # matches requires-python in src/pyproject.toml
 line-length = 100
 
 extend-exclude = [
-    "src/.venv",
-    "scratch_space",
     "diagnostics",
     "testing_notebooks",
     "algo_papers",
@@ -53,7 +51,7 @@ ignore = [
 "src/jnp_bounds/utils/types.py" = ["F821", "F722"]
 # Warp kernels: jaxtyping/wp dtype strings, plus `wp.func` one-liner bodies.
 "src/jnp_bounds/warp_kernels/**" = ["F722", "E701", "E702"]
-# `from .types import *` re-export style; unwinding it is a separate refactor.
+# These numerical modules import shared names with `from jnp_bounds.types import *`.
 "src/jnp_bounds/interval_arithmetic.py" = ["F403", "F405"]
 "src/jnp_bounds/mixed_polynomials_arithmetic.py" = ["F403", "F405"]
 "src/jnp_bounds/intermediate_enclosures.py" = ["F403", "F405"]

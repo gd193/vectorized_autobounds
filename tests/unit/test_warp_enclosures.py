@@ -7,8 +7,6 @@ import warp as wp
 pytestmark = pytest.mark.warp
 
 
-
-
 def _build_launcher(wp_dtype, degree):
     from jnp_bounds.warp_kernels import build_enclosure_kernel
 

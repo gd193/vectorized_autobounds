@@ -1,11 +1,12 @@
 # Primitive migration: formulas and implementation boundaries
 
-Status: proposed mathematical specification, 2026-10-16. This document covers
+Historical formula proposal for the completed provider migration (2026-10-16 baseline).
+See the [provider catalog](../src/jnp_bounds/primitives/catalog.py) for implemented coverage. This document covers
 `exp`, `log`, `pow` (including `sqrt`, `rsqrt`, and `cbrt`), `swish`/SiLU,
 `gelu`, `abs`, `relu`, `leaky_relu`, and `hard_silu`. Softplus, sigmoid, and
 tanh already have providers and are outside this migration's formula scope.
-The current worktree also contains an `exp` provider scaffold, registered for
-degrees 1–3, whose numerical helpers still raise `NotImplementedError`.
+At the time of the proposal, the worktree contained an `exp` provider scaffold, registered for
+degrees 1–3, whose numerical helpers still raised `NotImplementedError`.
 Registration alone does not mean that migration is complete.
 
 The intended first targets are degrees 1–3, float32 and float64. Unsupported

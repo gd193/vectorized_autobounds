@@ -16,9 +16,7 @@
 
     // files to ignore can be added here if needed
     "exclude": [
-        "src/.venv",
         "diagnostics",
-        "scratch_space",
         "**.ipynb"
     ],
 

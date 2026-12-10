@@ -8,14 +8,13 @@ lost through successive matrix layers remains a separate problem.
 
 ## Implemented coverage and remaining work
 
-Here `d` is polynomial degree and `D` is input dimension. Both f32 and f64
-select the same transfer rows from normalized layouts.
+Here `d` is polynomial degree and `D` is input dimension. The table describes default providers unless a provider ID is specified.
 
 | Degree-two family | Dimension 1 | Dimension 2 and higher |
 | --- | --- | --- |
 | exp, sigmoid, tanh | Sharp scalar | Path |
 | Softplus | Sharp scalar | Path with the convex rule in D=2–3 |
-| sin, cos, GELU, swish | Path | Path |
+| sin, cos, exact GELU, swish | Path by default. Warp f32 also supports `sin/sharp`, `cos/sharp`, `gelu/sharp`, and `swish/sharp` for their respective primitives. | Path |
 | log | Sharp scalar | Path with the centered candidate |
 | Reciprocal (native pow, reciprocal and integer power) | Sharp scalar | Rational |
 | Other supported powers | Sharp scalar | Centered with inverse map and endpoint curvature when available |
@@ -173,12 +172,14 @@ First-miss depths depend on samples and compilation context.
 
 ## Evidence archive
 
-- [Full pre-condensation notes](/system/user/publicwork/volkmann/autobounds-composition-degree2/notes-condensation-2026-11-15/full-notes.md): derivations, assignments, reviews, prototypes, cost tables and historical results. Historical “not implemented” statements describe their dated snapshots.
-- [Current cleanup validation](/system/user/publicwork/volkmann/autobounds-composition-degree2/trim-2026-11-15/validation.json): source hashes, before/after patches and adjacent test logs.
-- [Production replay](/system/user/publicwork/volkmann/autobounds-composition-degree2/production-exp-log-2026-11-15): matched-chain measurements and reproduction script.
-- [Multivariate reciprocal derivation](/system/user/publicwork/volkmann/autobounds-composition-degree2/reciprocal-derivation-2026-11-15/report.md): rational transfer proof, prototype chain evidence and arithmetic limitations; prototype measurements are not integrated-kernel benchmarks.
-- [Reciprocal production validation](/system/user/publicwork/volkmann/autobounds-composition-degree2/production-reciprocal-2026-11-15/validation.json): fused-kernel checks, independent review, matched chain replay and outstanding numerical limitations.
-- [Independent repair review](/system/user/publicwork/volkmann/autobounds-composition-degree2/astra-failure-mode-2026-11-15/independent_review/report.md): exact-real assumptions and numerical limitations. The original requested Argon derivation review did not run because of a provider tool-schema error; Astra reviews do not substitute for it.
+Paths below are relative to the external `autobounds-composition-degree2` artifact archive.
+
+- Full pre-condensation notes (`notes-condensation-2026-11-15/full-notes.md`): derivations, assignments, reviews, prototypes, cost tables and historical results. Historical “not implemented” statements describe their dated snapshots.
+- Current cleanup validation (`trim-2026-11-15/validation.json`): source hashes, before/after patches and adjacent test logs.
+- Production replay (`production-exp-log-2026-11-15`): matched-chain measurements and reproduction script.
+- Multivariate reciprocal derivation (`reciprocal-derivation-2026-11-15/report.md`): rational transfer proof, prototype chain evidence and arithmetic limitations; prototype measurements are not integrated-kernel benchmarks.
+- Reciprocal production validation (`production-reciprocal-2026-11-15/validation.json`): fused-kernel checks, independent review, matched chain replay and outstanding numerical limitations.
+- Independent repair review (`astra-failure-mode-2026-11-15/independent_review/report.md`): exact-real assumptions and numerical limitations. The original requested Argon derivation review did not run because of a provider tool-schema error; Astra reviews do not substitute for it.
 
 Replays must set `PYTHONPATH` to this checkout's `src`; the environment's editable
 install can resolve an older checkout. Preserve the distinction between setup,
@@ -218,7 +219,7 @@ For `P(z)=3+5z+8z²` on `[-1,1]` and supplied range `[71/32,16]`,
 intersecting the polynomial range and then taking the hull with the center
 gave about 0.4953× the width of the old JAX hull policy. Both backends now use the
 intersection policy; the duplicate `softplus_cheap` selector was folded into
-`specialized`. [Ablation evidence](/system/user/volkmann/.claude/plans/composition-redesign-evidence.md)
+`specialized`.
 
 
 ### Candidate selection

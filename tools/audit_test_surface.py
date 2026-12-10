@@ -16,7 +16,7 @@ symbols exercised only indirectly.
 
 Usage:
     python tools/audit_test_surface.py
-    python tools/audit_test_surface.py --src src/jnp_bounds --tests tests/unit tests/property
+    python tools/audit_test_surface.py --src src/jnp_bounds --tests tests/unit
     python tools/audit_test_surface.py --include-methods --json
 
 Exit code is 1 when unreferenced public symbols are found, 0 otherwise.

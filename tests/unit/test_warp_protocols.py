@@ -582,13 +582,11 @@ class ReflectedBackend:
         )
 
 
-ia.register_interval_backend(ReflectedStorage, ReflectedBackend())
-
-
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_registered_storage_composes_without_primitive_changes(dtype):
+def test_registered_storage_composes_without_primitive_changes(dtype, monkeypatch):
     from jnp_bounds.warp_kernels import compose_enclosure
 
+    monkeypatch.setitem(ia._BACKENDS, ReflectedStorage, ReflectedBackend())
     real = jnp.array([[0.3, -2.0], [1.0, -0.2]], dtype=dtype)
     lower = jnp.array([[-0.2, -0.1]], dtype=dtype)
     upper = jnp.array([[0.3, 0.2]], dtype=dtype)
@@ -1263,10 +1261,6 @@ def test_array_io_caches_each_direction_and_handles_stacked_launches(contiguous)
         dst = wp.empty(values.T.shape, dtype=dtype, device="cpu").transpose()
     wp.launch(copy, 2 * batch, inputs=[src], outputs=[dst], device="cpu")
     np.testing.assert_array_equal(dst.numpy(), values)
-
-
-
-
 
 
 @pytest.mark.parametrize(

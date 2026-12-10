@@ -6,8 +6,7 @@ import numpy as np
 
 _T_SERIES = 1.0
 
-# Minimax coefficients for the order-2 tails, fitted offline by
-# scratch_space/remez.py and pasted here as literals. One set per dtype: float32
+# Minimax coefficients for the order-2 tails, fitted offline for each dtype. Float32
 # coefficients cannot beat their own 6e-8 rounding, so a float64-grade table
 # there is nine dead digits and twice the Horner length (A 12 -> 6, B 24 -> 12).
 # Taylor would need degree 230 for B on this range; that gap is why the fits

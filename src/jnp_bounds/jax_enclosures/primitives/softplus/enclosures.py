@@ -27,8 +27,8 @@ make it accurate rather than merely stable:
   summed. The closed form uses 1 - s*u**2 = (1-s) + s*(1-u)*(1+u), in which
   1 - s is exact by Sterbenz for s <= 1/2 and the rest is O(t).
 * the tails of (expm1(t) - t)/t**2 and (log1p(v) - v)/v**2 are fixed-length
-  Horner chains over minimax coefficients fitted offline (scratch_space/
-  remez.py). Below |t| = _T_SERIES they also supply expm1 itself, so that path
+  Horner chains over minimax coefficients fitted offline.
+  Below |t| = _T_SERIES they also supply expm1 itself, so that path
   calls no transcendental at all beyond the single exp for s.
 
 The endpoints use Theorem 2 of Streeter & Dillon, widened by branch-specific

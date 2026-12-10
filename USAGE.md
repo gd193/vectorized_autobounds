@@ -109,8 +109,11 @@ are tracers and must not be retained outside the trace.
 `composition_implementation` selects `"jax"` (default) or `"warp"`.
 `composition_algorithm` is required: `"generic"` uses generic
 composition for every primitive. `composition_algorithm="specialized"` opts into specialized
-Softplus composition, registered activation transfers,
-and degree-two exp/log and power composition. Other supported cases use the provider's
+Softplus composition and degree-two transfers for `exp`, `log`, powers, `tanh`,
+`sigmoid`, `sin`, `cos`, exact `gelu`, and `swish`. With Warp, scalar float32
+quadratics can select stationary-candidate providers through
+`providers={"swish": "swish/sharp", "gelu": "gelu/sharp", "sin": "sin/sharp", "cos": "cos/sharp"}`.
+Omit entries to keep their default providers. Other supported cases use the provider's
 generic composition. JAX and Warp resolve the same catalog of primitives;
 unsupported providers, degrees and layouts raise explicitly. See the architecture
 guide below for the lower-level enclosure and composition interfaces.
@@ -191,8 +194,8 @@ For enclosure registration and Warp storage/composition protocols, see
   New elementwise providers inherit interpretation and batching without edits
   to those modules. See [Primitive providers](src/jnp_bounds/primitives/README.md).
 - **Representation and dtype contracts.** `IntervalRep` in `jnp_bounds.types`
-  describes interval pytrees with logical shape/dtype metadata. `Interval`,
-  `MidpointRadius` implements it; endpoints are extracted
+  describes interval pytrees with logical shape/dtype metadata. `Interval` and
+  `MidpointRadius` implement it. Endpoints are extracted
   through `interval_arithmetic`. `MixedIntervalPolynomial` requires a positive
   Python integer `dim`, including for constants in their ambient input domain.
   The dimension and basis tag are static JAX pytree metadata; coefficient arrays

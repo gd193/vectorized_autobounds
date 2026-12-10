@@ -2,7 +2,7 @@
 #
 # Layered test invocation:
 #
-#   make test-fast       — unit + property tests (target: a few minutes,
+#   make test-fast       — unit tests (target: a few minutes,
 #                          fast enough for the pre-commit / iteration loop).
 #   make test            — fast tier + integration (target: ~10 min).
 #   make test-all        — adds the e2e tier (bunny suites, ~10-20 min more).
@@ -19,11 +19,11 @@ export PYTHONPATH
 
 help:
 	@echo "Targets:"
-	@echo "  test-fast    — unit + property tests"
+	@echo "  test-fast    — unit tests"
 	@echo "  test         — fast tier + integration"
-	@echo "  test-jax     — unit + property + integration, excluding Warp and MLP tests"
+	@echo "  test-jax     — unit + integration, excluding Warp and MLP tests"
 	@echo "  test-warp    — Warp-marked unit + integration tests, excluding MLP tests"
-	@echo "  test-mlp     — dedicated JAX and Warp MLP integration tests"
+	@echo "  test-mlp     — sampled MLP containment with generic JAX composition"
 	@echo "  test-all     — full suite (fast + integration + e2e)"
 	@echo "  lint         — Ruff and clang-tidy"
 	@echo "  lint-fix     — ruff check --fix (safe fixes only)"
@@ -36,13 +36,13 @@ help:
 	@echo "  diagnostics/ — diagnostic scripts"
 
 test-fast:
-	$(PYTEST) tests/unit tests/property $(PYTEST_ARGS)
+	$(PYTEST) tests/unit $(PYTEST_ARGS)
 
 test:
-	$(PYTEST) tests/unit tests/property tests/integration $(PYTEST_ARGS)
+	$(PYTEST) tests/unit tests/integration $(PYTEST_ARGS)
 
 test-jax:
-	$(PYTEST) tests/unit tests/property tests/integration -m "not warp and not mlp" $(PYTEST_ARGS)
+	$(PYTEST) tests/unit tests/integration -m "not warp and not mlp" $(PYTEST_ARGS)
 
 test-warp:
 	$(PYTEST) tests/unit tests/integration \
@@ -79,3 +79,4 @@ check-cpp: lint-cpp format-check-cpp typecheck-cpp
 clean:
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
 	find . -type d -name .pytest_cache -exec rm -rf {} + 2>/dev/null || true
+	rm -rf .ruff_cache src/jnp_bounds.egg-info

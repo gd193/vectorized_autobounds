@@ -4,6 +4,8 @@
 primitives/
 ├── catalog.py    # providers: (primitive, id) -> JAX and/or Warp implementation
 ├── bindings.py   # JAX primitives and composite functions -> catalog primitive
+├── composition.py       # shared composition types and layout metadata
+├── composition_rules.py # built-in registrations and capability predicates
 └── dispatch.py   # Selection -> CompositionPlan, before tracing
 ```
 

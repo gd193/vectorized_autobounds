@@ -2,8 +2,8 @@
 
 GPU pinning: the test suite assumes a single device — multi-GPU JAX
 can split work across devices, which makes per-element ulp tolerances
-unstable across runs. Pinning runs all tiers (unit, property,
-integration, e2e) on the same physical GPU.
+unstable across runs. Pinning runs all tiers (unit, integration, e2e) on the same
+physical GPU.
 
 Set at module import time so it lands before any `import jax` in test
 modules (pytest imports conftest before collecting tests). Honors a
@@ -12,6 +12,7 @@ caller-set CUDA_VISIBLE_DEVICES; otherwise pins to GPU 0.
 
 import os
 import re
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -21,7 +22,8 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 # Persistent XLA compilation cache, keyed by HLO: repeated runs and xdist workers
 # reuse compiled programs, including the small per-shape ones of eager dispatch.
 os.environ.setdefault(
-    "JAX_COMPILATION_CACHE_DIR", str(Path.home() / ".cache" / "jnp_bounds" / "jax")
+    "JAX_COMPILATION_CACHE_DIR",
+    str(Path(tempfile.gettempdir()) / f"jnp_bounds-jax-cache-{os.getuid()}"),
 )
 os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
 os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "0")

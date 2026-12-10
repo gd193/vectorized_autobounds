@@ -35,6 +35,14 @@ DEFAULT_REQUIRED = {
 # files that legitimately don't carry a numeric matrix (mechanics-only)
 SKIP_FILES = {
     "test_cache_system.py",
+    "test_combinatorial_helpers.py",
+    "test_containment_policy.py",
+    "test_primitive_cases.py",
+    "test_primitive_catalog.py",
+    "test_primitive_references.py",
+    "test_soundness_guards.py",
+    "test_tracing.py",
+    "test_warp_protocols.py",
     "test_dim_degree_coefficients.py",
     "test_precision_mode_validation.py",
     "conftest.py",

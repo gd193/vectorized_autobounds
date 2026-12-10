@@ -1,6 +1,9 @@
 # Sine and cosine: scalar enclosures and composition
 
-Status: degrees 1–3 are implemented in JAX and Warp, float32/float64.
+Historical plan for the completed sine and cosine rollout. Current provider selection is
+documented in [USAGE.md](../USAGE.md#composition-backends).
+
+The rollout added degrees 1–3 in JAX and Warp for float32 and float64.
 Degrees 1 and 3 use generic composition; degree 2 retains its quadratic
 transfer. Coefficients below the requested degree stay fixed; only the top
 degree has interval coefficients. Subnormal work remains separate.
