@@ -14,6 +14,33 @@ from .arrays import _contiguous_2d_store, array_reader, array_writer
 from .intervals import interval_codec
 
 
+def elemental_io(dtype, degree, representation):
+    """I/O for flat elemental inputs and coefficient-major, unbatched outputs."""
+    return _elemental_io(as_warp_dtype(dtype), int(degree), interval_codec(representation).representation)
+
+
+@cache
+def _elemental_io(dtype, degree, representation):
+    codec = interval_codec(representation)
+    unpack, pack = codec.unpack(dtype), codec.coefficient_pack(dtype, 0)
+    interval = dtype_to_vec2_map[dtype]
+    arr, matrix = wp.array(dtype=dtype), wp.array2d(dtype=dtype)
+
+    @wp.func
+    def read(center: arr, lower: arr, upper: arr, tid: wp.int32):
+        return center[tid], unpack(interval(lower[tid], upper[tid]))
+
+    @wp.func
+    def write(real: matrix, lower: matrix, upper: matrix, fixed: Any, top: interval, tid: wp.int32):
+        value = pack(top)
+        for i in range(wp.static(degree)):
+            real[i, tid] = fixed[i]
+        lower[0, tid] = value[0]
+        upper[0, tid] = value[1]
+
+    return read, write
+
+
 def coefficient_reader(
     dtype: Any,
     stored: tuple[int, int],

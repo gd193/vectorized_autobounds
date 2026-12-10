@@ -16,13 +16,11 @@ from jnp_bounds.warp_kernels.common.io.arrays import array_reader, array_writer
 from jnp_bounds.warp_kernels.common.io.enclosures import (
     coefficient_reader,
     coefficient_writer,
+    elemental_io,
     interval_writer,
     prepared_output_addressing,
     region_reader,
     value_range_reader,
-)
-from jnp_bounds.warp_kernels.common.types import (
-    dtype_to_vec2_map,
 )
 
 from .common.io.intervals import interval_codec
@@ -482,12 +480,7 @@ def _build_enclosure_kernel(
     interval_representation: type,
     headers,
 ) -> wp.Kernel:
-    codec = interval_codec(interval_representation)
-    converted = codec.requires_conversion
-    pack: Any
-    unpack: Any
-    pack, unpack = codec.device_functions(dtype) if converted else (None, None)
-    interval = dtype_to_vec2_map[dtype]
+    read, write = elemental_io(dtype, degree, interval_representation)
     arr = wp.array(dtype=dtype)
     matrix = wp.array2d(dtype=dtype)
 
@@ -501,19 +494,9 @@ def _build_enclosure_kernel(
         top_upper: matrix,
         tid: wp.int32,
     ):
-        bounds = interval(lower[tid], upper[tid])
-        if wp.static(converted):
-            bounds = unpack(bounds)
-        outer = enclose(center[tid], bounds[0], bounds[1])
-        # Struct fields are references; take top by value, since it is rebound
-        # below and each feature of the loop binds a new enclosure.
-        top = interval(outer.top[0], outer.top[1])
-        if wp.static(converted):
-            top = pack(top)
-        for i in range(wp.static(degree)):
-            real[i, tid] = outer.fixed[i]
-        top_lower[0, tid] = top[0]
-        top_upper[0, tid] = top[1]
+        c, bounds = read(center, lower, upper, tid)
+        outer = enclose(c, bounds[0], bounds[1])
+        write(real, top_lower, top_upper, outer.fixed, outer.top, tid)
 
     return _group_kernel("enclosure_kernel", enclose_one, list(enclose_one.input_types)[:-1],
                          build_options=headers.to_build_options() if headers else None)

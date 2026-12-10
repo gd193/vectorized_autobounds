@@ -31,7 +31,6 @@ from jnp_bounds import (
 )
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.primitives import bindings, catalog, dispatch
-from jnp_bounds.primitives.composition import supports_warp_register_degree
 from jnp_bounds.types import (
     IntermediateEnclosure,
     Interval,
@@ -196,12 +195,8 @@ def taylor_bounds(
     if max_degree < 0:
         raise ValueError(max_degree)
 
-    if (
-        batched
-        and composition_implementation == "warp"
-        and not supports_warp_register_degree(max_degree)
-    ):
-        raise ValueError("Coefficient-major Warp batching requires degree 1, 2, or 3")
+    if batched:
+        dispatch.validate_batched_degree(composition_implementation, max_degree)
     providers = catalog.providers(providers)
 
     registry = bindings.snapshot()

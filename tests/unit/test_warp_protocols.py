@@ -463,6 +463,7 @@ def test_graph_fusion_delegates_eligibility_to_plan():
     assert not names & {"MidpointRadius"}
     assert not attributes & {"degree", "max_degree", "float32", "float64"}
     assert not literals & {"endpoints", "midpoint_radius", "fp32", "fp64"}
+    assert literals.isdisjoint(catalog.primitives() | set(dispatch.ALGORITHMS))
     for node in ast.walk(syntax):
         if isinstance(node, ast.Compare) and any(
             isinstance(item, ast.Attribute) and item.attr == "dim" for item in ast.walk(node)
@@ -876,21 +877,40 @@ def test_supplied_range_broadcasts_in_warp_reader(hint_shape):
         np.testing.assert_allclose(endpoint, expected, rtol=2e-6)
 
 
+def test_elemental_kernel_delegates_storage_io():
+    import ast
+    from jnp_bounds.warp_kernels import orchestration
+
+    tree = ast.parse(inspect.getsource(orchestration._build_enclosure_kernel))
+    thread, = (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "enclose_one")
+    buffers = {arg.arg for arg in thread.args.args[:-1]}
+    indexed = (n.value for n in ast.walk(thread) if isinstance(n, ast.Subscript))
+    assert buffers.isdisjoint(n.id for n in indexed if isinstance(n, ast.Name))
+    assert not any(isinstance(n, ast.Name) and n.id == "interval_codec" for n in ast.walk(tree))
+
+
 def test_composition_routing_treats_compositions_as_opaque():
     import ast
     import inspect
 
     from jnp_bounds import (
+        autobounds,
         enclosure_arithmetic,
         graph_optimizations,
         intermediate_enclosures,
         interpreter,
+        tracing,
     )
     from jnp_bounds.warp_kernels import api, orchestration
 
-    graph = (enclosure_arithmetic, graph_optimizations, intermediate_enclosures, interpreter)
+    graph = (
+        autobounds, tracing, enclosure_arithmetic, graph_optimizations, intermediate_enclosures, interpreter,
+    )
     for module in (*graph, dispatch, api, orchestration):
-        tree = ast.parse(inspect.getsource(module))
+        source = inspect.getsource(module)
+        if module in graph:
+            assert "supports_warp_register_degree" not in source
+        tree = ast.parse(source)
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute):
                 if isinstance(node.value, ast.Name) and node.value.id in {"plan", "selected"}:
@@ -1152,11 +1172,13 @@ def test_enclosure_io_cache_keys_are_canonical():
     from jnp_bounds.warp_kernels.common.io.enclosures import (
         coefficient_reader,
         coefficient_writer,
+        elemental_io,
         interval_writer,
         region_reader,
         value_range_reader,
     )
 
+    assert elemental_io(wp.float32, 2, Interval) is elemental_io(np.float32, np.array(2), "endpoints")
     cases = (
         (coefficient_reader, ((2, 1), (2, 1), 6), ([np.int64(2), 1], [2, 1], np.array(6))),
         (region_reader, (1, 6), (np.array(1), np.array(6))),

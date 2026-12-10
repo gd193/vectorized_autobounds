@@ -135,8 +135,6 @@ class CompositionPlan:
         if bias is not None:
             raise ValueError("Bias buffer must match the composition plan")
         if batched:
-            from jnp_bounds.jax_enclosures.composition import query_region
-
-            X = query_region(P, X)
+            raise ValueError("Use jax.vmap to batch JAX composition launches")
         enclosure, image = self.composition.jax(P, X, Y)
         return enclosure, image if return_value_range else None

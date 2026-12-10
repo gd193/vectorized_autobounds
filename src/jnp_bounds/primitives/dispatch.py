@@ -15,6 +15,7 @@ from jnp_bounds.primitives import catalog
 from jnp_bounds.primitives.composition import (
     CompositionPlan,
     supports_coefficient_layout,
+    supports_warp_register_degree,
     working_coefficient_layout,
 )
 from jnp_bounds.types import MixedIntervalPolynomial
@@ -42,6 +43,11 @@ class Selection:
             raise ValueError(
                 f"unknown composition_implementation {self.backend!r}; expected one of {BACKENDS}"
             )
+
+
+def validate_batched_degree(backend: Backend, degree: int) -> None:
+    if backend == "warp" and not supports_warp_register_degree(degree):
+        raise ValueError("Coefficient-major Warp batching requires degree 1, 2, or 3")
 
 
 def supports_warp_launch(dim: int) -> bool:

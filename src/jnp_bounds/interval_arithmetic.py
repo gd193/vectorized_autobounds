@@ -851,8 +851,12 @@ def append(a: IntervalInput, b: IntervalInput, axis: int = 0) -> IntervalInput:
     return Interval(lower_appended, upper_appended)
 
 
+def _intersect_points(*args, **kwargs):
+    raise NotImplementedError("intersect requires at least one interval operand")
+
+
 @_dispatch
-@binary_interval_operator(binary_op=NotImplementedError())  # type: ignore
+@binary_interval_operator(binary_op=_intersect_points)
 def intersect(a: IntervalInput, b: IntervalInput) -> IntervalInput:
     """Elementwise interval intersection. JIT-safe.
 

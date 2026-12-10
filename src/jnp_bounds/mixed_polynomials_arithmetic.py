@@ -256,7 +256,7 @@ def add_real_coeffs_only(
         higher, lower = (real_a, real_b) if degree_a > degree_b else (real_b, real_a)
         new_real_coeffs = _add_real_prefix(higher, lower)
     return MixedIntervalPolynomial(
-        real_coeffs=new_real_coeffs, interval_coeffs=new_intv_coeffs, dim=dim
+        new_real_coeffs, new_intv_coeffs, dim=dim, basis=poly_a.basis
     )
 
 
@@ -361,7 +361,7 @@ def add(
                 )
 
     return MixedIntervalPolynomial(
-        real_coeffs=new_real_coeffs, interval_coeffs=new_intv_coeffs, dim=dim
+        new_real_coeffs, new_intv_coeffs, dim=dim, basis=poly_a.basis
     )
 
 
@@ -442,7 +442,7 @@ def scalar_multiply_nonzero_coeffs(
             new_intv_coeffs = scaled_intv
 
     return MixedIntervalPolynomial(
-        real_coeffs=new_real_coeffs, interval_coeffs=new_intv_coeffs, dim=dim
+        new_real_coeffs, new_intv_coeffs, dim=dim, basis=poly.basis
     )
 
 
@@ -705,10 +705,9 @@ def arbitrary_bilinear(
         zero = jnp.zeros((0, *output_data_shape), dtype=out_dtype)
         result_intv_coeffs = interval_arithmetic.from_point(zero, like=poly_a.interval_coeffs)
 
-    mixed_intv_poly_result = MixedIntervalPolynomial(
-        real_coeffs=result_real_coeffs, interval_coeffs=result_intv_coeffs, dim=dim
+    return MixedIntervalPolynomial(
+        result_real_coeffs, result_intv_coeffs, dim=dim, basis=poly_a.basis
     )
-    return mixed_intv_poly_result
 
 
 @jax.jit
@@ -727,7 +726,7 @@ def multiply_interval_polynomials(
     )  # type: ignore
 
 
-@functools.partial(jax.jit, static_argnames=("max_degree"))
+@functools.partial(jax.jit, static_argnames=("max_degree",))
 def enclose_in_trust_region(
     poly: MixedIntervalPolynomial, trust_region: IntervalRep, max_degree: int
 ) -> MixedIntervalPolynomial:
@@ -760,6 +759,7 @@ def enclose_in_trust_region(
             real_coeffs=jnp.empty((0, *intv.shape[1:]), dtype=poly.dtype),
             interval_coeffs=intv,
             dim=dim,
+            basis=poly.basis,
         )
     if orig_degree <= max_degree:
         return poly
@@ -821,6 +821,7 @@ def enclose_in_trust_region(
         real_coeffs=enclosed_real_coeffs,
         interval_coeffs=enclosed_intv_coeffs,
         dim=dim,
+        basis=poly.basis,
     )
 
 
@@ -837,18 +838,12 @@ def compose_polynomials(
         raise ValueError("The outer polynomial must be univariate.")
     dim_inner, degree_outer = inner_poly.dim, outer_poly.degree
 
-    ## Adjust inner polynomial to have zero constant term ()
-    p0 = inner_poly[0]
-    if interval_arithmetic.is_interval(p0):
-        adj_interval_coeffs = interval_arithmetic.at_set(inner_poly.interval_coeffs, 0, 0.0)
-        inner_poly = MixedIntervalPolynomial(
-            real_coeffs=inner_poly.real_coeffs, interval_coeffs=adj_interval_coeffs, dim=dim_inner
-        )
+    real, intervals = inner_poly.real_coeffs, inner_poly.interval_coeffs
+    if inner_poly.num_real_coeffs:
+        real = real.at[0].set(0.0)
     else:
-        adj_real_coeffs = inner_poly.real_coeffs.at[0].set(0.0)
-        inner_poly = MixedIntervalPolynomial(
-            real_coeffs=adj_real_coeffs, interval_coeffs=inner_poly.interval_coeffs, dim=dim_inner
-        )
+        intervals = interval_arithmetic.at_set(intervals, 0, 0.0)
+    inner_poly = MixedIntervalPolynomial(real, intervals, dim=dim_inner, basis=inner_poly.basis)
 
     _cp_dtype = inner_poly.dtype
     carry_poly = MixedIntervalPolynomial(
@@ -858,6 +853,7 @@ def compose_polynomials(
             like=inner_poly.interval_coeffs,
         ),
         dim=dim_inner,
+        basis=inner_poly.basis,
     )
     for i in range(degree_outer + 1):
         term = integer_power(inner_poly, i, centered=True)

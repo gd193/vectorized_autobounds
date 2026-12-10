@@ -27,6 +27,12 @@ from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from tests._helpers import assert_close, assert_dtype
 
 
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_intersect_plain_arrays(dtype):
+    with pytest.raises(NotImplementedError, match="interval operand"):
+        ia.intersect(a=jnp.array([1.0], dtype), b=jnp.array([1.0], dtype))
+
+
 def _exact_interval_endpoints(value):
     """Exact represented set, not outward-rounded endpoint extraction."""
     rational = np.vectorize(lambda x: F(float(x)), otypes=[object])
