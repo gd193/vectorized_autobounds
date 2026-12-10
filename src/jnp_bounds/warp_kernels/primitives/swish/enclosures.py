@@ -8,6 +8,8 @@ x*sigmoid(x) with XLA's GPU rounding (``common.native_jax``).
 See ``common.primitive`` for ``Real``, ``Interval`` and the bound names.
 """
 
+from functools import cache
+
 import warp as wp
 
 from jnp_bounds.primitive_constants import swish as source
@@ -29,6 +31,7 @@ from jnp_bounds.warp_kernels.common.scalar_enclosures import (
     turning_point_range_function,
 )
 from jnp_bounds.warp_kernels.primitives.sigmoid.enclosures import SIGMOID
+from jnp_bounds.warp_kernels.protocols import as_warp_dtype
 
 sigmoid_ratio = bound_in_setup("sigmoid_ratio")  # R_sigmoid,D
 sigmoid_below = bound_in_setup("sigmoid_below")  # R_sigmoid,D-1 for D > 1
@@ -157,6 +160,11 @@ def secant_range_function(dtype: type) -> wp.Function:
 
 def value_range(dtype):
     """Image on the admitted interval, including Swish's unique minimum."""
+    return _value_range(as_warp_dtype(dtype))
+
+
+@cache
+def _value_range(dtype):
     from ...common.interval_arithmetic import corrected_interval_arithmetic
     from ...common.types import dtype_to_vec2_map
 

@@ -238,10 +238,14 @@ def test_warp_register_degree_matches_batched_factory(degree):
 
 
 def test_warp_register_composition_cache_excludes_epilogue():
+    from dataclasses import replace
+
     inner = _layout_polynomial(2, 1, jnp.float32)
     choice = dispatch.Selection(2, 1, "specialized", "warp")
     plan = dispatch.plan("sin", inner, choice)
     assert plan.composition.warp is dispatch.plan("sin", inner, choice).composition.warp
+    equivalent = replace(plan.composition, dtype=np.float32, dim=np.array(1), degree=np.int64(2))
+    assert equivalent.warp is plan.composition.warp
     other = dispatch.plan("sin", inner, choice, has_bias=True)
     assert plan.composition.warp is other.composition.warp
 
@@ -996,6 +1000,9 @@ def test_builder_cache_keys_are_canonical(dtype):
         prod((1024, 64)),
         **options,
     )
+    assert build_composition_kernel(
+        plan, np.int64(batch), range_layout=[[1, np.int64(batch)]], return_jax_ffi_flag=0
+    ) is build_composition_kernel(plan, batch, range_layout=((1, batch),), **options)
     assert kernel is not build_composition_kernel(plan, batch + 1, **options)
 
     stage_args = (1, batch, (layout,), (("shared", 1),))
@@ -1003,7 +1010,8 @@ def test_builder_cache_keys_are_canonical(dtype):
     assert build_stage_kernel(
         stage,
         dtype,
-        *stage_args,
+        np.int64(1), np.array(batch), [list(layout)], [["shared", np.int64(1)]],
+        ["shared", np.int64(1)],
         interval_representation="midpoint_radius",
         return_jax_ffi_flag=False,
     ) is build_stage_kernel(
@@ -1018,12 +1026,14 @@ def test_builder_cache_keys_are_canonical(dtype):
     binding = registry.get_enclosure("pow", native, 2, params=power)
     misses = registry._bind_enclosure.cache_info().misses
     assert registry.get_enclosure("pow", native, 2, provider, power[::-1]) is binding
+    for alias in (dtype, np.dtype(dtype).type):
+        assert registry.get_enclosure("pow", alias, np.array(2), params=power) is binding
     assert registry._bind_enclosure.cache_info().misses == misses
     assert build_enclosure_kernel("pow", dtype, 2, params=power, interval_representation=Interval) is build_enclosure_kernel(
         "pow", native, 2, provider, power[::-1], interval_representation=Interval
     )
     assert build_ray_roots_kernel(
-        dtype, 1, 2, batch, layout, 1, "endpoints", False, return_jax_ffi_flag=False
+        dtype, np.array(1), np.int64(2), batch, list(layout), np.array(1), "endpoints", 0, return_jax_ffi_flag=0
     ) is build_ray_roots_kernel(
         native,
         1,
@@ -1043,11 +1053,11 @@ def test_builder_cache_keys_are_canonical(dtype):
         )
     assert build_cubic_bound_kernel(
         dtype, batch, 6, return_jax_ffi_flag=False
-    ) is build_cubic_bound_kernel(native, np.array(batch), 6, return_jax_ffi_flag=False)
+    ) is build_cubic_bound_kernel(native, np.array(batch), np.array(6), return_jax_ffi_flag=0)
     assert build_quadratic_distance_kernel(
         dtype, 1, batch, 24, return_jax_ffi_flag=False
     ) is build_quadratic_distance_kernel(
-        native, 1, np.array(batch), 24, return_jax_ffi_flag=False
+        native, np.array(1), np.array(batch), np.array(24), return_jax_ffi_flag=0
     )
 
 
@@ -1060,36 +1070,71 @@ def test_enclosure_io_cache_keys_are_canonical():
         value_range_reader,
     )
 
-    cases: list[tuple[Any, tuple[Any, ...]]] = [
-        (coefficient_reader, ((2, 1), (2, 1), 6)),
-        (region_reader, (1, 6)),
-        (coefficient_writer, ((2, 1), 6)),
-        (interval_writer, (6,)),
-    ]
-    for factory, args in cases:
-        read_or_write = factory(jnp.float32, *args, interval_representation="midpoint_radius")
-        assert read_or_write is factory(wp.float32, *args, interval_representation=MidpointRadius)
-        assert read_or_write is not factory(wp.float32, *args, interval_representation=Interval)
-    assert value_range_reader(
-        jnp.float32, 6, (), interval_representation=Interval
-    ) is value_range_reader(wp.float32, 6, (), interval_representation=Interval)
+    cases = (
+        (coefficient_reader, ((2, 1), (2, 1), 6), ([np.int64(2), 1], [2, 1], np.array(6))),
+        (region_reader, (1, 6), (np.array(1), np.array(6))),
+        (coefficient_writer, ((2, 1), 6), ([np.int64(2), 1], np.array(6))),
+        (interval_writer, (6,), (np.array(6),)),
+        (value_range_reader, (6, ((1, 3),)), (np.array(6), [[1, np.int64(3)]])),
+    )
+    for factory, args, aliases in cases:
+        cached = factory(wp.float32, *args, interval_representation=MidpointRadius, contiguous=True)
+        for dtype in (jnp.float32, np.float32):
+            assert cached is factory(dtype, *aliases, interval_representation="midpoint_radius", contiguous=1)
+        assert cached is not factory(wp.float32, *args, interval_representation=Interval, contiguous=True)
+
+
+def test_math_builder_cache_keys_are_canonical():
+    from jnp_bounds.warp_kernels import (
+        cubic_bound_function, degree_reduction_function, polynomial_range_function,
+        quadratic_distance_function, real_root_function, restriction_function,
+    )
+    from jnp_bounds.warp_kernels.common.composition import product_stage
+    from jnp_bounds.warp_kernels.common.degree_reduction import range_stage
+    from jnp_bounds.warp_kernels.primitives.gelu.enclosures import value_range as gelu_range
+    from jnp_bounds.warp_kernels.primitives.swish.enclosures import value_range as swish_range
+
+    cases = (
+        (degree_reduction_function, (1, 2, 1), (np.array(1), np.int64(2), 1, np.array(2))),
+        (product_stage, (1, 2), (np.array(1), np.int64(2))),
+        (range_stage, (1, 2), (np.array(1), np.int64(2))),
+        (polynomial_range_function, (1, 2), (np.array(1), np.int64(2))),
+        (restriction_function, (1, 2, True), (np.array(1), np.int64(2), 1)),
+        (real_root_function, (2, True), (np.int64(2), 1)),
+        (cubic_bound_function, (6,), (np.array(6),)),
+        (quadratic_distance_function, (1, 6), (np.int64(1), np.array(6))),
+        (gelu_range, (), ()),
+        (swish_range, (), ()),
+    )
+    for factory, args, aliases in cases:
+        cached = factory(wp.float32, *args)
+        for dtype in (np.float32, jnp.float32):
+            assert cached is factory(dtype, *aliases)
 
 
 @pytest.mark.parametrize("contiguous", [False, True])
 def test_array_io_caches_each_direction_and_handles_stacked_launches(contiguous):
-    from jnp_bounds.warp_kernels.common.io.arrays import array_reader, array_writer
+    from jnp_bounds.warp_kernels.common.io.arrays import _array_reader, _array_writer, array_reader, array_writer
 
     dtype: Any = wp.float64
     batch, rows = 3, 2
     options: dict[str, Any] = {"stride": 2, "offset": 1, "contiguous": contiguous}
-    writer_cache = array_writer.cache_info()
+    writer_cache = _array_writer.cache_info()
     read = array_reader(rows, dtype, batch, **options)
     assert read is array_reader(rows, dtype, batch, **options)
-    assert array_writer.cache_info() == writer_cache
-    reader_cache = array_reader.cache_info()
+    assert _array_writer.cache_info() == writer_cache
+    reader_cache = _array_reader.cache_info()
     write = array_writer(rows, dtype, batch, **options)
     assert write is array_writer(rows, dtype, batch, **options)
-    assert array_reader.cache_info() == reader_cache
+    assert _array_reader.cache_info() == reader_cache
+
+    for factory, bound in ((array_reader, read), (array_writer, write)):
+        for alias in (jnp.float64, np.float64):
+            assert bound is factory(
+                np.int64(rows), alias, np.array(batch), stride=np.array(2),
+                offset=np.array(1), contiguous=int(contiguous),
+            )
+        assert factory(rows, dtype, batch) is factory(rows, dtype, batch, contiguous=False)
 
     arr = wp.array2d(dtype=dtype)
     local_t = wp.types.vector(length=4, dtype=dtype)

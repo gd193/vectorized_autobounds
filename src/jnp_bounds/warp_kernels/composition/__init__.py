@@ -212,7 +212,7 @@ def cubic(math):
 def bind(binding, implementation):
     return _compose(
         binding.provider, binding.params, as_warp_dtype(binding.dtype),
-        binding.dim, binding.degree, implementation,
+        int(binding.dim), int(binding.degree), implementation,
     )
 
 

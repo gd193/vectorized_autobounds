@@ -10,7 +10,7 @@ from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_to_exponents_cache,
 )
 
-from ..protocols import RegisterStage
+from ..protocols import RegisterStage, as_warp_dtype
 from .interval_arithmetic import corrected_interval_arithmetic, integer_power_function
 from .types import dtype_to_vec2_map
 
@@ -58,7 +58,6 @@ def monomial_function(dtype: type, exponents: tuple[int, ...]):
     return prefix(len(active))
 
 
-@cache
 def degree_reduction_function(
     dtype: type,
     dim: int,
@@ -76,12 +75,22 @@ def degree_reduction_function(
     Top endpoints are interleaved. No arrays, launches or FFI are involved.
     For range/degree-zero reduction use polynomial_range_function instead.
     """
+    dim, source_degree = int(dim), int(source_degree)
+    if source_num_fixed is None:
+        source_num_fixed = dim_degree_to_coeff_len_cache[dim, source_degree - 1]
+    return _degree_reduction_function(
+        as_warp_dtype(dtype), dim, source_degree, int(target_degree), int(source_num_fixed)
+    )
+
+
+@cache
+def _degree_reduction_function(
+    dtype: type, dim: int, source_degree: int, target_degree: int, source_num_fixed: int,
+):
     rows = reduction_layout(dim, source_degree, target_degree)
     source_count = dim_degree_to_coeff_len_cache[(dim, source_degree)]
     fixed = dim_degree_to_coeff_len_cache[(dim, target_degree - 1)]
     count = dim_degree_to_coeff_len_cache[(dim, target_degree)] - fixed
-    if source_num_fixed is None:
-        source_num_fixed = dim_degree_to_coeff_len_cache[(dim, source_degree - 1)]
     if not fixed <= source_num_fixed < source_count:
         raise ValueError(
             "Source layout must keep every retained coefficient fixed and have a top block"
@@ -119,9 +128,13 @@ def degree_reduction_function(
     return reduce
 
 
-@cache
 def polynomial_range_function(dtype: type, dim: int, degree: int):
     """Degree-zero box enclosure for a fixed prefix and top interval block."""
+    return _polynomial_range_function(as_warp_dtype(dtype), int(dim), int(degree))
+
+
+@cache
+def _polynomial_range_function(dtype: type, dim: int, degree: int):
     if dim < 1 or degree < 1:
         raise ValueError("Require dimension and polynomial degree >=1")
     exponents = dim_degree_to_exponents_cache.static[dim, degree][0]
@@ -150,9 +163,13 @@ def polynomial_range_function(dtype: type, dim: int, degree: int):
     return evaluate
 
 
-@cache
 def range_stage(dtype: type, dim: int, degree: int) -> RegisterStage:
     """Box range of a degree-`degree` polynomial, as an array stage."""
+    return _range_stage(as_warp_dtype(dtype), int(dim), int(degree))
+
+
+@cache
+def _range_stage(dtype: type, dim: int, degree: int) -> RegisterStage:
     fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
     layout = (fixed, dim_degree_to_coeff_len_cache[(dim, degree)] - fixed)
     return RegisterStage(polynomial_range_function(dtype, dim, degree), (layout,), None)

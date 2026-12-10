@@ -5,6 +5,8 @@ from typing import Any
 
 import warp as wp
 
+from ...protocols import as_warp_dtype
+
 
 @cache
 def _contiguous_2d_load(dtype: type) -> Any:
@@ -22,7 +24,6 @@ def _contiguous_2d_store(dtype: type) -> Any:
     return store
 
 
-@cache
 def array_reader(
     io_len: int,
     dtype: type,
@@ -38,6 +39,13 @@ def array_reader(
     use compile-time coefficient offsets from the 64-bit query base. Raw Warp
     arrays can be strided.
     """
+    return _array_reader(
+        int(io_len), as_warp_dtype(dtype), int(batch), int(stride), int(offset), bool(contiguous)
+    )
+
+
+@cache
+def _array_reader(io_len, dtype, batch, stride, offset, contiguous):
     load = _contiguous_2d_load(dtype) if contiguous else None
 
     @wp.func
@@ -61,7 +69,6 @@ def array_reader(
     return read
 
 
-@cache
 def array_writer(
     io_len: int,
     dtype: type,
@@ -72,6 +79,13 @@ def array_writer(
     contiguous: bool = False,
 ) -> Any:
     """Write a possibly interleaved local vector to [coefficients, columns]."""
+    return _array_writer(
+        int(io_len), as_warp_dtype(dtype), int(batch), int(stride), int(offset), bool(contiguous)
+    )
+
+
+@cache
+def _array_writer(io_len, dtype, batch, stride, offset, contiguous):
     store = _contiguous_2d_store(dtype) if contiguous else None
 
     @wp.func

@@ -79,4 +79,6 @@ class WarpImplementation:
 
 def as_warp_dtype(dtype) -> type:
     """Warp scalar type for a Warp or JAX/numpy dtype."""
-    return dtype if dtype in NATIVE_DTYPES else wp.dtype_from_jax(dtype)
+    if dtype is wp.bool or (dtype not in (int, float) and wp.types.type_is_scalar(dtype)):
+        return dtype
+    return wp.dtype_from_jax(dtype)

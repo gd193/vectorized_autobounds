@@ -6,6 +6,8 @@ import warp as wp
 
 from jnp_bounds.primitives import catalog
 
+from .protocols import as_warp_dtype
+
 
 @cache
 def _bind_enclosure(
@@ -31,4 +33,6 @@ def get_enclosure(
     provider: str | None = None,
     params: catalog.Params = (),
 ) -> wp.Function:
-    return _bind_enclosure(catalog.get(primitive, provider), dtype, degree, tuple(sorted(params)))
+    return _bind_enclosure(
+        catalog.get(primitive, provider), as_warp_dtype(dtype), int(degree), tuple(sorted(params))
+    )

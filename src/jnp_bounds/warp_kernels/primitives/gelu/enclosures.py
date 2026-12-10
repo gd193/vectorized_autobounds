@@ -31,6 +31,7 @@ from jnp_bounds.warp_kernels.common.scalar_enclosures import (
     turning_point_range_function,
 )
 from jnp_bounds.warp_kernels.common.scalar_math import reflect
+from jnp_bounds.warp_kernels.protocols import as_warp_dtype
 
 # XLA's erfc decomposition (ErfcImpl32/ErfcImpl64), read from its optimized GPU
 # HLO: Horner chains as separate products and sums, 1/|y| and 1/y**2 as float32
@@ -419,6 +420,11 @@ def secant_range_function(dtype: type) -> wp.Function:
 
 def value_range(dtype):
     """Image of exact GELU on the admitted interval, including its unique minimum."""
+    return _value_range(as_warp_dtype(dtype))
+
+
+@cache
+def _value_range(dtype):
     from ...common.scalar_enclosures import stored_neighbors
     from ...common.types import dtype_to_vec2_map
 

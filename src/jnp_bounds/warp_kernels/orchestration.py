@@ -116,19 +116,19 @@ def build_composition_kernel(
             addressing = prepared_output_addressing(contraction, batch // data_size)
     return _build_composition_kernel(
         plan.composition.warp,
-        composition.dim,
-        composition.degree,
-        composition.stored,
+        int(composition.dim),
+        int(composition.degree),
+        tuple(map(int, composition.stored)),
         batch,
         dtype,
-        return_jax_ffi_flag,
+        bool(return_jax_ffi_flag),
         int(region_features),
         codec.representation,
         int(bias_size),
-        contraction_size,
-        range_layout,
-        return_value_range,
-        addressing,
+        int(contraction_size),
+        None if range_layout is None else tuple(tuple(map(int, axis)) for axis in range_layout),
+        bool(return_value_range),
+        tuple(tuple(map(int, axis)) for axis in addressing),
     )
 
 
@@ -330,13 +330,13 @@ def build_stage_kernel(
     return _build_stage_kernel(
         stage,
         as_warp_dtype(dtype),
-        dim,
+        int(dim),
         int(batch),
-        stored,
-        columns,
-        region_columns,
+        tuple(tuple(map(int, layout)) for layout in stored),
+        tuple((kind, int(size)) for kind, size in columns),
+        (region_columns[0], int(region_columns[1])),
         interval_representation=codec.representation,
-        return_jax_ffi_flag=return_jax_ffi_flag,
+        return_jax_ffi_flag=bool(return_jax_ffi_flag),
     )
 
 
@@ -464,6 +464,7 @@ def build_enclosure_kernel(
     from .registry import get_enclosure
 
     dtype = as_warp_dtype(dtype)
+    degree = int(degree)
     enclose = get_enclosure(primitive, dtype, degree, provider, params)
     return _build_enclosure_kernel(enclose, dtype, degree, codec.representation)
 
@@ -527,14 +528,14 @@ def build_ray_roots_kernel(
     codec = interval_codec(interval_representation)
     return _build_ray_roots_kernel(
         as_warp_dtype(dtype),
-        dim,
-        degree,
+        int(dim),
+        int(degree),
         int(batch),
-        stored,
-        direction_features,
+        tuple(map(int, stored)),
+        int(direction_features),
         codec.representation,
-        lower_open,
-        return_jax_ffi_flag=return_jax_ffi_flag,
+        bool(lower_open),
+        return_jax_ffi_flag=bool(return_jax_ffi_flag),
     )
 
 
@@ -629,8 +630,8 @@ def build_cubic_bound_kernel(
     return _build_cubic_bound_kernel(
         as_warp_dtype(dtype),
         int(batch),
-        steps,
-        return_jax_ffi_flag=return_jax_ffi_flag,
+        int(steps),
+        return_jax_ffi_flag=bool(return_jax_ffi_flag),
     )
 
 
@@ -663,10 +664,10 @@ def build_quadratic_distance_kernel(
     """Build the register-local quadratic distance solver."""
     return _build_quadratic_distance_kernel(
         as_warp_dtype(dtype),
-        dim,
+        int(dim),
         int(batch),
-        steps,
-        return_jax_ffi_flag=return_jax_ffi_flag,
+        int(steps),
+        return_jax_ffi_flag=bool(return_jax_ffi_flag),
     )
 
 

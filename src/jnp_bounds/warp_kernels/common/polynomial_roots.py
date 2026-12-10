@@ -14,15 +14,20 @@ from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_to_exponents_cache,
 )
 
+from ..protocols import as_warp_dtype
 from .interval_arithmetic import corrected_interval_arithmetic
 from .scalar_math import binary_scaling_functions
 from .trigonometry import cos_small
 from .types import dtype_to_vec2_map
 
 
-@cache
 def restriction_function(dtype, dim: int, degree: int, interval_top: bool):
     """Substitute z=t*direction; fixed prefix and endpoint top remain in registers."""
+    return _restriction_function(as_warp_dtype(dtype), int(dim), int(degree), bool(interval_top))
+
+
+@cache
+def _restriction_function(dtype, dim: int, degree: int, interval_top: bool):
     if degree not in (1, 2, 3):
         raise NotImplementedError("Warp ray restriction supports degrees 1, 2 and 3")
     fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
@@ -62,9 +67,13 @@ def restriction_function(dtype, dim: int, degree: int, interval_top: bool):
     return restrict
 
 
-@cache
 def real_root_function(dtype, degree: int, lower_open: bool):
     """Degree-specialized JAX root semantics, with cubic deflation in registers."""
+    return _real_root_function(as_warp_dtype(dtype), int(degree), bool(lower_open))
+
+
+@cache
+def _real_root_function(dtype, degree: int, lower_open: bool):
     roots_t = wp.types.vector(length=3, dtype=dtype)
     ok = int(RootStatus.OK)
     zero = int(RootStatus.IDENTICALLY_ZERO)
@@ -256,10 +265,13 @@ def real_root_function(dtype, degree: int, lower_open: bool):
     return solve
 
 
-@cache
 def cubic_bound_function(dtype, steps: int):
     """Nonnegative cubic radius equation, with the JAX fixed-budget correction."""
+    return _cubic_bound_function(as_warp_dtype(dtype), int(steps))
 
+
+@cache
+def _cubic_bound_function(dtype, steps: int):
     fraction, exponent, scale = binary_scaling_functions(dtype)
 
     @wp.func
@@ -303,9 +315,13 @@ def cubic_bound_function(dtype, steps: int):
     return solve
 
 
-@cache
 def quadratic_distance_function(dtype, dim: int, steps: int):
     """Register-local dual distance solve; see polynomial_roots.quadratic_distance_root."""
+    return _quadratic_distance_function(as_warp_dtype(dtype), int(dim), int(steps))
+
+
+@cache
+def _quadratic_distance_function(dtype, dim: int, steps: int):
     vector = wp.types.vector(length=dim, dtype=dtype)
 
     @wp.func

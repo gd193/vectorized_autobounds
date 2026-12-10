@@ -27,11 +27,11 @@ def coefficient_reader(
     codec = interval_codec(interval_representation)
     return _coefficient_reader(
         as_warp_dtype(dtype),
-        stored,
-        target,
+        tuple(map(int, stored)),
+        tuple(map(int, target)),
         int(batch),
         codec.representation,
-        contiguous,
+        bool(contiguous),
     )
 
 
@@ -108,10 +108,10 @@ def region_reader(
     codec = interval_codec(interval_representation)
     return _region_reader(
         as_warp_dtype(dtype),
-        dim,
+        int(dim),
         int(batch),
         codec.representation,
-        contiguous,
+        bool(contiguous),
     )
 
 
@@ -167,8 +167,8 @@ def value_range_layout(shape, target):
 
 def value_range_reader(dtype, batch, layout, *, interval_representation, contiguous=False):
     return _value_range_reader(
-        as_warp_dtype(dtype), int(batch), layout,
-        interval_codec(interval_representation).representation, contiguous,
+        as_warp_dtype(dtype), int(batch), tuple(tuple(map(int, axis)) for axis in layout),
+        interval_codec(interval_representation).representation, bool(contiguous),
     )
 
 
@@ -268,7 +268,7 @@ def coefficient_writer(
     )
     return _coefficient_writer(
         as_warp_dtype(dtype), tuple(map(int, layout)), int(batch), codec.representation,
-        contiguous, contraction_size, addressing,
+        bool(contiguous), contraction_size, addressing,
     )
 
 
@@ -320,7 +320,7 @@ def interval_writer(
         as_warp_dtype(dtype),
         int(batch),
         interval_codec(interval_representation).representation,
-        contiguous,
+        bool(contiguous),
     )
 
 

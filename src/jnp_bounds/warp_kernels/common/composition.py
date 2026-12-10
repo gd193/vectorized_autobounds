@@ -7,9 +7,7 @@ import warp as wp
 from jnp_bounds.utils.bilinear import bilinear_exponents_cache
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
-from ..protocols import (
-    RegisterStage,
-)
+from ..protocols import RegisterStage, as_warp_dtype
 from .degree_reduction import monomial_function, reduction_layout
 from .interval_arithmetic import (
     corrected_interval_arithmetic,
@@ -132,9 +130,13 @@ def reduced_product_function(dtype: type, dim: int, degree: int):
     return product
 
 
-@cache
 def product_stage(dtype: type, dim: int, degree: int) -> RegisterStage:
     """Elementwise enclosure product reduced to degree, as an array stage."""
+    return _product_stage(as_warp_dtype(dtype), int(dim), int(degree))
+
+
+@cache
+def _product_stage(dtype: type, dim: int, degree: int) -> RegisterStage:
     fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
     layout = (fixed, dim_degree_to_coeff_len_cache[(dim, degree)] - fixed)
     return RegisterStage(reduced_product_function(dtype, dim, degree), (layout, layout), layout)
