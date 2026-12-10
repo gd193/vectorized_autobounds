@@ -1,160 +1,234 @@
-# Project instructions
+# Intent and architecture
 
-## Scope and implementation
+`vectorized_autobounds` (`jnp_bounds`) is a vectorized AutoBound library for Taylor polynomial
+enclosures and interval-aware roots across massively batched GPU queries (neural networks,
+implicit surfaces, ray/distance queries).
 
-- Develop AutoBound primitives: mathematics, numerical behavior, and performance.
-  Interval-aware root solving belongs in jnp_bounds. Never suggest branch-and-bound for this approach.
-- Keep code/file growth controlled; consolidate existing implementations and
-  tests. This is research code with only us as users: no compatibility shims.
-- Target Python 3.14 and the current API. Remove replaced implementations,
-  callers, and old-only tests; Git preserves their history. Do not retain legacy
-  implementations as reference modules. Use independent mathematical or native
-  JAX references for current tests.
-- Keep coefficients below degree d fixed (`real_coeffs`); only degree d has
-  interval coefficients. "Real" means fixed floating-point values, not exact
-  arithmetic. Preserve this formulation rather than adding an error-state model.
-- Put interval-operation details in `interval_arithmetic.py`. Use optimized JAX
-  matmul kernels, not custom reductions. Avoid substantial runtime overhead or
-  fusion barriers; scalar composition should remain suitable for a fused,
-  single-thread GPU/Warp implementation.
-- Distinguish tracing/setup, compilation, and runtime. Favor precomputation and
-  existing caches with complete dependency keys; measure recompilation, cache
-  growth, and steady-state runtime separately.
-- Keep exploratory diagnostics temporary and retain small bug regressions in
-  existing suites. Preserve user files and useful research results.
+Its core design is **JIT kernel construction and fusion**: Python and NVIDIA Warp act as a
+compile-time metaprogramming language (playing the role of C++ templates), backed by small,
+focused C++ utility headers (`native/*.h`) for tight register-local numerical routines. Static
+protocols and staged specialization separate generic graph planning and kernel assembly from
+concrete primitives and storage codecs, compiling each eligible composition into one fused,
+register-local kernel.
+
+## Two stages: Python + Warp metaprogramming
+
+1. **Compile-time / bind-time stage (Python):** Tracing (`tracing.py`), binding resolution
+   (`primitives/bindings.py`), composition planning (`primitives/dispatch.py`), affine/activation/dot
+   lowering (`graph_optimizations.py`), provider/codec/layout selection, and kernel construction
+   (`warp_kernels/orchestration.py`) all happen in Python before device execution. `wp.static(...)`,
+   cached factories, and `_group_kernel` specialize one Warp/CUDA kernel per combination of
+   primitive, provider, algorithm, static parameters, dtype, degree, dimension, storage codec, and
+   active optional buffers.
+2. **Execution stage (compiled Warp/CUDA + JAX FFI):** The CUDA compiler sees only the specialized
+   register-local kernel.
+   - **Fusion boundary:** One FFI call fuses coefficient loads, optional bias addition, register
+     composition, and output stores (including prepared-dot layout). Matrix contractions
+     (`dot_general_p`) stay separate optimized JAX operations—do not move matmuls into Warp.
+   - **Zero-cost abstractions:** No runtime dispatch, mode flags, extra state fields, dummy buffers,
+     redundant loads, or eager JAX coefficient preprocessing that exist only for an abstraction.
+   - **Register-local composability:** Compositions, products, ranges, and root solvers are built as
+     register-local `wp.Function`s first and wrapped in array launchers (`orchestration.py` +
+     `common/ffi.py`) only for JAX graph equations. Callers can embed `plan.composition.warp` and
+     root/range functions directly in caller-owned kernels by merging `extra_build_options`.
+   - **Hard C++ utilities:** Inner loops (stationary searches, Illinois root finding, trigonometry)
+     live in package-owned `native/*.h` headers with template/policy dispatch (`GatePolicy`,
+     `PeriodicPolicy`, parameterized by the `Inline` enum).
+
+## Layers and ownership
+
+Dependencies point downward: primitives and graph code depend on contracts and shared math; generic
+orchestration, I/O, and graph fusion never import, name, or detect concrete primitives;
+`jax_enclosures/` never loads Warp.
+
+- **Graph & public API (`src/jnp_bounds/`):** `autobounds.py`, `tracing.py`,
+  `_composite_matching.py`, `interpreter.py`, `graph_optimizations.py`, `intermediate_enclosures.py`,
+  `types.py`, `polynomial_layout.py`, `enclosure_arithmetic.py`, `mixed_polynomials_arithmetic.py`,
+  `interval_arithmetic.py`, `polynomial_roots.py`.
+- **Shared utilities & constants:** `utils/` (`cache_system.py`, `degree_reduction.py`,
+  `integer_power.py`, `bilinear.py`, `dim_degree_coefficients.py`, `numeric.py`, `types.py`) and
+  `primitive_constants/` (exact constants and turning-point tables). Reuse before adding backend math.
+- **Contracts & planning (`primitives/`):** `catalog.py` (providers; may implement one backend, Warp
+  loads lazily), `bindings.py`, `composition.py` (`supports_coefficient_layout`,
+  `working_coefficient_layout`, `CompositionPlan`), `composition_rules.py`, `dispatch.py`
+  (`Selection` -> `CompositionPlan`). See `src/jnp_bounds/primitives/README.md`.
+- **JAX backend (`jax_enclosures/`):** `protocols.py`, `composition/{nodes,parts,sharp,sharp_roots}.py`,
+  `primitives/<name>/`. Reference and JAX-native execution; never imports Warp. See `jax_enclosures/README.md`.
+- **Warp layer (`warp_kernels/`):** `protocols.py` (`WarpImplementation`, `WarpEnclosureSpec`,
+  `CompositionHooks`, `RegisterStage`), `registry.py`, `api.py`, `orchestration.py`, `common/ffi.py`,
+  `common/io/{intervals,enclosures,arrays}.py` (`IntervalCodec`, layout readers/writers),
+  `common/{headers,primitive,composition,degree_reduction,polynomial_roots,interval_arithmetic,scalar_enclosures,scalar_math,transcendentals,trigonometry,native_jax,types}.py`
+  (`NativeHeaders`, `package_headers`, `WarpPrimitive`), `composition/{__init__,nodes,ranges,sharp,sharp_roots,hooks,stationary}.py`
+  (`nodes.parts`), `primitives/<name>/`, and owning `native/*.h` headers. See `warp_kernels/README.md`.
+
+| Change | Owner | Do not |
+| --- | --- | --- |
+| New provider (existing primitive) | `jax_enclosures/primitives/<name>/` and/or `warp_kernels/primitives/<name>/` (using `WarpPrimitive`), registered in `primitives/catalog.py` | Edit `interpreter.py`, `graph_optimizations.py`, or `orchestration.py` to recognize it |
+| New graph primitive / spelling | Provider packages + `primitive_constants/` + `primitives/{catalog,bindings}.py` | Hardcode primitive names in graph lowering or orchestration |
+| New composition math / transfer | `jax_enclosures/composition/` & `warp_kernels/composition/`, registered in `primitives/composition_rules.py` | Change `compose(P, X, Y)` or add single-primitive/algorithm fields to `CompositionPlan`/`Selection` |
+| Shared math / constants | `utils/` or `primitive_constants/` | Duplicate degree reduction, combinatorics, or tables per backend |
+| New interval storage format | `interval_arithmetic.py` (`warp_codec()`, two-component `components`/`rebuild`/`pack`/`unpack`, optional `prepared_components`) + `common/io/intervals.py` | Inspect storage fields inside primitive or composition register math |
+| Layout rules vs. buffer I/O | Predicates in `primitives/composition.py`; readers/writers in `common/io/{enclosures,arrays}.py` | Eagerly pad, slice, cast, promote, or broadcast polynomial coefficients in `api.py` before FFI |
+| Graph fusion | `graph_optimizations.py` (structural `add_p`/`dot_general_p` + `bindings.Registry` + `dispatch.plan`) | Hardcode primitive/algorithm allowlists or move matmuls into Warp |
+| Array stages vs. root solvers | `RegisterStage` + `build_stage_kernel` (products, box ranges); dedicated `build_*_kernel` + `common/polynomial_roots.py` (roots) | Duplicate kernel templates or bypass shared readers/writers |
+| Hot C++ numerical helper | `native/*.h` in owning package (`common/`, `composition/`, or `primitives/<name>/`) via `NativeHeaders` | Copy C++ math across headers or include a primitive header from generic code |
+| Interval arithmetic | `interval_arithmetic.py` (JAX) and `warp_kernels/common/interval_arithmetic.py` (Warp) | Scatter endpoint/midpoint math across callers or write custom matmul reductions |
+
+# Architectural invariants
 
 ## Uniform composition interface (non-negotiable, permanent)
 
-- Every primitive composition has the same inputs and outputs, in JAX and
-  Warp, generic or specialized, every flavour, every primitive: input is the
-  Taylor enclosure (fixed coefficients below degree d, interval coefficients
-  at degree d), the box X it is composed over, and the optional supplied
-  range Y; output is the composed Taylor enclosure in the same form.
-  Different inputs or outputs for different compositions are forbidden. This
-  library is built on that uniformity.
-- The graph (interpreter, `taylor_bounds`, planner, Warp builder, graph
-  fusion) only calls "compose f with this enclosure over X and Y". It treats
-  a composition as opaque: it must not know or branch on whether a
-  composition is generic or specialized, which specialized flavour it is, or
-  how it computes its result. Transfers, candidates, boxes and selection are
-  private to each composition implementation (they may share helpers) and
-  never appear in the graph's interface. No per-algorithm signatures, extra
-  arguments, side channels, or flags threaded through the graph.
-- Any deviation found in code, review, or a delegated diff must be flagged to
-  the user and purged immediately, never accepted as a documented exception or
-  deferred. Reviewers check this first. Back it with a contract test in
-  `tests/unit/test_warp_protocols.py` that fails on any interface mismatch.
+- Every primitive composition—JAX or Warp, generic or specialized, every primitive—has the exact
+  signature `compose(P, X, Y) -> (enclosure, range)`:
+  - `P`: **inner** Taylor enclosure (fixed coefficients below degree `d`, interval at degree `d`).
+  - `X`: **offset box** for `z = x - x0` (standalone scalar providers instead take an **absolute
+    argument interval**).
+  - `Y`: bound on inner value `P`. At register level `Y` is **always an interval** (`[-inf, inf]`
+    when unconstrained)—never `Optional`/`None`, a `has_range` flag, or a `wp.static` fork.
+    Active-buffer FFI selection decides whether a `Y` buffer crosses FFI.
+  - Return: `(enclosure, range)` where `range` bounds the composed output; `CompositionPlan.launch`
+    suppresses the image buffer and returns `None` when unrequested.
+- `dispatch.py` validates and forwards the algorithm selector when building `CompositionPlan`;
+  downstream graph code (`interpreter.py`, `autobounds.py`, `orchestration.py`,
+  `graph_optimizations.py`) treats the composition as opaque. Transfers, candidates, boxes, and
+  selection stay private to each composition (sharing helpers in `composition/`). No per-algorithm
+  signatures, extra arguments, side channels, or `CompositionPlan`/`Selection`/capability fields
+  meaningful for only one primitive or algorithm.
+- Flag any deviation immediately and purge it—never accept or defer it. Reviewers check this first.
 
-## Warp kernel architecture
+## Specialization, I/O, caching, and native C++ headers
 
-- Preserve the layer split (see `src/jnp_bounds/warp_kernels/README.md`):
-  Composition functions and primitive helpers contain register-local endpoint math
-  only and never inspect storage codecs, buffer shapes, or launches. Storage
-  packing (`IntervalCodec`), layout normalization (`supports_coefficient_layout`
-  + `coefficient_reader`), and addressing (`array_reader`/`array_writer`) live
-  in `common/io/`. JAX adapters (`warp_kernels/api.py`) only validate metadata
-  and reshape/transpose regions; never eagerly pad, slice, or broadcast
-  coefficients in JAX before FFI.
-- Canonicalize all builder and I/O cache keys *before* `@cache`: flattened
-  `batch: int`, `as_warp_dtype`, `interval_codec(...).representation`,
-  `stored` layout. Build
-  optional device helpers lazily and expose only active buffers across FFI
-  (via `_group_kernel`); never pass zero-row dummy arrays or duplicate kernel
-  templates for optional flags.
-- Bind every Warp composition as one register function
-  `compose(P, X, Y) -> (enclosure, range)`. Keep mathematical helpers and
-  interval arithmetic inside the composition. Apply the supplied range in
-  `parts` and reuse the admitted range for the primitive image.
-  Share the kernel builder with affine graph fusion. The output request
-  controls whether the builder writes the range.
-- Generalize graph optimizations (`graph_optimizations.py`) through
-  `bindings.Registry`, `dispatch.plan`, and codec/dtype/layout predicates—never
-  primitive-name or algorithm-name allowlists. Fused graph lowerings must
-  forward `supplied_range`, `return_value_range`, and `compute_dtype` cleanly.
-- **Anti-bolt-on rule (stop and push back):** Do not silently code around an
-  awkward seam just to keep a diff small. You have explicit permission to stop
-  and flag architectural degradation whenever a task would force:
-  (a) primitive/algorithm hardcoding in orchestration or graph fusion,
-  (b) zero-row dummy FFI buffers or copy-pasted kernel templates,
-  (c) duplicated JAX/Warp layout, codec, or range logic,
-  (d) behavioral `wp.static` forks in a composition or helper factory
-      (compile-time unrolling and static-parameter case analysis of one
-      formula are not behavioral), or
-  (e) cache-key divergence or PTX register/local-memory regressions.
-  Surface the mismatch to the user and propose extending or refactoring the
-  shared abstraction (updating all callers with no shims) before proceeding.
-- **Structural contract tests:** Back every architectural invariant with a
-  failing-fast test in `tests/unit/test_warp_protocols.py` (canonical cache
-  keys, zero JAX coefficient preprocessing ops, active-only FFI signatures,
-  single polynomial-range evaluation, capability contracts) plus offline
-  PTX/register checks when kernels change. New Warp capabilities or invariants
-  must add or extend a contract test so future drift fails tests directly.
+- **Strict layer split:** Register math never inspects storage codecs, buffer shapes, or launches.
+  `warp_kernels/api.py` may validate metadata, reshape stored buffers, broadcast *query-side*
+  operands (regions, bias, root queries), and rebuild outputs via codec; it must **never** eagerly
+  pad, slice, cast, promote, or broadcast *polynomial coefficients* in JAX before FFI.
+- **Canonical cache keys & active-only FFI:** Canonicalize before `@cache`: flattened `batch: int`,
+  `as_warp_dtype`, `interval_codec(...).representation`, `stored` layout, sorted static parameters,
+  and provider identity. Keep epilogue choices in launcher keys so the register composition cache is
+  reused across epilogues. Build optional device helpers lazily and expose only active buffers via
+  `_group_kernel` (which aliases inactive formals internally); never pass zero-row dummy arrays or
+  duplicate kernel templates for optional flags.
+- **Single register composition & range reuse:** Apply `Y` once in `parts`
+  (`jax_enclosures/composition/parts.py` / `warp_kernels/composition/nodes.py:parts`) and reuse the
+  admitted range for the primitive image. Share the kernel builder with affine graph fusion.
+- **Primitive-blind graph fusion:** Match structural `add_p`/`dot_general_p` equations only; derive
+  activation identity from `bindings.Registry`, eligibility from `dispatch.plan`, and formula
+  selection from provider rules. Forward `supplied_range`, `return_value_range`, and `compute_dtype`.
+- **Native C++ headers:** Live in `<owner>/native/*.h` with `#pragma once` on line 1, in
+  `namespace jnp`, acyclic includes resolved relative to `warp_kernels/` (e.g.
+  `#include "common/native/stationary.h"`). Primitive headers may include `common/` and
+  `composition/` headers, never the reverse. Declare entry headers and *every* transitive local
+  dependency via `package_headers(entries..., dependencies=(...)).merged(...)`, wire with
+  `wp.set_module_options({"extra_build_options": _HEADERS.to_build_options()})`, and expose calls
+  with `wp.func_native(...)`. FP32 kernels must stay strictly FP32 (no unintended `.f64` or
+  `ld.local.`/`st.local.` regressions in PTX).
 
-## Core research issue: width growth through matmuls
+## Replace, do not accumulate & anti-bolt-on rule
 
-- Target loss of cross-neuron dependence and signed cancellation when interval
-  coefficients pass through successive affine layers. In row convention,
-  radius transport uses `r @ abs(W)`; repeated boxing can make
-  `r @ abs(W1) @ abs(W2)` much wider than `r @ abs(W1 @ W2)` in the linear
-  control. This is mathematical wrapping/decorrelation, not GEMM rounding.
-- Existing no-mixing softplus-chain experiments isolate relatively small
-  nonlinear losses in the tested regimes. Do not redirect this investigation
-  toward scalar softplus bounds without new, matched attribution evidence.
-- Seek tighter local affine or affine–activation propagation for massively
-  batched queries: fixed-size query state, no accumulated symbols/history or
-  per-query iterative solver. Shared weight-matrix precomputation is encouraged.
-  Sharpness of interval GEMM for an independent box explains the loss; it does
-  not solve it or prove that all compatible local approaches are exhausted.
+- Target Python 3.14 and the current API; no compatibility shims, forwarding wrappers, or legacy
+  reference modules (use independent mathematical or native JAX references). When replacing an API,
+  implementation, or representation, migrate all callers and delete superseded paths and old-only
+  tests in the same change. Search catalog entries, bindings, and name-based factory lookups before
+  declaring code unused. Delete temporary files in `diagnostics/`/`tools/` (or commit with a stated
+  purpose) before finishing.
+- **Anti-bolt-on rule (stop and push back):** Stop and propose refactoring the shared abstraction
+  (updating all callers, no shims) before proceeding whenever a task would force: (1) primitive or
+  algorithm hardcoding in orchestration/fusion, (2) zero-row dummy FFI buffers or copy-pasted kernel
+  templates, (3) duplicated JAX/Warp layout, codec, or range logic, (4) behavioral `wp.static` forks
+  (good: unrolling `dim`/`degree` or static-parameter formula cases like `exponent`; bad:
+  `if wp.static(has_range)` or `if wp.static(optional_hook is not None)`), or (5) cache-key
+  divergence or PTX register/local-memory/FP64 regressions.
 
-## Numerical work and tests
+# Scope, formulation, and core research
 
-- Name the reference: mathematical function, exact arithmetic on stored
-  parameters, or a particular rounded implementation. For neural-network checks,
-  use native JAX forward evaluation and forward-mode AD (`jax.jvp`/`jacfwd`).
-- Separate coefficient construction, composition, and enclosure evaluation;
-  distinguish newly introduced errors from inherited ones. Check identical
-  inputs and record dtype, backend, batch/layout, and compilation context.
-  Verify that diagnostic instrumentation does not change the result.
-- Report absolute, meaningful relative, and reference-value ULP errors across
-  relevant inputs/degrees/dtypes/backends. Distinguish containment misses,
-  approximation error, and enclosure width. ULP counts at different magnitudes
-  are not additive; near-zero values can have large ULP counts but small errors.
-- Root kernels may flush subnormal values to zero. Subnormal
-  inputs are outside the expected accuracy domain; do not add slow fallback
-  paths solely to preserve their results.
-- Current containment policy: exact containment passes; misses <=4 output ULPs
-  xfail; larger misses fail. Failing tests document numerical limitations and
-  are not automatically commit blockers. Never conceal them by loosening
-  tolerances or unexplained widening; record outstanding failures.
-- State domain, center, degree, and arithmetic assumptions. Separate real-
-  arithmetic guarantees, floating-point behavior, and sampled evidence.
-  Passing samples, structural checks, and extra precision do not prove validity.
+- Develop AutoBound primitives (math, numerics, performance) and interval-aware root solving in
+  `jnp_bounds`; never suggest branch-and-bound. Keep coefficients below degree `d` fixed floating
+  point (`real_coeffs`) and only degree `d` as intervals—do not add an error-state model. Keep
+  interval details in `interval_arithmetic.py`, use optimized JAX matmuls (not custom reductions),
+  and avoid fusion barriers. Separate tracing/setup, compilation, and runtime measurements.
+- **Core research issue (width growth through matmuls):** Target loss of cross-neuron dependence
+  and signed cancellation across successive affine layers (`r @ abs(W1) @ abs(W2)` vs.
+  `r @ abs(W1 @ W2)`—mathematical wrapping/decorrelation, not GEMM rounding). Do not redirect toward
+  scalar softplus bounds without new matched attribution evidence. Seek tighter local affine or
+  affine–activation propagation for massively batched queries: fixed-size query state, no accumulated
+  symbols/history or per-query iterative solver; shared weight-matrix precomputation is encouraged.
 
-## Mathematical terms
+# Verification, numerical policy, and review
 
-Let X be the input domain, x0 the center, and z=x-x0. For d>=1:
+## Checks, test scope, and contract tests
 
-- Taylor polynomial: `T_m = sum_{i=0}^m f^(i)(x0)*z^i/i!`; a local approximation,
-  not inherently a bound. Remainder: `f(x)-T_m(x)`.
-- Interval polynomial: `P(z)=sum C_alpha*z^alpha`, with fixed or interval
-  coefficients. It is an enclosure only if it contains the target everywhere
-  on the domain. Multivariate Taylor coefficients are `D^alpha f(x0)/alpha!`.
-- Taylor polynomial enclosure: `F(x)=T_{d-1}(x)+I*z^d`. Bounds are its pointwise
-  endpoints L,U; validity means `L(x)<=f(x)<=U(x)` throughout X. A range bound
-  over all X is different. Respect monomial signs when evaluating intervals.
-- Tightness here means **exactness at the center**: `F(x0)={f(x0)}`, or
-  `L(x0)=U(x0)=f(x0)`. Say narrower/wider for width comparisons; the papers also
-  use "tightness" more broadly. Center agreement alone does not imply validity.
-- Sharpness (univariate, fixed f,x0,X,d): the smallest admissible I, the interval
-  hull of `(f(x)-T_{d-1}(x))/z^d` for nonzero z. Sharp primitives need not yield
-  sharp compositions. Degree reduction must enclose discarded terms.
-- A Taylor model `p(x)+J` has an additive remainder, unlike `I*z^d`; nonzero-width
-  J leaves slack at the center. Do not conflate it with `TaylorBounds`.
-- API: `x_trust_region` is X; `trust_region_size` is full width.
-  `TaylorBounds(x)` evaluates at x-x0 without checking domain membership.
+- **Static/native checks:** `make check` (`ruff`, `pyright`, and `tools/check_native_cpp.py` running
+  `clang-format`, `clang-tidy`, `clang++`, `nvcc`); `make check-cpp` for C++ header iteration.
+- **Test tiers:** Iterate with `make check-cpp` and targeted `pytest` (e.g. dim-1 during refactors)
+  or `make test-fast` (all `tests/unit/`, including GPU protocol tests). At milestones run
+  `make check`, `make test` (unit + integration), and `make test-warp` on a GPU host (`test-jax` and
+  `test-warp` exclude `mlp`; `test-mlp` runs MLP containment; `test-all` adds `e2e/`). **Any check
+  skipped due to missing GPU, CUDA, `nvcc`, or `clang-tidy` is not verified—never report it passed.**
+- **Contract tests (`tests/unit/test_warp_protocols.py`):** Extend the matching test for new
+  capabilities: `test_registered_composition_signatures`,
+  `test_composition_routing_treats_compositions_as_opaque`,
+  `test_composition_has_no_static_forks_on_optional_helpers`, `test_fixed_only_ffi_inputs`,
+  `test_composition_ffi_active_inputs`, `test_graph_fusion_delegates_eligibility_to_plan`,
+  `test_{builder,enclosure_io,math_builder}_cache_keys_are_canonical`,
+  `test_warp_register_composition_cache_excludes_epilogue`, `test_native_header_dependencies`,
+  `test_native_headers_typecheck`. For PTX, `test_sharp_{native,scalar}_warp_capability*` check
+  sharp FP32 kernels on `cuda:0`; for other Warp kernel changes, inspect PTX via
+  `wp.compile_aot_module(..., use_ptx=True)` against a same-architecture baseline.
 
-Sources: `algo_papers/autobounds.pdf` §2.2 (definitions), §2.3 and chapter 5
-(Taylor models); `algo_papers/sharp_taylor_polynomial_enclosures.pdf` §§2–3
-(sharpness). Cite relevant definitions/assumptions; distinguish paper results,
-project conventions, and proposed extensions. Update this file as terms evolve.
+## Numerical policy
 
+- Name the reference (mathematical function, exact arithmetic on stored parameters, or rounded
+  implementation; native JAX forward + `jax.jvp`/`jacfwd` for networks). Add primitive coverage in
+  `tests/_primitive_references.py` and `tests/data/primitive_cases.toml` (with a witness case for
+  specializations), not ad-hoc scripts.
+- Separate coefficient construction, composition, and evaluation; separate new vs. inherited errors;
+  record dtype, backend, layout, and compilation context; report absolute, relative, and
+  reference-value ULP errors (distinguishing containment misses, approximation error, and width).
+- Keep fast math enabled; add no new overflow, NaN, or subnormal guards/fallbacks (root kernels may
+  flush subnormals to zero; subnormals are outside the accuracy domain).
+- **Containment policy (sampled finite containment):** exact passes; misses `<= 4` reference-output
+  ULPs xfail; larger misses fail. Width, exact coefficients, contracts, and root solvers need their
+  own assertions. Separate **newly introduced** failures from pre-existing ones (a new `> 4` ULP
+  miss blocks unless accepted by the user). Never loosen tolerances or conceal failures. State
+  domain, center, degree, and arithmetic assumptions; sampled checks do not prove validity.
+
+## Reviewing code
+
+Report architectural violations as findings even when code works and is fast:
+1. **Uniform interface:** `compose(P, X, Y) -> (enclosure, range)` (`Y` always interval in
+   registers, `X` offset box), no side-channel fields in `CompositionPlan`/`Selection`/graph.
+2. **Ownership & primitive-blindness:** Correct owning layer; no allowlists or layout/codec leaks in
+   generic code; reuses `utils/` and `WarpPrimitive`.
+3. **Zero-cost specialization & caching:** Bind-time selection, canonical cache keys (incl. static
+   params & provider ID), separate launcher/register caches, active-only FFI, no behavioral
+   `wp.static` forks, no eager JAX coefficient preprocessing.
+4. **Native C++ & PTX:** Owning `native/*.h`, `#pragma once` line 1, `warp_kernels/`-relative
+   includes, full transitive `dependencies=`, `make check-cpp`, FP32 PTX clean (report unavailable
+   tools/GPUs as unverified).
+5. **Replacement & dead code:** All callers, catalog/bindings, and name-based lookups checked;
+   superseded paths, shims, temporary diagnostics, and dead code deleted.
+6. **Tests & numerics:** Contract tests updated, specialization witness present, named reference and
+   new-vs-pre-existing failures separated.
+
+# Mathematical terms
+
+Let `X` be the domain, `x0` the center, `z = x - x0`, `d >= 1`:
+- **Taylor polynomial:** `T_m = sum_{i=0}^m f^(i)(x0) * z^i / i!` (local approximation, not a bound);
+  remainder `f(x) - T_m(x)`.
+- **Interval polynomial:** `P(z) = sum C_alpha * z^alpha`; an enclosure only if it contains `f` on
+  all of `X`. Multivariate Taylor coefficients: `D^alpha f(x0) / alpha!`.
+- **Taylor polynomial enclosure:** `F(x) = T_{d-1}(x) + I * z^d`, pointwise endpoints `L(x) <= f(x) <= U(x)`
+  on `X` (distinct from a range bound over `X`; respect monomial signs).
+- **Tightness:** exactness at the center, `F(x0) = {f(x0)}` (`L(x0) = U(x0) = f(x0)`). Say
+  narrower/wider for width comparisons; center agreement alone does not imply validity.
+- **Sharpness** (univariate, fixed `f, x0, X, d`): smallest admissible `I`, the interval hull of
+  `(f(x) - T_{d-1}(x)) / z^d` for nonzero `z`. Sharp primitives need not yield sharp compositions;
+  degree reduction must enclose discarded terms.
+- **Taylor model:** `p(x) + J` has an additive remainder (nonzero `J` leaves slack at `x0`); do not
+  conflate with `TaylorBounds`.
+- **API:** `x_trust_region` is `X`; `trust_region_size` is full width; `TaylorBounds(x)` evaluates
+  at `x - x0` without checking domain membership.
+
+Sources: `algo_papers/autobounds.pdf` §2.2, §2.3, ch. 5;
+`algo_papers/sharp_taylor_polynomial_enclosures.pdf` §§2–3. Distinguish paper results, project
+conventions, and proposed extensions.

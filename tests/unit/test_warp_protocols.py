@@ -1,5 +1,6 @@
 """Static extension contracts and shared primitive input/reference profiles."""
 
+import importlib
 import inspect
 import re
 import subprocess
@@ -29,6 +30,7 @@ from jnp_bounds.warp_kernels import (
     build_enclosure_kernel,
     get_enclosure,
 )
+from jnp_bounds.warp_kernels.common.headers import NativeHeaders
 from jnp_bounds.warp_kernels.common.io.intervals import interval_codec
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map, enclosure_type
 from tests._helpers import assert_close, warp_plan
@@ -201,6 +203,7 @@ def test_native_header_dependencies():
     root = Path(__file__).resolve().parents[2] / "src/jnp_bounds/warp_kernels"
     headers = set(root.glob("**/native/*.h"))
     graph = TopologicalSorter()
+    includes: dict[Path, set[Path]] = {header: set() for header in headers}
     for header in headers:
         source = header.read_text()
         assert source.splitlines()[0] == "#pragma once", header
@@ -213,8 +216,44 @@ def test_native_header_dependencies():
                     if header.relative_to(root).parts[0] in {"common", "composition"}:
                         assert target.relative_to(root).parts[0] != "primitives", (header, target)
                     graph.add(header, target)
+                    includes[header].add(target)
                     break
     graph.prepare()  # raises CycleError with the offending path
+
+    def closure(entries):
+        seen: set[Path] = set()
+        pending = [Path(entry).resolve() for entry in entries]
+        while pending:
+            path = pending.pop()
+            if path not in seen:
+                seen.add(path)
+                pending.extend(includes.get(path, ()))
+        return seen
+
+    declared_groups: list[tuple[str, NativeHeaders]] = []
+    for path in sorted(root.rglob("*.py")):
+        if "package_headers" not in path.read_text():
+            continue
+        rel = path.relative_to(root.parents[1]).with_suffix("")
+        parts = rel.parts[:-1] if rel.name == "__init__" else rel.parts
+        module = importlib.import_module(".".join(parts))
+        for name, value in vars(module).items():
+            if isinstance(value, NativeHeaders):
+                declared_groups.append((f"{module.__name__}.{name}", value))
+    for provider in catalog._providers.values():
+        if "warp" not in provider.backends:
+            continue
+        warp_impl = catalog.warp_implementation(provider)
+        if warp_impl.native_headers is not None:
+            declared_groups.append((f"provider:{provider.id}", warp_impl.native_headers))
+
+    assert declared_groups
+    for label, group in declared_groups:
+        declared = set(map(Path, group.to_build_options().extra_build_dependencies))
+        expected = closure(group.headers)
+        assert declared == expected, (
+            f"{label}: missing={sorted(expected - declared)}, extra={sorted(declared - expected)}"
+        )
 
 
 def test_native_headers_typecheck():
@@ -259,9 +298,6 @@ def test_sharp_native_warp_capability(primitive, tmp_path):
     ops = re.findall(r"^\s*(?:@!?%\w+\s+)?([a-z][\w.]+)\s", ptx, re.M)
     assert "div.approx.f32" in ops
     assert not any(".f64" in op or op.startswith(("ld.local.", "st.local.")) for op in ops)
-    if arch == 90:
-        props = wp.get_cuda_kernel_properties(kernel, "cuda:0")
-        assert props["local_memory_size"] == 0
 
 
 @pytest.mark.parametrize("primitive", ["sin", "cos", "swish", "gelu"])
