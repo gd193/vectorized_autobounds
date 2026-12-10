@@ -90,7 +90,7 @@ def plan(
 
         wp_dtype = as_warp_dtype(dtype)
         if compute_dtype is not None and as_warp_dtype(compute_dtype) != wp_dtype:
-            raise ValueError("Warp composition has not been audited for mixed precision")
+            raise ValueError("Warp composition requires compute_dtype to match storage dtype")
         if contraction is not None:
             if not contraction.size:
                 raise ValueError("Warp affine epilogues require a nonempty contraction")

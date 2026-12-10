@@ -769,10 +769,7 @@ def enclose_in_trust_region(
     ]
     new_enclosed_coeff_shape = (len(ind_and_exp_list), *poly.data_shape)
 
-    # Pin dtype to poly's storage dtype throughout. Under x64=True with
-    # fp32 input, the prior default-dtype jnp.zeros(...) calls produced
-    # fp64 interval-coeff arrays, silently widening dtype mid-pipeline
-    # and breaking mixed-precision dispatch downstream.
+    # Keep zero coefficients in the polynomial storage dtype, including under x64.
     poly_dtype = poly.dtype
     reduction_start_index = len(low_deg_indices)
     enclosed_real_coeffs = poly.real_coeffs[:reduction_start_index]

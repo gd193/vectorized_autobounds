@@ -170,7 +170,6 @@ The optimized Warp kernels support native f32 and f64:
 | `None` | matches input dtype |
 | `"fp32"` | fp32; rejects fp64 storage |
 | `"fp64"` | fp64; rejects fp32 storage |
-| `"mixed"` | unsupported by retained Warp kernels |
 
 For enclosure registration and Warp storage/composition protocols, see
 [src/jnp_bounds/warp_kernels/README.md](src/jnp_bounds/warp_kernels/README.md).

@@ -15,7 +15,6 @@
 """Code for performing arithmetic on Taylor enclosures."""
 
 from collections.abc import Callable, Mapping
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -31,11 +30,9 @@ from jnp_bounds.types import (
     TaylorEnclosure,
 )
 
-# Explicit modes select (storage, compute) for Warp arithmetic.
 _PRECISION_MODES = {
-    "fp32": (jnp.float32, jnp.float32),
-    "mixed": (jnp.float32, jnp.float64),
-    "fp64": (jnp.float64, jnp.float64),
+    "fp32": jnp.float32,
+    "fp64": jnp.float64,
 }
 CompositionImplementation = dispatch.Backend
 
@@ -68,7 +65,6 @@ class TaylorEnclosureArithmetic:
         *,
         composition_algorithm: dispatch.Algorithm,
         precision_mode: str | None = None,
-        input_dtype: Any | None = None,
         composition_implementation: CompositionImplementation | None = None,
         providers: Mapping[str, str] | catalog.Providers | None = None,
     ):
@@ -87,12 +83,8 @@ class TaylorEnclosureArithmetic:
             route supported products (see ``multiply``).
           providers: primitive -> provider id; other primitives use their
             default provider (see ``primitives.catalog``).
-          precision_mode: one of "fp32", "mixed", "fp64", or None (default,
-            compute_dtype = storage_dtype — no behavioural change). "mixed"
-            is rejected by the optimized Warp kernels, which require matching
-            storage and compute dtypes.
-            Only used by Warp implementations; ignored by JAX.
-          input_dtype: bounded input dtype, if the region arithmetic promoted it.
+          precision_mode: Warp operand storage dtype ("fp32" or "fp64").
+            None accepts the operand dtype. JAX uses the operand dtype in all modes.
         """
         self.max_degree = max_degree
         self.trust_region = trust_region
@@ -110,10 +102,6 @@ class TaylorEnclosureArithmetic:
                 f"expected one of {tuple(_PRECISION_MODES)} or None"
             )
         self.precision_mode = precision_mode
-        if precision_mode == "mixed":
-            dtype = trust_region.dtype if input_dtype is None else input_dtype
-            if dtype != jnp.float32:
-                raise ValueError(f"precision_mode='mixed' requires fp32 input, got {dtype}")
 
     @property
     def dim(self) -> int:
@@ -198,13 +186,13 @@ class TaylorEnclosureArithmetic:
         """Resolve arithmetic precision for the operand being planned."""
         if self.precision_mode is None or self.selection.backend == "jax":
             return storage_dtype
-        expected, compute = _PRECISION_MODES[self.precision_mode]
+        expected = _PRECISION_MODES[self.precision_mode]
         if storage_dtype != expected:
             raise ValueError(
                 f"precision_mode={self.precision_mode!r} requires {jnp.dtype(expected)} "
                 f"storage, got {storage_dtype}"
             )
-        return compute
+        return storage_dtype
 
     def value_range(self, enclosure):
         """Polynomial-derived value range when no independent interval is available."""

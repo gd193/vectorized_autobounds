@@ -70,11 +70,7 @@ def constant_intermediate_enclosure(
     val: jax_NDArray, *, dim: int, like: IntervalRep | None = None
 ) -> IntermediateEnclosure:
     val = jnp.asarray(val)
-    # Pin empty interval-coeff arrays to val's dtype: under x64=True with
-    # fp32 input, jnp.array([]) defaults to fp64 and the dtype mismatch
-    # propagates through downstream concatenations (e.g. Group A inner_real
-    # construction in enclosure_arithmetic), breaking mixed-precision
-    # dispatch.
+    # An untyped empty array would promote fp32 coefficients under x64.
     empty = jnp.empty((0, *val.shape), dtype=val.dtype)
     return IntermediateEnclosure(
         enclosure=MixedIntervalPolynomial(

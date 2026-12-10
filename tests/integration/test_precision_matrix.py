@@ -1,17 +1,14 @@
 """Parameterized smoke for the (precision_mode × x64 × use_warp) matrix.
 
-Catches regressions like the recent fp32→mixed dispatch bug where
-elementwise rewrite rules registered against an x64=True default (fp64)
-prototype failed to match fp32-input jaxprs, causing the bound walker
-to NotImplementedError on `jit_p`.
+Exercises elementwise rewrite rules on fp32 and fp64 input jaxprs.
 
 Each (mode, x64) cell runs in its own subprocess — `jax_enable_x64` is
 process-wide and frozen once jax is imported.
 
 Run:
-    pytest testing_notebooks/test_precision_matrix.py -v
+    pytest tests/integration/test_precision_matrix.py -v
 or:
-    python testing_notebooks/test_precision_matrix.py
+    python tests/integration/test_precision_matrix.py
 """
 
 import json
@@ -42,8 +39,6 @@ if WORKER_FLAG in sys.argv:
     import jax
 
     jax.config.update("jax_enable_x64", x64)
-    if precision_mode == "mixed":
-        jax.config.update("jax_default_matmul_precision", "highest")
 
     import jax.numpy as jnp
     import numpy as np
@@ -176,10 +171,6 @@ def _run_cell(precision_mode: str | None, x64: bool, use_warp: bool) -> dict[str
 
 def _expected_skip(precision_mode: str | None, x64: bool) -> str | None:
     """Return reason if combo is invalid, else None."""
-    # mixed mode REQUIRES x64 — bound walk allocates fp64 intermediates
-    if precision_mode == "mixed" and not x64:
-        return "mixed precision requires x64=True"
-    # fp64 mode REQUIRES x64
     if precision_mode == "fp64" and not x64:
         return "fp64 storage requires x64=True"
     return None
@@ -190,7 +181,7 @@ def _expected_skip(precision_mode: str | None, x64: bool) -> str | None:
 try:
     import pytest
 
-    @pytest.mark.parametrize("precision_mode", [None, "fp32", "mixed", "fp64"])
+    @pytest.mark.parametrize("precision_mode", [None, "fp32", "fp64"])
     @pytest.mark.parametrize("x64", [False, True])
     @pytest.mark.parametrize("use_warp", [False, pytest.param(True, marks=pytest.mark.warp)])
     def test_taylor_bounds_dispatch(precision_mode, x64, use_warp, monkeypatch):
@@ -200,16 +191,11 @@ try:
         monkeypatch.setenv("JAX_ENABLE_X64", "0" if x64 else "1")
         r = _run_cell(precision_mode, x64, use_warp)
         assert r.get("actual_x64") is x64, r
-        if use_warp and precision_mode == "mixed":
-            assert not r["ok"] and r["err_type"] == "ValueError"
-            assert "mixed precision" in r["err"]
-            return
         assert r["ok"], (
             f"precision_mode={precision_mode!r} x64={x64} use_warp={use_warp}: "
             f"{r.get('err_type')}: {r.get('err')}"
         )
         assert r["real_finite"], "non-finite bound coefficients"
-        # Storage dtype contract: fp32 in fp32/None/mixed, fp64 in fp64
         expected_dt = "float64" if precision_mode == "fp64" else "float32"
         assert r["real_dtype"] == expected_dt, (
             f"expected {expected_dt}, got {r['real_dtype']} for precision_mode={precision_mode!r}"
@@ -265,21 +251,12 @@ if __name__ == "__main__" and WORKER_FLAG not in sys.argv:
     print(f"{'precision_mode':>16s} {'x64':>5s} {'use_warp':>10s}  result")
     print("-" * 60)
     fails = 0
-    for pm, x64, uw in product([None, "fp32", "mixed", "fp64"], [False, True], [False, True]):
+    for pm, x64, uw in product([None, "fp32", "fp64"], [False, True], [False, True]):
         skip = _expected_skip(pm, x64)
         if skip:
             print(f"{pm!s:>16s} {x64!s:>5s} {uw!s:>10s}  SKIP ({skip})")
             continue
         r = _run_cell(pm, x64, uw)
-        if (
-            uw
-            and pm == "mixed"
-            and not r["ok"]
-            and r.get("err_type") == "ValueError"
-            and "mixed precision" in r.get("err", "")
-        ):
-            print(f"{pm!s:>16s} {x64!s:>5s} {uw!s:>10s}  OK (unsupported mode rejected)")
-            continue
         if r["ok"] and r.get("real_finite"):
             expected_dt = "float64" if pm == "fp64" else "float32"
             if r["real_dtype"] == expected_dt:

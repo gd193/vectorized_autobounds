@@ -355,7 +355,7 @@ def test_warp_plan_owns_affine_eligibility(dtype, degree, dim):
         )
         build_composition_kernel(dot_plan, 4, bias_size=1)
         other = jnp.float64 if dtype == jnp.float32 else jnp.float32
-        with pytest.raises(ValueError, match="mixed precision"):
+        with pytest.raises(ValueError, match="compute_dtype to match storage dtype"):
             dispatch.plan("softplus", packed, selection, has_bias=True, compute_dtype=other)
 
 

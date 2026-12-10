@@ -145,7 +145,6 @@ def taylor_bounds(
         * ``None`` (default): compute_dtype matches storage dtype — current
           behaviour. Works for fp32 or fp64 input.
         * ``"fp32"``: storage = fp32, compute = fp32. Errors on fp64 input.
-        * ``"mixed"``: unsupported by the retained Warp kernels.
         * ``"fp64"``: storage = fp64, compute = fp64. Errors on fp32 input.
 
         ``ValueError`` is raised on mode/dtype mismatches — no silent
@@ -270,7 +269,6 @@ def taylor_bounds(
                 max_degree,
                 region,
                 precision_mode=precision_mode,
-                input_dtype=x0.dtype,
                 composition_algorithm=composition_algorithm,
                 composition_implementation=composition_implementation,
                 providers=providers,

@@ -225,11 +225,11 @@ def test_softplus_opt_in_launches_and_vmap(dtype, dim, features, affine, represe
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_softplus_opt_in_rejects_mixed_precision(dtype):
+def test_softplus_opt_in_rejects_mismatched_compute_dtype(dtype):
     top = jnp.zeros(6, dtype=dtype)
     inner = MixedIntervalPolynomial(jnp.zeros(4, dtype=dtype), Interval(top, top), dim=3)
     other = jnp.float64 if dtype == jnp.float32 else jnp.float32
-    with pytest.raises(ValueError, match="mixed precision"):
+    with pytest.raises(ValueError, match="compute_dtype to match storage dtype"):
         warp_plan(inner, **SOFTPLUS, compute_dtype=other)
 
 
