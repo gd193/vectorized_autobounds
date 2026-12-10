@@ -93,15 +93,18 @@ struct LaunchArgs {
             vmap_linear = lane / batch;
             coords.tid = lane % batch;
         }
-        for (i32 d = vmap.ndim - 1; d > 0; --d) {
-            if (vmap_linear <= 0xffffffffLL) {
-                const auto n = static_cast<u32>(vmap_linear);
-                const u32 q = vmap.ext_div[d].div(n);
-                coords.vmap_coords[d] = static_cast<i32>(vmap.ext_div[d].mod(n, q));
-                vmap_linear = q;
-            } else {
-                coords.vmap_coords[d] = static_cast<i32>(vmap_linear % vmap.extents[d]);
-                vmap_linear /= vmap.extents[d];
+        #pragma unroll
+        for (i32 d = kMaxVmapDims - 1; d > 0; --d) {
+            if (d < vmap.ndim) {
+                if (vmap_linear <= 0xffffffffLL) {
+                    const auto n = static_cast<u32>(vmap_linear);
+                    const u32 q = vmap.ext_div[d].div(n);
+                    coords.vmap_coords[d] = static_cast<i32>(vmap.ext_div[d].mod(n, q));
+                    vmap_linear = q;
+                } else {
+                    coords.vmap_coords[d] = static_cast<i32>(vmap_linear % vmap.extents[d]);
+                    vmap_linear /= vmap.extents[d];
+                }
             }
         }
         coords.vmap_coords[0] = static_cast<i32>(vmap_linear);
@@ -109,17 +112,29 @@ struct LaunchArgs {
     }
 
     JNP_HD JNP_FORCEINLINE i64 input_vmap_offset(int idx, const LaneCoords &lc) const {
+        if (vmap.ndim == 0) {
+            return 0;
+        }
         i64 offset = 0;
-        for (i32 d = 0; d < vmap.ndim; ++d) {
-            offset += static_cast<i64>(lc.vmap_coords[d]) * vmap.in_strides[idx][d];
+        #pragma unroll
+        for (i32 d = 0; d < kMaxVmapDims; ++d) {
+            if (d < vmap.ndim) {
+                offset += static_cast<i64>(lc.vmap_coords[d]) * vmap.in_strides[idx][d];
+            }
         }
         return offset;
     }
 
     JNP_HD JNP_FORCEINLINE i64 output_vmap_offset(int idx, const LaneCoords &lc) const {
+        if (vmap.ndim == 0) {
+            return 0;
+        }
         i64 offset = 0;
-        for (i32 d = 0; d < vmap.ndim; ++d) {
-            offset += static_cast<i64>(lc.vmap_coords[d]) * vmap.out_strides[idx][d];
+        #pragma unroll
+        for (i32 d = 0; d < kMaxVmapDims; ++d) {
+            if (d < vmap.ndim) {
+                offset += static_cast<i64>(lc.vmap_coords[d]) * vmap.out_strides[idx][d];
+            }
         }
         return offset;
     }

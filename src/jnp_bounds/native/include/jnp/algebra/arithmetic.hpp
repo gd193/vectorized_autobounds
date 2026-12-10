@@ -1,0 +1,219 @@
+#pragma once
+
+#include "jnp/algebra/degree_reduction.hpp"
+
+namespace jnp::algebra {
+
+template <Scalar T, int Dim, int Deg>
+JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> add(const Enclosure<T, Dim, Deg> &a,
+                                                  const Enclosure<T, Dim, Deg> &b) {
+    Enclosure<T, Dim, Deg> result{};
+    [&]<usize... I>(index_sequence<I...>) {
+        ((result.fixed[I] = a.fixed[I] + b.fixed[I]), ...);
+    }(make_index_sequence<Enclosure<T, Dim, Deg>::n_fixed>{});
+    [&]<usize... I>(index_sequence<I...>) {
+        ((result.top[I] = interval::add(a.top[I], b.top[I])), ...);
+    }(make_index_sequence<Enclosure<T, Dim, Deg>::n_top>{});
+    return result;
+}
+
+template <Scalar T, int Dim, int Deg>
+JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> sub(const Enclosure<T, Dim, Deg> &a,
+                                                  const Enclosure<T, Dim, Deg> &b) {
+    Enclosure<T, Dim, Deg> result{};
+    [&]<usize... I>(index_sequence<I...>) {
+        ((result.fixed[I] = a.fixed[I] - b.fixed[I]), ...);
+    }(make_index_sequence<Enclosure<T, Dim, Deg>::n_fixed>{});
+    [&]<usize... I>(index_sequence<I...>) {
+        ((result.top[I] = interval::sub(a.top[I], b.top[I])), ...);
+    }(make_index_sequence<Enclosure<T, Dim, Deg>::n_top>{});
+    return result;
+}
+
+template <Scalar T, int Dim, int Deg>
+JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> scale(const Enclosure<T, Dim, Deg> &a, T factor) {
+    Enclosure<T, Dim, Deg> result{};
+    [&]<usize... I>(index_sequence<I...>) {
+        ((result.fixed[I] = a.fixed[I] * factor), ...);
+    }(make_index_sequence<Enclosure<T, Dim, Deg>::n_fixed>{});
+    [&]<usize... I>(index_sequence<I...>) {
+        ((result.top[I] = interval::mul_point(a.top[I], factor)), ...);
+    }(make_index_sequence<Enclosure<T, Dim, Deg>::n_top>{});
+    return result;
+}
+
+template <Scalar T, int Dim, int Deg>
+JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> add_bias(Enclosure<T, Dim, Deg> a, T bias) {
+    if constexpr (Deg == 0) {
+        a.top[0] = interval::add(a.top[0], Interval<T>::point(bias));
+    } else {
+        a.fixed[0] += bias;
+    }
+    return a;
+}
+
+namespace detail {
+
+template <int Dim, int Deg> struct ProductPlan {
+    using Basis = MonomialBasis<Dim, Deg>;
+    using Reduction = ReductionPlan<Dim, 2 * Deg, Deg>;
+    static constexpr int size = Basis::n_total;
+
+    struct Pair {
+        int left;
+        int right;
+    };
+
+    struct Table {
+        Pair pairs[size * size]{};
+        int offsets[Reduction::src_total + 1]{};
+        Vec<int, Dim> exponents[Reduction::n_rows]{};
+        int factors[Reduction::n_rows]{};
+        int n_factors = 0;
+    };
+
+    JNP_HD static consteval Table make_table() {
+        Table result{};
+        int sources[size * size]{};
+        constexpr auto input = Basis::make_exponents();
+        constexpr auto output = MonomialBasis<Dim, 2 * Deg>::make_exponents();
+        for (int left = 0; left < size; ++left) {
+            for (int right = left; right < size; ++right) {
+                for (int s = 0; s < Reduction::src_total; ++s) {
+                    bool matches = true;
+                    for (int axis = 0; axis < Dim; ++axis) {
+                        if (input.e[left][axis] + input.e[right][axis] != output.e[s][axis]) {
+                            matches = false;
+                            break;
+                        }
+                    }
+                    if (matches) {
+                        sources[left * size + right] = s;
+                        sources[right * size + left] = s;
+                        result.offsets[s + 1] += left == right ? 1 : 2;
+                        break;
+                    }
+                }
+            }
+        }
+
+        int next[Reduction::src_total]{};
+        for (int s = 0; s < Reduction::src_total; ++s) {
+            next[s] = result.offsets[s];
+            result.offsets[s + 1] += result.offsets[s];
+        }
+        // Group by output monomial while preserving the original left-major summation order.
+        for (int left = 0; left < size; ++left) {
+            for (int right = 0; right < size; ++right) {
+                const int source = sources[left * size + right];
+                result.pairs[next[source]++] = {left, right};
+            }
+        }
+
+        constexpr auto reduction = Reduction::make_plan();
+        for (int row = 0; row < Reduction::n_rows; ++row) {
+            const auto powers = exponent_vector(reduction.rows[row].residual);
+            bool nonzero = false;
+            for (int axis = 0; axis < Dim; ++axis) {
+                nonzero |= powers[axis] != 0;
+            }
+            if (!nonzero) {
+                result.factors[row] = -1;
+                continue;
+            }
+
+            int factor = 0;
+            for (; factor < result.n_factors; ++factor) {
+                bool matches = true;
+                for (int axis = 0; axis < Dim; ++axis) {
+                    matches &= powers[axis] == result.exponents[factor][axis];
+                }
+                if (matches) {
+                    break;
+                }
+            }
+            if (factor == result.n_factors) {
+                result.exponents[result.n_factors++] = powers;
+            }
+            result.factors[row] = factor;
+        }
+        return result;
+    }
+
+    static constexpr Table table = make_table();
+
+    template <usize I, usize J, Scalar T>
+    JNP_HD JNP_FORCEINLINE static Interval<T> interval_term(const Enclosure<T, Dim, Deg> &a,
+                                                            const Enclosure<T, Dim, Deg> &b) {
+        constexpr int fixed = Basis::n_fixed;
+        if constexpr (I < fixed && J < fixed) {
+            return interval::mul_points(a.fixed[I], b.fixed[J]);
+        } else if constexpr (I < fixed) {
+            return interval::mul_point(b.top[J - fixed], a.fixed[I]);
+        } else if constexpr (J < fixed) {
+            return interval::mul_point(a.top[I - fixed], b.fixed[J]);
+        } else {
+            return interval::mul(a.top[I - fixed], b.top[J - fixed]);
+        }
+    }
+
+    template <int Source, Scalar T>
+    JNP_HD JNP_FORCEINLINE static auto product_coefficient(const Enclosure<T, Dim, Deg> &a,
+                                                           const Enclosure<T, Dim, Deg> &b) {
+        constexpr int begin = table.offsets[Source];
+        constexpr int count = table.offsets[Source + 1] - begin;
+        if constexpr (Source < Basis::n_fixed) {
+            T sum = T(0);
+            [&]<usize... K>(index_sequence<K...>) {
+                ((sum = sum + a.fixed[table.pairs[begin + K].left] *
+                                  b.fixed[table.pairs[begin + K].right]),
+                 ...);
+            }(make_index_sequence<count>{});
+            return sum;
+        } else {
+            Interval<T> sum{};
+            [&]<usize... K>(index_sequence<K...>) {
+                ((sum = interval::add(
+                      sum, interval_term<table.pairs[begin + K].left, table.pairs[begin + K].right>(
+                               a, b))),
+                 ...);
+            }(make_index_sequence<count>{});
+            return sum;
+        }
+    }
+};
+
+} // namespace detail
+
+template <Scalar T, int Dim, int Deg>
+JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> reduced_product(const Enclosure<T, Dim, Deg> &a,
+                                                              const Enclosure<T, Dim, Deg> &b,
+                                                              const Box<T, Dim> &X) {
+    using Product = detail::ProductPlan<Dim, Deg>;
+    using Reduction = typename Product::Reduction;
+    Vec<Interval<T>, Product::table.n_factors> factors{};
+    [&]<usize... I>(index_sequence<I...>) {
+        ((factors[I] = monomial_box<T, Dim, Product::table.exponents[I]>(X)), ...);
+    }(make_index_sequence<Product::table.n_factors>{});
+
+    Enclosure<T, Dim, Deg> result{};
+    [&]<usize... I>(index_sequence<I...>) {
+        ((result.fixed[I] = Product::template product_coefficient<I>(a, b)), ...);
+    }(make_index_sequence<Reduction::dst_fixed>{});
+
+    const auto accumulate = [&]<usize I>() {
+        constexpr auto row = Reduction::plan.rows[I];
+        constexpr int factor = Product::table.factors[I];
+        auto term = Product::template product_coefficient<row.source_idx>(a, b);
+        if constexpr (factor >= 0) {
+            term = interval::mul(term, factors[factor]);
+        }
+        result.top[row.target_top] = interval::add(result.top[row.target_top], term);
+    };
+    [&]<usize... I>(index_sequence<I...>) {
+        (accumulate.template operator()<I>(), ...);
+    }(make_index_sequence<Reduction::n_rows>{});
+    return result;
+}
+
+} // namespace jnp::algebra

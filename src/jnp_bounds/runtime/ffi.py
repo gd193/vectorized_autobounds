@@ -101,7 +101,7 @@ def register_compiled_artifact(artifact: CompiledArtifact) -> None:
 class KernelSpec:
     name: str
     source: str
-    fast_math: bool = True
+    fast_math: bool = False
     maxrregcount: int | None = None
     block_size: int = 128
 

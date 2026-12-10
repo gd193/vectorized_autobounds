@@ -270,7 +270,14 @@ def _active_sm_arch() -> str:
 def _cuda_flags(
     arch: str, fast_math: bool, maxrregcount: int | None, extra_flags: tuple[str, ...]
 ) -> tuple[str, ...]:
-    flags = ("--std=c++23", f"--gpu-architecture={arch}", f"-I{INCLUDE_DIR}")
+    flags = (
+        "--std=c++23",
+        f"--gpu-architecture={arch}",
+        f"-I{INCLUDE_DIR}",
+        "--fmad=true",
+        "--extra-device-vectorization",
+        "--restrict",
+    )
     if fast_math:
         flags += ("--use_fast_math",)
     if maxrregcount is not None:
@@ -282,7 +289,7 @@ def compile_cuda(
     source: str,
     *,
     sm_arch: str | None = None,
-    fast_math: bool = True,
+    fast_math: bool = False,
     maxrregcount: int | None = None,
     extra_flags: tuple[str, ...] = (),
 ) -> CompiledArtifact:
@@ -307,7 +314,7 @@ def compile_cuda_ptx(
     source: str,
     *,
     compute_arch: str = "compute_90",
-    fast_math: bool = True,
+    fast_math: bool = False,
     maxrregcount: int | None = None,
     extra_flags: tuple[str, ...] = (),
 ) -> str:
