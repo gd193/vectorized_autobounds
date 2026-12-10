@@ -44,6 +44,7 @@ SKIP_FILES = {
     "test_tracing.py",
     "test_native_protocols.py",
     "test_native_runtime.py",
+    "test_register_cluster_fusion.py",
     "test_dim_degree_coefficients.py",
     "test_precision_mode_validation.py",
     "conftest.py",

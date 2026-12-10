@@ -9,8 +9,9 @@ CUDA and binds the resulting kernels directly through typed XLA FFI.
 
 1. Python traces and plans the JAX graph. `primitives/bindings.py` resolves primitive and composite
    bindings. `primitives/dispatch.py` selects a provider and algorithm through
-   `primitives/registry.py` and creates a `CompositionPlan`. `graph_optimizations.py` plans fusion
-   over structural addition and dot equations.
+   `primitives/registry.py` and creates a `CompositionPlan`. `graph_optimizations.py` and
+   `compiler/` plan bounded register-cluster fusion and single-composition groupings over
+   structural arithmetic, compositions, and trailing dot equations.
 2. The runtime emits a C++23 kernel with the selected algorithm, primitive, dtype, dimension,
    degree, storage layout, codec, and active buffers. `runtime/compiler.py` compiles host shared
    objects with Clang and CUDA device code with NVRTC. `runtime/cache.py` keys compiled artifacts
@@ -36,6 +37,7 @@ routines. Template and policy selection specialize the implementation before exe
 | Native coefficient views, layouts, and launch ABI | `native/include/jnp/core/` |
 | Native storage codecs and interval arithmetic | `native/include/jnp/codecs/` and `native/include/jnp/math/interval.hpp` |
 | Native products, range helpers, degree reduction, and roots | `native/include/jnp/algebra/` and `native/include/jnp/math/` |
+| Register-cluster IR, extraction, dot boundaries, and emission | `compiler/{ir,clusters,emit,dot_boundary}.py` |
 | Kernel emission and JAX-side buffer preparation | `runtime/{compose,stages,roots}.py` |
 | Compiler and FFI integration | `runtime/{compiler,cache,ffi}.py` and `native/ffi/jnp_ffi.cpp` |
 | JAX interval operations and shared Python layout utilities | `interval_arithmetic.py`, `polynomial_layout.py`, and `utils/` |

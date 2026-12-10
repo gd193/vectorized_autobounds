@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING, cast
 
 import jax
@@ -14,10 +13,10 @@ import jax.numpy as jnp
 from jax.core import ShapedArray
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+from jnp_bounds.compiler import clusters
 from jnp_bounds.primitives import bindings, dispatch
 from jnp_bounds.tracing import Graph, Operation
-from jnp_bounds.types import IntermediateEnclosure, IntervalRep
+from jnp_bounds.types import IntermediateEnclosure
 
 if TYPE_CHECKING:
     from jnp_bounds.interpreter import Context, Value
@@ -27,7 +26,7 @@ if TYPE_CHECKING:
 class Fusion:
     operation: Operation
     stop: int
-    apply: Callable[[tuple[Value, ...], bool], tuple[IntermediateEnclosure, ...] | None]
+    apply: Callable[[tuple[Value, ...], tuple[bool, ...]], tuple[IntermediateEnclosure, ...] | None]
 
 
 def _primitive(operation: Operation, primitive: jex.core.Primitive) -> bool:
@@ -53,7 +52,6 @@ def _candidate(
     with_dot = stop > activation_index + 1
     inputs = (*operations[start].invars, *activation.invars[1:]) if with_bias else activation.invars
     dot = operations[stop - 1] if with_dot else None
-    point_index = None
     if dot is not None:
         point_index = 1 - dot.invars.index(activation.outvars[0])
         inputs = (*inputs, dot.invars[point_index])
@@ -63,7 +61,10 @@ def _candidate(
         outvars=operations[stop - 1].outvars,
     )
 
-    def apply(values: tuple[Value, ...], need_range: bool) -> tuple[IntermediateEnclosure, ...] | None:
+    def apply(
+        values: tuple[Value, ...], need_ranges: tuple[bool, ...]
+    ) -> tuple[IntermediateEnclosure, ...] | None:
+        (need_range,) = need_ranges
         arithmetic = context.arithmetic
         if any(value.intermediate.enclosure.dim != arithmetic.dim for value in values):
             return None
@@ -112,45 +113,14 @@ def _candidate(
         except NotImplementedError:
             return None
 
-        contraction = None
-        contract = None
-        image_contract: Callable[[IntervalRep], IntervalRep] | None = None
+        epilogue = None
         if dot is not None:
-            assert point_index is not None
-            weight = values[-1]
-            if not weight.intermediate.is_constant() or weight.mapped:
+            bounded = activation.outvars[0]
+            assert isinstance(bounded, jex.core.Var)
+            input_shape = cast(ShapedArray, bounded.aval).shape
+            epilogue = clusters.dot_epilogue(dot, bounded, values[-1], input_shape, inner.dtype)
+            if epilogue is None:
                 return None
-            point_poly = weight.intermediate.enclosure
-            output = cast(ShapedArray, dot.outvars[0].aval)
-            if not (
-                point_poly.num_real_coeffs == 1 and point_poly.dtype == output.dtype == inner.dtype
-            ):
-                return None
-            params = dot.eqns[0].params
-            axes = params["dimension_numbers"][0][1 - point_index]
-            input_shape = cast(ShapedArray, activation.outvars[0].aval).shape
-            contraction = ia.ContractionSpec(input_shape, axes)
-            if not contraction.size:
-                return None
-            point = point_poly.real_coeffs[0]
-            contract = partial(
-                ipoly.matmul_by_point,
-                point=point,
-                point_weights=weight.point_weights,
-                polynomial_on_left=point_index == 1,
-                output_shape=output.shape,
-                output_dtype=output.dtype,
-                **params,
-            )
-
-            def contract_image(image: IntervalRep) -> IntervalRep:
-                lhs, rhs = (image, point) if point_index == 1 else (point, image)
-                return cast(
-                    IntervalRep,
-                    ia.matrix_multiplication(lhs, rhs, point_weights=weight.point_weights, **params),
-                )
-
-            image_contract = contract_image
 
         supplied_range = inner_value.intermediate.trust_region
         if bias is not None and supplied_range is not None:
@@ -163,7 +133,7 @@ def _candidate(
                 binding.params,
                 has_bias=bias is not None,
                 compute_dtype=arithmetic.compute_dtype(inner.dtype),
-                contraction=contraction,
+                contraction=epilogue.contraction if epilogue is not None else None,
             )
         except NotImplementedError:
             return None
@@ -171,20 +141,22 @@ def _candidate(
             inner, context.region, supplied_range, bias=bias, batched=mapped,
             return_value_range=need_range,
         )
-        if contract is not None:
+        if epilogue is not None:
             result = (
-                jax.vmap(contract, in_axes=1, out_axes=1)(result) if mapped else contract(result)
+                jax.vmap(epilogue.contract, in_axes=1, out_axes=1)(result)
+                if mapped else epilogue.contract(result)
             )
-        if image is not None and image_contract is not None:
-            image = jax.vmap(image_contract)(image) if mapped else image_contract(image)
+            if image is not None:
+                contract_image = epilogue.contract_image
+                image = jax.vmap(contract_image)(image) if mapped else contract_image(image)
         return (IntermediateEnclosure(enclosure=result, trust_region=image),)
 
     return Fusion(operation, stop, apply)
 
 
 def candidates(graph: Graph, context: Context) -> dict[int, tuple[Fusion, ...]]:
-    """Find single-use adjacent spans, preferring the longest eligible lowering."""
-    if not context.optimize:
+    """Prefer register clusters, then the existing single-composition groupings."""
+    if not context.optimize or context.trace_hook is not None:
         return {}
     operations = graph.operations
     uses = Counter(
@@ -193,7 +165,7 @@ def candidates(graph: Graph, context: Context) -> dict[int, tuple[Fusion, ...]]:
         if isinstance(var, jex.core.Var)
     )
     ready = {*graph.closed.jaxpr.constvars, *graph.closed.jaxpr.invars}
-    result = {}
+    result = clusters.cluster_candidates(graph, context, uses=uses)
     for start, first in enumerate(operations):
         activation_index = start
         with_bias = _primitive(first, jax.lax.add_p) and len(first.invars) == 2
@@ -229,6 +201,6 @@ def candidates(graph: Graph, context: Context) -> dict[int, tuple[Fusion, ...]]:
                         )
                     )
                 if options:
-                    result[start] = tuple(options)
+                    result[start] = (*result.get(start, ()), *options)
         ready.update(first.outvars)
     return result

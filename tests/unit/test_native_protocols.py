@@ -171,6 +171,10 @@ def test_uniform_compose_interface_across_algorithms() -> None:
     (
         "graph_optimizations.py",
         "interpreter.py",
+        "compiler/ir.py",
+        "compiler/clusters.py",
+        "compiler/emit.py",
+        "compiler/dot_boundary.py",
         "runtime/ffi.py",
         "runtime/compiler.py",
         "runtime/stages.py",

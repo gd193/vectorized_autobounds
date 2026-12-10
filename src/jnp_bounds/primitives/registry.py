@@ -29,6 +29,7 @@ class NativeTarget:
     extra_cpp: str = ""
     cache_key: tuple[Hashable, ...] = ()
     has_domain_center: bool = False
+    heavy_registers: bool = False
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,7 @@ class RuleSpec:
     dimensions: tuple[int, ...] = ()
     when: Callable[[np.dtype, Params], bool] | None = None
     use_sharp_prim: bool = False
+    heavy_registers: bool = False
 
 
 @dataclass(frozen=True)
@@ -153,6 +155,7 @@ def select_target(
 
     algorithm_name, algo_header, algo_cpp = "Generic", "generic.hpp", "jnp::algo::Generic"
     prim_cpp = spec.prim_cpp
+    heavy_registers = False
     if algorithm == "specialized":
         for rule in spec.rules:
             if (
@@ -165,6 +168,7 @@ def select_target(
                     rule.algo_header,
                     rule.algo_cpp,
                 )
+                heavy_registers = rule.heavy_registers
                 if rule.use_sharp_prim and spec.sharp_prim_cpp is not None:
                     prim_cpp = spec.sharp_prim_cpp
                 break
@@ -180,6 +184,7 @@ def select_target(
         extra_cpp=extra_cpp,
         cache_key=(primitive, spec.id, algorithm_name, dtype, dim, degree, param_key),
         has_domain_center=spec.has_domain_center,
+        heavy_registers=heavy_registers,
     )
 
 
@@ -191,8 +196,11 @@ def _rule(
     *,
     when: Callable[[np.dtype, Params], bool] | None = None,
     use_sharp_prim: bool = False,
+    heavy_registers: bool = False,
 ) -> RuleSpec:
-    return RuleSpec(degree, name, header, f"jnp::algo::{name}", dimensions, when, use_sharp_prim)
+    return RuleSpec(
+        degree, name, header, f"jnp::algo::{name}", dimensions, when, use_sharp_prim, heavy_registers
+    )
 
 
 def _reciprocal(_: np.dtype, params: Params) -> bool:
@@ -218,6 +226,7 @@ _FP32_SHARP_SCALAR = _rule(
     (1,),
     when=lambda dtype, _: dtype == np.dtype(np.float32),
     use_sharp_prim=True,
+    heavy_registers=True,
 )
 _PATH = _rule(2, "Path", "path.hpp")
 _RECIPROCAL = _rule(2, "Reciprocal", "centered.hpp", when=_reciprocal)
