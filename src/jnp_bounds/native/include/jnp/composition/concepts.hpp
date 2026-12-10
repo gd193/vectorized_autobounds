@@ -28,7 +28,7 @@ concept MonotonePathPrimitive =
     requires(typename P::Scalar c, typename P::Scalar x, Interval<typename P::Scalar> v,
              Interval<typename P::Scalar> u, bool (*accept_bool)(bool)) {
         { P::template ratio<1>(c, x) } -> same_as<Interval<typename P::Scalar>>;
-        accept_bool(P::is_monotone_increasing);
+        accept_bool(P::secant_is_increasing);
         { P::path_domain_valid(v, u) } -> same_as<bool>;
     };
 

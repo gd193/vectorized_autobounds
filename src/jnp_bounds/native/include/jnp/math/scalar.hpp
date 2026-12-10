@@ -36,13 +36,27 @@ JNP_DEFINE_SCALAR_BINARY(fmax)
 JNP_DEFINE_SCALAR_BINARY(copysign)
 JNP_DEFINE_SCALAR_UNARY(sqrt)
 JNP_DEFINE_SCALAR_UNARY(exp)
+JNP_DEFINE_SCALAR_UNARY(exp2)
 JNP_DEFINE_SCALAR_UNARY(expm1)
 JNP_DEFINE_SCALAR_UNARY(log)
 JNP_DEFINE_SCALAR_UNARY(log1p)
 JNP_DEFINE_SCALAR_UNARY(sin)
 JNP_DEFINE_SCALAR_UNARY(cos)
+JNP_DEFINE_SCALAR_UNARY(acos)
+JNP_DEFINE_SCALAR_BINARY(atan2)
 JNP_DEFINE_SCALAR_UNARY(tanh)
 JNP_DEFINE_SCALAR_UNARY(cbrt)
+JNP_DEFINE_SCALAR_UNARY(round)
+JNP_DEFINE_SCALAR_UNARY(erf)
+JNP_DEFINE_SCALAR_UNARY(erfc)
+
+template <Scalar T> JNP_HD JNP_FORCEINLINE T clamp(T x, T lo, T hi) {
+    return math::fmin(math::fmax(x, lo), hi);
+}
+
+template <Scalar T> JNP_HD JNP_FORCEINLINE T sign(T x) {
+    return x < T(0) ? T(-1) : (x > T(0) ? T(1) : T(0));
+}
 
 template <Scalar T> JNP_HD JNP_FORCEINLINE T fma(T a, T b, T c) {
     if constexpr (same_as<T, float>) {

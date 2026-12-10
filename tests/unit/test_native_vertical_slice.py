@@ -2,7 +2,7 @@
 
 from itertools import product
 from math import prod
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -14,19 +14,20 @@ from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial, matmul_by_point
 from jnp_bounds.primitives import catalog, dispatch
 from jnp_bounds.primitives.composition import working_coefficient_layout
+from jnp_bounds.primitives.registry import Algorithm, select_target
 from jnp_bounds.runtime import KernelSpec, assert_fp32_clean, audit_ptx, compile_cuda_ptx, invoke_kernel
-from jnp_bounds.runtime.compose_v2 import (
-    Algorithm,
-    Platform,
+from jnp_bounds.runtime.compose import (
     Representation,
-    compose_enclosure_v2,
+    compose_enclosure,
     emit_compose_kernel,
-    scalar_enclosure_v2,
+    scalar_enclosure,
 )
 from jnp_bounds.types import Interval, IntervalRep, MidpointRadius, MixedIntervalPolynomial
 from tests._containment import ContainmentCheck
 from tests._polynomial_references import exact_evaluate
 from tests._primitive_references import EXP, SOFTPLUS, PrimitiveReference
+
+Platform = Literal["cpu", "cuda"]
 
 _BACKENDS = ("cpu", pytest.param("cuda", marks=pytest.mark.warp))
 _DTYPES = (np.float32, np.float64)
@@ -96,7 +97,7 @@ def test_scalar_enclosures_match_reference_and_warp(
             jnp.asarray([-3.5, -0.875, -1.5, -0.75, 1.5], dtype),
             jnp.asarray([-1.5, 0.75, 1.5, 1.0, 3.125], dtype),
         )
-        actual = scalar_enclosure_v2(reference.name, center, region, degree=degree, platform=backend)
+        actual = scalar_enclosure(reference.name, center, region, degree=degree)
         native = catalog.jax_enclosure(catalog.get(reference.name), degree, center.dtype)
         _poly_close(actual, jax.vmap(native, out_axes=1)(center, region), budget=768)
         if backend == "cuda":
@@ -261,23 +262,23 @@ def test_compose_exp_and_softplus_all_algorithms_parity(
             if has_range else None
         )
         kwargs = dict(
-            degree=degree, algorithm=algorithm, bias=bias, supplied_range=supplied,
-            return_value_range=requested, platform=backend,
+            degree=degree, algorithm=algorithm, bias=bias,
+            return_value_range=requested,
         )
-        actual, image = compose_enclosure_v2(reference.name, inner, region, **kwargs)
+        actual, image = compose_enclosure(reference.name, inner, region, supplied, **kwargs)
         assert isinstance(actual, MixedIntervalPolynomial)
         assert type(actual.interval_coeffs) is codec
         assert (image is not None) == requested
         if image is not None:
             assert type(image) is codec and image.shape == inner.data_shape
         if backend == "cuda":
-            from jnp_bounds.warp_kernels.api import compose_enclosure
+            from jnp_bounds.warp_kernels.api import compose_enclosure as warp_compose_enclosure
 
             plan = dispatch.plan(
                 reference.name, inner, dispatch.Selection(degree, dim, algorithm, "warp"),
                 has_bias=has_bias,
             )
-            expected, warp_image = compose_enclosure(
+            expected, warp_image = warp_compose_enclosure(
                 plan, inner, region, bias=bias, supplied_range=supplied, return_value_range=requested
             )
             _poly_close(actual, expected, budget=768)
@@ -328,11 +329,11 @@ def test_sharp_scalar_interior_stationary_witness(
         empty = jnp.empty((0,), real.dtype)
         inner = MixedIntervalPolynomial(real, Interval(empty, empty), dim=1)
         region = Interval(jnp.asarray([lo], real.dtype), jnp.asarray([hi], real.dtype))
-        sharp, image = compose_enclosure_v2(
-            reference.name, inner, region, degree=2, return_value_range=True, platform=backend
+        sharp, image = compose_enclosure(
+            reference.name, inner, region, degree=2, return_value_range=True
         )
-        generic, _ = compose_enclosure_v2(
-            reference.name, inner, region, degree=2, algorithm="generic", platform=backend
+        generic, _ = compose_enclosure(
+            reference.name, inner, region, degree=2, algorithm="generic"
         )
         assert isinstance(sharp, MixedIntervalPolynomial)
         assert isinstance(generic, MixedIntervalPolynomial)
@@ -375,15 +376,15 @@ def test_prepared_dot_epilogue_trailing_and_nontrailing_axes(
         bias = jnp.asarray([0.0625, -0.03125, 0.015625, 0.0], dtype)
         y = jnp.arange(6, dtype=dtype).reshape(2, 1, 3, 1) / dtype(128)
         supplied = ia.from_endpoints(y - dtype(0.21875), y + dtype(0.15625), like=codec)
-        prepared, image = compose_enclosure_v2(
-            reference.name, inner, region, degree=2, batched=True, contraction=contraction,
-            bias=bias, supplied_range=supplied, return_value_range=True, platform=backend,
+        prepared, image = compose_enclosure(
+            reference.name, inner, region, supplied, degree=2, batched=True,
+            contraction=contraction, bias=bias, return_value_range=True,
         )
         assert isinstance(prepared, PreparedMatmulPolynomial) and image is not None
         assert prepared.representation is codec
-        regular, direct_image = compose_enclosure_v2(
-            reference.name, inner, region, degree=2, batched=True, bias=bias,
-            supplied_range=supplied, return_value_range=True, platform=backend,
+        regular, direct_image = compose_enclosure(
+            reference.name, inner, region, supplied, degree=2, batched=True, bias=bias,
+            return_value_range=True,
         )
         assert isinstance(regular, MixedIntervalPolynomial) and direct_image is not None
         for a, b in zip(ia.endpoints(image), ia.endpoints(direct_image), strict=True):
@@ -461,12 +462,12 @@ def test_caller_owned_cpp_kernel_embeds_compose_directly(backend: Platform) -> N
         actual = MixedIntervalPolynomial(real, Interval(lo, hi), dim=1)
         region = Interval(jnp.asarray([-0.5], np.float32), jnp.asarray([0.5], np.float32))
         y = Interval(jnp.asarray(-0.25, np.float32), jnp.asarray(0.75, np.float32))
-        exp, image = compose_enclosure_v2(
-            "exp", p, region, degree=2, supplied_range=y, return_value_range=True, platform=backend
+        exp, image = compose_enclosure(
+            "exp", p, region, y, degree=2, return_value_range=True
         )
         assert isinstance(exp, MixedIntervalPolynomial) and image is not None
-        expected, _ = compose_enclosure_v2(
-            "softplus", exp, region, degree=2, supplied_range=image, platform=backend
+        expected, _ = compose_enclosure(
+            "softplus", exp, region, image, degree=2
         )
         assert isinstance(expected, MixedIntervalPolynomial)
         _poly_close(actual, expected)
@@ -489,14 +490,15 @@ def test_caller_owned_cpp_kernel_embeds_compose_directly(backend: Platform) -> N
 def test_vertical_slice_fp32_ptx_clean_and_register_budget(
     primitive: str, dim: int, degree: int, algorithm: Algorithm, codec: Representation, prepared: bool
 ) -> None:
+    dtype = np.dtype(np.float32)
+    target = select_target(primitive, algorithm, (), dim=dim, degree=degree, dtype=dtype)
     spec = emit_compose_kernel(
-        primitive,
-        dtype=np.dtype(np.float32),
+        target,
+        dtype=dtype,
         dim=dim,
         degree=degree,
         stored=working_coefficient_layout(dim, degree),
         representation=codec,
-        algorithm=algorithm,
         has_bias=True,
         range_axes=1,
         return_value_range=True,
@@ -522,7 +524,7 @@ def test_runtime_batch_no_recompile(backend: Platform) -> None:
         region = Interval(jnp.asarray([-0.25], np.float32), jnp.asarray([0.25], np.float32))
 
         def apply(p: MixedIntervalPolynomial):
-            return compose_enclosure_v2("exp", p, region, degree=2, platform=backend)
+            return compose_enclosure("exp", p, region, degree=2)
 
         keys = set()
         for batch in (128, 1024, 4096):

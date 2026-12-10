@@ -198,7 +198,7 @@ template <Scalar T> struct ExpSharpPolicy : comp::sharp::DefaultSharpPolicy<T> {
 
 template <Scalar T> struct Exp {
     using Scalar = T;
-    static constexpr bool is_monotone_increasing = true;
+    static constexpr bool secant_is_increasing = true;
 
     JNP_HD JNP_FORCEINLINE static bool path_domain_valid(Interval<T>, Interval<T>) { return true; }
 

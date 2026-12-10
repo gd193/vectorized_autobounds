@@ -110,7 +110,7 @@ struct MonotonePath {
         const auto jet = Prim::template native_jet<2>(p.r[0]);
         const auto left = Prim::template ratio<1>(p.V.lo, p.U.lo);
         const auto right = Prim::template ratio<1>(p.V.hi, p.U.hi);
-        constexpr bool increasing = Prim::is_monotone_increasing;
+        constexpr bool increasing = Prim::secant_is_increasing;
         const Interval<T> secant{increasing ? left.lo : right.lo, increasing ? right.hi : left.hi};
         const auto top =
             comp::detail::path_coefficients<interval::normal::mul_point<T>,

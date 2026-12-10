@@ -46,31 +46,26 @@ template <Scalar T> struct Band {
 };
 
 template <class Policy, int Index, Scalar T>
-JNP_HD JNP_FORCEINLINE Band<T> band_limits(T, T yl, T yu) {
-    static_assert(Policy::bands == 1, "Multiple sharp bands require a partition");
-    return {yl, yu, Policy::increasing};
-}
-
-template <class Policy, int Index, Scalar T>
-    requires requires(T c, T yl, T yu) { Policy::partition(c, yl, yu, Index); }
 JNP_HD JNP_FORCEINLINE Band<T> band_limits(T c, T yl, T yu) {
-    const auto [lo, hi, rises] = Policy::partition(c, yl, yu, Index);
-    return {lo, hi, rises};
-}
-
-template <class Policy, Scalar T>
-JNP_HD JNP_FORCEINLINE T coefficient(const typename Policy::State &state, T, T a, T h, T, T delta,
-                                     T y) {
-    return math::fma(Policy::ratio(state, delta, y) * h, h, Policy::linear(state, a));
-}
-
-template <class Policy, Scalar T>
-    requires requires(const typename Policy::State &state, T g, T a, T h, T t, T delta, T y) {
-        { Policy::evaluate(state, g, a, h, t, delta, y) } -> same_as<T>;
+    if constexpr (requires { Policy::partition(c, yl, yu, Index); }) {
+        const auto [lo, hi, rises] = Policy::partition(c, yl, yu, Index);
+        return {lo, hi, rises};
+    } else {
+        static_assert(Policy::bands == 1, "Multiple sharp bands require a partition");
+        return {yl, yu, Policy::increasing};
     }
+}
+
+template <class Policy, Scalar T>
 JNP_HD JNP_FORCEINLINE T coefficient(const typename Policy::State &state, T g, T a, T h, T t,
                                      T delta, T y) {
-    return Policy::evaluate(state, g, a, h, t, delta, y);
+    if constexpr (requires {
+                      { Policy::evaluate(state, g, a, h, t, delta, y) } -> same_as<T>;
+                  }) {
+        return Policy::evaluate(state, g, a, h, t, delta, y);
+    } else {
+        return math::fma(Policy::ratio(state, delta, y) * h, h, Policy::linear(state, a));
+    }
 }
 
 template <Scalar T> JNP_HD JNP_FORCEINLINE Vec<T, 4> clip_cuts(T g, T a, T c, T yl, T yu) {

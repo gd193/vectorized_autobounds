@@ -1,6 +1,7 @@
 #pragma once
 
-#include "jnp/composition/compose.hpp"
+#include "jnp/composition/path.hpp"
+#include "jnp/composition/sharp.hpp"
 #include "jnp/math/interval.hpp"
 #include "jnp/math/native_jax.hpp"
 #include "jnp/math/root_finding.hpp"

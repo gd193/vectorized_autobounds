@@ -1,4 +1,4 @@
-"""Native vertical slice for the exp and softplus compositions."""
+"""Compile and launch native composition and scalar enclosure kernels."""
 
 from functools import cache
 from math import prod
@@ -10,37 +10,19 @@ import numpy as np
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
+from jnp_bounds.primitives import registry
 from jnp_bounds.primitives.composition import supports_coefficient_layout, working_coefficient_layout
+from jnp_bounds.primitives.registry import Algorithm, NativeTarget, Params
 from jnp_bounds.types import Interval, IntervalRep, MidpointRadius, MixedIntervalPolynomial
 
 from .constants import hexfloat
 from .ffi import KernelSpec, invoke_kernel
 
-Algorithm = Literal["generic", "specialized"]
-Platform = Literal["cpu", "cuda"]
 Representation = type[Interval] | type[MidpointRadius]
 Addressing = tuple[tuple[int, int], ...]
-_PRIMITIVES = {"exp": "Exp", "softplus": "Softplus"}
 _CODECS = {Interval: ("endpoint", "Endpoint"), MidpointRadius: ("midpoint_radius", "MidpointRadius")}
 _SCALAR_ADDRESS_SLOTS = 5
-
-
-def select_algorithm(primitive: str, algorithm: Algorithm, dim: int, degree: int) -> str:
-    if primitive not in _PRIMITIVES:
-        raise ValueError(f"Unknown native primitive {primitive!r}")
-    if not (1 <= dim <= 3 and 1 <= degree <= 3):
-        raise ValueError("Native composition requires dimensions and degrees one through three")
-    if algorithm == "generic":
-        return "jnp::algo::Generic"
-    if algorithm != "specialized":
-        raise ValueError(f"Unknown composition algorithm {algorithm!r}")
-    if degree == 2:
-        if dim == 1:
-            return "jnp::algo::SharpScalar"
-        return "jnp::algo::MonotonePath" if primitive == "exp" else "jnp::algo::PathConvex"
-    if primitive == "softplus" and dim == 1 and degree == 3:
-        return "jnp::algo::Cubic"
-    return "jnp::algo::Generic"
+_compose_kernels: dict[tuple, KernelSpec] = {}
 
 
 def _cpp_type(dtype: np.dtype) -> str:
@@ -51,32 +33,33 @@ def _cpp_type(dtype: np.dtype) -> str:
     raise TypeError("Native composition requires float32 or float64 coefficients")
 
 
-def _header(primitive: str, dtype: np.dtype, representation: Representation) -> str:
+def _header(
+    target: NativeTarget, dtype: np.dtype, representation: Representation, *, composition: bool
+) -> str:
     filename, codec = _CODECS[representation]
+    algorithm = f'#include "jnp/composition/{target.algo_header}"\n' if composition else ""
     return f"""#include "jnp/core/launch.hpp"
 #include "jnp/core/views.hpp"
 #include "jnp/codecs/{filename}.hpp"
-#include "jnp/composition/compose.hpp"
-#include "jnp/primitives/{primitive}.hpp"
+{algorithm}#include "jnp/primitives/{target.prim_header}"
 
 using T = {_cpp_type(dtype)};
 using Codec = jnp::codecs::{codec};
-using Prim = jnp::prim::{_PRIMITIVES[primitive]}<T>;
+{target.extra_cpp}
+using Prim = {target.prim_cpp};
 using namespace jnp;
 using namespace jnp::views;
 """
 
 
-@cache
 def emit_compose_kernel(
-    primitive: str,
+    target: NativeTarget,
     *,
     dtype: np.dtype,
     dim: int,
     degree: int,
     stored: tuple[int, int],
     representation: Representation = Interval,
-    algorithm: Algorithm = "specialized",
     has_bias: bool = False,
     range_axes: int | None = None,
     return_value_range: bool = False,
@@ -90,8 +73,30 @@ def emit_compose_kernel(
     The contraction length affects the padding constants, while addressing
     reads the length from the launch arguments.
     """
-    algo = select_algorithm(primitive, algorithm, dim, degree)
-    cpp = _header(primitive, dtype, representation)
+    dtype, dim, degree = np.dtype(dtype), int(dim), int(degree)
+    stored = int(stored[0]), int(stored[1])
+    range_axes = None if range_axes is None else int(range_axes)
+    contraction_size = None if contraction_size is None else int(contraction_size)
+    has_bias, return_value_range = bool(has_bias), bool(return_value_range)
+    perm_axes, address_buffer = int(perm_axes), bool(address_buffer)
+    key = (
+        target.cache_key,
+        dtype,
+        dim,
+        degree,
+        stored,
+        representation,
+        has_bias,
+        range_axes,
+        return_value_range,
+        contraction_size,
+        perm_axes,
+        address_buffer,
+    )
+    if target.cache_key and (kernel := _compose_kernels.get(key)) is not None:
+        return kernel
+
+    cpp = _header(target, dtype, representation, composition=True)
     pack = contraction_size is not None and representation is Interval
     address_count = max(0, range_axes or 0) + perm_axes
     if address_count > _SCALAR_ADDRESS_SLOTS and not address_buffer:
@@ -163,7 +168,8 @@ def emit_compose_kernel(
                 "const auto supplied = range.load(lane.tid);",
             ]
     body += [
-        f"const auto result = compose<Prim, {algo}>(p, region.load(shared_col(lane.tid, features)), supplied);",
+        "const auto X = region.load(shared_col(lane.tid, features));",
+        f"const auto result = {target.algo_cpp}::template compose<Prim>(p, X, supplied);",
     ]
     if pack:
         indices = addressing(max(0, range_axes or 0), perm_axes)
@@ -195,7 +201,8 @@ JNP_HD JNP_FORCEINLINE void body(const LaunchArgs& args, i64 index) {{
 }}
 JNP_DEFINE_KERNEL(body)
 """
-    return KernelSpec(f"compose_{primitive}", source)
+    kernel = KernelSpec(f"compose_{target.primitive}", source)
+    return _compose_kernels.setdefault(key, kernel) if target.cache_key else kernel
 
 
 def _components(value: IntervalRep, representation: Representation) -> tuple[jax.Array, jax.Array]:
@@ -267,45 +274,62 @@ def _permuted_addressing(contraction: ia.ContractionSpec, queries: int) -> Addre
     return leading + tuple((prod(shape[axis + 1:]), shape[axis]) for axis in order)
 
 
-def compose_enclosure_v2(
+def _traced_platform(inputs: list[jax.Array]) -> Literal["cpu", "cuda"] | None:
+    # Concrete inputs let invoke_kernel detect the backend. During tracing,
+    # honor the default-device context before falling back to the global backend.
+    device = jax.config.jax_default_device
+    if device is None or any(not isinstance(x, jax.core.Tracer) for x in inputs):
+        return None
+    platform = device if isinstance(device, str) else device.platform
+    if platform == "cpu":
+        return "cpu"
+    if platform in ("gpu", "cuda"):
+        return "cuda"
+    raise ValueError(f"Native enclosure kernels cannot run on {platform}")
+
+
+def compose_enclosure(
     primitive: str,
-    inner: MixedIntervalPolynomial,
-    region: IntervalRep,
+    P: MixedIntervalPolynomial,
+    X: IntervalRep,
+    Y: IntervalRep | None = None,
     *,
     degree: int,
     algorithm: Algorithm = "specialized",
+    provider: str | None = None,
+    params: Params = (),
     batched: bool = False,
     bias: jax.Array | None = None,
-    supplied_range: IntervalRep | None = None,
     return_value_range: bool = False,
     contraction: ia.ContractionSpec | None = None,
-    platform: Platform | None = None,
 ) -> tuple[MixedIntervalPolynomial | PreparedMatmulPolynomial, IntervalRep | None]:
-    """Compose in coefficient-major storage, specializing only the native kernel's static choices."""
-    dim = inner.dim
-    select_algorithm(primitive, algorithm, dim, degree)
-    if inner.basis != "monomial":
+    """Compose the inner enclosure P over offset box X with supplied value range Y."""
+    dim = P.dim
+    dtype = np.dtype(P.real_coeffs.dtype)
+    target = registry.select_target(
+        primitive, algorithm, params, dim=dim, degree=degree, dtype=dtype, provider=provider
+    )
+    if P.basis != "monomial":
         raise NotImplementedError("Native composition requires monomial coefficients")
-    real = inner.real_coeffs
-    if not real.ndim or not inner.interval_coeffs.ndim:
+    real = P.real_coeffs
+    if not real.ndim or not P.interval_coeffs.ndim:
         raise ValueError("Polynomial coefficients require a leading coefficient axis")
     shape = real.shape[1:]
-    if inner.interval_coeffs.shape[1:] != shape:
+    if P.interval_coeffs.shape[1:] != shape:
         raise ValueError("Fixed and interval coefficients must have the same data shape")
-    dtype = np.dtype(real.dtype)
-    if inner.interval_coeffs.dtype != dtype or region.dtype != dtype:
+    if P.interval_coeffs.dtype != dtype or X.dtype != dtype:
         raise TypeError("Coefficients and region must share a dtype")
     fixed, top = working_coefficient_layout(dim, degree)
-    stored = inner.num_real_coeffs, inner.num_interval_coeffs
+    stored = P.num_real_coeffs, P.num_interval_coeffs
     if not supports_coefficient_layout(stored, (fixed, top)):
         raise ValueError(f"Unsupported coefficient layout {stored} for degree {degree}")
-    representation = _representation(inner.interval_coeffs)
+    representation = _representation(P.interval_coeffs)
     batch = prod(shape)
     features, region_arrays = _region_storage(
-        _components(region, representation), shape, dim, batched=batched
+        _components(X, representation), shape, dim, batched=batched
     )
     inputs = [*region_arrays, real.reshape(stored[0], batch)]
-    stored_intervals = _components(inner.interval_coeffs, representation)
+    stored_intervals = _components(P.interval_coeffs, representation)
     if stored[1]:
         inputs.extend(x.reshape(stored[1], batch) for x in stored_intervals)
     ranks = [2] * len(inputs)
@@ -321,12 +345,12 @@ def compose_enclosure_v2(
             ranks.append(1)
     range_layout: Addressing = ()
     range_axes = None
-    if supplied_range is not None:
-        if supplied_range.dtype != dtype:
+    if Y is not None:
+        if Y.dtype != dtype:
             raise TypeError("Supplied value range must have the coefficient dtype")
-        a, b = _components(supplied_range, representation)
-        range_layout = _range_addressing(supplied_range.shape, shape)
-        if prod(supplied_range.shape) == batch:
+        a, b = _components(Y, representation)
+        range_layout = _range_addressing(Y.shape, shape)
+        if prod(Y.shape) == batch:
             range_axes = -1
             range_layout = ()
         else:
@@ -346,8 +370,8 @@ def compose_enclosure_v2(
             perm = _permuted_addressing(contraction, prod(query_shape))
 
     layout = range_layout + perm
-    # Reserve three launch scalars for the region, bias, and contraction. One
-    # remaining slot stores both words of a usual address pair.
+    # Reserve three scalars for the region, bias, and contraction. Each of the
+    # remaining slots can store one stride and extent pair.
     wide = len(layout) > _SCALAR_ADDRESS_SLOTS or any(
         x > 0xffffffff for pair in layout for x in pair
     )
@@ -371,17 +395,16 @@ def compose_enclosure_v2(
     if return_value_range:
         output_shapes.extend([(batch,), (batch,)])
     spec = emit_compose_kernel(
-        primitive,
+        target,
         dtype=dtype,
         dim=dim,
         degree=degree,
         stored=stored,
         representation=representation,
-        algorithm=algorithm,
         has_bias=bias_size != 0,
         range_axes=range_axes,
         return_value_range=return_value_range,
-        contraction_size=contraction.size if contraction is not None else None,
+        contraction_size=contraction_size if contraction is not None else None,
         perm_axes=len(perm),
         address_buffer=wide,
     )
@@ -393,7 +416,7 @@ def compose_enclosure_v2(
         in_ranks=ranks,
         out_ranks=tuple(len(s) for s in output_shapes),
         scalars=scalars,
-        platform=platform,
+        platform=_traced_platform(inputs),
     )
     image = (
         representation(result[-2].reshape(shape), result[-1].reshape(shape))
@@ -419,11 +442,23 @@ def compose_enclosure_v2(
     return MixedIntervalPolynomial(real, coeffs, dim=dim), image
 
 
+def emit_scalar_kernel(
+    target: NativeTarget,
+    *,
+    dtype: np.dtype,
+    degree: int,
+    representation: Representation = Interval,
+) -> KernelSpec:
+    """Emit the coefficient-major launcher for a standalone scalar enclosure."""
+    return _emit_scalar_kernel(target, np.dtype(dtype), int(degree), representation)
+
+
 @cache
 def _emit_scalar_kernel(
-    primitive: str, dtype: np.dtype, degree: int, representation: Representation
+    target: NativeTarget, dtype: np.dtype, degree: int, representation: Representation
 ) -> KernelSpec:
-    cpp = _header(primitive, dtype, representation)
+    cpp = _header(target, dtype, representation, composition=False)
+    center = "Prim::domain_center(center[tid], dom)" if target.has_domain_center else "center[tid]"
     source = f"""{cpp}
 JNP_HD JNP_FORCEINLINE void body(const LaunchArgs& args, i64 index) {{
     const auto lane = args.decode_lane(index);
@@ -431,11 +466,12 @@ JNP_HD JNP_FORCEINLINE void body(const LaunchArgs& args, i64 index) {{
     const auto* lower = args.input_ptr<T>(1, args.input_vmap_offset(1, lane));
     const auto* upper = args.input_ptr<T>(2, args.input_vmap_offset(2, lane));
     const i64 tid = lane.tid;
-    const auto domain = Codec::unpack(lower[tid], upper[tid]);
-    const auto jet = Prim::native_jet<{degree}>(center[tid]);
+    const auto dom = Codec::unpack(lower[tid], upper[tid]);
+    const T c = {center};
+    const auto jet = Prim::template native_jet<{degree}>(c);
     Enclosure<T, 1, {degree}> result{{}};
     result.fixed = jet.coeffs;
-    result.top[0] = Prim::top_coeff<{degree}>(center[tid], domain);
+    result.top[0] = Prim::template top_coeff<{degree}>(c, dom);
     const CoeffWriter<T, 1, {degree}, Codec> output{{
         args.output_ptr<T>(0, args.output_vmap_offset(0, lane)),
         args.output_ptr<T>(1, args.output_vmap_offset(1, lane)),
@@ -444,20 +480,23 @@ JNP_HD JNP_FORCEINLINE void body(const LaunchArgs& args, i64 index) {{
 }}
 JNP_DEFINE_KERNEL(body)
 """
-    return KernelSpec(f"scalar_{primitive}", source)
+    return KernelSpec(f"scalar_{target.primitive}", source)
 
 
-def scalar_enclosure_v2(
+def scalar_enclosure(
     primitive: str,
     center: jax.Array,
     region: IntervalRep,
     *,
     degree: int,
-    platform: Platform | None = None,
+    provider: str | None = None,
+    params: Params = (),
 ) -> MixedIntervalPolynomial:
     """Enclose a scalar primitive over an absolute argument interval."""
-    select_algorithm(primitive, "generic", 1, degree)
     dtype = np.dtype(center.dtype)
+    target = registry.select_target(
+        primitive, "generic", params, dim=1, degree=degree, dtype=dtype, provider=provider
+    )
     representation = _representation(region)
     if region.dtype != dtype:
         raise TypeError("Center and region must share a dtype")
@@ -466,13 +505,13 @@ def scalar_enclosure_v2(
     a, b = _components(region, representation)
     inputs = [jnp.broadcast_to(x, shape).reshape(batch) for x in (center, a, b)]
     result = invoke_kernel(
-        _emit_scalar_kernel(primitive, dtype, degree, representation),
+        emit_scalar_kernel(target, dtype=dtype, degree=degree, representation=representation),
         inputs,
         [jax.ShapeDtypeStruct((count, batch), dtype) for count in (degree, 1, 1)],
         batch=batch,
         in_ranks=(1, 1, 1),
         out_ranks=(2, 2, 2),
-        platform=platform,
+        platform=_traced_platform(inputs),
     )
     coeffs = representation(result[1].reshape(1, *shape), result[2].reshape(1, *shape))
     return MixedIntervalPolynomial(result[0].reshape(degree, *shape), coeffs, dim=1)

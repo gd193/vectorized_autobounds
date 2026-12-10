@@ -1,5 +1,6 @@
 #pragma once
 
+#include "jnp/composition/centered.hpp"
 #include "jnp/composition/concepts.hpp"
 #include "jnp/composition/parts.hpp"
 #include "jnp/composition/generic.hpp"
