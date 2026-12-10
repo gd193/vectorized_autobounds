@@ -1,11 +1,15 @@
-"""Inspect generated PTX, assembler resource diagnostics, occupancy, and optional SASS."""
+"""Inspect generated PTX, assembler resource diagnostics, occupancy, SASS, and optional NCU."""
 
+import csv
+import io
 import math
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,6 +50,39 @@ class SassStats:
     global_stores: int
     mufu_ops: int
     branches: int
+    global_bytes_loaded: int = 0
+    global_bytes_stored: int = 0
+    vectorized_global_ops: int = 0
+    fp32_flops: int = 0
+    arithmetic_intensity: float | None = None
+    uniform_ops: int = 0
+    integer_addr_ops: int = 0
+    predicated_select_ops: int = 0
+    divergent_sync_ops: int = 0
+    mufu_breakdown: tuple[tuple[str, int], ...] = ()
+    peak_live_gprs: int | None = None
+    peak_live_ugprs: int | None = None
+    peak_gpr_pc: str | None = None
+    peak_gpr_instruction: str | None = None
+    peak_gpr_source: str | None = None
+
+
+@dataclass(frozen=True)
+class MaxRegSweepEntry:
+    cap: int | None
+    registers: int | None
+    occupancy: OccupancyEstimate | None
+    stack_frame_bytes: int | None
+    spill_stores_bytes: int | None
+    spill_loads_bytes: int | None
+
+
+@dataclass(frozen=True)
+class NcuProfileReport:
+    kernel_name: str | None
+    metrics: tuple[tuple[str, float], ...]
+    permission_denied: bool = False
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -68,8 +105,14 @@ _SFU_PREFIXES = ("ex2.", "lg2.", "sin.", "cos.", "rcp.", "rsqrt.", "sqrt.", "tan
 _FP32_DIV = re.compile(r"^div\..*\.f32\b")
 _INT_DIV_REM = re.compile(r"^(?:div|rem)\.[su](?:16|32|64)\b")
 _APPROX = re.compile(r"\.approx(?:\.|$)")
-_SASS_LINE = re.compile(r"/\*[0-9a-fA-F]+\*/\s+(?:@!?U?P\d+\s+)?([A-Z][A-Z0-9_.]*)\b")
+_SASS_LINE = re.compile(r"/\*([0-9a-fA-F]+)\*/\s+(?:@!?U?P\d+\s+)?([A-Z][A-Z0-9_.]*)\b([^;]*)")
 _SASS_F64 = re.compile(r"^(?:DADD|DMUL|DFMA|DSETP|DMNMX)(?:\.|$)|^(?:F2F|I2F|F2I)\..*F64")
+_SASS_LIFE = re.compile(r"//\s*\|\s*(\d*)\s[^|]*\|[^|]*\|\s*(\d*)")
+_SASS_SOURCE = re.compile(r'//##\s*File\s+"([^"]+)",\s*line\s+(\d+)')
+_UNIFORM_OPS = frozenset(
+    {"ULDC", "UIMAD", "UIADD3", "UMOV", "USHF", "ULEA", "USEL", "UISETP", "UPLOP3", "ULOP3"}
+)
+_INT_ADDR_OPS = frozenset({"IMAD", "IADD3", "LEA", "SHF"})
 
 # (max_warps_per_sm, max_blocks_per_sm, regs_per_sm, subpartitions, reg_alloc_granularity)
 _ARCH_SPECS: dict[str, tuple[int, int, int, int, int]] = {
@@ -83,6 +126,16 @@ _ARCH_SPECS: dict[str, tuple[int, int, int, int, int]] = {
 }
 _WARP_SIZE = 32
 _MAX_REGS_PER_THREAD = 255
+
+_NCU_DEFAULT_METRICS = (
+    "sm__warps_active.avg.pct_of_peak_sustained_active",
+    "dram__throughput.avg.pct_of_peak_sustained_elapsed",
+    "lts__t_sector_hit_rate.pct",
+    "smsp__thread_inst_executed_per_inst_executed.ratio",
+    "smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio",
+    "smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio",
+    "smsp__average_warps_issue_stalled_math_pipe_throttle_per_issue_active.ratio",
+)
 
 
 def _find_tool(name: str) -> str | None:
@@ -146,28 +199,96 @@ def estimate_occupancy(
     )
 
 
+def _mem_op_bytes(op: str) -> int:
+    tokens = op.split(".")
+    if "128" in tokens:
+        return 16
+    if "64" in tokens:
+        return 8
+    if "U16" in tokens or "S16" in tokens or "16" in tokens:
+        return 2
+    if "U8" in tokens or "S8" in tokens or "8" in tokens:
+        return 1
+    return 4
+
+
 def _parse_sass(text: str) -> SassStats:
     total = f64 = ldl = stl = ldg = stg = mufu = bra = 0
+    bytes_ld = bytes_st = vec_global = flops = 0
+    uniform = int_addr = pred_sel = div_sync = 0
+    mufu_counts: Counter[str] = Counter()
+    peak_gpr: int | None = None
+    peak_ugpr: int | None = None
+    peak_pc: str | None = None
+    peak_inst: str | None = None
+    peak_src: str | None = None
+    current_src: str | None = None
+
     for line in text.splitlines():
+        src_match = _SASS_SOURCE.search(line)
+        if src_match is not None:
+            current_src = f"{Path(src_match[1]).name}:{src_match[2]}"
         match = _SASS_LINE.search(line)
         if match is None:
             continue
-        op = match[1]
+        pc, op, rest = match[1], match[2], match[3].strip()
+        base = op.partition(".")[0]
         total += 1
         if _SASS_F64.search(op):
             f64 += 1
-        if op == "LDL" or op.startswith("LDL."):
+        if base == "LDL":
             ldl += 1
-        elif op == "STL" or op.startswith("STL."):
+        elif base == "STL":
             stl += 1
-        elif op == "LDG" or op.startswith("LDG."):
+        elif base == "LDG":
             ldg += 1
-        elif op == "STG" or op.startswith("STG."):
+            width = _mem_op_bytes(op)
+            bytes_ld += width
+            if width >= 8:
+                vec_global += 1
+        elif base == "STG":
             stg += 1
-        elif op == "MUFU" or op.startswith("MUFU."):
+            width = _mem_op_bytes(op)
+            bytes_st += width
+            if width >= 8:
+                vec_global += 1
+        elif base == "MUFU":
             mufu += 1
-        elif op in ("BRA", "BRX") or op.startswith(("BRA.", "BRX.")):
+            flops += 1
+            subop = op.split(".")[1] if "." in op else "MUFU"
+            mufu_counts[subop] += 1
+        elif base in ("BRA", "BRX"):
             bra += 1
+        elif base in ("BSSY", "BSYNC"):
+            div_sync += 1
+
+        if base == "FFMA":
+            flops += 2
+        elif base in ("FADD", "FMUL"):
+            flops += 1
+        if base in _UNIFORM_OPS:
+            uniform += 1
+        elif base in _INT_ADDR_OPS:
+            int_addr += 1
+        if base in ("SEL", "FSETP", "ISETP"):
+            pred_sel += 1
+
+        life = _SASS_LIFE.search(line)
+        if life is not None:
+            if life[1]:
+                live_gpr = int(life[1])
+                if peak_gpr is None or live_gpr > peak_gpr:
+                    peak_gpr = live_gpr
+                    peak_pc = pc
+                    peak_inst = f"{op} {rest}".strip()
+                    peak_src = current_src
+            if life[2]:
+                live_ugpr = int(life[2])
+                if peak_ugpr is None or live_ugpr > peak_ugpr:
+                    peak_ugpr = live_ugpr
+
+    total_bytes = bytes_ld + bytes_st
+    intensity = flops / total_bytes if total_bytes > 0 else None
     return SassStats(
         total_instructions=total,
         f64_ops=f64,
@@ -177,10 +298,31 @@ def _parse_sass(text: str) -> SassStats:
         global_stores=stg,
         mufu_ops=mufu,
         branches=bra,
+        global_bytes_loaded=bytes_ld,
+        global_bytes_stored=bytes_st,
+        vectorized_global_ops=vec_global,
+        fp32_flops=flops,
+        arithmetic_intensity=intensity,
+        uniform_ops=uniform,
+        integer_addr_ops=int_addr,
+        predicated_select_ops=pred_sel,
+        divergent_sync_ops=div_sync,
+        mufu_breakdown=tuple(sorted(mufu_counts.items())),
+        peak_live_gprs=peak_gpr,
+        peak_live_ugprs=peak_ugpr,
+        peak_gpr_pc=peak_pc,
+        peak_gpr_instruction=peak_inst,
+        peak_gpr_source=peak_src,
     )
 
 
-def _assemble_verbose(ptx: str, arch: str, *, include_sass: bool = False) -> tuple[str, SassStats | None]:
+def _assemble_verbose(
+    ptx: str,
+    arch: str,
+    *,
+    include_sass: bool = False,
+    maxrregcount: int | None = None,
+) -> tuple[str, SassStats | None]:
     ptxas = _find_tool("ptxas")
     if ptxas is None:
         return "", None
@@ -189,28 +331,146 @@ def _assemble_verbose(ptx: str, arch: str, *, include_sass: bool = False) -> tup
         cubin = Path(directory) / "kernel.cubin"
         path.write_text(ptx, encoding="utf-8")
         out_path = str(cubin) if include_sass else "/dev/null"
-        result = subprocess.run(
-            [ptxas, "-v", f"-arch={arch}", str(path), "-o", out_path],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        cmd = [ptxas, "-v", f"-arch={arch}"]
+        if maxrregcount is not None:
+            cmd.append(f"--maxrregcount={maxrregcount}")
+        cmd.extend((str(path), "-o", out_path))
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if result.returncode:
             raise RuntimeError(f"ptxas failed for {arch}:\n{result.stderr}")
         sass_stats: SassStats | None = None
         if include_sass and cubin.is_file():
-            cuobjdump = _find_tool("cuobjdump")
-            nvdisasm = None if cuobjdump is not None else _find_tool("nvdisasm")
-            cmd = (
-                [cuobjdump, "--dump-sass", str(cubin)]
-                if cuobjdump is not None
-                else ([nvdisasm, str(cubin)] if nvdisasm is not None else None)
+            # Prefer nvdisasm for live-register ranges + lineinfo; fall back to cuobjdump.
+            nvdisasm = _find_tool("nvdisasm")
+            cuobjdump = None if nvdisasm is not None else _find_tool("cuobjdump")
+            dis_cmd = (
+                [nvdisasm, "--print-life-ranges", "--print-code", "--print-line-info", str(cubin)]
+                if nvdisasm is not None
+                else ([cuobjdump, "--dump-sass", str(cubin)] if cuobjdump is not None else None)
             )
-            if cmd is not None:
-                dis = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if dis_cmd is not None:
+                dis = subprocess.run(dis_cmd, capture_output=True, text=True, check=False)
                 if dis.returncode == 0:
                     sass_stats = _parse_sass(dis.stdout)
     return result.stderr, sass_stats
+
+
+def _parse_ptxas_peak(diagnostics: str, pattern: str) -> int | None:
+    return max((int(value) for value in re.findall(pattern, diagnostics)), default=None)
+
+
+def sweep_maxrregcount(
+    ptx: str,
+    *,
+    arch: str = "sm_90",
+    caps: Sequence[int] | None = None,
+    block_size: int = 256,
+    max_tiers: int = 3,
+) -> tuple[MaxRegSweepEntry, ...]:
+    """Sweep ptxas --maxrregcount across occupancy tier ceilings to check for spill-free wins."""
+    base_diag, _ = _assemble_verbose(ptx, arch)
+    if not base_diag:
+        return ()
+    base_regs = _parse_ptxas_peak(base_diag, r"Used (\d+) registers")
+    entries = [
+        MaxRegSweepEntry(
+            cap=None,
+            registers=base_regs,
+            occupancy=(
+                estimate_occupancy(arch, base_regs, block_size=block_size)
+                if base_regs is not None
+                else None
+            ),
+            stack_frame_bytes=_parse_ptxas_peak(base_diag, r"(\d+) bytes stack frame"),
+            spill_stores_bytes=_parse_ptxas_peak(base_diag, r"(\d+) bytes spill stores"),
+            spill_loads_bytes=_parse_ptxas_peak(base_diag, r"(\d+) bytes spill loads"),
+        )
+    ]
+    if caps is None:
+        tier_caps: list[int] = []
+        current = base_regs
+        while current is not None and len(tier_caps) < max_tiers:
+            occ = estimate_occupancy(arch, current, block_size=block_size)
+            if occ is None or occ.regs_to_next_tier is None:
+                break
+            next_cap = current - occ.regs_to_next_tier
+            tier_caps.append(next_cap)
+            current = next_cap
+        target_caps: Sequence[int] = tier_caps
+    else:
+        target_caps = caps
+
+    for cap in target_caps:
+        diag, _ = _assemble_verbose(ptx, arch, maxrregcount=cap)
+        regs = _parse_ptxas_peak(diag, r"Used (\d+) registers")
+        entries.append(
+            MaxRegSweepEntry(
+                cap=cap,
+                registers=regs,
+                occupancy=(
+                    estimate_occupancy(arch, regs, block_size=block_size)
+                    if regs is not None
+                    else None
+                ),
+                stack_frame_bytes=_parse_ptxas_peak(diag, r"(\d+) bytes stack frame"),
+                spill_stores_bytes=_parse_ptxas_peak(diag, r"(\d+) bytes spill stores"),
+                spill_loads_bytes=_parse_ptxas_peak(diag, r"(\d+) bytes spill loads"),
+            )
+        )
+    return tuple(entries)
+
+
+def profile_ncu(
+    command: Sequence[str],
+    *,
+    kernel_regex: str = "jnp_entry",
+    metrics: Sequence[str] = _NCU_DEFAULT_METRICS,
+    extra_args: Sequence[str] = (),
+) -> NcuProfileReport:
+    """Run Nsight Compute (ncu) on a command; reports admin counter restrictions gracefully."""
+    ncu = _find_tool("ncu")
+    if ncu is None:
+        return NcuProfileReport(None, (), error="ncu executable not found")
+    cmd = [
+        ncu,
+        "--csv",
+        "--kernel-name-base",
+        "demangled",
+        "--kernel-name",
+        f"regex:{kernel_regex}",
+        "--metrics",
+        ",".join(metrics),
+        *extra_args,
+        *command,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    combined = f"{result.stdout}\n{result.stderr}"
+    if "ERR_NVGPUCTRPERM" in combined:
+        return NcuProfileReport(
+            None,
+            (),
+            permission_denied=True,
+            error="GPU performance counters disabled by administrator (ERR_NVGPUCTRPERM)",
+        )
+    if result.returncode:
+        return NcuProfileReport(None, (), error=result.stderr.strip() or f"ncu exited {result.returncode}")
+
+    lines = [line for line in result.stdout.splitlines() if line.startswith('"')]
+    if not lines:
+        return NcuProfileReport(None, (), error="No matching kernels captured by ncu")
+    reader = csv.DictReader(io.StringIO("\n".join(lines)))
+    captured: list[tuple[str, float]] = []
+    kernel_name: str | None = None
+    for row in reader:
+        kernel_name = kernel_name or row.get("Kernel Name")
+        name = row.get("Metric Name")
+        raw_val = row.get("Metric Value", "").replace(",", "")
+        if name and raw_val:
+            try:
+                captured.append((name, float(raw_val)))
+            except ValueError:
+                continue
+    return NcuProfileReport(kernel_name=kernel_name, metrics=tuple(captured))
 
 
 def audit_ptx(
@@ -255,12 +515,9 @@ def audit_ptx(
         _assemble_verbose(ptx, arch, include_sass=include_sass) if run_ptxas else ("", None)
     )
 
-    def peak(pattern: str) -> int | None:
-        return max((int(value) for value in re.findall(pattern, diagnostics)), default=None)
-
     cmem_matches = [int(value) for value in re.findall(r"(\d+) bytes cmem\[\d+\]", diagnostics)]
     cmem_bytes = sum(cmem_matches) if cmem_matches else (0 if diagnostics else None)
-    registers = peak(r"Used (\d+) registers")
+    registers = _parse_ptxas_peak(diagnostics, r"Used (\d+) registers")
     occupancy = (
         estimate_occupancy(arch, registers, block_size=block_size)
         if registers is not None
@@ -272,9 +529,9 @@ def audit_ptx(
         f64_instructions=tuple(f64),
         local_memory_ops=tuple(local),
         registers=registers,
-        stack_frame_bytes=peak(r"(\d+) bytes stack frame"),
-        spill_stores_bytes=peak(r"(\d+) bytes spill stores"),
-        spill_loads_bytes=peak(r"(\d+) bytes spill loads"),
+        stack_frame_bytes=_parse_ptxas_peak(diagnostics, r"(\d+) bytes stack frame"),
+        spill_stores_bytes=_parse_ptxas_peak(diagnostics, r"(\d+) bytes spill stores"),
+        spill_loads_bytes=_parse_ptxas_peak(diagnostics, r"(\d+) bytes spill loads"),
         mix=PtxInstructionMix(
             total_instructions=total,
             global_loads=g_ld,
