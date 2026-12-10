@@ -112,7 +112,8 @@ or PTX register, spill, local-memory, or FP64 regressions.
   root solving in `jnp_bounds`. Keep coefficients below degree `d` fixed floating point
   (`real_coeffs`) and degree `d` as intervals. Use optimized JAX matmuls, avoid fusion barriers,
   and keep the existing coefficient representation. Exclude branch-and-bound and extra error
-  state. Measure tracing/setup, compilation, and runtime separately.
+  state. Measure tracing/setup, compilation, and runtime separately, and always measure performance
+  numbers at large batch sizes (`>= 1,000,000` queries).
 - **Core research issue (width growth through matmuls).** Successive affine layers lose cross-neuron
   dependence and signed cancellation. Compare `r @ abs(W1) @ abs(W2)` with
   `r @ abs(W1 @ W2)` to measure mathematical wrapping independently of GEMM rounding. Seek tighter
