@@ -43,8 +43,6 @@ softplus_secant from here.
 
 from __future__ import annotations
 
-import math
-
 import jax
 import jax.numpy as jnp
 
@@ -52,14 +50,15 @@ from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.jax_enclosures.primitives import _scalar
 from jnp_bounds.jax_enclosures.primitives._numerics import _horner
 from jnp_bounds.primitive_constants.softplus import (
-    _B4_F32,
-    _B4_F64,
+    _ACOSH_2,
+    _CUBIC_PEAK,
     _CUBIC_T_SERIES,
     _K_DIRECT,
     _K_LINEAR,
     _K_SERIES,
     _T_SERIES,
     _coeffs,
+    _cubic_tables,
 )
 from jnp_bounds.types import (
     Interval,
@@ -208,9 +207,7 @@ def softplus_cubic_ratio_bounds(x0: jax_NDArray, x: jax_NDArray) -> Interval:
     endpoint = jnp.where(flip, -x, x)
     big = jnp.abs(t) > _CUBIC_T_SERIES
     ts = jnp.where(big, jnp.zeros_like(t), t)
-    f32 = x0.dtype == jnp.float32
-    ac = tuple(1 / math.factorial(i) for i in range(4, 13 if f32 else 19))
-    bc = _B4_F32 if f32 else _B4_F64
+    ac, bc, fit_error = _cubic_tables(x0.dtype == jnp.float32)
     a4 = _horner(ac, ts)
     a3 = 1 / 6 + ts * a4
     e = 0.5 + ts * a3
@@ -234,7 +231,7 @@ def softplus_cubic_ratio_bounds(x0: jax_NDArray, x: jax_NDArray) -> Interval:
     series_scale = jnp.abs(k3) + jnp.abs(ts * s) * (
         jnp.abs(a4) + jnp.abs(b) + jnp.abs(c) + jnp.abs(d)
     )
-    fitting = (2e-11 if f32 else 2e-22) * jnp.abs(ts * s**4 * h**4)
+    fitting = fit_error * jnp.abs(ts * s**4 * h**4)
     series_pad = 24 * info.eps * series_scale + fitting
     # Include q2's error, k construction and the subtraction/division.
     direct_pad = (
@@ -258,7 +255,7 @@ def softplus_cubic_coefficient_bounds(
     """
     left = softplus_cubic_ratio_bounds(x0, lower)
     right = softplus_cubic_ratio_bounds(x0, upper)
-    alpha = jnp.full_like(x0, 1.3169578969248167)
+    alpha = jnp.full_like(x0, _ACOSH_2)
     al = jnp.nextafter(alpha, jnp.full_like(alpha, -jnp.inf))
     au = jnp.nextafter(alpha, jnp.full_like(alpha, jnp.inf))
     increasing = (upper <= -au) | (lower >= au)
@@ -270,7 +267,7 @@ def softplus_cubic_coefficient_bounds(
 
     dl, du = derivative_ratio(lower), derivative_ratio(upper)
     lo, hi = jnp.minimum(dl, du), jnp.maximum(dl, du)
-    peak = jnp.full_like(x0, 0.016037507477489603)  # sqrt(3)/108
+    peak = jnp.full_like(x0, _CUBIC_PEAK)
     lo = jnp.where((lower <= au) & (upper >= al), -peak, lo)
     hi = jnp.where((lower <= -al) & (upper >= -au), peak, hi)
     info = jnp.finfo(x0.dtype)

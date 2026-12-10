@@ -1,3 +1,6 @@
+from math import comb
+from operator import index
+
 import numpy as np
 
 from jnp_bounds.utils.cache_system import CacheSystem, LazyCache
@@ -35,8 +38,10 @@ dim_degree_to_exponents_cache = CacheSystem[
 
 
 def dim_degree_to_coeff_len(key: DimDegreeCacheKey) -> int:
-    exps = dim_degree_to_exponents(key)
-    return exps[0].shape[0]
+    dim, degree = map(index, key)
+    if dim < 1 or degree < -1:
+        raise ValueError("Require positive dimension and degree >= -1")
+    return 0 if degree == -1 else comb(dim + degree, degree)
 
 
 dim_degree_to_coeff_len_cache = LazyCache[DimDegreeCacheKey, int](
@@ -46,8 +51,7 @@ dim_degree_to_coeff_len_cache = LazyCache[DimDegreeCacheKey, int](
 
 def number_exponents_with_degree_leq_d(key: DimDegreeLeqDegreeCacheKey) -> int:
     dim, degree, leq_degree = key
-    exponents = dim_degree_to_exponents((dim, degree))[0]
-    return int(np.sum(np.sum(exponents, axis=1) <= leq_degree))
+    return dim_degree_to_coeff_len((dim, min(degree, max(-1, leq_degree))))
 
 
 dim_degree_leq_degree_cache = LazyCache[DimDegreeLeqDegreeCacheKey, int](
@@ -56,13 +60,21 @@ dim_degree_leq_degree_cache = LazyCache[DimDegreeLeqDegreeCacheKey, int](
 
 
 def dim_coeff_len_to_degree(key: DimCoeffLenCacheKey) -> int:
-    dim, coeff_len = key
-    degree = 0
-    while True:
-        exps = dim_degree_to_exponents((dim, degree))[0]
-        if exps.shape[0] >= coeff_len:
-            return degree
-        degree += 1
+    dim, coeff_len = map(index, key)
+    if dim < 1:
+        raise ValueError("Require positive dimension")
+    if coeff_len <= 1 or dim == 1:
+        return max(0, coeff_len - 1)
+    lo, hi = 0, 1
+    while comb(dim + hi, hi) < coeff_len:
+        lo, hi = hi, 2 * hi
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if comb(dim + mid, mid) < coeff_len:
+            lo = mid
+        else:
+            hi = mid
+    return hi
 
 
 dim_coeff_len_to_degree_cache = LazyCache[DimCoeffLenCacheKey, int](

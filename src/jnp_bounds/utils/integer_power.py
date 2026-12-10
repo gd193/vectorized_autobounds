@@ -1,7 +1,7 @@
+from itertools import combinations
 from math import comb
 
 import numpy as np
-from numba import njit
 from numpy.typing import NDArray as np_NDArray
 
 from jnp_bounds.utils.cache_system import LazyCache
@@ -14,93 +14,6 @@ from jnp_bounds.utils.types import (
     PowerHelperCacheKey,
     PowerHelperCacheValueNP,
 )
-
-
-@njit
-def combinations(n: int, k: int) -> int:
-    """
-    Calculates the binomial coefficient "n choose k".
-    """
-    if k < 0 or k > n:
-        return 0
-    if k == 0 or k == n:
-        return 1
-    if k > n // 2:
-        k = n - k
-
-    res = 1
-    for i in range(k):
-        res = res * (n - i) // (i + 1)
-    return res
-
-
-@njit
-def _fill_k_tuples_recursive(
-    out_array: np_NDArray[np.integer],  # The final array to store results
-    out_idx: np_NDArray[np.intp],  # The current row index in out_array (passed by ref)
-    k_vec_buffer: np_NDArray[np.integer],  # A fixed-size buffer to build one k-tuple
-    k_vec_idx: int,  # The current column index in the buffer
-    sum_remaining: int,
-    terms_remaining: int,
-):
-    """
-    Recursive helper that fills the output array using a fixed-size buffer.
-    This avoids the Numba type-inference recursion error.
-    """
-    # Base case: if only one term is left, it must equal the remaining sum.
-    if terms_remaining == 1:
-        k_vec_buffer[k_vec_idx] = sum_remaining
-        out_array[out_idx[0]] = k_vec_buffer
-        out_idx[0] += 1
-        return
-
-    # Recursive step: iterate through possible values for the current term.
-    for i in range(sum_remaining + 1):
-        k_vec_buffer[k_vec_idx] = i
-        _fill_k_tuples_recursive(
-            out_array,
-            out_idx,
-            k_vec_buffer,
-            k_vec_idx + 1,
-            sum_remaining - i,
-            terms_remaining - 1,
-        )
-
-
-@njit
-def generate_k_tuples_numba(num_terms: int, total_sum: int) -> np_NDArray[np.integer]:
-    """
-    Numba-optimized version to generate all non-negative integer tuples.
-    This version is robust against Numba's type-inference recursion errors.
-    """
-    if num_terms <= 0 or total_sum < 0:
-        # Return an empty array with the correct number of columns if possible
-        cols = max(0, num_terms)
-        return np.empty((0, cols), dtype=np.int64)
-
-    # Calculate the number of solutions to pre-allocate memory
-    num_solutions = combinations(total_sum + num_terms - 1, num_terms - 1)
-
-    # Pre-allocate the output array and the buffer for one k-tuple
-    out = np.empty((num_solutions, num_terms), dtype=np.int64)
-    k_vec_buffer = np.empty(num_terms, dtype=np.int64)
-
-    # Use a 1-element array for the index to pass it by reference
-    out_idx = np.array([0], dtype=np.int64)
-
-    _fill_k_tuples_recursive(out, out_idx, k_vec_buffer, 0, total_sum, num_terms)
-
-    return out
-
-
-def compute_sorted_k_vecs_numba(n_coeff: int, exponent: int):
-    """
-    Computes k-vectors using the Numba-jitted function and sorts them.
-    """
-    k_vecs = generate_k_tuples_numba(n_coeff, exponent)
-
-    # Reverse the array to match the original function's sorting
-    return k_vecs[::-1]
 
 
 def _multinomial_coefficient(n: int, ks: np_NDArray[np.integer]) -> np_NDArray[np.float64]:
@@ -142,7 +55,17 @@ def get_n_real_coeffs(poly_num_real_coeffs: int, key: PowerHelperCacheKey) -> in
 def precompute_integer_power_helpers(P: PowerHelperCacheKey) -> PowerHelperCacheValueNP:
     dim, degree, power = P
     coeff_len = dim_degree_to_coeff_len_cache[(dim, degree)]
-    k_vecs = compute_sorted_k_vecs_numba(coeff_len, power)
+    # Bars split a row of stars into coefficient multiplicities. Reversing
+    # their lexicographic order preserves the power plan's accumulation order.
+    if power < 0 or coeff_len == 0:
+        k_vecs = np.empty((0, coeff_len), dtype=np.int64)
+    elif coeff_len == 1:
+        k_vecs = np.array([[power]], dtype=np.int64)
+    else:
+        slots = power + coeff_len - 1
+        k_vecs = np.empty((comb(slots, coeff_len - 1), coeff_len), dtype=np.int64)
+        for row, bars in zip(k_vecs[::-1], combinations(range(slots), coeff_len - 1), strict=True):
+            row[:] = np.diff((-1, *bars, slots)) - 1
     exponents_multi_index = dim_degree_to_exponents((dim, degree))[0]
     kvec_exponents = np.matmul(k_vecs, exponents_multi_index)
     unique_exponents = dim_degree_to_exponents((dim, degree * power))[0]

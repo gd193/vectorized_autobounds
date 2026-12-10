@@ -9,7 +9,6 @@ from jnp_bounds.primitives.composition import (
     supports_coefficient_layout,
     working_coefficient_layout,
 )
-from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
 from .common.io.enclosures import value_range_layout
 from .common.io.intervals import interval_codec
@@ -55,8 +54,7 @@ def _degree(poly):
 def _readable(poly, degree: int) -> bool:
     """Whether stage readers load poly in the layout of degree: a monomial f32/f64
     non-point of at most that degree, with intervals exactly in the top block or none."""
-    fixed = dim_degree_to_coeff_len_cache[(poly.dim, degree - 1)]
-    layout = (fixed, dim_degree_to_coeff_len_cache[(poly.dim, degree)] - fixed)
+    layout = working_coefficient_layout(poly.dim, degree)
     own = _degree(poly)
     return (
         poly.basis == "monomial"

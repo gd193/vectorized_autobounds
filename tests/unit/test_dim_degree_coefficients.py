@@ -15,9 +15,7 @@ every polynomial in the codebase:
 
 **Contract — ``dim_coeff_len_to_degree_cache[(dim, coeff_len)]``**:
 Returns the smallest ``degree`` such that the graded-lex basis of size
-``(dim, degree)`` has at least ``coeff_len`` slots. (Computed by
-sequential search starting at degree=0.) For positive dimensions and
-coefficient counts, it keeps growing ``degree`` until the basis fits.
+``(dim, degree)`` has at least ``coeff_len`` slots.
 Polynomial construction separately checks that the count exactly matches
 the declared dimension; composition requires an outer polynomial with dim=1.
 """
@@ -91,6 +89,8 @@ def _sympy_exponents(dim: int, degree: int) -> list[tuple[int, ...]]:
     "dim,degree,expected",
     [
         # In dim D and total degree ≤ N, the number of monomials is C(D+N, D).
+        (2, -1, 0),
+        (40, 4, 135751),
         (1, 0, 1),
         (1, 1, 2),  # 1, x
         (1, 2, 3),  # 1, x, x^2
@@ -124,6 +124,7 @@ def test_dim_degree_to_coeff_len_matches_binomial_count(dim, degree, expected):
     "dim,coeff_len,expected_degree",
     [
         # Boundary: 1 coeff = constant only, degree 0.
+        (1, 0, 0),
         (1, 1, 0),
         (2, 1, 0),
         (3, 1, 0),
@@ -378,3 +379,17 @@ def test_coeff_len_to_degree_inverts_dim_degree_to_coeff_len(dim, degree):
     returns exactly the original ``degree``."""
     n = dim_degree_to_coeff_len((dim, degree))
     assert dim_coeff_len_to_degree((dim, n)) == degree
+
+
+def test_negative_degree_cutoff_counts_no_monomials():
+    assert number_exponents_with_degree_leq_d((2, 3, -5)) == 0
+
+
+def test_invalid_basis_dimensions_and_degrees():
+    for key in [(0, 1), (-1, 0), (1, -2)]:
+        with pytest.raises(ValueError):
+            dim_degree_to_coeff_len(key)
+        with pytest.raises(ValueError):
+            number_exponents_with_degree_leq_d((*key, 0))
+    with pytest.raises(ValueError):
+        dim_coeff_len_to_degree((0, 2))

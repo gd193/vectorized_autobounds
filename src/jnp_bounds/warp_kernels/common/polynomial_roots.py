@@ -9,10 +9,8 @@ from functools import cache
 import warp as wp
 
 from jnp_bounds.polynomial_roots import RootStatus
-from jnp_bounds.utils.dim_degree_coefficients import (
-    dim_degree_to_coeff_len_cache,
-    dim_degree_to_exponents_cache,
-)
+from jnp_bounds.primitives.composition import working_coefficient_layout
+from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
 
 from ..protocols import as_warp_dtype
 from .interval_arithmetic import corrected_interval_arithmetic
@@ -30,8 +28,7 @@ def restriction_function(dtype, dim: int, degree: int, interval_top: bool):
 def _restriction_function(dtype, dim: int, degree: int, interval_top: bool):
     if degree not in (1, 2, 3):
         raise NotImplementedError("Warp ray restriction supports degrees 1, 2 and 3")
-    fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
-    count = dim_degree_to_coeff_len_cache[dim, degree] - fixed
+    fixed, count = working_coefficient_layout(dim, degree)
     exponents = tuple(
         tuple(int(p) for p in row) for row in dim_degree_to_exponents_cache.static[dim, degree][0]
     )

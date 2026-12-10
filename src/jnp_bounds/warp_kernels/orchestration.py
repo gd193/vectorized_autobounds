@@ -10,7 +10,6 @@ import warp as wp
 from jnp_bounds.primitives.composition import (
     working_coefficient_layout,
 )
-from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 from jnp_bounds.warp_kernels.common.ffi import wrap_ffi
 from jnp_bounds.warp_kernels.common.io.arrays import array_reader, array_writer
 from jnp_bounds.warp_kernels.common.io.enclosures import (
@@ -550,8 +549,7 @@ def _build_ray_roots_kernel(
 
     from .common.polynomial_roots import real_root_function, restriction_function
 
-    fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]
-    count = dim_degree_to_coeff_len_cache[dim, degree] - fixed
+    fixed, count = working_coefficient_layout(dim, degree)
     read = coefficient_reader(
         dtype,
         stored,

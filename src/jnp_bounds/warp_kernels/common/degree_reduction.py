@@ -4,6 +4,7 @@ from functools import cache
 
 import warp as wp
 
+from jnp_bounds.primitives.composition import working_coefficient_layout
 from jnp_bounds.utils.degree_reduction import degree_reduction_cache
 from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_to_coeff_len_cache,
@@ -20,7 +21,7 @@ def reduction_layout(dim: int, source_degree: int, target_degree: int):
     """(target top index, source coefficient index, residual exponent) rows."""
     if not 1 <= target_degree <= source_degree or dim < 1:
         raise ValueError("Require dimension >=1 and source_degree >= target_degree >=1")
-    fixed = dim_degree_to_coeff_len_cache[(dim, target_degree - 1)]
+    fixed, _ = working_coefficient_layout(dim, target_degree)
     _, groups = degree_reduction_cache.static[dim, source_degree, target_degree]
     return tuple(
         (int(target) - fixed, int(index), tuple(int(p) for p in exponent))
@@ -77,7 +78,7 @@ def degree_reduction_function(
     """
     dim, source_degree = int(dim), int(source_degree)
     if source_num_fixed is None:
-        source_num_fixed = dim_degree_to_coeff_len_cache[dim, source_degree - 1]
+        source_num_fixed, _ = working_coefficient_layout(dim, source_degree)
     return _degree_reduction_function(
         as_warp_dtype(dtype), dim, source_degree, int(target_degree), int(source_num_fixed)
     )
@@ -89,8 +90,7 @@ def _degree_reduction_function(
 ):
     rows = reduction_layout(dim, source_degree, target_degree)
     source_count = dim_degree_to_coeff_len_cache[(dim, source_degree)]
-    fixed = dim_degree_to_coeff_len_cache[(dim, target_degree - 1)]
-    count = dim_degree_to_coeff_len_cache[(dim, target_degree)] - fixed
+    fixed, count = working_coefficient_layout(dim, target_degree)
     if not fixed <= source_num_fixed < source_count:
         raise ValueError(
             "Source layout must keep every retained coefficient fixed and have a top block"
@@ -138,10 +138,10 @@ def _polynomial_range_function(dtype: type, dim: int, degree: int):
     if dim < 1 or degree < 1:
         raise ValueError("Require dimension and polynomial degree >=1")
     exponents = dim_degree_to_exponents_cache.static[dim, degree][0]
-    fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
+    fixed, interval_count = working_coefficient_layout(dim, degree)
     count = len(exponents)
     real = wp.types.vector(length=fixed, dtype=dtype)
-    top = wp.types.vector(length=2 * (count - fixed), dtype=dtype)
+    top = wp.types.vector(length=2 * interval_count, dtype=dtype)
     region = wp.types.vector(length=dim, dtype=dtype)
     interval = dtype_to_vec2_map[dtype]
     add, _, _, mul, _, _, _, _ = corrected_interval_arithmetic(dtype)
@@ -170,6 +170,5 @@ def range_stage(dtype: type, dim: int, degree: int) -> RegisterStage:
 
 @cache
 def _range_stage(dtype: type, dim: int, degree: int) -> RegisterStage:
-    fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
-    layout = (fixed, dim_degree_to_coeff_len_cache[(dim, degree)] - fixed)
+    layout = working_coefficient_layout(dim, degree)
     return RegisterStage(polynomial_range_function(dtype, dim, degree), (layout,), None)

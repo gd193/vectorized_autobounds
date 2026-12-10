@@ -4,8 +4,8 @@ from functools import cache
 
 import warp as wp
 
+from jnp_bounds.primitives.composition import working_coefficient_layout
 from jnp_bounds.utils.bilinear import bilinear_exponents_cache
-from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
 from ..protocols import RegisterStage, as_warp_dtype
 from .degree_reduction import monomial_function, reduction_layout
@@ -29,9 +29,8 @@ def reduced_product_function(dtype: type, dim: int, degree: int):
         source: (target, residual)
         for target, source, residual in reduction_layout(dim, 2 * degree, degree)
     }
-    fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
-    size = dim_degree_to_coeff_len_cache[(dim, degree)]
-    count = size - fixed
+    fixed, count = working_coefficient_layout(dim, degree)
+    size = fixed + count
     # TODO: Specialize product plans for known zero coefficients in powers of P-P(0).
     pairs = [[] for _ in doubled]
     # Cache rows are right-major; keep the existing left-major summation order.
@@ -137,6 +136,5 @@ def product_stage(dtype: type, dim: int, degree: int) -> RegisterStage:
 
 @cache
 def _product_stage(dtype: type, dim: int, degree: int) -> RegisterStage:
-    fixed = dim_degree_to_coeff_len_cache[(dim, degree - 1)]
-    layout = (fixed, dim_degree_to_coeff_len_cache[(dim, degree)] - fixed)
+    layout = working_coefficient_layout(dim, degree)
     return RegisterStage(reduced_product_function(dtype, dim, degree), (layout, layout), layout)

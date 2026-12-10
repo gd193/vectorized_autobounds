@@ -1,5 +1,7 @@
 """Backend-neutral fitted Softplus tables and error-budget constants."""
 
+from math import factorial
+
 import numpy as np
 
 _T_SERIES = 1.0
@@ -99,6 +101,9 @@ _K_LINEAR = 8
 
 
 _CUBIC_T_SERIES = 0.5
+_ACOSH_2 = 1.3169578969248167
+_CUBIC_PEAK = 0.016037507477489603  # sqrt(3)/108
+_EXP_TAIL = tuple(1 / factorial(i) for i in range(4, 19))
 # B4(v) = (log1p(v)-v+v²/2-v³/3)/v⁴. Offline 100-digit
 # Chebyshev fits on [(exp(-1/2)-1)/2, (exp(1/2)-1)/2]. Estimated
 # absolute fitting errors: 1.82e-11 / 1.41e-22 (before dtype rounding).
@@ -147,3 +152,10 @@ def _coeffs(dtype: np.dtype) -> tuple[tuple[float, ...], tuple[float, ...]]:
     if dtype == np.float32:
         return _A_COEFFS_F32, _B_COEFFS_F32
     return _A_COEFFS_F64, _B_COEFFS_F64
+
+
+def _cubic_tables(single: bool):
+    """Exponential tail, logarithmic tail, and absolute log-tail fitting error."""
+    if single:
+        return _EXP_TAIL[:9], _B4_F32, 2e-11
+    return _EXP_TAIL, _B4_F64, 2e-22

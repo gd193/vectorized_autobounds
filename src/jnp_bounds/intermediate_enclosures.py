@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import functools
 import math
-from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
 import jax
@@ -219,47 +218,35 @@ def _pass_thru_pushforward_fun(primitive, *, need_range=True):
     return fun
 
 
-def pushforward_funs(
-    arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic,
-    *,
-    need_range=True,
-) -> dict[jex.core.Primitive, Callable[..., tuple[IntermediateEnclosure, ...]]]:
-    """Structural and arithmetic rules returning ordered enclosure tuples."""
+_ARITHMETIC_RULES = {
+    jax.lax.add_p: ("add", interval_arithmetic.add),
+    jax.lax.mul_p: ("multiply", interval_arithmetic.multiply),
+    jax.lax.neg_p: ("negative", interval_arithmetic.negative),
+    jax.lax.sub_p: ("subtract", interval_arithmetic.subtract),
+}
 
-    def wrap(f, interval_fun):
-        def g(*args, **params):
-            return (
-                IntermediateEnclosure(
-                    f(*[intermediate.enclosure for intermediate in args]),
-                    None
-                    if not need_range
-                    or any(intermediate.trust_region is None for intermediate in args)
-                    else interval_fun(
-                        *[_value_range(intermediate, arithmetic) for intermediate in args]
-                    ),
-                ),
-            )
 
-        return g
+def _pushforward_rule(primitive, arithmetic, *, need_range=True):
+    """Bind only the transfer rule selected by this equation."""
+    if primitive in _PASS_THRU_PRIMITIVES:
+        return _pass_thru_pushforward_fun(primitive, need_range=need_range)
+    if primitive is jax.lax.dot_general_p:
+        return _dot_general_pushforward_fun(arithmetic, need_range=need_range)
+    if primitive is jax.lax.broadcast_in_dim_p:
+        return functools.partial(_broadcast_in_dim_pushforward_fun, need_range=need_range)
+    methods = _ARITHMETIC_RULES.get(primitive)
+    if methods is None:
+        return None
+    method, interval_fun = methods
+    polynomial_fun = getattr(arithmetic, method)
 
-    primitive_to_enclosure_fun = {
-        jax.lax.add_p: wrap(arithmetic.add, interval_arithmetic.add),
-        jax.lax.mul_p: wrap(arithmetic.multiply, interval_arithmetic.multiply),
-        jax.lax.neg_p: wrap(arithmetic.negative, interval_arithmetic.negative),
-        jax.lax.sub_p: wrap(arithmetic.subtract, interval_arithmetic.subtract),
-        # TODO(mstreeter): handle all bilinear primitives in a uniform way.
-        jax.lax.dot_general_p: _dot_general_pushforward_fun(arithmetic, need_range=need_range),
-        jax.lax.broadcast_in_dim_p: functools.partial(
-            _broadcast_in_dim_pushforward_fun, need_range=need_range
-        ),
-    }
-    primitive_to_enclosure_fun.update(
-        {
-            primitive: _pass_thru_pushforward_fun(primitive, need_range=need_range)
-            for primitive in _PASS_THRU_PRIMITIVES
-        }
-    )
-    return primitive_to_enclosure_fun
+    def rule(*args, **params):
+        poly = polynomial_fun(*(arg.enclosure for arg in args))
+        ranges = tuple(arg.trust_region for arg in args)
+        image = interval_fun(*ranges) if need_range and all(r is not None for r in ranges) else None
+        return (IntermediateEnclosure(poly, image),)
+
+    return rule
 
 
 def supports_batched(
@@ -293,7 +280,7 @@ def apply(
     if len(operation.eqns) != 1:
         raise NotImplementedError("An unbound multi-equation operation has no transfer rule")
     eqn = operation.eqns[0]
-    rule = pushforward_funs(arithmetic, need_range=need_range).get(eqn.primitive)
+    rule = _pushforward_rule(eqn.primitive, arithmetic, need_range=need_range)
     if rule is None:
         raise NotImplementedError(f"No enclosure transfer rule for {eqn.primitive}")
     params = eqn.params

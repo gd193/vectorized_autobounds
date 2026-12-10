@@ -21,36 +21,11 @@ from jnp_bounds.utils.degree_reduction import (
 )
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents
 from jnp_bounds.utils.integer_power import (
-    combinations,
-    compute_sorted_k_vecs_numba,
-    generate_k_tuples_numba,
     get_n_real_coeffs,
     integer_power_helper_cache,
     precompute_integer_power_helpers,
 )
 from jnp_bounds.utils.numeric import get_indices_void_view
-
-
-@pytest.mark.parametrize("n,k", [(0, 0), (5, 0), (5, 2), (8, 3), (8, 9)])
-def test_combinations_matches_math_comb(n: int, k: int) -> None:
-    expected = comb(n, k) if 0 <= k <= n else 0
-    assert combinations(n, k) == expected
-
-
-@pytest.mark.parametrize("num_terms,total_sum", [(1, 3), (2, 3), (3, 2)])
-def test_generate_k_tuples_numba_enumerates_compositions(num_terms: int, total_sum: int) -> None:
-    rows = np.asarray(generate_k_tuples_numba(num_terms, total_sum))
-    assert rows.shape == (comb(total_sum + num_terms - 1, num_terms - 1), num_terms)
-    assert np.all(rows >= 0)
-    assert np.all(rows.sum(axis=1) == total_sum)
-    # The recursive generator emits lexicographic order in the first column.
-    assert len({tuple(row) for row in rows}) == rows.shape[0]
-
-
-def test_compute_sorted_k_vecs_numba_reverses_generator_order():
-    generated = np.asarray(generate_k_tuples_numba(2, 3))
-    sorted_rows = np.asarray(compute_sorted_k_vecs_numba(2, 3))
-    np.testing.assert_array_equal(sorted_rows, generated[::-1])
 
 
 @pytest.mark.parametrize("dtype", [np.int32, np.int64])
@@ -68,6 +43,10 @@ def test_precompute_integer_power_helpers_maps_expanded_terms_to_basis():
     key = (2, 1, 2)  # dim=2, square of a degree-1 polynomial.
     k_vecs, unique_exponents, inverse_indices, multinomial = precompute_integer_power_helpers(key)
     basis = dim_degree_to_exponents((2, 1))[0]
+    np.testing.assert_array_equal(
+        k_vecs, [[2, 0, 0], [1, 1, 0], [1, 0, 1], [0, 2, 0], [0, 1, 1], [0, 0, 2]]
+    )
+    assert k_vecs.dtype == np.int64
     expanded = k_vecs @ basis
     np.testing.assert_array_equal(unique_exponents[inverse_indices], expanded)
     assert np.all(k_vecs.sum(axis=1) == 2)

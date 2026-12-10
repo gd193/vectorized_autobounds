@@ -420,35 +420,23 @@ def test_graph_bindings_have_core_primitives():
     assert expected.items() <= dict(bindings.snapshot().primitives).items()
 
 
-# ─── 3. pushforward_funs dispatch dict ────────────────────────────────
+# ─── 3. Pushforward rule selection ────────────────────────────────
 
 
-@pytest.mark.no_required_axes  # dispatch dict membership; dtype-irrelevant
-def test_pushforward_funs_includes_arithmetic_and_structural_rules():
+@pytest.mark.no_required_axes  # rule selection; dtype-irrelevant
+def test_pushforward_rule_includes_arithmetic_and_structural_rules():
     """Arithmetic/structural dispatch is independent of elemental bindings."""
     tr = Interval(jnp.zeros((2,), dtype=jnp.float32), jnp.ones((2,), dtype=jnp.float32))
     arithmetic = ea.TaylorEnclosureArithmetic(
         composition_algorithm="generic", max_degree=2, trust_region=tr
     )
-    funs = ie.pushforward_funs(arithmetic)
 
-    expected_arith = [
-        jax.lax.add_p,
-        jax.lax.div_p,
-        jax.lax.mul_p,
-        jax.lax.neg_p,
-        jax.lax.sub_p,
-    ]
-    for prim in expected_arith:
-        assert prim in funs, f"missing arithmetic primitive {prim}"
-
-    assert jax.lax.dot_general_p in funs
-    assert jax.lax.broadcast_in_dim_p in funs
-    assert jax.lax.convert_element_type_p not in funs
-
-    # All pass-through primitives must be present.
-    for prim in ie._PASS_THRU_PRIMITIVES:
-        assert prim in funs, f"missing pass-thru primitive {prim}"
+    for primitive in (
+        jax.lax.add_p, jax.lax.div_p, jax.lax.mul_p, jax.lax.neg_p, jax.lax.sub_p,
+        jax.lax.dot_general_p, jax.lax.broadcast_in_dim_p, *ie._PASS_THRU_PRIMITIVES,
+    ):
+        assert ie._pushforward_rule(primitive, arithmetic) is not None, f"missing {primitive}"
+    assert ie._pushforward_rule(jax.lax.convert_element_type_p, arithmetic) is None
 
 
 # ─── 4. broadcast_in_dim pushforward soundness ────────────────────────
@@ -663,21 +651,20 @@ def test_broadcast_in_dim_pushforward_applies_to_each_coeff(dtype):
     assert np.array_equal(np.asarray(out_enc.real_coeffs[1]), np.asarray(expected_c1))
 
 
-# ─── 11. pushforward_funs: numeric exercise of arithmetic ops ─────────
+# ─── 11. pushforward_rule: numeric exercise of arithmetic ops ─────────
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_pushforward_funs_add_two_constants_numeric(dtype):
+def test_pushforward_rule_add_two_constants_numeric(dtype):
     """The dispatch entry for add_p, applied to two constant IntermediateEnclosures,
     must produce the elementwise sum (real-only, exact)."""
     tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
     arithmetic = ea.TaylorEnclosureArithmetic(
         composition_algorithm="generic", max_degree=2, trust_region=tr
     )
-    funs = ie.pushforward_funs(arithmetic)
     a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, -1.0], dtype=dtype), dim=1)
     b = ie.constant_intermediate_enclosure(jnp.asarray([0.5, 4.0], dtype=dtype), dim=1)
-    out_enc = funs[jax.lax.add_p](a, b)[0].enclosure
+    out_enc = ie._pushforward_rule(jax.lax.add_p, arithmetic)(a, b)[0].enclosure
     # Constants only have a degree-0 (single real) coefficient.
     assert out_enc.real_coeffs.shape[0] == 1
     assert np.allclose(
@@ -688,15 +675,14 @@ def test_pushforward_funs_add_two_constants_numeric(dtype):
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_pushforward_funs_neg_numeric(dtype):
+def test_pushforward_rule_neg_numeric(dtype):
     """Negation must flip sign on each coefficient."""
     tr = Interval(jnp.zeros((1,), dtype=dtype), jnp.ones((1,), dtype=dtype))
     arithmetic = ea.TaylorEnclosureArithmetic(
         composition_algorithm="generic", max_degree=2, trust_region=tr
     )
-    funs = ie.pushforward_funs(arithmetic)
     a = ie.constant_intermediate_enclosure(jnp.asarray([2.0, -0.5], dtype=dtype), dim=1)
-    out_enc = funs[jax.lax.neg_p](a)[0].enclosure
+    out_enc = ie._pushforward_rule(jax.lax.neg_p, arithmetic)(a)[0].enclosure
     assert np.array_equal(np.asarray(out_enc.real_coeffs[0]), np.asarray([-2.0, 0.5]))
 
 

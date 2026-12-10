@@ -8,7 +8,6 @@ are JAX's softplus and its repeated JVPs. See ``common.primitive`` for ``Real``,
 """
 
 from functools import cache
-from math import factorial
 
 import numpy as np
 import warp as wp
@@ -150,9 +149,9 @@ def top(c: Real, lo: Real, hi: Real) -> Interval:
             dl, du = derivative_ratio(lo), derivative_ratio(hi)
             low, high = wp.min(dl, du), wp.max(dl, du)
             if lo <= Real(ALPHA_HI) and hi >= Real(ALPHA_LO):
-                low = -Real(0.016037507477489603)
+                low = -Real(source._CUBIC_PEAK)
             if lo <= Real(-ALPHA_LO) and hi >= Real(-ALPHA_HI):
-                high = Real(0.016037507477489603)
+                high = Real(source._CUBIC_PEAK)
             pl = Real(wp.static(32 * EPS)) * wp.abs(low) + Real(wp.static(8 * TINY))
             pu = Real(wp.static(32 * EPS)) * wp.abs(high) + Real(wp.static(8 * TINY))
             bounds = Interval(low - pl, high + pu)
@@ -175,13 +174,12 @@ def native(c: Real):
 def setup(dtype, degree):
     np_dtype = numpy_dtype(dtype)
     single = dtype == wp.float32
-    alpha = np_dtype.type(1.3169578969248167)
+    ac, bc, fit_error = source._cubic_tables(single)
+    alpha = np_dtype.type(source._ACOSH_2)
     return {
-        "exp_tail": horner_function(
-            dtype, tuple(1 / factorial(i) for i in range(4, 13 if single else 19))
-        ),
-        "log_tail": horner_function(dtype, source._B4_F32 if single else source._B4_F64),
-        "FITTING": 2e-11 if single else 2e-22,
+        "exp_tail": horner_function(dtype, ac),
+        "log_tail": horner_function(dtype, bc),
+        "FITTING": fit_error,
         "PEAK_SMALL": 2.0 ** (-12 if single else -26),
         "PEAK_K": 4 if single else 3,
         "ALPHA_LO": float(np.nextafter(alpha, np_dtype.type(-np.inf))),
