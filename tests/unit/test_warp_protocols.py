@@ -932,7 +932,7 @@ def test_warp_parts_applies_supplied_range_once():
 
     from jnp_bounds.warp_kernels.composition import nodes
 
-    prepare = nodes.parts(wp.float32, 2, 2, supplied_range=True)
+    prepare = nodes.parts(wp.float32, 2, 2)
     syntax = ast.parse(textwrap.dedent(inspect.getsource(prepare.func)))
     calls = [
         node.func.id

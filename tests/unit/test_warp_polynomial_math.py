@@ -409,7 +409,7 @@ def test_warp_parts_fixed_and_select_on_dyadic_inputs(dtype, dim):
     types = device.layout(wd, dim, 2)
     real_t, top_t = types.real, types.top
     region_t, interval_t = types.region, types.interval
-    prepare = device.parts(wd, dim, 2, supplied_range=True)
+    prepare = device.parts(wd, dim, 2)
     assemble = device.fixed(wd, dim, 2)
     choose = device.select(wd, dim, 2)
     weights = device.extents(wd, dim, 2)

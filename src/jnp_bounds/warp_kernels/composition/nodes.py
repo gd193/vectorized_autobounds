@@ -24,6 +24,7 @@ from jnp_bounds.warp_kernels.common.native_jax import native_jax
 from jnp_bounds.warp_kernels.common.scalar_math import inverse_extent_scale
 from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
 from jnp_bounds.warp_kernels.composition.ranges import quadratic_range
+from jnp_bounds.warp_kernels.protocols import as_warp_dtype
 
 
 @dataclass(frozen=True)
@@ -104,30 +105,33 @@ def hull(dtype):
 
 
 @cache
-def parts(dtype, dim, degree, *, supplied_range):
-    """Compute the working ranges and apply the supplied range once."""
+def _range_evaluation(dtype, dim, degree):
+    """Bind the natural range rule and its shared linear-offset calculation."""
     types = layout(dtype, dim, degree)
     real, top, region, interval = types.real, types.top, types.region, types.interval
-    prepared = types.prepared
     rows, pairs, count = types.gradient_rows, types.pairs, types.count
     add, _, point, mul, square, mul_nonneg, _, _ = corrected_interval_arithmetic(dtype)
-    intersect = value_range_intersection(dtype)
+
+    @wp.func(module="unique")
+    def linear_offset(r: real, lo: region, hi: region) -> interval:
+        offset = interval()
+        if wp.static(degree > 1):
+            for i in range(wp.static(dim)):
+                offset = add(offset, point(interval(lo[i], hi[i]), r[wp.static(rows[i])]))
+        return offset
+
     rule = range_rule(dim, degree)
     if rule == "quadratic_extrema":
         family = quadratic_range(dtype)
 
         @wp.func
-        def evaluate(
-            r: real, a: top, lo: region, hi: region, offset: interval, v: interval
-        ) -> interval:
+        def evaluate(r: real, a: top, lo: region, hi: region) -> interval:
             return family(r[0], r[1], interval(a[0], a[1]), interval(lo[0], hi[0]))
 
     elif rule == "quadratic_box":
 
         @wp.func
-        def evaluate(
-            r: real, a: top, lo: region, hi: region, offset: interval, v: interval
-        ) -> interval:
+        def evaluate(r: real, a: top, lo: region, hi: region) -> interval:
             quadratic = interval()
             for k in range(wp.static(count)):
                 i, j = wp.static(pairs[k][0]), wp.static(pairs[k][1])
@@ -137,16 +141,16 @@ def parts(dtype, dim, degree, *, supplied_range):
                 else:
                     term = mul(coefficient, mul(interval(lo[i], hi[i]), interval(lo[j], hi[j])))
                 quadratic = add(quadratic, term)
+            v = add(interval(r[0], r[0]), linear_offset(r, lo, hi))
             return add(v, quadratic)
 
     elif rule == "scalar_cubic":
         (cube,) = interval_power_functions(dtype)
 
         @wp.func
-        def evaluate(
-            r: real, a: top, lo: region, hi: region, offset: interval, v: interval
-        ) -> interval:
+        def evaluate(r: real, a: top, lo: region, hi: region) -> interval:
             z = interval(lo[0], hi[0])
+            offset = linear_offset(r, lo, hi)
             return add(
                 interval(r[0], r[0]),
                 add(offset, add(point(square(z), r[2]), mul(interval(a[0], a[1]), cube(z)))),
@@ -156,29 +160,45 @@ def parts(dtype, dim, degree, *, supplied_range):
         polynomial_range = polynomial_range_function(dtype, dim, degree)
 
         @wp.func
-        def evaluate(
-            r: real, a: top, lo: region, hi: region, offset: interval, v: interval
-        ) -> interval:
+        def evaluate(r: real, a: top, lo: region, hi: region) -> interval:
             return polynomial_range(r, a, lo, hi)
+
+    return linear_offset, evaluate
+
+
+def enclosure_range(dtype, dim, degree):
+    """Evaluate the natural range directly from enclosure coefficients and box."""
+    return _range_evaluation(as_warp_dtype(dtype), int(dim), int(degree))[1]
+
+
+def parts(dtype, dim, degree):
+    return _parts(as_warp_dtype(dtype), int(dim), int(degree))
+
+
+@cache
+def _parts(dtype, dim, degree):
+    """Compute the working ranges and apply the supplied range once."""
+    types = layout(dtype, dim, degree)
+    real, top, region, interval = types.real, types.top, types.region, types.interval
+    prepared = types.prepared
+    linear_offset, evaluate = _range_evaluation(dtype, dim, degree)
+    add, *_ = corrected_interval_arithmetic(dtype)
+    intersect = value_range_intersection(dtype)
 
     @wp.func(module="unique")
     def prepare(r: real, a: top, lo: region, hi: region, admitted: interval) -> prepared:
-        offset = interval()
-        if wp.static(degree > 1):
-            for i in range(wp.static(dim)):
-                offset = add(offset, point(interval(lo[i], hi[i]), r[wp.static(rows[i])]))
+        offset = linear_offset(r, lo, hi)
         v = add(interval(r[0], r[0]), offset)
-        u = evaluate(r, a, lo, hi, offset, v)
+        u = evaluate(r, a, lo, hi)
         natural_range = u
         # Only endpoints tightened by the caller introduce clipping levels.
         restriction = interval(dtype(-wp.inf), dtype(wp.inf))
-        if wp.static(supplied_range):
-            if admitted[0] != dtype(-wp.inf) or admitted[1] != dtype(wp.inf):
-                u = intersect(u, admitted)
-                restriction = interval(
-                    wp.where(u[0] <= natural_range[0], dtype(-wp.inf), u[0]),
-                    wp.where(u[1] >= natural_range[1], dtype(wp.inf), u[1]),
-                )
+        if admitted[0] != dtype(-wp.inf) or admitted[1] != dtype(wp.inf):
+            u = intersect(u, admitted)
+            restriction = interval(
+                wp.where(u[0] <= natural_range[0], dtype(-wp.inf), u[0]),
+                wp.where(u[1] >= natural_range[1], dtype(wp.inf), u[1]),
+            )
         return prepared(r, a, lo, hi, offset, v, u, restriction)
 
     return prepare

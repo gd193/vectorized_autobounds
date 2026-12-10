@@ -220,16 +220,16 @@ def bind(binding, implementation):
 def _compose(provider, params, dtype, dim, degree, implementation):
     math = _Math(provider, params, dtype, dim, degree)
     enclosure, box, interval = math.types.enclosure, math.types.box, math.types.interval
-    prepare = nodes.parts(dtype, dim, degree, supplied_range=True)
+    prepare = nodes.parts(dtype, dim, degree)
     evaluate = implementation(math)
     value_range = math.implementation.value_range
     image = None if value_range is None else value_range(dtype, **math.params)
     if image is None:
-        range_parts = nodes.parts(dtype, dim, degree, supplied_range=False)
+        natural_range = nodes.enclosure_range(dtype, dim, degree)
 
         @wp.func
         def output_range(output: enclosure, X: box, admitted: interval) -> interval:
-            return range_parts(output.fixed, output.remainder, X.lower, X.upper, interval()).U
+            return natural_range(output.fixed, output.remainder, X.lower, X.upper)
     else:
 
         @wp.func
