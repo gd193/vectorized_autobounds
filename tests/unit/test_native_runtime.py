@@ -21,6 +21,7 @@ from jnp_bounds.runtime import (
     compile_cpu,
     compile_cuda,
     compile_cuda_ptx,
+    estimate_occupancy,
     invoke_kernel,
 )
 from jnp_bounds.runtime.cache import artifact_key, atomic_write_bytes, collect_header_closure
@@ -250,6 +251,70 @@ def test_ptx_audit_passes_clean_fp32_and_catches_f64_leak() -> None:
     with pytest.raises(AssertionError, match="local-memory"):
         assert_fp32_clean(local)
     assert_fp32_clean(local, allow_local_memory=True)
+
+
+def test_ptx_audit_instruction_mix_occupancy_and_sass() -> None:
+    occ_full = estimate_occupancy("sm_86", 32, block_size=256)
+    assert occ_full is not None
+    assert occ_full.active_blocks_per_sm == 6
+    assert occ_full.active_warps_per_sm == 48
+    assert occ_full.occupancy == pytest.approx(1.0)
+    assert occ_full.regs_to_next_tier is None
+
+    occ_cliff = estimate_occupancy("sm_86", 82, block_size=256)
+    assert occ_cliff is not None
+    assert occ_cliff.active_blocks_per_sm == 2
+    assert occ_cliff.occupancy == pytest.approx(16 / 48)
+    assert occ_cliff.regs_to_next_tier == 2
+    assert occ_cliff.next_tier_occupancy == pytest.approx(24 / 48)
+
+    occ_hopper = estimate_occupancy("sm_90", 64, block_size=256)
+    assert occ_hopper is not None
+    assert occ_hopper.active_blocks_per_sm == 4
+    assert occ_hopper.occupancy == pytest.approx(0.5)
+
+    synthetic = audit_ptx(
+        "\n".join(
+            (
+                "ld.global.f32 %f1, [%rd1];",
+                "ex2.approx.f32 %f2, %f1;",
+                "div.rn.f32 %f3, %f2, %f1;",
+                "div.s32 %r1, %r2, %r3;",
+                "rem.u32 %r4, %r2, %r3;",
+                "@%p1 bra L_exit;",
+                "st.global.f32 [%rd2], %f3;",
+            )
+        ),
+        run_ptxas=False,
+    )
+    assert synthetic.mix is not None
+    assert synthetic.mix.global_loads == 1
+    assert synthetic.mix.global_stores == 1
+    assert synthetic.mix.sfu_ops == 1
+    assert synthetic.mix.fp32_divs == 1
+    assert synthetic.mix.int_div_rem == 2
+    assert synthetic.mix.approx_ops == 1
+    assert synthetic.mix.branches == 1
+    assert synthetic.mix.cmem_bytes is None
+    with pytest.raises(AssertionError, match="integer div/rem"):
+        assert_fp32_clean(synthetic, forbid_int_div=True)
+
+    full = audit_ptx(
+        compile_cuda_ptx(_SCALE.source, compute_arch="compute_86"),
+        arch="sm_86",
+        include_sass=True,
+    )
+    assert_fp32_clean(full, forbid_int_div=True, min_occupancy=0.5)
+    assert full.mix is not None and full.mix.global_loads >= 1 and full.mix.global_stores >= 1
+    assert full.mix.cmem_bytes is not None and full.mix.cmem_bytes >= 0
+    assert full.occupancy is not None and full.occupancy.occupancy >= 0.5
+    assert full.sass is not None
+    assert full.sass.total_instructions > 0
+    assert full.sass.f64_ops == 0
+    assert full.sass.local_loads == 0 and full.sass.local_stores == 0
+    assert full.sass.global_loads >= 1 and full.sass.global_stores >= 1
+    with pytest.raises(AssertionError, match="occupancy"):
+        assert_fp32_clean(full, min_occupancy=1.1)
 
 
 def _check_mixed_io(device: jax.Device, platform: Backend) -> None:
