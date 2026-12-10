@@ -38,7 +38,6 @@ struct CpuKernelState {
 struct CudaKernelState {
     static ffi::TypeId id;
     CUfunction fn;
-    int32_t device_ordinal;
 };
 
 ffi::TypeId CpuKernelState::id{};
@@ -282,7 +281,7 @@ ffi::ErrorOr<std::unique_ptr<CudaKernelState>> cuda_initialize(int32_t ordinal,
         }
         it = device.kernels.emplace(*key, *kernel).first;
     }
-    return std::make_unique<CudaKernelState>(it->second.fn, ordinal);
+    return std::make_unique<CudaKernelState>(it->second.fn);
 }
 
 using Ranks = ffi::Span<const int32_t>;
