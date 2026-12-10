@@ -17,7 +17,7 @@ from jnp_bounds.utils.dim_degree_coefficients import (
 from ..protocols import as_warp_dtype
 from .interval_arithmetic import corrected_interval_arithmetic
 from .scalar_math import binary_scaling_functions
-from .trigonometry import cos_small
+from .trigonometry import HEADERS, cos_small
 from .types import dtype_to_vec2_map
 
 
@@ -137,7 +137,7 @@ def _real_root_function(dtype, degree: int, lower_open: bool):
             and wp.abs(residual) <= dtype(16) * eps * magnitude
         )
 
-    @wp.func
+    @wp.func(module="unique")
     def solve(d0: dtype, e0: dtype, b0: dtype, a0: dtype, lo: dtype, hi: dtype):
         roots = roots_t(dtype(wp.inf))
         status = wp.int32(wp.static(ok))
@@ -262,6 +262,8 @@ def _real_root_function(dtype, degree: int, lower_open: bool):
                 roots[i] = dtype(wp.nan)
         return roots, status
 
+    if dtype == wp.float32:
+        wp.set_module_options({"extra_build_options": HEADERS.to_build_options()}, module=solve.module)
     return solve
 
 

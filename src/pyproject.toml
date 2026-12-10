@@ -20,6 +20,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+dev = ["ruff", "pyright", "clang-format", "clang-tidy"]
 extras = ["optax"]
 test = ["pytest>=9", "pytest-xdist", "mpmath", "sympy", "equinox"]
 
@@ -31,6 +32,4 @@ where = ["."]
 include = ["jnp_bounds*"]
 
 [tool.setuptools.package-data]
-"jnp_bounds.warp_kernels.primitives.swish" = ["stationary.inc"]
-"jnp_bounds.warp_kernels.primitives.gelu" = ["stationary.inc"]
-"jnp_bounds.warp_kernels.composition" = ["gate_stationary.inc"]
+"*" = ["native/*.h"]

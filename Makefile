@@ -15,7 +15,7 @@ PYRIGHT ?= pyright
 PYTHONPATH := $(CURDIR)/src
 export PYTHONPATH
 
-.PHONY: test-fast test test-jax test-warp test-mlp test-all lint lint-fix format format-check typecheck check clean help
+.PHONY: test-fast test test-jax test-warp test-mlp test-all lint lint-fix format format-check typecheck check clean help lint-cpp format-cpp format-check-cpp typecheck-cpp check-cpp
 
 help:
 	@echo "Targets:"
@@ -25,12 +25,13 @@ help:
 	@echo "  test-warp    — Warp-marked unit + integration tests, excluding MLP tests"
 	@echo "  test-mlp     — dedicated JAX and Warp MLP integration tests"
 	@echo "  test-all     — full suite (fast + integration + e2e)"
-	@echo "  lint         — ruff check (config: ruff.toml)"
+	@echo "  lint         — Ruff and clang-tidy"
 	@echo "  lint-fix     — ruff check --fix (safe fixes only)"
-	@echo "  format       — ruff format"
-	@echo "  format-check — ruff format --check (no writes)"
-	@echo "  typecheck    — pyright (config: pyrightconfig.json)"
+	@echo "  format       — Ruff and clang-format"
+	@echo "  format-check — verify Python and native header formatting"
+	@echo "  typecheck    — Pyright, clang++ and nvcc"
 	@echo "  check        — lint + format-check + typecheck"
+	@echo "  lint-cpp, format-cpp, format-check-cpp, typecheck-cpp, check-cpp — native headers only"
 	@echo "  tools/       — test coverage and parameter-axis audits"
 	@echo "  diagnostics/ — diagnostic scripts"
 
@@ -53,22 +54,27 @@ test-mlp:
 test-all:
 	$(PYTEST) tests $(PYTEST_ARGS)
 
-lint:
+lint: lint-cpp
 	$(RUFF) check .
 
 lint-fix:
 	$(RUFF) check --fix .
 
-format:
+format: format-cpp
 	$(RUFF) format .
 
-format-check:
+format-check: format-check-cpp
 	$(RUFF) format --check .
 
 check: lint format-check typecheck
 
-typecheck:
+typecheck: typecheck-cpp
 	$(PYRIGHT)
+
+lint-cpp format-cpp format-check-cpp typecheck-cpp:
+	$(PY) tools/check_native_cpp.py $(patsubst %-cpp,%,$@)
+
+check-cpp: lint-cpp format-check-cpp typecheck-cpp
 
 clean:
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true

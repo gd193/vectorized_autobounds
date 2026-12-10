@@ -243,4 +243,6 @@ def _compose(provider, params, dtype, dim, degree, implementation):
         output = enclosure(fixed, top)
         return output, output_range(output, X, p.U)
 
+    if (headers := math.implementation.native_headers) is not None:
+        wp.set_module_options({"extra_build_options": headers.to_build_options()}, module=compose.module)
     return compose

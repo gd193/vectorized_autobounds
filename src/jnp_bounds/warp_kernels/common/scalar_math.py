@@ -6,16 +6,13 @@ from typing import Any
 import warp as wp
 
 
-FAST_DIVIDE_F32_BODY = """
+@wp.func_native("""
     #ifdef __CUDA_ARCH__
     return __fdividef(a, b);
     #else
     return a / b;
     #endif
-"""
-
-
-@wp.func_native(FAST_DIVIDE_F32_BODY)
+""")
 def fast_divide_f32(a: wp.float32, b: wp.float32) -> wp.float32: ...
 
 

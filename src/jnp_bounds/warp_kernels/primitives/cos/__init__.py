@@ -8,3 +8,10 @@ def implementation():
     from ..sin import sincos_implementation
 
     return sincos_implementation(1)
+
+
+def sharp_implementation():
+    """Bind the scalar FP32 quadratic composition for cos."""
+    from ..sin.stationary import sharp_periodic
+
+    return sharp_periodic(implementation(), 1)

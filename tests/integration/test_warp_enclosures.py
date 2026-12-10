@@ -542,7 +542,13 @@ def test_composition_and_roots_share_register_functions(dtype, degree, dim, repr
     status_t = wp.types.vector(length=1, dtype=wp.int32)
     radius_t = wp.types.vector(length=1, dtype=wd)
 
-    @wp.kernel(enable_backward=False, module="unique", grid_stride=False)
+    build = wp.ModuleBuildOptions()
+    for function in (compose, solve):
+        if (required := function.module.options["extra_build_options"]) is not None:
+            build = build.merged(required)
+
+    @wp.kernel(enable_backward=False, module="unique", grid_stride=False,
+               module_options={"extra_build_options": build})
     def embedded(
         zl: wp.array2d(dtype=wd),
         zu: wp.array2d(dtype=wd),

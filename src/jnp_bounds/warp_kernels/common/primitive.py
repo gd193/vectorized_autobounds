@@ -232,6 +232,7 @@ class WarpPrimitive:
         reciprocal_valid=None,
         candidates=(),
         stationary=None,
+        native_headers=None,
         value_range=None,
     ):
         """Expose scalar factories and register-local hooks for the shared plan."""
@@ -242,6 +243,7 @@ class WarpPrimitive:
         )
 
         return WarpImplementation(
+            native_headers=native_headers,
             enclosures=tuple(
                 WarpEnclosureSpec(
                     degree,

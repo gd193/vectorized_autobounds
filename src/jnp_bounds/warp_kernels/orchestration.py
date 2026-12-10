@@ -65,7 +65,7 @@ def allocated_kernel(kernel, batch: int, shapes: dict, return_jax_ffi_flag: bool
     return wrap_ffi(kernel, (batch,), list(shapes), return_jax_ffi_flag, output_only_shapes=shapes)
 
 
-def _group_kernel(name, thread, argnames, aliases=None):
+def _group_kernel(name, thread, argnames, aliases=None, *, build_options=None):
     """Generate the active launch signature."""
     aliases = aliases or {}
     buffers = list(thread.input_types)[:-1]
@@ -83,7 +83,8 @@ def _group_kernel(name, thread, argnames, aliases=None):
     for formal, actual in zip(buffers, operands, strict=True):
         namespace[f"type_{actual}"] = thread.input_types[formal]
     exec(compile(source, filename, "exec", dont_inherit=True), namespace)
-    return wp.kernel(enable_backward=False, module="unique", grid_stride=False)(namespace[name])
+    return wp.kernel(enable_backward=False, module="unique", grid_stride=False,
+                     module_options={"extra_build_options": build_options})(namespace[name])
 
 
 def build_composition_kernel(
@@ -292,7 +293,8 @@ def _build_composition_kernel(
         aliases["out_top_a"] = "al"
     if not separate_real:
         aliases.update(in_r="r", out_r="r")
-    kernel = _group_kernel("compose_kernel", compose_one, argnames, aliases)
+    kernel = _group_kernel("compose_kernel", compose_one, argnames, aliases,
+                           build_options=compose_thread.module.options["extra_build_options"])
     launch = wrap_ffi(kernel, (batch,), outputs, contiguous, output_only_shapes=shapes or None)
     return launch
 
@@ -460,13 +462,16 @@ def build_enclosure_kernel(
     and top coefficient buffers [1,N].
     The same mathematical factory can be embedded without arrays.
     """
-    codec = interval_codec(interval_representation)
+    from jnp_bounds.primitives import catalog
     from .registry import get_enclosure
+
+    codec = interval_codec(interval_representation)
 
     dtype = as_warp_dtype(dtype)
     degree = int(degree)
     enclose = get_enclosure(primitive, dtype, degree, provider, params)
-    return _build_enclosure_kernel(enclose, dtype, degree, codec.representation)
+    headers = catalog.warp_implementation(catalog.get(primitive, provider)).native_headers
+    return _build_enclosure_kernel(enclose, dtype, degree, codec.representation, headers)
 
 
 @cache
@@ -475,6 +480,7 @@ def _build_enclosure_kernel(
     dtype: type,
     degree: int,
     interval_representation: type,
+    headers,
 ) -> wp.Kernel:
     codec = interval_codec(interval_representation)
     converted = codec.requires_conversion
@@ -509,7 +515,8 @@ def _build_enclosure_kernel(
         top_lower[0, tid] = top[0]
         top_upper[0, tid] = top[1]
 
-    return _group_kernel("enclosure_kernel", enclose_one, list(enclose_one.input_types)[:-1])
+    return _group_kernel("enclosure_kernel", enclose_one, list(enclose_one.input_types)[:-1],
+                         build_options=headers.to_build_options() if headers else None)
 
 
 def build_ray_roots_kernel(
@@ -617,7 +624,8 @@ def _build_ray_roots_kernel(
 
     aliases = {} if stored[1] else {"lower": "real", "upper": "real"}
     args = [arg for arg in list(ray_roots.input_types)[:-1] if arg not in aliases]
-    kernel = _group_kernel("ray_roots_kernel", ray_roots, args, aliases)
+    kernel = _group_kernel("ray_roots_kernel", ray_roots, args, aliases,
+                           build_options=solve.module.options["extra_build_options"])
     return allocated_kernel(
         kernel, batch, {"roots": (3, batch), "status": (1, batch)}, return_jax_ffi_flag
     )

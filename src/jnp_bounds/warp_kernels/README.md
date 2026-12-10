@@ -74,6 +74,14 @@ with `composition_implementation="warp"` and `composition_algorithm="specialized
 Its stationary search includes both quadratic coefficient endpoints, the activation
 minimum, and supplied-range cuts. Other quadratic layouts use the path transfer.
 
+For scalar FP32 quadratic sine and cosine, select
+`providers={"sin": "sin/sharp", "cos": "cos/sharp"}` with the same Warp settings.
+These providers bound the quotient along each quadratic coefficient face,
+clipped to the supplied range. Short faces use four cubic Hermite cells and a
+derivative-based interpolation error bound. Wide faces use a periodic stationary
+search. The name identifies the provider. FP32 coefficient endpoints can miss
+the mathematical quotient, including by more than four output ULPs.
+
 Composition launches support monomial inputs in dimensions 1–3. One builder
 reads the inputs into registers, applies an affine epilogue when requested,
 calls the composition, and writes the enclosure. The caller can request the
@@ -140,6 +148,16 @@ capabilities in the Warp protocol tests.
 `composition.nodes.layout(dtype, dim, degree)` provides the matching enclosure,
 box and interval types. Construct the enclosure from its fixed vector and
 interleaved top endpoints and the box from its lower and upper vectors.
+When embedding the function in a caller-owned Warp kernel, pass its
+`compose.module.options["extra_build_options"]` under the same key in
+`wp.kernel(module="unique", module_options=...)`. Warp compiles native
+callees in the caller's translation unit. For multiple register functions,
+merge their nonempty requirements with `wp.ModuleBuildOptions().merged(...)`.
+The resulting kernel module also supports `wp.compile_aot_module`.
+Native providers declare entry headers and transitive dependencies through
+`NativeHeaders`. To customize a stationary search, derive a C++ policy from
+`GatePolicy` or `PeriodicPolicy`, override its named `Inline` choices, and
+pass the policy as the search's template argument.
 
 ## Common mathematics
 

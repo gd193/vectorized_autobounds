@@ -6,6 +6,8 @@ from typing import Protocol
 
 import warp as wp
 
+from .common.headers import NativeHeaders
+
 NATIVE_DTYPES = (wp.float32, wp.float64)
 
 
@@ -65,6 +67,7 @@ class WarpImplementation:
     # when the selected parameters have no image rule.
     value_range: Callable[..., wp.Function | None] | None = None
     hooks: CompositionHooks | None = None
+    native_headers: NativeHeaders | None = None
 
     def __post_init__(self) -> None:
         degrees = [spec.degree for spec in self.enclosures]

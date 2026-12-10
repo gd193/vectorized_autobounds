@@ -333,10 +333,14 @@ def ratio_bounds(backend: str, primitive: str, degree: int, centers, points):
     import warp as wp
 
     dtype = wp.float32 if centers.dtype == np.float32 else wp.float64
-    ratio = catalog.warp_implementation(provider).spec(degree).ratio(dtype, **params)
+    implementation = catalog.warp_implementation(provider)
+    ratio = implementation.spec(degree).ratio(dtype, **params)
+    headers = implementation.native_headers
     arr = wp.array(dtype=dtype)
 
-    @wp.kernel(enable_backward=False, module="unique")
+    @wp.kernel(enable_backward=False, module="unique", module_options={
+        "extra_build_options": headers.to_build_options() if headers else None,
+    })
     def kernel(c: arr, x: arr, lower: arr, upper: arr):
         i = wp.tid()
         bounds = ratio(c[i], x[i])

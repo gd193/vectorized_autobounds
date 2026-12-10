@@ -240,12 +240,6 @@ register(
     Provider("swish", "swish", swish.IMPLEMENTATION, _warp("swish"), rules.QUADRATIC_PATH),
     default=True,
 )
-register(
-    Provider(
-        "swish", "swish/sharp", warp=_warp("swish", "sharp_implementation"),
-        compositions=rules.FP32_SHARP_SCALAR_PATH,
-    )
-)
 register(Provider("pow", "pow", power.IMPLEMENTATION, _warp("pow"), rules.POWER), default=True)
 register(
     Provider(
@@ -261,9 +255,10 @@ register(Provider("log", "log", log.IMPLEMENTATION, _warp("log"), rules.LOG), de
 register(
     Provider("gelu", "gelu", gelu.IMPLEMENTATION, _warp("gelu"), rules.QUADRATIC_PATH), default=True
 )
-register(
-    Provider(
-        "gelu", "gelu/sharp", warp=_warp("gelu", "sharp_implementation"),
-        compositions=rules.FP32_SHARP_SCALAR_PATH,
+for name in ("sin", "cos", "swish", "gelu"):
+    register(
+        Provider(
+            name, f"{name}/sharp", warp=_warp(name, "sharp_implementation"),
+            compositions=rules.FP32_SHARP_SCALAR_PATH,
+        )
     )
-)

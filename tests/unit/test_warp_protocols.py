@@ -2,8 +2,12 @@
 
 import inspect
 import re
+import subprocess
+import sys
 from functools import cache, partial
+from graphlib import TopologicalSorter
 from itertools import product
+from pathlib import Path
 from typing import Any
 
 import jax
@@ -191,6 +195,89 @@ def test_registered_composition_signatures(case, backend, verified_compositions)
             assert (poly.num_real_coeffs, poly.num_interval_coeffs) == composition.stored
             assert isinstance(image, Interval) and image.shape == inner.data_shape
             verified_compositions.add(key)
+
+
+def test_native_header_dependencies():
+    root = Path(__file__).resolve().parents[2] / "src/jnp_bounds/warp_kernels"
+    headers = set(root.glob("**/native/*.h"))
+    graph = TopologicalSorter()
+    for header in headers:
+        source = header.read_text()
+        assert source.splitlines()[0] == "#pragma once", header
+        source = re.sub(r"/\*.*?\*/|//[^\n]*", " ", source.replace("\\\n", ""), flags=re.S)
+        for delimiter, name in re.findall(r'^\s*#\s*include\s*(["<])([^">]+)[">]', source, re.M):
+            directories = (header.parent, root) if delimiter == '"' else (root,)
+            for directory in directories:
+                target = (directory / name).resolve()
+                if target in headers:
+                    if header.relative_to(root).parts[0] in {"common", "composition"}:
+                        assert target.relative_to(root).parts[0] != "primitives", (header, target)
+                    graph.add(header, target)
+                    break
+    graph.prepare()  # raises CycleError with the offending path
+
+
+def test_native_headers_typecheck():
+    runner = Path(__file__).resolve().parents[2] / "tools/check_native_cpp.py"
+    subprocess.run([sys.executable, runner, "typecheck"], check=True)
+
+
+@pytest.mark.parametrize("primitive", ["sin", "cos", "swish", "gelu"])
+def test_sharp_native_warp_capability(primitive, tmp_path):
+    from jnp_bounds.warp_kernels.orchestration import build_composition_kernel
+
+    providers = ((primitive, f"{primitive}/sharp"),)
+    for dtype, dim, hook in (
+        (jnp.float64, 1, "path"), (jnp.float32, 2, "path"), (jnp.float32, 1, "stationary"),
+    ):
+        selection = dispatch.Selection(2, dim, "specialized", "warp", providers)
+        plan = dispatch.plan(primitive, _layout_polynomial(2, dim, dtype), selection)
+        assert plan.composition.factory.hook == hook
+
+    # Compile the stationary path with both supplied and returned ranges active.
+    kernel = build_composition_kernel(
+        plan, 7, range_layout=((1, 7),), return_value_range=True,
+    ).kernel
+    # Resolve each quoted include from the actual build preamble. Every package
+    # file in that closure must participate in Warp's module hash.
+    build = kernel.module.options["extra_build_options"]
+    root, = build.extra_cuda_include_dirs
+    assert build.extra_cpu_include_dirs == [root]
+    assert build.extra_cpu_preamble == build.extra_cuda_preamble
+    includes = re.compile(r'^#include "([^"]+)"', re.M)
+    pending = [Path(name) for name in includes.findall(build.extra_cuda_preamble)]
+    closure = set()
+    while pending:
+        path = pending.pop()
+        if path not in closure:
+            closure.add(path)
+            pending.extend(root / name for name in includes.findall(path.read_text()))
+    assert closure and closure == set(map(Path, build.extra_build_dependencies))
+    arch = wp.get_device("cuda:0").arch
+    paths = wp.compile_aot_module(kernel.module, arch=arch, use_ptx=True, module_dir=tmp_path)
+    ptx = next(path for path in paths if path.suffix == ".ptx").read_text()
+    ops = re.findall(r"^\s*(?:@!?%\w+\s+)?([a-z][\w.]+)\s", ptx, re.M)
+    assert "div.approx.f32" in ops
+    assert not any(".f64" in op or op.startswith(("ld.local.", "st.local.")) for op in ops)
+    if arch == 90:
+        props = wp.get_cuda_kernel_properties(kernel, "cuda:0")
+        assert props["local_memory_size"] == 0
+
+
+@pytest.mark.parametrize("primitive", ["sin", "cos", "swish", "gelu"])
+def test_sharp_native_finite_inputs(primitive):
+    provider = catalog.get(primitive, f"{primitive}/sharp")
+    selection = dispatch.Selection(2, 1, "specialized", "warp", ((primitive, provider.id),))
+    invalid = jnp.array([jnp.nan, jnp.inf, -jnp.inf], jnp.float32)
+    zero = jnp.zeros_like(invalid)
+    real = jnp.stack((jnp.concatenate((invalid, zero)), jnp.concatenate((zero, invalid))))
+    inner = MixedIntervalPolynomial(real, ia.from_point(jnp.zeros_like(real[:1])), dim=1)
+    box = Interval(jnp.array([-1.0], real.dtype), jnp.array([1.0], real.dtype))
+    plan = dispatch.plan(primitive, inner, selection)
+    assert plan.composition.factory.hook == "stationary"
+    output, _ = plan.launch(inner, box, None)
+    for endpoint in ia.endpoints(output.interval_coeffs):
+        assert np.isnan(endpoint).all()
 
 
 @pytest.mark.parametrize("representation", [Interval, MidpointRadius])
