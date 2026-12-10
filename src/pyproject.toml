@@ -29,4 +29,4 @@ where = ["."]
 include = ["jnp_bounds*"]
 
 [tool.setuptools.package-data]
-"*" = ["native/*.h"]
+"*" = ["native/*.h", "include/jnp/**/*.hpp", "ffi/*.cpp"]
