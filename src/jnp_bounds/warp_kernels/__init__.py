@@ -23,7 +23,6 @@ from .common.polynomial_roots import (
 )
 from .protocols import (
     CompositionHooks,
-    EnclosureFactory,
     RegisterStage,
     WarpEnclosureSpec,
     WarpImplementation,
@@ -31,7 +30,6 @@ from .protocols import (
 
 __all__ = [
     "CompositionHooks",
-    "EnclosureFactory",
     "RegisterStage",
     "WarpEnclosureSpec",
     "WarpImplementation",

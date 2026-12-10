@@ -82,7 +82,7 @@ def test_fifth_power_uses_exact_binomial_multipliers():
 
 def test_get_n_real_coeffs_all_real_input_keeps_all_power_coeffs_real():
     key = (1, 2, 2)
-    _, unique_exponents, _, _ = integer_power_helper_cache.np[key]
+    _, unique_exponents, _, _ = integer_power_helper_cache[key]
     assert get_n_real_coeffs(poly_num_real_coeffs=3, key=key) == len(unique_exponents)
 
 
@@ -128,7 +128,7 @@ def test_sparse_power_plan_preserves_order_and_layout(dim, power, centered):
     from jnp_bounds.utils.integer_power import integer_power_plan_cache
 
     key = (dim, 2, power)
-    vectors, exponents, destinations, multipliers = integer_power_helper_cache.np[key]
+    vectors, exponents, destinations, multipliers = integer_power_helper_cache[key]
     for num_real in (0, dim + 1, (dim + 1) * (dim + 2) // 2):
         plan_key = (*key, num_real, centered)
         plan = integer_power_plan_cache[plan_key]

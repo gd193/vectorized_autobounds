@@ -31,8 +31,6 @@ from __future__ import annotations
 
 import argparse
 import glob
-import json
-import math
 import os
 import statistics
 import time
@@ -40,22 +38,13 @@ import time
 os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.3")
 
 import jax
-import jax.numpy as jnp
-
-from jnp_bounds import autobounds as ab
-from jnp_bounds.interval_arithmetic import Interval
 
 
 # ── model (same factory as measure_hlo_boundaries.py) ─────────────
 
 import sys
 sys.path.insert(0, os.path.dirname(__file__))
-from measure_hlo_boundaries import (  # noqa: E402
-    Params,
-    init_params,
-    net,
-    build_jitted_bound_fn,
-)
+from measure_hlo_boundaries import build_jitted_bound_fn  # noqa: E402
 
 
 def _bench_wall(fn, warmup: int, iters: int) -> dict[str, float]:

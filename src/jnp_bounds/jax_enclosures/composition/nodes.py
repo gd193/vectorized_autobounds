@@ -142,7 +142,7 @@ def elemental_remainder(enclose, c, domain, degree=2):
     return top[0]
 
 
-def bounded_gate_secant_range(linear, full, *, derivative_upper):
+def bounded_gate_secant_range(linear, *, derivative_upper):
     """Enclose the secant of x*h(x) for 0<=h<=1 and 0<=h'<=K."""
     lo = ia.lower(linear)
     zero, one = jnp.zeros_like(lo), jnp.ones_like(lo)
@@ -162,7 +162,7 @@ def derivative_path(derivative, *, gate_derivative_upper=None):
         if gate_derivative_upper is None:
             return d
         return ia.intersect(
-            d, bounded_gate_secant_range(linear, full, derivative_upper=gate_derivative_upper)
+            d, bounded_gate_secant_range(linear, derivative_upper=gate_derivative_upper)
         )
 
     return PathHooks(slope, elemental_remainder)

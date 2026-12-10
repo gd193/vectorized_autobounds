@@ -12,8 +12,6 @@ LazyCaches: NumPy / JAX / Static) and the lookup caches under
   * **JAX Tracer values are NOT cached** (the production code special-
     cases ``jax.core.Tracer`` and returns the value without inserting it,
     so a subsequent call recomputes).
-  * **clear()** empties the cache.
-  * **warmup(keys)** populates entries by calling the factory once each.
 
 Together these gates are what every downstream call site assumes —
 ``dim_degree_to_exponents_cache``, the metadata caches in
@@ -132,26 +130,8 @@ def test_lazy_cache_factory_exception_propagates_and_does_not_pollute():
 
 
 # ---------------------------------------------------------------------------
-# clear() / __getitem__ / warmup
+# __getitem__
 # ---------------------------------------------------------------------------
-
-
-def test_lazy_cache_clear_empties_state_and_recomputes():
-    """``clear()`` drops all entries; subsequent ``get`` must call the
-    factory again."""
-    n_calls = [0]
-
-    def factory(k):
-        n_calls[0] += 1
-        return [k]
-
-    cache = LazyCache(factory=factory, name="t5")
-    a = cache.get(1)
-    cache.clear()
-    b = cache.get(1)
-    assert a == b == [1]
-    assert a is not b, "after clear(), miss must build a fresh object"
-    assert n_calls[0] == 2
 
 
 def test_lazy_cache_getitem_dunder_matches_get():
@@ -160,53 +140,6 @@ def test_lazy_cache_getitem_dunder_matches_get():
     assert cache[3] == 30
     assert cache.get(3) == 30
     assert cache[3] is cache.get(3)
-
-
-def test_lazy_cache_warmup_populates_all_keys():
-    """warmup(keys) calls the factory once per key, leaving the cache
-    populated for hot-path access. Callers (e.g. JIT setup paths) use
-    this to amortise factory cost ahead of inner-loop calls."""
-    n_calls = [0]
-
-    def factory(k):
-        n_calls[0] += 1
-        return k + 100
-
-    cache = LazyCache(factory=factory, name="t7")
-    cache.warmup([1, 2, 3])
-    assert n_calls[0] == 3
-    # All subsequent lookups are hits; no further factory calls.
-    assert cache.get(1) == 101
-    assert cache.get(2) == 102
-    assert cache.get(3) == 103
-    assert n_calls[0] == 3
-
-
-def test_lazy_cache_warmup_empty_list_is_noop():
-    """warmup([]) must not raise and must not invoke the factory."""
-    n_calls = [0]
-
-    def factory(k):
-        n_calls[0] += 1
-        return k
-
-    cache = LazyCache(factory=factory, name="t_warmup_empty")
-    cache.warmup([])
-    assert n_calls[0] == 0
-
-
-def test_lazy_cache_warmup_deduplicates_repeat_keys():
-    """If warmup receives the same key twice, the factory still only
-    fires once (second call is a hit)."""
-    n_calls = [0]
-
-    def factory(k):
-        n_calls[0] += 1
-        return k
-
-    cache = LazyCache(factory=factory, name="t_warmup_dup")
-    cache.warmup([4, 4, 4])
-    assert n_calls[0] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -260,8 +193,6 @@ def test_lazy_cache_repr_reports_name_and_size():
     cache.get(1)
     cache.get(2)
     assert repr(cache) == "LazyCache(name=my_cache, size=2)"
-    cache.clear()
-    assert repr(cache) == "LazyCache(name=my_cache, size=0)"
 
 
 # ---------------------------------------------------------------------------
@@ -369,17 +300,3 @@ def test_cache_system_static_tier_rejects_unsupported_payload_type():
     cs = CacheSystem(master_factory=lambda k: {"bad": 1})
     with pytest.raises(TypeError, match="Unsupported data type for static"):
         cs.static[0]
-
-
-def test_cache_system_clear_is_per_tier():
-    """clear() is owned by each LazyCache tier — clearing one tier does
-    not flush the others. (Documents current behaviour so a future
-    change to a top-level cascade is a loud diff.)"""
-    cs = CacheSystem(master_factory=_make_np_payload)
-    _ = cs.np[1]
-    _ = cs.jnp[1]
-    _ = cs.static[1]
-    cs.np.clear()
-    assert 1 not in cs.np._cache
-    assert 1 in cs.jnp._cache
-    assert 1 in cs.static._cache

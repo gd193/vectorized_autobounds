@@ -4,7 +4,7 @@ import numpy as np
 from numba import njit
 from numpy.typing import NDArray as np_NDArray
 
-from jnp_bounds.utils.cache_system import CacheSystem, LazyCache
+from jnp_bounds.utils.cache_system import LazyCache
 from jnp_bounds.utils.dim_degree_coefficients import (
     dim_degree_to_coeff_len_cache,
     dim_degree_to_exponents,
@@ -12,9 +12,7 @@ from jnp_bounds.utils.dim_degree_coefficients import (
 from jnp_bounds.utils.numeric import get_indices_void_view
 from jnp_bounds.utils.types import (
     PowerHelperCacheKey,
-    PowerHelperCacheValueJNP,
     PowerHelperCacheValueNP,
-    PowerHelperCacheValueStatic,
 )
 
 
@@ -120,7 +118,7 @@ def _multinomial_coefficient(n: int, ks: np_NDArray[np.integer]) -> np_NDArray[n
 
 
 def get_n_real_coeffs(poly_num_real_coeffs: int, key: PowerHelperCacheKey) -> int:
-    k_vecs, unique_exponents, inverse_indices, _ = integer_power_helper_cache.np[key]
+    k_vecs, unique_exponents, inverse_indices, _ = integer_power_helper_cache[key]
     n_real_coeffs = 0
     if poly_num_real_coeffs == len(unique_exponents):
         return poly_num_real_coeffs
@@ -153,19 +151,14 @@ def precompute_integer_power_helpers(P: PowerHelperCacheKey) -> PowerHelperCache
     return k_vecs, unique_exponents, inverse_indices, multi_coeff
 
 
-integer_power_helper_cache = CacheSystem[
-    PowerHelperCacheKey,
-    PowerHelperCacheValueNP,
-    PowerHelperCacheValueJNP,
-    PowerHelperCacheValueStatic,
-](master_factory=precompute_integer_power_helpers, debug=False)
+integer_power_helper_cache = LazyCache(precompute_integer_power_helpers, name="IntegerPowerHelpers")
 
 
 def _power_plan(key):
     """Sparse contributions in original factor and per-output accumulation order."""
     dim, degree, power, num_real, centered = key
     helper_key = (dim, degree, power)
-    vectors, exponents, destinations, multipliers = integer_power_helper_cache.np[helper_key]
+    vectors, exponents, destinations, multipliers = integer_power_helper_cache[helper_key]
     groups = [[] for _ in exponents]
     for vector, destination, multiplier in zip(vectors, destinations, multipliers, strict=True):
         if centered and vector[0]:

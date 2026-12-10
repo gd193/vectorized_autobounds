@@ -5,7 +5,6 @@ from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents
 from jnp_bounds.utils.numeric import get_indices_void_view
 from jnp_bounds.utils.types import (
     BilinearExponentsCacheKey,
-    BilinearExponentsCacheValueJNP,
     BilinearExponentsCacheValueNP,
     BilinearExponentsCacheValueStatic,
 )
@@ -30,6 +29,6 @@ def exponents_bilinear_form_numpy(key: BilinearExponentsCacheKey) -> BilinearExp
 bilinear_exponents_cache = CacheSystem[
     BilinearExponentsCacheKey,
     BilinearExponentsCacheValueNP,
-    BilinearExponentsCacheValueJNP,
+    tuple,
     BilinearExponentsCacheValueStatic,
-](master_factory=exponents_bilinear_form_numpy, debug=False)
+](master_factory=exponents_bilinear_form_numpy)

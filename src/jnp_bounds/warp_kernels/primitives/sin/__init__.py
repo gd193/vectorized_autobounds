@@ -2,7 +2,7 @@
 
 from .enclosures import COS, SIN, slope_range_function
 
-__all__ = ["implementation", "sincos_implementation"]
+__all__ = ["implementation", "sharp_implementation", "sincos_implementation"]
 
 
 def sincos_implementation(order: int):

@@ -31,8 +31,8 @@ from jnp_bounds.types import *
 class IntervalBackend(Protocol):
     """Required representation interface; native arithmetic methods are optional.
 
-    Implement each supported arithmetic operation with its public signature
-    (excluding ``like``). An absent operation raises ``NotImplementedError``.
+    Implement each supported arithmetic operation with its public signature.
+    An absent operation raises ``NotImplementedError``.
     """
 
     def endpoints(self, a: IntervalRep) -> tuple[jax_NDArray, jax_NDArray]: ...
@@ -55,8 +55,8 @@ def register_interval_backend(rep_type: type[IntervalRep], backend: IntervalBack
     Register before tracing; changing a backend does not invalidate JAX caches.
     Backend methods use the public operation signatures, including point inputs
     in either order. Missing methods fail explicitly, never via endpoint fallback.
-    Backend methods omit the public ``like`` selector. ``map_structure`` handles only structural
-    transforms and must preserve representation invariants and static metadata.
+    ``map_structure`` handles structural transforms and must preserve representation
+    invariants and static metadata.
     """
     if rep_type in _BACKENDS:
         raise ValueError(f"Backend already registered for {rep_type.__name__}")
@@ -177,7 +177,7 @@ _R = TypeVar("_R")
 def _dispatch(func: Callable[_P, _R]) -> Callable[_P, _R]:
     """Choose native implementation in Python, before any JAX computation."""
     signature = inspect.signature(func)
-    operand_names = tuple(n for n in ("a", "b", "values", "like") if n in signature.parameters)
+    operand_names = tuple(n for n in ("a", "b", "values") if n in signature.parameters)
 
     @functools.wraps(func)
     def dispatched(*args: _P.args, **kwargs: _P.kwargs) -> _R:
@@ -187,9 +187,6 @@ def _dispatch(func: Callable[_P, _R]) -> Callable[_P, _R]:
         implementation = (
             func if backend is _BACKENDS[Interval] else _operation(backend, func.__name__)
         )
-        if "like" in signature.parameters:
-            bound.arguments.pop("like", None)
-            return implementation(*bound.args, **bound.kwargs)
         return implementation(*args, **kwargs)
 
     return dispatched
@@ -231,14 +228,6 @@ def _multiply_bounds(a, b):
     h = jnp.where(zero_infinity & ~jnp.isnan(a) & ~jnp.isnan(b), jnp.zeros_like(h), h)
     exact = zero | (jnp.abs(a) == 1) | (jnp.abs(b) == 1) | ~(jnp.isfinite(a) & jnp.isfinite(b))
     return Interval(_step_endpoint(h, ~exact, False), _step_endpoint(h, ~exact, True))
-
-
-@_dispatch
-def multiply_points(
-    a: jax_NDArray, b: jax_NDArray, like: IntervalRep | type[IntervalRep] | None = None
-) -> IntervalRep:
-    """Outward interval for one product of stored floating-point values."""
-    return _multiply_bounds(a, b)
 
 
 @_dispatch
@@ -407,45 +396,6 @@ def subtract(a: IntervalInput, b: IntervalInput) -> IntervalInput:
 def sum_window(a: IntervalRep, fn: Callable, terms: int) -> IntervalRep:
     """Apply a positive unit-weight window sum to an interval."""
     return Interval(fn(a.lower), fn(a.upper))
-
-
-@_dispatch
-def apply_elementwise_fn(
-    a: IntervalInput,
-    fn: Callable[[jax_NDArray], jax_NDArray],
-    monotone: str = "increasing",
-) -> IntervalInput:
-    """Apply a coordinatewise monotone array function to an interval.
-
-    The endpoint backend also supports positive-linear reductions and monotone
-    dtype conversions here, preserving the supplied function exactly. Other
-    representations dispatch to their own implementation of this operation.
-
-    ``fn`` MUST be monotone in the specified direction over the entire
-    input range — caller's responsibility. Non-monotone ``fn`` produces
-    an unsound bound (the function silently uses endpoint values, missing
-    interior extrema). For non-monotone functions, register a
-    primitive provider in ``jnp_bounds.primitives``.
-
-    Args:
-      a: interval or plain array input.
-      fn: callable applied elementwise. Must be monotone over `a`.
-      monotone: direction of monotonicity, "increasing" (default) or
-        "decreasing". For decreasing, the bound's lower/upper are
-        swapped to preserve `lo <= hi`.
-    """
-    a = cast(Interval | jax_NDArray, a)
-    if not isinstance(a, Interval):
-        return fn(a)
-    if monotone == "increasing":
-        return Interval(fn(a.lower), fn(a.upper))
-    if monotone == "decreasing":
-        return Interval(fn(a.upper), fn(a.lower))
-    raise ValueError(
-        f"monotone must be 'increasing' or 'decreasing'; got {monotone!r}. "
-        f"For non-monotone functions, register a primitive provider in "
-        f"jnp_bounds.primitives instead."
-    )
 
 
 @_dispatch
@@ -756,101 +706,6 @@ def _sum_interval(a, axis=None, keepdims=False):
     return result
 
 
-@_dispatch
-@unary_interval_operator(unary_op=jnp.ones_like)
-def ones_like(a: IntervalInput) -> jax_NDArray:
-    a = cast(Interval, a)
-    return jnp.ones_like(a.lower)
-
-
-@_dispatch
-def zeros(
-    shape: Sequence[int], dtype=None, like: IntervalRep | type[IntervalRep] | None = None
-) -> IntervalRep:
-    """Returns an Interval of zeros with the given shape and dtype."""
-    if dtype is None:
-        return Interval(jnp.zeros(shape), jnp.zeros(shape))
-    return Interval(jnp.zeros(shape, dtype=dtype), jnp.zeros(shape, dtype=dtype))
-
-
-@_dispatch
-@unary_interval_operator(unary_op=jnp.zeros_like)
-def zeros_like(a: IntervalInput) -> jax_NDArray:
-    a = cast(Interval, a)
-    return jnp.zeros_like(a.lower)
-
-
-@_dispatch
-def zeros_like_interval(a: IntervalInput) -> IntervalRep:
-    """Returns an Interval of zeros with the same shape as a."""
-    return Interval(jnp.zeros(a.shape), jnp.zeros(a.shape))
-
-
-def _odd_reflection_pad(a, pad_width, mode):
-    """Apply odd reflection using native interval arithmetic for 2*edge - mirror."""
-    widths = np.broadcast_to(np.asarray(pad_width), (a.ndim, 2))
-    if not np.issubdtype(widths.dtype, np.integer) or np.any(widths < 0):
-        raise ValueError("pad_width must contain nonnegative integers")
-
-    for axis, pair in enumerate(widths):
-        size = a.shape[axis]
-        if not any(pair):
-            continue
-        if size == 0:
-            raise ValueError(f"Cannot apply {mode!r} padding to empty axis")
-        if size == 1:
-            edge_width = tuple(tuple(pair) if i == axis else (0, 0) for i in range(a.ndim))
-            a = map_structure(lambda x: jnp.pad(x, edge_width, "edge"), a)
-            continue
-
-        def flip(x):
-            return map_structure(lambda component: jnp.flip(component, axis), x)
-
-        offset = int(mode == "reflect")
-        axis_prefix = (slice(None),) * axis
-        edge_index = axis_prefix + (slice(1),)
-        for after, remaining in enumerate(pair):
-            if not remaining:
-                continue
-            if after:
-                a = flip(a)
-            while remaining:
-                count = min(remaining, size - offset)
-                edge = a[edge_index]
-                mirror_index = axis_prefix + (slice(offset, offset + count),)
-                reflected = subtract(add(edge, edge), flip(a[mirror_index]))
-                a = concatenate((reflected, a), axis=axis)
-                remaining -= count
-            if after:
-                a = flip(a)
-    return a
-
-
-@_dispatch
-@unary_interval_operator(unary_op=jnp.pad)
-def pad(
-    a: IntervalInput, pad_width: Sequence[int], mode: str = "constant", **kwargs: Any
-) -> IntervalInput:
-    """Interval pad. A callable mode must preserve endpoint order."""
-    a = cast(Interval, a)
-    if mode in ("reflect", "symmetric") and kwargs == {"reflect_type": "odd"}:
-        return _odd_reflection_pad(a, pad_width, mode)
-    lower_padded = jnp.pad(a.lower, pad_width, mode, **kwargs)
-    upper_padded = jnp.pad(a.upper, pad_width, mode, **kwargs)
-    return Interval(lower_padded, upper_padded)
-
-
-@_dispatch
-@binary_interval_operator(binary_op=jnp.append)
-def append(a: IntervalInput, b: IntervalInput, axis: int = 0) -> IntervalInput:
-    """Interval append."""
-    a = cast(Interval, a)
-    b = cast(Interval, b)
-    lower_appended = jnp.append(a.lower, b.lower, axis)
-    upper_appended = jnp.append(a.upper, b.upper, axis)
-    return Interval(lower_appended, upper_appended)
-
-
 def _intersect_points(*args, **kwargs):
     raise NotImplementedError("intersect requires at least one interval operand")
 
@@ -1067,26 +922,6 @@ def power(a: IntervalInput, exponent: int | jax_NDArray) -> IntervalInput:
     index = jnp.where(exponent == 0, jnp.zeros_like(exponent), jnp.ones_like(exponent))
     fn_map = [case0, case_non_zero]
     return jax.lax.switch(index, fn_map, *(a, exponent))
-
-
-@_dispatch
-@unary_interval_operator(unary_op=jax.ops.segment_sum)
-def segment_sum(
-    a: IntervalInput,
-    segment_ids: jax_IndexArray,
-    num_segments: int,
-    indices_are_sorted: bool = False,
-    unique_indices: bool = False,
-) -> IntervalInput:
-    """Interval segment sum."""
-    a = cast(Interval, a)
-    lower_sum = jax.ops.segment_sum(
-        a.lower, segment_ids, num_segments, indices_are_sorted, unique_indices
-    )
-    upper_sum = jax.ops.segment_sum(
-        a.upper, segment_ids, num_segments, indices_are_sorted, unique_indices
-    )
-    return Interval(lower_sum, upper_sum)
 
 
 @overload
@@ -1392,41 +1227,6 @@ def _midrad_endpoint_operation(operation, *args, **kwargs):
     return _midrad_from_endpoints(*endpoints(result)) if is_interval(result) else result
 
 
-def _midrad_pad(a, pad_width, mode="constant", **kwargs):
-    """Pad by a constant, copying elements, or reflecting intervals natively."""
-    if mode == "constant":
-        return MidpointRadius(
-            jnp.pad(a.midpoint, pad_width, mode, **kwargs),
-            jnp.pad(a.radius, pad_width, mode),
-        )
-    if mode in ("edge", "wrap", "empty") or (
-        mode in ("reflect", "symmetric") and kwargs.get("reflect_type", "even") == "even"
-    ):
-        return map_structure(lambda x: jnp.pad(x, pad_width, mode, **kwargs), a)
-    if mode in ("reflect", "symmetric") and kwargs == {"reflect_type": "odd"}:
-        return _odd_reflection_pad(a, pad_width, mode)
-    raise ValueError(f"Unsupported midpoint/radius pad mode or options: {mode!r}")
-
-
-def _midrad_segment_sum(a, segment_ids, num_segments, indices_are_sorted=False, unique_indices=False):
-    """Accumulate each segment with the same corrected addition as interval sum."""
-    initial = _midrad_point(jnp.zeros((num_segments, *a.shape[1:]), dtype=a.dtype))
-
-    def accumulate(total, item):
-        index, value = item
-        # segment_sum drops indices outside [0, num_segments).
-        if num_segments:
-            total = jax.lax.cond(
-                (0 <= index) & (index < num_segments),
-                lambda x: _MidpointRadiusBackend.at_set(x, index, _midrad_add(x[index], value)),
-                lambda x: x,
-                total,
-            )
-        return total, None
-
-    return jax.lax.scan(accumulate, initial, (segment_ids, a))[0]
-
-
 def _midrad_interval_dot(a, b, **params):
     """Rump's midpoint-radius product with the prepared matmul error factors.
 
@@ -1490,7 +1290,6 @@ class _MidpointRadiusBackend:
     map_structure = staticmethod(jax.tree_util.tree_map)
     add = staticmethod(_midrad_add)
     multiply = staticmethod(_midrad_multiply)
-    multiply_points = staticmethod(_midrad_multiply)
     multiply_interval_by_point = staticmethod(_midrad_multiply)
     matrix_multiplication = staticmethod(_midrad_matmul)
     sum = staticmethod(_sum_interval)
@@ -1502,26 +1301,6 @@ class _MidpointRadiusBackend:
     @staticmethod
     def subtract(a, b):
         return _midrad_add(a, _MidpointRadiusBackend.negative(_midrad_point(b)))
-
-    @staticmethod
-    def zeros(shape, dtype=None):
-        return _midrad_point(jnp.zeros(shape, dtype))
-
-    @staticmethod
-    def zeros_like(a):
-        return jnp.zeros_like(a.midpoint)
-
-    @staticmethod
-    def ones_like(a):
-        return jnp.ones_like(a.midpoint)
-
-    @staticmethod
-    def zeros_like_interval(a):
-        return _midrad_point(jnp.zeros_like(a.midpoint))
-
-    @staticmethod
-    def append(a, b, axis=0):
-        return concatenate((_midrad_point(a), _midrad_point(b)), axis)
 
     @staticmethod
     def at_set(a, indices, values):
@@ -1623,11 +1402,6 @@ class _MidpointRadiusBackend:
         radius = _multiply_bounds(beta, fn(a.radius)).upper
         return MidpointRadius(midpoint, _add_endpoint(radius, error, True))
 
-    pad = staticmethod(_midrad_pad)
-    segment_sum = staticmethod(_midrad_segment_sum)
-    apply_elementwise_fn = staticmethod(
-        functools.partial(_midrad_endpoint_operation, apply_elementwise_fn)
-    )
     arbitrary_product_bilinear = staticmethod(
         functools.partial(_midrad_bilinear, assume_product=True)
     )

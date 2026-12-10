@@ -46,8 +46,6 @@ from jnp_bounds import autobounds as ab
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.interval_arithmetic import Interval
 
-_ACT_PRIMITIVE = "__autobound_softplus__"
-
 
 # ── softplus MLP ───────────────────────────────────────────────────
 
@@ -106,8 +104,6 @@ def _widths(poly: Any, trust_region: Interval) -> tuple[float, float]:
 def _classify(name: str) -> str:
     if name == "dot_general":
         return "gemm"
-    if name == _ACT_PRIMITIVE:
-        return "softplus"
     if name in ("add", "add_any", "sub"):
         return "bias"
     return name

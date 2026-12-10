@@ -1,6 +1,6 @@
 """Core types used in this package."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Any, Literal, Protocol, Union, runtime_checkable
 
 import jax.numpy as jnp
@@ -10,23 +10,14 @@ from jaxtyping import Array, Num, UInt
 from jnp_bounds.polynomial_layout import layout_from_coeff_len
 
 jax_NDArray = Num[Array, "*any"]
-jax_IndexArray = UInt[Array, "*any"]
-jax_NDMatrix = Num[Array, "*any"]
 Number = float | int
 Numeric = Number | jax_NDArray
 IntervalInput = Union["IntervalRep", jax_NDArray]
-IndexInput = int | slice | jax_IndexArray
+IndexInput = int | slice | UInt[Array, "*any"]
 Axis = int | Sequence[int] | None
 
 
-# ─── Polynomial-basis tag ─────────────────────────────────────────────
-#
-# Reserved string-typed enum carried on `MixedIntervalPolynomial`. Only
-# "monomial" is implemented today; the tag exists so future Bernstein /
-# Chebyshev impls can register parallel compose kernels keyed on basis
-# without disturbing the monomial path.
-
-PolynomialBasis = Literal["monomial", "bernstein", "chebyshev"]
+PolynomialBasis = Literal["monomial"]
 
 
 # ─── Structural protocols ─────────────────────────────────────────────
@@ -104,11 +95,6 @@ class Interval:
         return obj
 
     @property
-    def width(self):
-        """Returns the width of the interval."""
-        return self.upper - self.lower
-
-    @property
     def shape(self):
         """Returns the shape of the interval."""
         return self.lower.shape
@@ -125,16 +111,6 @@ class Interval:
     def __getitem__(self, idx: Any) -> Interval:
         """Supports indexing and slicing."""
         return Interval(self.lower[idx], self.upper[idx])
-
-    def at_set(self, idx: int | slice, value: Interval) -> Interval:
-        """Functional equivalent of __setitem__: returns a new Interval with updated elements."""
-        new_lower = self.lower.at[idx].set(value.lower)
-        new_upper = self.upper.at[idx].set(value.upper)
-        return Interval(lower=new_lower, upper=new_upper)
-
-    def reshape(self, *shape: int) -> Interval:
-        """Returns a reshaped copy of the interval."""
-        return Interval(self.lower.reshape(*shape), self.upper.reshape(*shape))
 
 
 @register_pytree_node_class
@@ -278,13 +254,6 @@ class MixedIntervalPolynomial:
 # Construct both through MixedIntervalPolynomial.
 ElementwiseTaylorEnclosure = MixedIntervalPolynomial
 TaylorEnclosure = MixedIntervalPolynomial
-
-# Type for functions that generate enclosures for primitive elementwise
-# functions. The callable takes arguments x0, trust_region, and degree,
-# and returns an ElementwiseTaylorEnclosure (see primitives.catalog.jax_elemental).
-ElementwiseEnclosureGeneratingFunction = Callable[
-    [jnp.ndarray, IntervalRep, int], ElementwiseTaylorEnclosure
-]
 
 
 @register_pytree_node_class

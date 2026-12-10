@@ -56,13 +56,8 @@ class MonomialLayout:
 
 
 def _validate_basis(basis: str) -> None:
-    if basis == "monomial":
-        return
-    if basis in ("bernstein", "chebyshev"):
-        raise NotImplementedError(
-            f"Polynomial basis {basis!r} is not implemented yet; only 'monomial' is supported."
-        )
-    raise ValueError(f"Unknown polynomial basis {basis!r}.")
+    if basis != "monomial":
+        raise ValueError(f"Unknown polynomial basis {basis!r}.")
 
 
 @functools.cache

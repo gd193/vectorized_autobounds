@@ -16,7 +16,7 @@ class LazyCache(Generic[Key, Value]):
     Values are computed only when they are requested for the first time.
     """
 
-    def __init__(self, factory: Callable[[Key], Value], name: str, debug: bool = False) -> None:
+    def __init__(self, factory: Callable[[Key], Value], name: str) -> None:
         """
         Initializes the LazyCache with a computation function.
 
@@ -26,7 +26,6 @@ class LazyCache(Generic[Key, Value]):
         self._factory = factory
         self._cache: dict[Key, Value] = {}
         self.name = name
-        self.debug = debug
 
     def get(self, key: Key) -> Value:
         """
@@ -42,34 +41,16 @@ class LazyCache(Generic[Key, Value]):
         if key not in self._cache:
             computed_value = self._factory(key)
             if isinstance(computed_value, jax.core.Tracer):
-                if self.debug:
-                    print(f"[{self.name}] Computed value for key is a JAX Tracer; not caching.")
-                return computed_value  # type: ignore
+                return computed_value
             self._cache[key] = computed_value
-            if self.debug:
-                print(f"[{self.name}] Computed and cached value for key: {key}")
         return self._cache[key]
 
     def __getitem__(self, key: Key) -> Value:
         """Enables dictionary-like access to the cache."""
         return self.get(key)
 
-    def clear(self) -> None:
-        """Clears the cache."""
-        self._cache.clear()
-
     def __repr__(self) -> str:
         return f"LazyCache(name={self.name}, size={len(self._cache)})"
-
-    def warmup(self, keys: list[Key]) -> None:
-        """
-        Pre-computes and caches values for a list of keys.
-
-        Args:
-            keys: A list of keys to pre-compute and cache.
-        """
-        for key in keys:
-            self.get(key)
 
 
 ValueNP = TypeVar("ValueNP")  # NumPy Value Type
@@ -84,18 +65,16 @@ class CacheSystem(Generic[Key, ValueNP, ValueJAX, ValueStatic]):
     automatically converted/derived for the other tiers.
     """
 
-    def __init__(self, master_factory: Callable[[Key], ValueNP], debug: bool = False) -> None:
+    def __init__(self, master_factory: Callable[[Key], ValueNP]) -> None:
         # (NumPy/CPU) Primary Cache
-        self.np = LazyCache[Key, ValueNP](name="CPU_Cache", factory=master_factory, debug=debug)
+        self.np = LazyCache[Key, ValueNP](name="CPU_Cache", factory=master_factory)
 
         # Accelerator Cache (JAX)
-        self.jnp = LazyCache[Key, ValueJAX](
-            name="GPU_Cache", factory=self._derive_gpu_data, debug=debug
-        )
+        self.jnp = LazyCache[Key, ValueJAX](name="GPU_Cache", factory=self._derive_gpu_data)
 
         # Static Injection Cache (Python Objects)
         self.static = LazyCache[Key, ValueStatic](
-            name="Static_Cache", factory=self._derive_static_data, debug=debug
+            name="Static_Cache", factory=self._derive_static_data
         )
 
     # --- Derived Factories (Automatic Linking) ---

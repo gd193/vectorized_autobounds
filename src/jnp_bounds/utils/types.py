@@ -2,7 +2,6 @@ from typing import TypeAlias
 
 import numpy as np
 from jaxtyping import Array as jnp_NDArray
-from jaxtyping import Float as jnp_Float
 from jaxtyping import Int as jnp_Int
 from numpy.typing import NDArray as np_NDArray
 
@@ -15,7 +14,7 @@ DimDegreeCacheKey: TypeAlias = tuple[
 ]
 DimDegreeExponentsCacheValueNP: TypeAlias = tuple[np_NDArray[np.int64]]
 DimDegreeExponentsCacheValueJNP: TypeAlias = tuple[jnp_Int[jnp_NDArray, "n_exponents dim"]]
-DimDegreeExponentsCacheValueStatic: TypeAlias = tuple[tuple[int, ...], ...]
+DimDegreeExponentsCacheValueStatic: TypeAlias = tuple[tuple[list[int], ...]]
 
 DimDegreeLeqDegreeCacheKey: TypeAlias = tuple[
     int,  # dim
@@ -41,20 +40,6 @@ PowerHelperCacheValueNP: TypeAlias = tuple[
     np_NDArray[np.intp],  # inverse_indices
     np_NDArray[np.float64],  # multi_coeff
 ]
-PowerHelperCacheValueJNP: TypeAlias = tuple[
-    jnp_Int[jnp_NDArray, "n_permutations"],  # k_vecs
-    jnp_Int[jnp_NDArray, "unique_exponents"],  # unique_exponents
-    jnp_Int[jnp_NDArray, "n_permutations"],  # inverse_indices
-    jnp_Float[jnp_NDArray, "n_permutations"],  # multi_coeff
-]
-
-PowerHelperCacheValueStatic: TypeAlias = tuple[
-    tuple[tuple[int, ...], ...],  # k_vecs
-    tuple[tuple[int, ...], ...],  # unique_exponents
-    tuple[int, ...],  # inverse_indices
-    tuple[float, ...],  # multi_coeff
-]
-
 
 ################### Caches for Exponents of Bilinear Forms applied to Polynomials ###################
 BilinearExponentsCacheKey: TypeAlias = tuple[
@@ -67,14 +52,9 @@ BilinearExponentsCacheValueNP: TypeAlias = tuple[
     np_NDArray[np.integer],  # unique_exponents
     np_NDArray[np.intp],  # inverse_indices
 ]
-BilinearExponentsCacheValueJNP: TypeAlias = tuple[
-    jnp_Int[jnp_NDArray, "new_exponents"],  # new_exponents
-    jnp_Int[jnp_NDArray, "unique_exponents"],  # unique_exponents
-    jnp_Int[jnp_NDArray, "inverse_indices"],  # inverse_indices
-]
 BilinearExponentsCacheValueStatic: TypeAlias = tuple[
-    tuple[tuple[int, ...], ...],  # new_exponents
-    tuple[tuple[int, ...], ...],  # unique_exponents
+    tuple[list[int], ...],  # new_exponents
+    tuple[list[int], ...],  # unique_exponents
     tuple[int, ...],  # inverse_indices
 ]
 
@@ -88,28 +68,10 @@ ReductionDegreeKey: TypeAlias = tuple[
 
 
 ReductionDegreeCacheValueNP: TypeAlias = tuple[
-    np_NDArray[np.intp],  # indices of multi coeffs in low degree basis
-    tuple[
-        np_NDArray[np.intp],  # indices of multi coeffs in low degree basis
-        np_NDArray[np.intp],  # indices of coefficents to enclose (factor out)
-        np_NDArray[np.int64],  # exponents factored out
-    ],
+    np_NDArray[np.intp],
+    tuple[tuple[np_NDArray[np.intp], np_NDArray[np.intp], np_NDArray[np.int64]], ...],
 ]
-
-ReductionDegreeCacheValueJNP: TypeAlias = tuple[
-    jnp_Int[jnp_NDArray, "*any"],  # indices of multi coeffs in low degree basis
-    tuple[
-        jnp_Int[jnp_NDArray, "*any"],  # indices of multi coeffs in low degree basis
-        jnp_Int[jnp_NDArray, "*any"],  # indices of coefficents to enclose (factor out)
-        jnp_Int[jnp_NDArray, "*any"],  # exponents factored out
-    ],
-]
-
 ReductionDegreeCacheValueStatic: TypeAlias = tuple[
-    tuple[int, ...],  # indices of multi coeffs in low degree basis
-    tuple[
-        tuple[int, ...],  # indices of multi coeffs in low degree basis
-        tuple[int, ...],  # indices of coefficents to enclose (factor out)
-        tuple[int, ...],  # exponents factored out
-    ],
+    tuple[int, ...],
+    tuple[tuple[int, tuple[int, ...], tuple[list[int], ...]], ...],
 ]

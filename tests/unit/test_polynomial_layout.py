@@ -104,12 +104,6 @@ def test_polynomial_dimension_is_static_pytree_metadata(representation):
     assert jax.tree.structure(polys[0]) != jax.tree.structure(polys[1])
 
 
-@pytest.mark.parametrize("basis", ["bernstein", "chebyshev"])
-def test_layout_rejects_unimplemented_basis(basis: str) -> None:
-    with pytest.raises(NotImplementedError, match="only 'monomial' is supported"):
-        layout_from_coeff_len(basis, dim=2, coeff_len=3)
-
-
 def test_layout_rejects_unknown_basis() -> None:
     with pytest.raises(ValueError, match="Unknown polynomial basis"):
         layout_from_coeff_len("lagrange", dim=2, coeff_len=3)

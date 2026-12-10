@@ -1,7 +1,6 @@
 """Soundness guards for interval-arithmetic ops.
 
-Tests for the four fixes shipped to address latent unsoundness:
-  - apply_elementwise_fn: explicit `monotone` direction kwarg
+Regression coverage includes:
   - arbitrary_product_bilinear: single-product endpoint combinations
   - power: ±inf saturation for negative exponent over zero-touching interval
   - intersect: NaN saturation when disjoint
@@ -54,47 +53,6 @@ def _arr(x, dtype=jnp.float32):
 
 def _iv(lo, hi, dtype=jnp.float32):
     return Interval(_arr(lo, dtype), _arr(hi, dtype))
-
-
-# ─── Item 8: apply_elementwise_fn `monotone` kwarg ───────────────────
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-def test_apply_elementwise_fn_default_increasing(dtype):
-    """Default behavior preserved: monotone-increasing fn."""
-    np_dtype = _np_dtype_for(dtype)
-    a = _iv([0.0, 1.0], [1.0, 2.0], dtype=dtype)
-    r = ia.apply_elementwise_fn(a, jnp.exp)
-    assert_close(r.lower, np.asarray([np.exp(0.0), np.exp(1.0)], np_dtype), n_ulp=4, dtype=dtype)
-    assert_close(r.upper, np.asarray([np.exp(1.0), np.exp(2.0)], np_dtype), n_ulp=4, dtype=dtype)
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-def test_apply_elementwise_fn_decreasing_swaps_endpoints(dtype):
-    """For monotone-decreasing fn, the impl swaps endpoints to keep
-    lower <= upper. e.g. f(x) = -x is decreasing; on [1, 2] result is
-    [-2, -1]."""
-    np_dtype = _np_dtype_for(dtype)
-    a = _iv([1.0, 2.0], [2.0, 3.0], dtype=dtype)
-    r = ia.apply_elementwise_fn(a, lambda x: -x, monotone="decreasing")
-    assert_close(r.lower, np.asarray([-2.0, -3.0], np_dtype), n_ulp=1, dtype=dtype)
-    assert_close(r.upper, np.asarray([-1.0, -2.0], np_dtype), n_ulp=1, dtype=dtype)
-
-
-@pytest.mark.no_required_axes  # ValueError raise path; dtype-irrelevant
-def test_apply_elementwise_fn_invalid_monotone_raises():
-    a = _iv([0.0], [1.0])
-    with pytest.raises(ValueError, match="monotone must be"):
-        ia.apply_elementwise_fn(a, jnp.exp, monotone="unknown")
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-def test_apply_elementwise_fn_array_input_passes_through(dtype):
-    """Plain array (non-Interval) input — no monotonicity needed."""
-    np_dtype = _np_dtype_for(dtype)
-    a = _arr([1.0, 2.0], dtype=dtype)
-    r = ia.apply_elementwise_fn(a, jnp.exp)
-    assert_close(r, np.asarray([np.exp(1.0), np.exp(2.0)], np_dtype), n_ulp=4, dtype=dtype)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -314,18 +272,6 @@ def test_power_even_neg_integer_straddle_zero_returns_inf(dtype):
     r = ia.power(a, jnp.asarray(-2, dtype=jnp.int32))
     assert np.isneginf(np.asarray(r.lower)[0])
     assert np.isposinf(np.asarray(r.upper)[0])
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-def test_apply_elementwise_fn_decreasing_array_passthrough(dtype):
-    """For plain-array (non-Interval) input, monotone direction is
-    irrelevant — fn is applied directly. Guard: passing
-    `monotone='decreasing'` with an array input must not swap or error,
-    and the value-domain output is just `fn(a)`."""
-    np_dtype = _np_dtype_for(dtype)
-    a = _arr([1.0, 2.0], dtype=dtype)
-    r = ia.apply_elementwise_fn(a, lambda x: -x, monotone="decreasing")
-    assert_close(r, np.asarray([-1.0, -2.0], np_dtype), n_ulp=1, dtype=dtype)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)

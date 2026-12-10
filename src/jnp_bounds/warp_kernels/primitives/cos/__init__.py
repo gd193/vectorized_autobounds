@@ -1,6 +1,6 @@
 """Cos Warp implementation: cos = sin', on the periodic core in ``primitives.sin``."""
 
-__all__ = ["implementation"]
+__all__ = ["implementation", "sharp_implementation"]
 
 
 def implementation():

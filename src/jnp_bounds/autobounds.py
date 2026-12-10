@@ -113,7 +113,7 @@ def taylor_bounds(
     composition_algorithm: dispatch.Algorithm,
     precision_mode: str | None = None,
     trace_hook: Callable[..., None] | None = None,
-    composition_implementation: enclosure_arithmetic.CompositionImplementation | None = None,
+    composition_implementation: dispatch.Backend | None = None,
     batched: bool = False,
     interval_representation: Literal["endpoints", "midpoint_radius"],
     providers: Mapping[str, str] | None = None,
@@ -292,8 +292,6 @@ def taylor_bounds(
         )
 
         def identity_enclosure(center: jax_NDArray) -> MixedIntervalPolynomial:
-            if center.ndim != (2 if batched else 1):
-                raise NotImplementedError("The bounded input must be a vector [D]")
             dim = center.shape[-1]
             identity = jnp.asarray(
                 dim_degree_to_exponents_cache.static[(dim, 1)][0][1:], dtype=center.dtype

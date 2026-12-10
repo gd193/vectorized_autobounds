@@ -31,7 +31,7 @@ dim_degree_to_exponents_cache = CacheSystem[
     DimDegreeExponentsCacheValueNP,
     DimDegreeExponentsCacheValueJNP,
     DimDegreeExponentsCacheValueStatic,
-](master_factory=dim_degree_to_exponents, debug=False)
+](master_factory=dim_degree_to_exponents)
 
 
 def dim_degree_to_coeff_len(key: DimDegreeCacheKey) -> int:
@@ -40,7 +40,7 @@ def dim_degree_to_coeff_len(key: DimDegreeCacheKey) -> int:
 
 
 dim_degree_to_coeff_len_cache = LazyCache[DimDegreeCacheKey, int](
-    name="dim_degree_to_coeff_len_cache", factory=dim_degree_to_coeff_len, debug=False
+    name="dim_degree_to_coeff_len_cache", factory=dim_degree_to_coeff_len
 )
 
 
@@ -51,7 +51,7 @@ def number_exponents_with_degree_leq_d(key: DimDegreeLeqDegreeCacheKey) -> int:
 
 
 dim_degree_leq_degree_cache = LazyCache[DimDegreeLeqDegreeCacheKey, int](
-    name="dim_degree_leq_degree_cache", factory=number_exponents_with_degree_leq_d, debug=False
+    name="dim_degree_leq_degree_cache", factory=number_exponents_with_degree_leq_d
 )
 
 
@@ -66,5 +66,5 @@ def dim_coeff_len_to_degree(key: DimCoeffLenCacheKey) -> int:
 
 
 dim_coeff_len_to_degree_cache = LazyCache[DimCoeffLenCacheKey, int](
-    name="dim_coeff_len_to_degree_cache", factory=dim_coeff_len_to_degree, debug=False
+    name="dim_coeff_len_to_degree_cache", factory=dim_coeff_len_to_degree
 )

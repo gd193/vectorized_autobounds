@@ -34,7 +34,6 @@ _PRECISION_MODES = {
     "fp32": jnp.float32,
     "fp64": jnp.float64,
 }
-CompositionImplementation = dispatch.Backend
 
 
 class TaylorEnclosureArithmetic:
@@ -65,7 +64,7 @@ class TaylorEnclosureArithmetic:
         *,
         composition_algorithm: dispatch.Algorithm,
         precision_mode: str | None = None,
-        composition_implementation: CompositionImplementation | None = None,
+        composition_implementation: dispatch.Backend | None = None,
         providers: Mapping[str, str] | catalog.Providers | None = None,
     ):
         """Initializer.

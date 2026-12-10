@@ -1,4 +1,5 @@
 import functools
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -123,38 +124,6 @@ def _from_coefficient_list(values, fixed: int, like: MixedIntervalPolynomial, di
         else interval_arithmetic.from_endpoints(empty, empty, like=like.interval_coeffs)
     )
     return MixedIntervalPolynomial(real, intervals, dim=dim, basis=like.basis)
-
-
-def differentiate(poly: MixedIntervalPolynomial, *, axis: int) -> MixedIntervalPolynomial:
-    """Differentiate the polynomial family, NOT a function enclosed by that family.
-
-    Coefficients are treated as constants. A value enclosure alone does not imply
-    a derivative enclosure for its underlying function.
-    """
-    dim = poly.dim
-    exponents, degree = _top_degree_layout(poly)
-    if not 0 <= axis < dim:
-        raise ValueError(f"Invalid derivative axis {axis} for dimension {dim}")
-    zero = jnp.zeros(poly.data_shape, dtype=poly.dtype)
-    if degree == 0:
-        return _from_coefficient_list([zero], 1, poly, dim)
-    out_exponents = _coefficient_exponents(
-        poly.basis,
-        dim,
-        layout_from_coeff_len(poly.basis, dim, poly.num_coeffs).num_coeffs_leq(degree - 1),
-    )
-    values = []
-    for beta in out_exponents:
-        alpha = list(beta)
-        alpha[axis] += 1
-        value = poly[exponents.index(tuple(alpha))]
-        values.append(interval_arithmetic.multiply(value, jnp.asarray(alpha[axis], poly.dtype)))
-    fixed = (
-        len(values)
-        if not poly.num_interval_coeffs
-        else sum(sum(e) < degree - 1 for e in out_exponents)
-    )
-    return _from_coefficient_list(values, fixed, poly, dim)
 
 
 def restrict_to_line(

@@ -6,7 +6,6 @@ from numpy.typing import NDArray as np_NDArray
 from jnp_bounds.utils.cache_system import CacheSystem
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
 from jnp_bounds.utils.types import (
-    ReductionDegreeCacheValueJNP,
     ReductionDegreeCacheValueNP,
     ReductionDegreeCacheValueStatic,
     ReductionDegreeKey,
@@ -58,6 +57,6 @@ def compute_dim_degree_to_reduction_degree(key: ReductionDegreeKey) -> Reduction
 degree_reduction_cache = CacheSystem[
     ReductionDegreeKey,
     ReductionDegreeCacheValueNP,
-    ReductionDegreeCacheValueJNP,
+    tuple,
     ReductionDegreeCacheValueStatic,
-](master_factory=compute_dim_degree_to_reduction_degree, debug=False)
+](master_factory=compute_dim_degree_to_reduction_degree)

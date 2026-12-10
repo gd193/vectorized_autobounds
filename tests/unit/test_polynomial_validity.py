@@ -1727,7 +1727,7 @@ def test_integer_power_edge_powers_structural(dim, degree, power, dtype):
 @pytest.mark.parametrize("degree", [1, 2, 3])
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 @pytest.mark.parametrize("representation_name", ["endpoints", "midpoint_radius"])
-def test_line_restriction_and_polynomial_derivative(dim, degree, dtype, representation_name):
+def test_line_restriction(dim, degree, dtype, representation_name):
     """Check exact dyadic hulls, independently of evaluation order and rounding."""
     from fractions import Fraction
 
@@ -1764,18 +1764,6 @@ def test_line_restriction_and_polynomial_derivative(dim, degree, dtype, represen
             check.observe(
                 np.repeat(low, 2), np.repeat(high, 2), np.array([float(truth_lo), float(truth_hi)])
             )
-    for axis in range(dim):
-        derivative = jax.jit(lambda p: ipoly.differentiate(p, axis=axis))(poly)
-        assert derivative.dim == dim
-        for beta in [tuple(e) for e in _exponents(dim, degree - 1)]:
-            alpha = tuple(v + int(i == axis) for i, v in enumerate(beta))
-            expected = ia.endpoints(
-                ia.multiply(ipoly.coefficient(poly, alpha), jnp.asarray(alpha[axis], dtype))
-            )
-            actual = ia.endpoints(ipoly.coefficient(derivative, beta))
-            for x, y in zip(actual, expected):
-                np.testing.assert_array_equal(x, y)
-
     check.finish()
 
 
@@ -1828,21 +1816,11 @@ def test_line_restriction_columns(dtype, representation_name, paired, interval_t
             assert float(upper[column]) >= float(expected_hi)
 
 
-def test_polynomial_derivative_is_not_a_function_derivative_bound():
-    from jnp_bounds import interval_arithmetic as ia
-
-    # x^3 in [-1,1]*x^2, but 3*x^2 is not in [-2,2] at x=1.
+def test_polynomial_layout_errors():
     region = Interval(jnp.array([-1.0], jnp.float32), jnp.array([1.0], jnp.float32))
     p = MixedIntervalPolynomial(jnp.zeros(2, jnp.float32), region, dim=1)
-    dp = ipoly.differentiate(p, axis=0)
-    _, high = ia.endpoints(ipoly.range_over_box(dp, region))
-    assert high == 2 and high < 3
-    const = MixedIntervalPolynomial(jnp.array([2.0]), Interval(jnp.empty(0), jnp.empty(0)), dim=1)
-    assert ipoly.coefficient(ipoly.differentiate(const, axis=0), (0,)) == 0
     with pytest.raises(ValueError):
         ipoly.coefficient(p, (3,))
-    with pytest.raises(ValueError):
-        ipoly.differentiate(p, axis=1)
     unsupported = MixedIntervalPolynomial(jnp.zeros(1), Interval(jnp.zeros(2), jnp.ones(2)), dim=1)
     with pytest.raises(NotImplementedError):
         ipoly.restrict_to_line(unsupported, jnp.ones(1))

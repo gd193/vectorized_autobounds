@@ -4,9 +4,8 @@ from typing import TypeAlias
 import warp as wp
 
 wp_dtype: TypeAlias = wp.float32 | wp.float64
-wp_vec2_t: TypeAlias = wp.vec2f | wp.vec2d
 
-dtype_to_vec2_map: dict[type[wp_dtype], type[wp_vec2_t]] = {
+dtype_to_vec2_map: dict[type[wp_dtype], type[wp.vec2f | wp.vec2d]] = {
     wp.float32: wp.vec2f,
     wp.float64: wp.vec2d,
 }

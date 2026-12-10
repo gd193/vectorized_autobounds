@@ -85,7 +85,6 @@ def _q_on_form(
     log_normalizer: jax_NDArray,
     t: jax_NDArray,
     endpoint: jax_NDArray,
-    endpoint_correction: jax_NDArray | None = None,
 ) -> tuple[jax_NDArray, jax_NDArray]:
     """q(t) from q*t**2 = s*(expm1(t) - t) + (log1p(s*expm1(t)) - s*expm1(t)).
 
@@ -132,12 +131,6 @@ def _q_on_form(
     t_safe = jnp.where(big, t, jnp.ones_like(t))
     z = jnp.where(big, endpoint - log_normalizer, jnp.zeros_like(t))
     ez = jnp.exp(-jnp.abs(z))
-    if endpoint_correction is not None:
-        # An independently evaluated displacement can retain bits lost by
-        # adding the center. Correct exp(z) on the negative tail without
-        # letting a product of exponentials fold back into one argument.
-        correction = jnp.where(big & (endpoint <= 0), endpoint_correction, 0)
-        ez = ez + ez * jnp.expm1(correction)
     log_delta = jnp.maximum(z, 0.0) + jnp.log1p(jnp.where(z >= 0, (1 - s) * ez, ez - s))
     # Two divisions avoid overflowing t**2 or s*t for finite endpoints.
     direct = (log_delta / t_safe - s) / t_safe
@@ -146,17 +139,11 @@ def _q_on_form(
 
 def softplus_ratio_bounds(x0: jax_NDArray, x: jax_NDArray) -> Interval:
     """Return an outward bound for the degree-2 Softplus remainder ratio."""
-    return quadratic_ratio_bounds(x0, x, x - x0)
-
-
-def quadratic_ratio_bounds(x0, x, t):
-    """Quadratic ratio with a separately evaluated displacement."""
+    t = x - x0
     s, log_normalizer, flip = _reflect(x0)
-    c, endpoint = -jnp.abs(x0), jnp.where(flip, -x, x)
+    endpoint = jnp.where(flip, -x, x)
     reflected = jnp.where(flip, -t, t)
-    close = (endpoint <= 0) & (endpoint >= 2 * c) & (c >= 2 * endpoint)
-    correction = jnp.where(close, reflected - (endpoint - c), 0)
-    value, big = _q_on_form(s, log_normalizer, reflected, endpoint, correction)
+    value, big = _q_on_form(s, log_normalizer, reflected, endpoint)
     info = jnp.finfo(x0.dtype)
     # Relative widening cannot cover values flushed to zero. Use the smallest
     # NORMAL value for the absolute guard: GPU arithmetic may flush subnormals.

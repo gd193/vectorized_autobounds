@@ -5,7 +5,7 @@ import warp as wp
 from ...common.headers import package_headers
 from .enclosures import SWISH, derivative_range_function, secant_range_function, value_range
 
-__all__ = ["implementation"]
+__all__ = ["implementation", "sharp_implementation"]
 
 
 def implementation():
