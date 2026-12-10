@@ -15,23 +15,23 @@ PYRIGHT ?= pyright
 PYTHONPATH := $(CURDIR)/src
 export PYTHONPATH
 
-.PHONY: test-fast test test-jax test-warp test-mlp test-all lint lint-fix format format-check typecheck check clean help lint-cpp format-cpp format-check-cpp typecheck-cpp check-cpp
+.PHONY: test-fast test test-cpu test-cuda test-mlp test-all lint lint-fix format format-check typecheck check clean help lint-cpp format-cpp format-check-cpp typecheck-cpp check-cpp
 
 help:
 	@echo "Targets:"
 	@echo "  test-fast    — unit tests"
 	@echo "  test         — fast tier + integration"
-	@echo "  test-jax     — unit + integration, excluding Warp and MLP tests"
-	@echo "  test-warp    — Warp-marked unit + integration tests, excluding MLP tests"
-	@echo "  test-mlp     — sampled MLP containment with generic JAX composition"
+	@echo "  test-cpu     — CPU unit + integration tests, excluding MLP tests"
+	@echo "  test-cuda    — CUDA-marked unit + integration tests, excluding MLP tests"
+	@echo "  test-mlp     — sampled MLP containment"
 	@echo "  test-all     — full suite (fast + integration + e2e)"
 	@echo "  lint         — Ruff and clang-tidy"
 	@echo "  lint-fix     — ruff check --fix (safe fixes only)"
 	@echo "  format       — Ruff and clang-format"
-	@echo "  format-check — verify Python and native header formatting"
+	@echo "  format-check — verify Python and native C++ formatting"
 	@echo "  typecheck    — Pyright, clang++ and nvcc"
 	@echo "  check        — lint + format-check + typecheck"
-	@echo "  lint-cpp, format-cpp, format-check-cpp, typecheck-cpp, check-cpp — native headers only"
+	@echo "  lint-cpp, format-cpp, format-check-cpp, typecheck-cpp, check-cpp — native headers and FFI bridge"
 	@echo "  tools/       — test coverage and parameter-axis audits"
 	@echo "  diagnostics/ — diagnostic scripts"
 
@@ -41,12 +41,11 @@ test-fast:
 test:
 	$(PYTEST) tests/unit tests/integration $(PYTEST_ARGS)
 
-test-jax:
-	$(PYTEST) tests/unit tests/integration -m "not warp and not mlp" $(PYTEST_ARGS)
+test-cpu:
+	JAX_PLATFORMS=cpu $(PYTEST) tests/unit tests/integration -m "not cuda and not mlp" $(PYTEST_ARGS)
 
-test-warp:
-	$(PYTEST) tests/unit tests/integration \
-		-m "warp and not mlp" $(PYTEST_ARGS)
+test-cuda:
+	$(PYTEST) tests/unit tests/integration -m "cuda and not mlp" $(PYTEST_ARGS)
 
 test-mlp:
 	$(PYTEST) tests/integration/test_taylor_bounds_mlp.py -m mlp $(PYTEST_ARGS)

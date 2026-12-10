@@ -15,7 +15,7 @@ LazyCaches: NumPy / JAX / Static) and the lookup caches under
 
 Together these gates are what every downstream call site assumes —
 ``dim_degree_to_exponents_cache``, the metadata caches in
-``warp_kernels``, and the polynomial layout/operation caches rely on
+the native runtime, and the polynomial layout/operation caches rely on
 this populate-on-demand contract.
 """
 

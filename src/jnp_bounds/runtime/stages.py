@@ -228,7 +228,7 @@ def multiply_enclosures(
     if b.dim != dim or region.ndim < 1 or region.shape[0] != dim:
         raise ValueError("Polynomial and region dimensions must match")
     if not supported_product(a, b, degree):
-        raise ValueError("Unsupported Warp product operands; check supported_product first")
+        raise ValueError("Unsupported native product operands; check supported_product first")
     ia.validate(region)
     dtype = np.dtype(a.dtype)
     if region.dtype != dtype:
@@ -278,7 +278,7 @@ def polynomial_range(
     if (region.shape[-1] if batched else region.shape[0]) != dim:
         raise ValueError("Polynomial and box dimensions must match")
     if not supported_range(poly):
-        raise ValueError("Unsupported Warp range polynomial; check supported_range first")
+        raise ValueError("Unsupported native range polynomial; check supported_range first")
     dtype = np.dtype(poly.dtype)
     if region.dtype != dtype:
         raise TypeError("Coefficients and box must share a dtype")

@@ -18,7 +18,8 @@ template <Scalar T> struct Sigmoid {
     template <int Deg> JNP_HD JNP_FORCEINLINE static Jet<T, Deg> native_jet(T c) {
         using Native = math::NativeJax<T>;
         Jet<T, Deg> result{};
-        const T s = Native::div(T(1), Native::add(T(1), math::exp(-c)));
+        const T e = math::exp(-math::fabs(c));
+        const T s = Native::div(c >= T(0) ? T(1) : e, Native::add(e, T(1)));
         result.coeffs[0] = s;
         if constexpr (Deg >= 2) {
             const T q = Native::add(T(1), -s);

@@ -11,7 +11,11 @@ import numpy as np
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
 from jnp_bounds.primitives import registry
-from jnp_bounds.primitives.composition import supports_coefficient_layout, working_coefficient_layout
+from jnp_bounds.primitives.composition import (
+    CompositionPlan,
+    supports_coefficient_layout,
+    working_coefficient_layout,
+)
 from jnp_bounds.primitives.registry import Algorithm, NativeTarget, Params
 from jnp_bounds.types import Interval, IntervalRep, MidpointRadius, MixedIntervalPolynomial
 
@@ -309,8 +313,47 @@ def compose_enclosure(
     target = registry.select_target(
         primitive, algorithm, params, dim=dim, degree=degree, dtype=dtype, provider=provider
     )
+    stored = P.num_real_coeffs, P.num_interval_coeffs
+    plan = CompositionPlan(
+        target,
+        dim,
+        degree,
+        dtype,
+        stored,
+        _representation(P.interval_coeffs),
+        bias is not None,
+        contraction,
+    )
+    return compose_plan(
+        plan, P, X, Y, batched=batched, bias=bias, return_value_range=return_value_range
+    )
+
+
+def compose_plan(
+    plan: CompositionPlan,
+    P: MixedIntervalPolynomial,
+    X: IntervalRep,
+    Y: IntervalRep | None = None,
+    *,
+    batched: bool = False,
+    bias: jax.Array | None = None,
+    return_value_range: bool = False,
+) -> tuple[MixedIntervalPolynomial | PreparedMatmulPolynomial, IntervalRep | None]:
+    """Launch a bound native target using the plan's layout and epilogue."""
+    if (bias is not None) != plan.has_bias:
+        raise ValueError("Bias buffer must match the composition plan")
     if P.basis != "monomial":
         raise NotImplementedError("Native composition requires monomial coefficients")
+    dim, degree, dtype = plan.dim, plan.degree, plan.dtype
+    stored = P.num_real_coeffs, P.num_interval_coeffs
+    representation = _representation(P.interval_coeffs)
+    if (
+        P.dim != dim
+        or P.dtype != dtype
+        or stored != plan.stored
+        or representation is not plan.representation
+    ):
+        raise ValueError("Polynomial metadata must match the composition plan")
     real = P.real_coeffs
     if not real.ndim or not P.interval_coeffs.ndim:
         raise ValueError("Polynomial coefficients require a leading coefficient axis")
@@ -320,10 +363,8 @@ def compose_enclosure(
     if P.interval_coeffs.dtype != dtype or X.dtype != dtype:
         raise TypeError("Coefficients and region must share a dtype")
     fixed, top = working_coefficient_layout(dim, degree)
-    stored = P.num_real_coeffs, P.num_interval_coeffs
     if not supports_coefficient_layout(stored, (fixed, top)):
         raise ValueError(f"Unsupported coefficient layout {stored} for degree {degree}")
-    representation = _representation(P.interval_coeffs)
     batch = prod(shape)
     features, region_arrays = _region_storage(
         _components(X, representation), shape, dim, batched=batched
@@ -358,12 +399,13 @@ def compose_enclosure(
         inputs.extend((a.reshape(-1), b.reshape(-1)))
         ranks.extend((1, 1))
 
+    contraction = plan.contraction
     query_shape = shape[:1] if batched else ()
     packed = contraction is not None and representation is Interval
     contraction_size = 1
     perm: Addressing = ()
     if contraction is not None:
-        if contraction.data_shape != shape[len(query_shape):] or not contraction.size:
+        if contraction.data_shape != shape[len(query_shape):] or contraction.size <= 0:
             raise ValueError("Prepared contraction must be nonempty and match the polynomial data")
         contraction_size = contraction.size
         if packed:
@@ -395,7 +437,7 @@ def compose_enclosure(
     if return_value_range:
         output_shapes.extend([(batch,), (batch,)])
     spec = emit_compose_kernel(
-        target,
+        plan.target,
         dtype=dtype,
         dim=dim,
         degree=degree,

@@ -21,7 +21,8 @@ import jax.numpy as jnp
 
 from jnp_bounds import interval_arithmetic
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.primitives import catalog, dispatch
+from jnp_bounds.primitives import dispatch, registry
+from jnp_bounds.runtime import stages
 from jnp_bounds.types import (
     IntermediateEnclosure,
     IntervalInput,
@@ -37,7 +38,7 @@ _PRECISION_MODES = {
 
 
 class TaylorEnclosureArithmetic:
-    """Taylor enclosure arithmetic via jax.numpy backend.
+    """Taylor enclosure arithmetic.
 
     Given a specified trust region and maximum polynomial degree D,
     this class allows you to perform arithmetic operations on
@@ -64,8 +65,7 @@ class TaylorEnclosureArithmetic:
         *,
         composition_algorithm: dispatch.Algorithm,
         precision_mode: str | None = None,
-        composition_implementation: dispatch.Backend | None = None,
-        providers: Mapping[str, str] | catalog.Providers | None = None,
+        providers: Mapping[str, str] | registry.Providers | None = None,
     ):
         """Initializer.
 
@@ -77,23 +77,18 @@ class TaylorEnclosureArithmetic:
             ``"generic"`` uses generic polynomial composition throughout.
             ``"specialized"`` selects registered primitive-specific transfers. Missing specializations use
             generic composition where supported. See ``primitives.dispatch``.
-          composition_implementation: backend for the selected algorithm:
-            ``"jax"`` or ``"warp"``. Warp settings also
-            route supported products (see ``multiply``).
           providers: primitive -> provider id; other primitives use their
-            default provider (see ``primitives.catalog``).
-          precision_mode: Warp operand storage dtype ("fp32" or "fp64").
-            None accepts the operand dtype. JAX uses the operand dtype in all modes.
+            default provider (see ``primitives.registry``).
+          precision_mode: required operand storage dtype ("fp32" or "fp64").
+            None uses the operand dtype.
         """
         self.max_degree = max_degree
         self.trust_region = trust_region
-        self.composition_implementation = composition_implementation or "jax"
         self.selection = dispatch.Selection(
             degree=max_degree,
             dim=self.dim,
             algorithm=composition_algorithm,
-            backend=self.composition_implementation,
-            providers=catalog.providers(providers),
+            providers=registry.providers(providers),
         )
         if precision_mode is not None and precision_mode not in _PRECISION_MODES:
             raise ValueError(
@@ -183,7 +178,7 @@ class TaylorEnclosureArithmetic:
 
     def compute_dtype(self, storage_dtype):
         """Resolve arithmetic precision for the operand being planned."""
-        if self.precision_mode is None or self.selection.backend == "jax":
+        if self.precision_mode is None:
             return storage_dtype
         expected = _PRECISION_MODES[self.precision_mode]
         if storage_dtype != expected:
@@ -202,15 +197,15 @@ class TaylorEnclosureArithmetic:
         self,
         primitive: str,
         *,
-        params: catalog.Params = (),
+        params: registry.Params = (),
         query_region: IntervalRep | None = None,
         return_intermediate: bool = False,
     ) -> Callable:
-        """Elementwise catalog primitive on TaylorEnclosures, planned by primitives.dispatch.
+        """Elementwise operation on TaylorEnclosures, planned by primitives.dispatch.
 
         params are its static parameters; with query_region, coefficients are
         [C,B,...] and the region [B,D]. return_intermediate also propagates the
-        provider's value range; Warp returns it from the composition kernel.
+        provider's value range from the composition kernel.
         """
 
         def func(arg_enclosure: TaylorEnclosure, arg_trust_region: IntervalRep | None = None):
@@ -255,9 +250,8 @@ class TaylorEnclosureArithmetic:
     ) -> TaylorEnclosure:
         """Returns elementwise product of two TaylorEnclosures.
 
-        A point operand scales the other. Otherwise JAX uses the generic
-        polynomial product; Warp implementations multiply in one kernel and
-        raise for operands the kernel does not support.
+        A point operand scales the other. Supported layouts use a native
+        product kernel. Other layouts use polynomial multiplication and truncation.
         """
         self._validate_taylor_enclosure(a)
         self._validate_taylor_enclosure(b)
@@ -267,25 +261,11 @@ class TaylorEnclosureArithmetic:
                 and jnp.broadcast_shapes(point.data_shape, poly.data_shape) == poly.data_shape
             ):
                 return ipoly.scalar_multiply(poly, point.real_coeffs[0])
-        if self.composition_implementation != "jax":
-            if not self._warp_product(a, b):
-                raise NotImplementedError(
-                    f"No {self.composition_implementation} product at degree {self.max_degree}, "
-                    f"dimension {self.dim}, precision_mode {self.precision_mode!r} for layouts "
-                    f"{(a.num_real_coeffs, a.num_interval_coeffs)} and "
-                    f"{(b.num_real_coeffs, b.num_interval_coeffs)} (see supported_product)"
-                )
-            from jnp_bounds.warp_kernels.api import multiply_enclosures
-
-            return multiply_enclosures(a, b, self.trust_region, degree=self.max_degree)
+        self.compute_dtype(a.dtype)
+        if stages.supported_product(a, b, self.max_degree):
+            return stages.multiply_enclosures(a, b, self.trust_region, degree=self.max_degree)
         product = ipoly.multiply_interval_polynomials(a, b)
         return self._truncate_if_necessary(product)
-
-    def _warp_product(self, a: TaylorEnclosure, b: TaylorEnclosure) -> bool:
-        from jnp_bounds.warp_kernels.api import supported_product
-
-        compute = self.compute_dtype(a.dtype)
-        return jnp.dtype(compute) == jnp.dtype(a.dtype) and supported_product(a, b, self.max_degree)
 
     def negative(self, a: TaylorEnclosure) -> TaylorEnclosure:
         """Returns the negative of a TaylorEnclosure."""

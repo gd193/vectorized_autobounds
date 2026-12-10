@@ -26,7 +26,7 @@ from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cac
 
 Backend = Literal["cpu", "cuda"]
 FloatType = type[np.float32] | type[np.float64]
-_BACKENDS = ("cpu", pytest.param("cuda", marks=pytest.mark.warp))
+_BACKENDS = ("cpu", pytest.param("cuda", marks=pytest.mark.cuda))
 
 
 def _device(backend: Backend) -> jax.Device:
@@ -110,7 +110,8 @@ JNP_HD void dump_quadratic(jnp::i32* out) {
 
 
 def test_consteval_reduction_plan_matches_python() -> None:
-    from jnp_bounds.warp_kernels.common.degree_reduction import reduction_layout
+    from jnp_bounds.primitives.composition import working_coefficient_layout
+    from jnp_bounds.utils.degree_reduction import degree_reduction_cache
 
     helpers = """
 #include "jnp/core/monomial.hpp"
@@ -135,7 +136,13 @@ JNP_HD void dump_reduction(jnp::i32* out) {
     calls: list[str] = []
     for dim, dst, source_multiplier in product((1, 2, 3), (1, 2, 3), (1, 2)):
         src = source_multiplier * dst
-        rows = reduction_layout(dim, src, dst)
+        fixed, _ = working_coefficient_layout(dim, dst)
+        _, groups = degree_reduction_cache.static[dim, src, dst]
+        rows = [
+            (int(target) - fixed, int(source), residual)
+            for target, indices, residuals in groups
+            for source, residual in zip(indices, residuals, strict=True)
+        ]
         calls.append(f"dump_reduction<{dim}, {src}, {dst}, {len(rows)}>(out + {len(expected)});")
         for target, source, residual in rows:
             expected.extend((target, source, *residual))
@@ -293,7 +300,7 @@ def test_interval_arithmetic_outward_and_midrad_roundtrip(
     assert np.isnan(actual[-1, :, -1]).all()
 
 
-@pytest.mark.warp
+@pytest.mark.cuda
 @pytest.mark.parametrize("dtype", (np.float32, np.float64))
 def test_native_jax_matches_xla_gpu(dtype: FloatType) -> None:
     device = _device("cuda")
@@ -414,18 +421,18 @@ JNP_DEFINE_KERNEL(body)
 def test_views_fixed_only_padding_and_packed_endpoint_store(
     backend: Backend, contraction_axes: tuple[int, ...]
 ) -> None:
-    from jnp_bounds.warp_kernels.common.io.enclosures import (
-        prepared_output_addressing,
-        value_range_layout,
+    from jnp_bounds.runtime.compose import (
+        _permuted_addressing,  # pyright: ignore[reportPrivateUsage]
+        _range_addressing,  # pyright: ignore[reportPrivateUsage]
     )
 
     device = _device(backend)
     shape = (2, 3, 4)
     batch = prod(shape)
     range_shape = (2, 1, 4)
-    range_layout = value_range_layout(range_shape, shape)
+    range_layout = _range_addressing(range_shape, shape)
     contraction = ia.ContractionSpec(shape, contraction_axes)
-    addressing = prepared_output_addressing(contraction, queries=1)
+    addressing = _permuted_addressing(contraction, queries=1)
     padding = ia.endpoint_matmul_padding(contraction.size, np.float32)
 
     def coordinates(axes: tuple[tuple[int, int], ...], component: int) -> str:

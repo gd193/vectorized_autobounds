@@ -57,7 +57,9 @@ def test_taylor_bounds_mlp_sampled_containment(
     x0 = jnp.asarray([0.2, -0.3], dtype=dtype)
     radius = dtype(0.03)
     bounds = ab.taylor_bounds(
-        mlp, degree, composition_algorithm="generic", composition_implementation="jax",
+        mlp,
+        degree,
+        composition_algorithm="generic",
         interval_representation="endpoints",
     )(x0, trust_region_size=jnp.asarray(2, dtype=dtype) * radius)
 

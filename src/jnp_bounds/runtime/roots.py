@@ -137,7 +137,7 @@ def ray_envelope_roots(
         degree = 0
     if degree not in (1, 2, 3) or not _readable(poly, degree):
         raise NotImplementedError(
-            "Warp ray roots require monomial degree 1/2/3 with fixed lower coefficients"
+            "Native ray roots require monomial degree 1/2/3 with fixed lower coefficients"
         )
     shape = poly.data_shape
     batch = prod(shape)
@@ -207,7 +207,7 @@ def solve_3rd_order_bound(
     coefficients = jnp.broadcast_arrays(K0, K1, K2, K3)
     dtype = jnp.result_type(*coefficients)
     if dtype not in _FLOAT_DTYPES:
-        raise TypeError("Warp cubic bound solving supports float32 and float64")
+        raise TypeError("Native cubic bound solving supports float32 and float64")
     shape = coefficients[0].shape
     batch = prod(shape)
     if not batch:
@@ -266,7 +266,7 @@ def quadratic_distance_root(
     c, error = (jnp.asarray(x, dtype) for x in (constant, error_radius))
     shape = jnp.broadcast_shapes(v.shape[1:], lam.shape[1:], c.shape, error.shape)
     if dim not in (1, 2, 3):
-        raise NotImplementedError("Warp quadratic distance supports dimensions 1, 2, 3")
+        raise NotImplementedError("Native quadratic distance supports dimensions 1, 2, 3")
     batch = prod(shape)
     if not batch:
         return jnp.empty(shape, dtype)

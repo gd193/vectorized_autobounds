@@ -12,7 +12,6 @@ from mpmath import mp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial, matmul_by_point
-from jnp_bounds.primitives import catalog, dispatch
 from jnp_bounds.primitives.composition import working_coefficient_layout
 from jnp_bounds.primitives.registry import Algorithm, select_target
 from jnp_bounds.runtime import KernelSpec, assert_fp32_clean, audit_ptx, compile_cuda_ptx, invoke_kernel
@@ -29,7 +28,7 @@ from tests._primitive_references import EXP, SOFTPLUS, PrimitiveReference
 
 Platform = Literal["cpu", "cuda"]
 
-_BACKENDS = ("cpu", pytest.param("cuda", marks=pytest.mark.warp))
+_BACKENDS = ("cpu", pytest.param("cuda", marks=pytest.mark.cuda))
 _DTYPES = (np.float32, np.float64)
 _REFERENCES = (pytest.param(EXP, id="exp"), pytest.param(SOFTPLUS, id="softplus"))
 _CODECS = (pytest.param(Interval, id="endpoints"), pytest.param(MidpointRadius, id="midpoint_radius"))
@@ -63,30 +62,11 @@ def _poly_close(
         _close(a, b, dtype, budget=budget)
 
 
-def _warp_scalar(
-    primitive: str, center: jax.Array, region: Interval, degree: int
-) -> MixedIntervalPolynomial:
-    import warp as wp
-
-    from jnp_bounds.warp_kernels import build_enclosure_kernel
-
-    ordinal = getattr(next(iter(center.devices())), "local_hardware_id", None)
-    assert ordinal is not None
-    device = wp.get_device(f"cuda:{ordinal}")
-    dtype = wp.float32 if center.dtype == np.dtype(np.float32) else wp.float64
-    kernel = build_enclosure_kernel(primitive, dtype, degree, interval_representation=Interval)
-    inputs = [wp.array(np.asarray(x), dtype=dtype, device=device) for x in (center, *ia.endpoints(region))]
-    outputs = [wp.empty((n, center.size), dtype=dtype, device=device) for n in (degree, 1, 1)]
-    wp.launch(kernel, dim=center.size, inputs=inputs, outputs=outputs, device=device)
-    real, lo, hi = (jnp.asarray(value.numpy()) for value in outputs)
-    return MixedIntervalPolynomial(real, Interval(lo, hi), dim=1)
-
-
 @pytest.mark.parametrize("backend", _BACKENDS)
 @pytest.mark.parametrize("reference", _REFERENCES)
 @pytest.mark.parametrize("degree", (1, 2, 3))
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_scalar_enclosures_match_reference_and_warp(
+def test_scalar_enclosures_contain_reference(
     backend: Platform, reference: PrimitiveReference, degree: int, dtype: type[np.floating]
 ) -> None:
     with jax.enable_x64(True), jax.default_device(_device(backend)):
@@ -98,10 +78,6 @@ def test_scalar_enclosures_match_reference_and_warp(
             jnp.asarray([-1.5, 0.75, 1.5, 1.0, 3.125], dtype),
         )
         actual = scalar_enclosure(reference.name, center, region, degree=degree)
-        native = catalog.jax_enclosure(catalog.get(reference.name), degree, center.dtype)
-        _poly_close(actual, jax.vmap(native, out_axes=1)(center, region), budget=768)
-        if backend == "cuda":
-            _poly_close(actual, _warp_scalar(reference.name, center, region, degree), budget=256)
 
         check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
         real = np.asarray(actual.real_coeffs)
@@ -211,7 +187,7 @@ def _pointwise_reference(
     check.finish()
 
 
-_PARITY_CASES = (
+_COMPOSITION_CASES = (
     # (dim, degree, algorithm, dtype, codec, fixed_only, has_bias, has_range, requested)
     (1, 1, "generic", np.float32, Interval, False, False, False, True),
     (1, 1, "generic", np.float64, MidpointRadius, True, True, True, False),
@@ -236,9 +212,9 @@ _PARITY_CASES = (
 @pytest.mark.parametrize("reference", _REFERENCES)
 @pytest.mark.parametrize(
     "dim, degree, algorithm, dtype, codec, fixed_only, has_bias, has_range, requested",
-    _PARITY_CASES,
+    _COMPOSITION_CASES,
 )
-def test_compose_exp_and_softplus_all_algorithms_parity(
+def test_compose_exp_and_softplus_containment(
     backend: Platform,
     reference: PrimitiveReference,
     dim: int,
@@ -271,23 +247,6 @@ def test_compose_exp_and_softplus_all_algorithms_parity(
         assert (image is not None) == requested
         if image is not None:
             assert type(image) is codec and image.shape == inner.data_shape
-        if backend == "cuda":
-            from jnp_bounds.warp_kernels.api import compose_enclosure as warp_compose_enclosure
-
-            plan = dispatch.plan(
-                reference.name, inner, dispatch.Selection(degree, dim, algorithm, "warp"),
-                has_bias=has_bias,
-            )
-            expected, warp_image = warp_compose_enclosure(
-                plan, inner, region, bias=bias, supplied_range=supplied, return_value_range=requested
-            )
-            _poly_close(actual, expected, budget=768)
-            if requested:
-                assert image is not None and warp_image is not None
-                for a, b in zip(ia.endpoints(image), ia.endpoints(warp_image), strict=True):
-                    _close(a, b, np.dtype(dtype))
-            else:
-                assert warp_image is None
 
         biased = inner
         if bias is not None:
@@ -296,22 +255,6 @@ def test_compose_exp_and_softplus_all_algorithms_parity(
                 inner.interval_coeffs,
                 dim=dim,
             )
-        plan = dispatch.plan(reference.name, biased, dispatch.Selection(degree, dim, algorithm))
-        jax_reference, jax_image = plan.launch(biased, region, supplied, return_value_range=requested)
-        same_transfer = degree == 1 or (
-            algorithm == "specialized"
-            and ((degree == 2 and dim > 1) or (degree == 3 and dim == 1 and reference is SOFTPLUS))
-        )
-        if same_transfer:
-            _poly_close(actual, jax_reference, budget=768)
-        else:
-            _close(actual.real_coeffs, jax_reference.real_coeffs, np.dtype(dtype))
-        # Higher-degree generic JAX defers degree reduction, and the sharp
-        # implementations isolate stationary points differently.
-        if image is not None:
-            assert jax_image is not None
-            for a, b in zip(ia.endpoints(image), ia.endpoints(jax_image), strict=True):
-                _close(a, b, np.dtype(dtype), budget=768)
         _pointwise_reference(reference, biased, actual, region, supplied, image)
 
 
@@ -410,14 +353,6 @@ def test_prepared_dot_epilogue_trailing_and_nontrailing_axes(
 
         actual = contract(prepared)
         _poly_close(actual, contract(regular))
-        if backend == "cuda":
-            plan = dispatch.plan(
-                reference.name, inner, dispatch.Selection(2, 2, "specialized", "warp"),
-                has_bias=True, contraction=contraction,
-            )
-            expected, _ = plan.launch(inner, region, supplied, batched=True, bias=bias, return_value_range=True)
-            assert isinstance(expected, PreparedMatmulPolynomial)
-            _poly_close(actual, contract(expected))
 
 
 _EMBEDDED = """\

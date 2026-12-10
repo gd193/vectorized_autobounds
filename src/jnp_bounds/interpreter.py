@@ -53,7 +53,7 @@ def _location(graph, operation, context) -> str:
     source = operation.eqns[0].source_info if operation.eqns else "unknown source"
     return (
         f"{path}: {sources}({operands}), degree={selection.degree}, "
-        f"backend={selection.backend}, providers={selection.providers}; source={source}"
+        f"algorithm={selection.algorithm}, providers={selection.providers}; source={source}"
     )
 
 
@@ -261,7 +261,7 @@ def _evaluate(
                 if (
                     mapped
                     and any(not _point(value) for value in intermediates)
-                    and rules.supports_batched(binding, context.arithmetic)
+                    and binding is not None
                 ):
                     results = rules.apply(
                         operation,

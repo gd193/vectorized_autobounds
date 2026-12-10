@@ -129,30 +129,6 @@ def assert_dtype(arr, dtype, *, msg=""):
         raise AssertionError(f"{msg}dtype mismatch: actual {actual}, expected {expected}")
 
 
-def warp_plan(
-    inner,
-    *,
-    primitive,
-    algorithm,
-    degree=2,
-    params=(),
-    bias=None,
-    compute_dtype=None,
-):
-    """Resolve a plan for direct Warp adapter tests."""
-    from jnp_bounds.primitives import dispatch
-
-    selection = dispatch.Selection(degree, inner.dim, algorithm, "warp")
-    return dispatch.plan(
-        primitive,
-        inner,
-        selection,
-        params,
-        has_bias=bias is not None,
-        compute_dtype=compute_dtype,
-    )
-
-
 def polynomial(real, lower, upper, dim):
     import jax.numpy as jnp
 

@@ -1,0 +1,446 @@
+"""Contracts for native composition, specialization, and the XLA FFI boundary."""
+
+import ast
+import re
+import shutil
+import subprocess
+import sys
+from collections.abc import Iterator
+from inspect import signature
+from itertools import product
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from jnp_bounds.autobounds import taylor_bounds
+from jnp_bounds.primitives import dispatch, registry
+from jnp_bounds.primitives.composition import working_coefficient_layout
+from jnp_bounds.runtime import compose, roots, stages
+from jnp_bounds.runtime.compiler import compile_cuda_ptx
+from jnp_bounds.runtime.ffi import KernelSpec
+from jnp_bounds.runtime.ptx_audit import audit_ptx
+from jnp_bounds.types import Interval, MixedIntervalPolynomial
+
+_ROOT = Path(__file__).resolve().parents[2]
+_PACKAGE = _ROOT / "src/jnp_bounds"
+_INCLUDE = _PACKAGE / "native/include"
+_COMPOSITION = _INCLUDE / "jnp/composition"
+_FP32 = np.dtype(np.float32)
+_ALGORITHMS = {
+    "Generic",
+    "Path",
+    "MonotonePath",
+    "PathConvex",
+    "Cubic",
+    "SharpScalar",
+    "Centered",
+    "LogPath",
+    "Reciprocal",
+    "PositivePower",
+}
+_SQRT = (("exponent", 0.5), ("native", "sqrt"))
+_RAY_FLAGS = {
+    "lower_open": True,
+    "broadcast_direction": False,
+    "broadcast_side": False,
+    "broadcast_lo": False,
+    "broadcast_hi": False,
+    "broadcast_level": False,
+}
+
+
+@pytest.fixture
+def cpu_device() -> Iterator[None]:
+    with jax.default_device(jax.local_devices(backend="cpu")[0]):
+        yield
+
+
+@pytest.mark.no_required_axes
+def test_no_legacy_warp_or_jax_enclosures_references() -> None:
+    for package in ("warp_kernels", "jax_enclosures"):
+        assert not (_PACKAGE / package).exists(), package
+
+    legacy = re.compile(r"\b(?:warp_kernels|jax_enclosures)\b|\b(?:from|import)\s+warp\b")
+    source_files = [
+        path for path in sorted(_PACKAGE.rglob("*")) if path.suffix in {".py", ".hpp", ".cpp"}
+    ]
+    matches = [
+        f"{path.relative_to(_PACKAGE)}:{line_number}: {line.strip()}"
+        for path in source_files
+        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if legacy.search(line)
+    ]
+    assert not matches, "\n".join(matches)
+    for path in source_files:
+        if path.suffix == ".py":
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            assert not any(
+                isinstance(node, ast.alias) and node.name.partition(".")[0] == "warp"
+                for node in ast.walk(tree)
+            ), path.relative_to(_PACKAGE)
+
+
+def _without_cpp_comments(source: str) -> str:
+    return re.sub(r"/\*.*?\*/|//[^\n]*", " ", source, flags=re.DOTALL)
+
+
+@pytest.mark.no_required_axes
+def test_native_headers_are_freestanding_and_hygienic() -> None:
+    headers = sorted((_INCLUDE / "jnp").rglob("*.hpp"))
+    assert headers
+    includes: dict[Path, list[Path]] = {}
+    generic_layers = {"core", "math", "codecs", "algebra", "composition"}
+    include_root = _INCLUDE.resolve()
+
+    for path in headers:
+        header = path.relative_to(_INCLUDE)
+        source = path.read_text(encoding="utf-8")
+        assert source.partition("\n")[0] == "#pragma once", header
+        assert not re.search(r"\b(?:CUDA_CALLABLE|WP_FORCEINLINE)\b|\bwp\s*::", source), header
+
+        includes[header] = []
+        source = _without_cpp_comments(source.replace("\\\n", ""))
+        for directive in re.findall(r"^\s*#\s*(include(?:_next)?\b[^\n]*)", source, re.MULTILINE):
+            match = re.fullmatch(r'include\s*"(jnp/[^"]+)"\s*', directive)
+            assert match is not None, (header, directive)
+            dependency = Path(match[1])
+            resolved = (include_root / dependency).resolve()
+            assert resolved.is_relative_to(include_root) and resolved.is_file(), (
+                header,
+                dependency,
+            )
+            assert resolved == include_root / dependency, (header, dependency)
+            if header.parts[1] in generic_layers:
+                assert dependency.parts[:2] != ("jnp", "primitives"), (header, dependency)
+            includes[header].append(dependency)
+
+    visited: set[Path] = set()
+
+    def visit(header: Path, chain: tuple[Path, ...]) -> None:
+        assert header not in chain, " -> ".join(map(str, (*chain, header)))
+        if header in visited:
+            return
+        assert header in includes, f"Native dependency is outside the audited headers: {header}"
+        for dependency in includes[header]:
+            visit(dependency, (*chain, header))
+        visited.add(header)
+
+    for header in includes:
+        visit(header, ())
+
+
+@pytest.mark.no_required_axes
+def test_uniform_compose_interface_across_algorithms() -> None:
+    # Algorithms may specialize Dim or Deg, but every occurrence must agree.
+    contract = re.compile(
+        r"\bComposeResult\s*<\s*T\s*,\s*(?P<dim>Dim|[123])\s*,\s*(?P<deg>Deg|[123])\s*>"
+        r"\s+compose\s*\(\s*const\s+Enclosure\s*<\s*T\s*,\s*(?P=dim)\s*,\s*(?P=deg)\s*>"
+        r"\s*&\s*P\s*,\s*const\s+Box\s*<\s*T\s*,\s*(?P=dim)\s*>\s*&\s*X"
+        r"\s*,\s*Interval\s*<\s*T\s*>\s+Y\s*\)"
+    )
+    range_presence = re.compile(
+        r"\b(?:has_?(?:supplied_?)?range|range_?present|optional)\b"
+        r"|\bbool\s+\w*(?:range|supplied)\w*",
+        re.IGNORECASE,
+    )
+    wrapper = _without_cpp_comments((_COMPOSITION / "compose.hpp").read_text(encoding="utf-8"))
+    assert contract.search(wrapper)
+    assert not range_presence.search(wrapper)
+
+    algorithms = set()
+    for filename in ("generic.hpp", "path.hpp", "sharp.hpp", "centered.hpp"):
+        source = _without_cpp_comments((_COMPOSITION / filename).read_text(encoding="utf-8"))
+        assert not range_presence.search(source), filename
+        _, namespace, body = source.partition("namespace jnp::algo {")
+        assert namespace, filename
+        structs = re.split(r"^\s*struct\s+(\w+)\s*\{", body, flags=re.MULTILINE)
+        for name, definition in zip(structs[1::2], structs[2::2], strict=True):
+            assert name not in algorithms, (filename, name)
+            algorithms.add(name)
+            assert len(re.findall(r"\bcompose\s*\(", definition)) == 1, (filename, name)
+            assert contract.search(definition), (filename, name)
+    assert _ALGORITHMS <= algorithms
+
+
+@pytest.mark.no_required_axes
+@pytest.mark.parametrize(
+    "module",
+    (
+        "graph_optimizations.py",
+        "interpreter.py",
+        "runtime/ffi.py",
+        "runtime/compiler.py",
+        "runtime/stages.py",
+        "runtime/roots.py",
+        "primitives/dispatch.py",
+        "primitives/composition.py",
+    ),
+)
+def test_generic_code_is_primitive_blind(module: str) -> None:
+    primitive = re.compile(
+        r"(?<![a-z0-9])(?:softplus|swish|gelu|sigmoid|tanh|sin|cos|log|exp|ipow)(?![a-z0-9])",
+        re.IGNORECASE,
+    )
+    tree = ast.parse((_PACKAGE / module).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            spelling = node.value
+        elif isinstance(node, ast.Attribute):
+            spelling = node.attr
+        elif isinstance(node, (ast.alias, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            spelling = node.name
+        elif isinstance(node, ast.Name) and (module != "runtime/compiler.py" or node.id != "log"):
+            spelling = node.id
+        else:
+            continue
+        assert not primitive.search(spelling), (module, node.lineno, spelling)
+
+
+@pytest.mark.no_required_axes
+def test_minimal_algorithm_header_inclusion() -> None:
+    algorithms = set()
+    # Enumerate registrations, including non-default providers.
+    for spec in registry._providers.values():  # pyright: ignore[reportPrivateUsage]
+        witnesses: tuple[registry.Params, ...]
+        match spec.param_names:
+            case ():
+                witnesses = ((),)
+            case ("exponent",):
+                witnesses = ((("exponent", -1),), (("exponent", 3),))
+            case ("exponent", "native"):
+                witnesses = (
+                    _SQRT,
+                    (("exponent", -1.0), ("native", "pow")),
+                    (("exponent", -2.0), ("native", "pow")),
+                )
+            case _:
+                pytest.fail(f"Add parameter witnesses for {spec.primitive}/{spec.id}")
+
+        emitted = set()
+        for algorithm, dim, degree, params in product(
+            registry.ALGORITHMS, (1, 2, 3), (1, 2, 3), witnesses
+        ):
+            target = registry.select_target(
+                spec.primitive,
+                algorithm,
+                params,
+                dim=dim,
+                degree=degree,
+                dtype=_FP32,
+                provider=spec.id,
+            )
+            if target.algorithm_name in emitted:
+                continue
+            emitted.add(target.algorithm_name)
+            kernel = compose.emit_compose_kernel(
+                target,
+                dtype=_FP32,
+                dim=dim,
+                degree=degree,
+                stored=working_coefficient_layout(dim, degree),
+            )
+            header = f'#include "jnp/composition/{target.algo_header}"'
+            assert header in kernel.source, (spec.id, target.algorithm_name, header)
+            assert '"jnp/composition/compose.hpp"' not in kernel.source, spec.id
+        assert {"Generic", *(rule.algorithm_name for rule in spec.rules)} <= emitted, spec.id
+        algorithms.update(emitted)
+
+    assert _ALGORITHMS <= algorithms
+
+
+@pytest.mark.no_required_axes
+@pytest.mark.parametrize(
+    "emit, kwargs",
+    (
+        (compose.emit_compose_kernel, {"dim": 1, "degree": 2, "stored": (2, 1)}),
+        (
+            stages.emit_product_kernel,
+            {"dim": 1, "degree": 2, "stored_a": (2, 1), "stored_b": (2, 1)},
+        ),
+        (stages.emit_range_kernel, {"dim": 1, "degree": 2, "stored": (2, 1)}),
+        (roots.emit_ray_root_kernel, {"dim": 1, "degree": 2, "stored": (2, 1), **_RAY_FLAGS}),
+        (roots.emit_cubic_bound_kernel, {"steps": 6}),
+        (roots.emit_quadratic_distance_kernel, {"dim": 1, "steps": 24}),
+    ),
+)
+def test_kernel_cache_keys_are_canonical_and_batch_independent(emit, kwargs) -> None:
+    parameters = signature(emit).parameters
+    assert all("batch" not in name for name in parameters)
+    kwargs = dict(kwargs)
+    args = equivalent_args = ()
+    if emit is compose.emit_compose_kernel:
+        args = (registry.select_target("exp", "generic", (), dtype=np.float32, dim=1, degree=2),)
+        equivalent_args = (
+            registry.select_target("exp", "generic", (), dtype=jnp.float32, dim=1, degree=2),
+        )
+    elif "representation" in parameters:
+        kwargs["representation"] = Interval
+    equivalent = {
+        name: tuple(map(np.int64, value)) if isinstance(value, tuple) else value
+        for name, value in kwargs.items()
+    }
+    assert emit(*args, dtype=np.float32, **kwargs) is emit(
+        *equivalent_args, dtype=jnp.float32, **equivalent
+    )
+
+
+@pytest.mark.no_required_axes
+@pytest.mark.parametrize(
+    "interval_count, has_bias, has_range, return_value_range",
+    (
+        (0, False, False, False),
+        (1, False, False, False),
+        (0, True, False, False),
+        (0, False, True, False),
+        (0, False, False, True),
+        (1, True, True, True),
+    ),
+)
+def test_fixed_only_and_optional_ffi_active_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+    cpu_device: None,
+    interval_count: int,
+    has_bias: bool,
+    has_range: bool,
+    return_value_range: bool,
+) -> None:
+    real = jnp.array([[1.0, 1.5], [0.5, 0.25]], dtype=jnp.float32)
+    top = jnp.zeros((interval_count, 2), dtype=jnp.float32)
+    region = Interval(jnp.full((1,), -0.5, real.dtype), jnp.full((1,), 0.5, real.dtype))
+    inner = MixedIntervalPolynomial(real, Interval(top, top), dim=1)
+    bias = jnp.array([0.25, 0.5], dtype=real.dtype) if has_bias else None
+    supplied = Interval(real[0] - 0.25, real[0] + 0.25) if has_range else None
+    expected = [region.lower.reshape(1, 1), region.upper.reshape(1, 1), real]
+    if interval_count:
+        expected.extend((top, top))
+    if bias is not None:
+        expected.append(bias)
+    if supplied is not None:
+        expected.extend((supplied.lower, supplied.upper))
+
+    calls: list[KernelSpec] = []
+
+    def fake_invoke(spec: KernelSpec, inputs, result_shape_dtypes, **_):
+        calls.append(spec)
+        assert len(inputs) == len(expected)
+        for actual, wanted in zip(inputs, expected, strict=True):
+            np.testing.assert_array_equal(actual, wanted)
+        assert len(result_shape_dtypes) == (5 if return_value_range else 3)
+        return tuple(jnp.zeros(result.shape, result.dtype) for result in result_shape_dtypes)
+
+    monkeypatch.setattr(compose, "invoke_kernel", fake_invoke)
+    _, image = compose.compose_enclosure(
+        "exp", inner, region, supplied, degree=2, bias=bias, return_value_range=return_value_range
+    )
+    (kernel,) = calls
+    assert ("Interval<T>::unconstrained()" in kernel.source) is (not has_range)
+    assert (image is not None) is return_value_range
+
+
+@pytest.mark.no_required_axes
+def test_selection_and_plan_retire_degree_above_three(cpu_device: None) -> None:
+    assert not hasattr(dispatch.Selection(degree=2, dim=1, algorithm="generic"), "backend")
+    coeffs = jnp.array([1.0, 0.5], dtype=jnp.float32)
+    empty = jnp.empty((0,), dtype=coeffs.dtype)
+    inner = MixedIntervalPolynomial(coeffs, Interval(empty, empty), dim=1)
+    selection = dispatch.Selection(degree=4, dim=1, algorithm="generic")
+    with pytest.raises(NotImplementedError):
+        dispatch.plan("exp", inner, selection)
+    with pytest.raises(NotImplementedError):
+        taylor_bounds(jnp.exp, 4, composition_algorithm="generic", interval_representation="endpoints")
+
+
+def _fp32_kernel(name: str) -> KernelSpec:
+    if name in {"multiply_enclosures", "polynomial_range", "ray_envelope_roots"}:
+        dim = 2 if name == "multiply_enclosures" else 3
+        stored = working_coefficient_layout(dim, 3)
+        if name == "multiply_enclosures":
+            return stages.emit_product_kernel(
+                dtype=_FP32,
+                dim=dim,
+                degree=3,
+                stored_a=stored,
+                stored_b=stored,
+                representation=Interval,
+            )
+        if name == "polynomial_range":
+            return stages.emit_range_kernel(
+                dtype=_FP32, dim=dim, degree=3, stored=stored, representation=Interval
+            )
+        return roots.emit_ray_root_kernel(
+            dtype=_FP32,
+            dim=dim,
+            degree=3,
+            stored=stored,
+            representation=Interval,
+            **_RAY_FLAGS,
+        )
+    primitive = name.partition("/")[0]
+    dim = 2 if primitive == "pow" else 1
+    target = registry.select_target(
+        primitive,
+        "specialized",
+        _SQRT if primitive == "pow" else (),
+        dtype=_FP32,
+        dim=dim,
+        degree=2,
+        provider=name,
+    )
+    return compose.emit_compose_kernel(
+        target,
+        dtype=_FP32,
+        dim=dim,
+        degree=2,
+        stored=working_coefficient_layout(dim, 2),
+        has_bias=True,
+        range_axes=1,
+        return_value_range=True,
+    )
+
+
+@pytest.mark.no_required_axes
+@pytest.mark.parametrize(
+    "name",
+    (
+        "exp",
+        "softplus",
+        "swish/sharp",
+        "sin/sharp",
+        "log",
+        "pow",
+        "multiply_enclosures",
+        "polynomial_range",
+        "ray_envelope_roots",
+    ),
+)
+def test_fp32_ptx_clean_and_zero_spills_contract(name: str) -> None:
+    local_ptxas = Path(sys.executable).resolve().with_name("ptxas")
+    if not local_ptxas.is_file() and shutil.which("ptxas") is None:
+        pytest.skip("Offline spill audit requires ptxas")
+    kernel = _fp32_kernel(name)
+    try:
+        ptx = compile_cuda_ptx(
+            kernel.source,
+            compute_arch="compute_90",
+            fast_math=kernel.fast_math,
+            maxrregcount=kernel.maxrregcount,
+        )
+    except RuntimeError as error:
+        if str(error).startswith("Could not load CUDA NVRTC"):
+            pytest.skip(str(error))
+        raise
+    report = audit_ptx(ptx, arch="sm_90")
+    assert not report.f64_instructions, report.f64_instructions
+    assert report.spill_stores_bytes == report.spill_loads_bytes == 0, report
+
+
+@pytest.mark.no_required_axes
+def test_native_headers_typecheck() -> None:
+    if shutil.which("clang++") is None:
+        pytest.skip("Native typecheck requires clang++ on PATH")
+    if not (shutil.which("nvcc", path=str(Path(sys.executable).parent)) or shutil.which("nvcc")):
+        pytest.skip("Native typecheck requires nvcc in the Python bin directory or on PATH")
+    subprocess.run([sys.executable, _ROOT / "tools/check_native_cpp.py", "typecheck"], check=True)

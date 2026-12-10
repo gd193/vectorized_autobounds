@@ -1,4 +1,4 @@
-"""Uniform enclosure transfer rules and elemental backend adapters."""
+"""Uniform enclosure transfer rules and elemental composition adapters."""
 
 from __future__ import annotations
 
@@ -247,14 +247,6 @@ def _pushforward_rule(primitive, arithmetic, *, need_range=True):
         return (IntermediateEnclosure(poly, image),)
 
     return rule
-
-
-def supports_batched(
-    binding: bindings.Binding | None,
-    arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic,
-) -> bool:
-    """Whether the elemental backend accepts coefficient-major query batches."""
-    return binding is not None and arithmetic.composition_implementation == "warp"
 
 
 def apply(

@@ -10,9 +10,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
-KERNELS = ROOT / "src/jnp_bounds/warp_kernels"
 NATIVE = ROOT / "src/jnp_bounds/native"
 NATIVE_INCLUDE = NATIVE / "include"
+FFI_SOURCE = NATIVE / "ffi/jnp_ffi.cpp"
 HOST_WARNINGS = "-Wall -Wextra -Werror -Wpedantic -Wshadow".split()
 HEADER_WARNINGS = [
     *HOST_WARNINGS,
@@ -21,15 +21,6 @@ HEADER_WARNINGS = [
     "-Wsign-conversion",
     "-Wundef",
 ]
-WARP_INSTANTIATIONS = """
-template wp::vec2f jnp::sincos<false>(float);
-template wp::vec2f jnp::sincos<true>(float);
-template struct jnp::GateSearch<jnp::Swish>;
-template struct jnp::GateSearch<jnp::Gelu>;
-template struct jnp::PeriodicSearch<>;
-template wp::vec2f jnp::periodic<0>(float, float, float, float, float, float, float, float);
-template wp::vec2f jnp::periodic<1>(float, float, float, float, float, float, float, float);
-"""
 NATIVE_INSTANTIATIONS = """
 static_assert(jnp::same_as<jnp::make_index_sequence<3>, jnp::index_sequence<0, 1, 2>>);
 static_assert(jnp::FastDiv32::make(0).div(10) == 0);
@@ -64,34 +55,24 @@ def main() -> None:
     parser.add_argument("command", choices=("format", "format-check", "lint", "typecheck"))
     parser.add_argument("--clang-tidy", default=os.environ.get("CLANG_TIDY", "clang-tidy"))
     args = parser.parse_args()
-    warp_headers = sorted(KERNELS.glob("**/native/*.h"))
     native_headers = sorted((NATIVE_INCLUDE / "jnp").rglob("*.hpp"))
-    ffi_sources = sorted((NATIVE / "ffi").glob("*.cpp"))
-    if not warp_headers or not native_headers or not ffi_sources:
-        parser.error("expected Warp headers, freestanding headers, and native FFI sources")
+    if not native_headers or not FFI_SOURCE.is_file():
+        parser.error("expected freestanding headers and the native FFI bridge")
     if args.command.startswith("format"):
         flags = ["-i"] if args.command == "format" else ["--dry-run", "--Werror"]
         formatter = os.environ.get("CLANG_FORMAT", "clang-format")
-        subprocess.run(
-            [formatter, *flags, *warp_headers, *native_headers, *ffi_sources], check=True
-        )
+        subprocess.run([formatter, *flags, *native_headers, FFI_SOURCE], check=True)
         return
 
-    import warp
     from jax import ffi
 
-    warp_includes = ["-I", KERNELS, "-isystem", Path(warp.__file__).parent / "native"]
     native_includes = ["-I", NATIVE_INCLUDE]
     with TemporaryDirectory() as directory:
-        warp_source = Path(directory) / "warp_headers.cpp"
-        warp_source.write_text(
-            "#include <builtin.h>\n" + include_headers(warp_headers, KERNELS) + WARP_INSTANTIATIONS
-        )
         native_source = Path(directory) / "native_headers.cpp"
         native_source.write_text(
-            include_headers(native_headers, NATIVE_INCLUDE) + NATIVE_INSTANTIATIONS
+            include_headers(native_headers, NATIVE_INCLUDE) + NATIVE_INSTANTIATIONS,
+            encoding="utf-8",
         )
-        warp_flags = ["-x", "c++", "-std=c++17", *warp_includes, *HEADER_WARNINGS]
         native_flags = [
             "-x",
             "c++",
@@ -101,11 +82,7 @@ def main() -> None:
             *HEADER_WARNINGS,
         ]
         ffi_flags = ["-std=c++23", *native_includes, "-isystem", ffi.include_dir(), *HOST_WARNINGS]
-        host_sources = [
-            (warp_source, warp_flags),
-            (native_source, native_flags),
-            *((source, ffi_flags) for source in ffi_sources),
-        ]
+        host_sources = ((native_source, native_flags), (FFI_SOURCE, ffi_flags))
         if args.command == "lint":
             config = f"--config-file={ROOT / '.clang-tidy'}"
             for source, flags in host_sources:
@@ -127,12 +104,6 @@ def main() -> None:
             "-Werror=all-warnings -Xcompiler=-Werror"
         ).split()
         cuda = [nvcc, "-ccbin", clang, *cuda_flags]
-        # Warp's toolkit build requires CUDA vector and half types from the SDK.
-        warp_cuda_flags = ["-std=c++17", "-DWP_ENABLE_CUDA=1", "-include", "cuda_fp16.h"]
-        subprocess.run(
-            [*cuda, *warp_cuda_flags, *warp_includes, warp_source, "-o", os.devnull],
-            check=True,
-        )
         subprocess.run(
             [*cuda, "-std=c++23", *native_includes, native_source, "-o", os.devnull], check=True
         )

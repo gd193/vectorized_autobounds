@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from jnp_bounds.primitives import catalog
+from jnp_bounds.primitives import registry
 from tests._primitive_references import PRIMITIVES
 
 
@@ -78,10 +78,12 @@ def scalar_groups() -> list[ScalarGroup]:
     fractions = config["sampling"]["fractions"]
     if not {0, 1}.issubset(fractions) or any(not 0 <= f <= 1 for f in fractions):
         raise ValueError("Sampling fractions must lie in [0,1] and include both endpoints")
-    axes_keys = {"dtypes", "degrees", "backends", "midpoints", "widths", "center_fractions"}
+    axes_keys = {"dtypes", "degrees", "midpoints", "widths", "center_fractions"}
     groups, names = [], set()
     for profile in config["scalar"]:
         entry = config["scalar_defaults"] | profile
+        # The profile file supplies geometry. Native execution is uniform across profiles.
+        entry.pop("backends", None)
         # One primitive, or the same geometry for several: "name[primitive]" each.
         keys = set(entry) - axes_keys
         if keys not in ({"name", "primitive"}, {"name", "primitives"}) or (
@@ -101,44 +103,30 @@ def scalar_groups() -> list[ScalarGroup]:
             if profile["name"] in names:
                 raise ValueError(f"Duplicate scalar profile: {profile['name']}")
             names.add(profile["name"])
-            groups += _profile_groups(config, profile)
+            groups += _profile_groups(profile)
     named = {g.primitive for g in groups}
     if named != PRIMITIVES.keys():
         raise ValueError(f"Scalar profiles and references differ: {named ^ PRIMITIVES.keys()}")
     referenced = {ref.primitive for ref in PRIMITIVES.values()}
-    if referenced != catalog.primitives():
-        raise ValueError(f"Missing catalog coverage: {referenced ^ catalog.primitives()}")
-    for name, ref in PRIMITIVES.items():
-        provider = catalog.get(ref.primitive)
-        requested = {
-            ("jax" if g.backend == "jax_jit" else g.backend) for g in groups if g.primitive == name
-        }
-        if requested != provider.backends:
-            raise ValueError(
-                f"{name}: profiles request {requested}, provider has {provider.backends}"
-            )
-        if provider.jax is not None:
-            check_scalar_degrees(groups, name, "jax", provider.jax.enclosures)
+    if referenced != registry.primitives():
+        raise ValueError(f"Missing registry coverage: {referenced ^ registry.primitives()}")
+    for name in PRIMITIVES:
+        covered = {group.degree for group in groups if group.primitive == name}
+        if covered != {1, 2, 3}:
+            raise ValueError(f"{name}: scalar profiles cover degrees {covered}, expected 1–3")
     return groups
 
 
-def check_scalar_degrees(groups, name, backend, enclosures):
-    expected = {row.degree for row in enclosures if row.degree > 0}
-    covered = {g.degree for g in groups if g.primitive == name and g.backend.startswith(backend)}
-    if covered != expected:
-        raise ValueError(f"{name}: {backend} profiles cover {covered}, expected {expected}")
-
-
-def _profile_groups(config: dict, profile: dict) -> list[ScalarGroup]:
+def _profile_groups(profile: dict) -> list[ScalarGroup]:
     groups = []
     axes = [
         profile[key]
-        for key in ("dtypes", "degrees", "midpoints", "widths", "center_fractions", "backends")
+        for key in ("dtypes", "degrees", "midpoints", "widths", "center_fractions")
     ]
     if any(not isinstance(axis, list) or not axis for axis in axes):
         raise ValueError("Every scalar axis must be an explicit nonempty list")
-    if any(type(d) is not int or d < 1 for d in profile["degrees"]):
-        raise ValueError("Need positive integer degrees")
+    if any(type(d) is not int or d not in (1, 2, 3) for d in profile["degrees"]):
+        raise ValueError("Need integer degrees from one through three")
     for dtype in profile["dtypes"]:
         if dtype not in ("float32", "float64"):
             raise ValueError("Need float32/float64 inputs")
@@ -150,24 +138,18 @@ def _profile_groups(config: dict, profile: dict) -> list[ScalarGroup]:
         )
         for case in cases:
             case.inputs()  # Reject malformed geometry before any backend executes.
-        for degree, backend in product(profile["degrees"], profile["backends"]):
-            representations = config["executions"].get(backend)
-            if backend not in ("jax", "jax_jit", "warp") or not representations:
-                raise ValueError(f"Unknown backend or no representation: {backend}")
-            for representation in representations:
-                if representation not in ("endpoints", "midpoint_radius"):
-                    raise ValueError(f"Unknown interval representation {representation}")
-                if backend == "warp" and representation != "endpoints":
-                    raise ValueError("Standalone Warp enclosures expose endpoint storage")
-                groups.append(
-                    ScalarGroup(
-                        profile["name"],
-                        profile["primitive"],
-                        dtype,
-                        degree,
-                        backend,
-                        representation,
-                        cases,
-                    )
+        for degree, backend, representation in product(
+            profile["degrees"], ("cpu", "cuda"), ("endpoints", "midpoint_radius")
+        ):
+            groups.append(
+                ScalarGroup(
+                    profile["name"],
+                    profile["primitive"],
+                    dtype,
+                    degree,
+                    backend,
+                    representation,
+                    cases,
                 )
+            )
     return groups

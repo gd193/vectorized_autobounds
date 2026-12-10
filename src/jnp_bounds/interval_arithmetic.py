@@ -994,12 +994,6 @@ class _EndpointBackend:
     prepared_operand_type = EndpointMatmulOperand
     prepared_matmul = staticmethod(_prepared_endpoint_matmul)
 
-    @staticmethod
-    def warp_codec():
-        from .warp_kernels.common.io.intervals import ENDPOINT_CODEC
-
-        return ENDPOINT_CODEC
-
     from_endpoints = staticmethod(Interval)
 
     @staticmethod
@@ -1277,12 +1271,6 @@ class _MidpointRadiusBackend:
 
     prepared_operand_type = MidpointRadiusMatmulOperand
     prepared_matmul = staticmethod(_prepared_midrad_matmul)
-
-    @staticmethod
-    def warp_codec():
-        from .warp_kernels.common.io.intervals import MIDPOINT_RADIUS_CODEC
-
-        return MIDPOINT_RADIUS_CODEC
 
     from_endpoints = staticmethod(_midrad_from_endpoints)
     from_point = staticmethod(_midrad_point)

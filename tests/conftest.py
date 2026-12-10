@@ -48,7 +48,7 @@ def pytest_configure(config: pytest.Config) -> None:
     )
     config.addinivalue_line(
         "markers",
-        "warp: requires or executes Warp/CUDA kernels; included in the Warp gate",
+        "cuda: requires a CUDA GPU; included in the CUDA test gate",
     )
     config.addinivalue_line(
         "markers",
@@ -96,36 +96,28 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
     """Avoid importing modules excluded from backend-specific test gates.
 
     Marker deselection normally happens after module import, which is too late:
-    importing a Warp test can initialize CUDA. Module-level ``pytestmark`` is
+    importing a CUDA test can initialize the GPU. Module-level ``pytestmark`` is
     deliberately easy to detect before collection.
     """
     markexpr = config.option.markexpr.strip()
-    if markexpr == "not warp":
-        excluded_markers = ("warp",)
-    elif markexpr == "not warp and not mlp":
-        excluded_markers = ("warp", "mlp")
-    elif markexpr == "warp and not mlp":
+    if markexpr == "not cuda":
+        excluded_markers = ("cuda",)
+    elif markexpr == "not cuda and not mlp":
+        excluded_markers = ("cuda", "mlp")
+    elif markexpr == "cuda and not mlp":
         excluded_markers = ("mlp",)
     elif markexpr == "mlp":
-        excluded_markers = ("warp",)
+        excluded_markers = ("cuda",)
     else:
         return None
-    path = str(collection_path)
-    if not path.endswith(".py"):
+    if collection_path.suffix != ".py":
         return None
     try:
         source = collection_path.read_text(encoding="utf-8")
     except OSError:
         return None
     for marker in excluded_markers:
-        if f"pytestmark = pytest.mark.{marker}" in source:
-            return True
-        marker_list = re.search(
-            rf"pytestmark\s*=\s*\[[^\]]*pytest\.mark\.{marker}",
-            source,
-            re.DOTALL,
-        )
-        if marker_list is not None:
+        if re.search(rf"^pytestmark\s*=\s*(?:\[[^\]]*)?pytest\.mark\.{marker}\b", source, re.M):
             return True
     return None
 

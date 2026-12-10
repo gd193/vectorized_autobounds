@@ -20,6 +20,10 @@ template <Scalar T> struct SlopeExtremaParams {
 template <Scalar T>
 JNP_HD JNP_FORCEINLINE Interval<T> endpoint_rule(Interval<T> left, Interval<T> right,
                                                  bool increasing) {
+    if (math::isnan(left.lo) || math::isnan(left.hi) || math::isnan(right.lo) ||
+        math::isnan(right.hi)) {
+        return Interval<T>::nan();
+    }
     return increasing ? Interval<T>{left.lo, right.hi} : Interval<T>{right.lo, left.hi};
 }
 

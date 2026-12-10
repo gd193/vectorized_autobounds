@@ -802,7 +802,7 @@ def test_multiply_interval_polynomials_real_only_structural(
 
 def test_multiply_interval_polynomials_broadcasts_empty_blocks():
     """A constant times a data-shaped polynomial keeps the broadcast data shape,
-    also in coefficient blocks that are empty (Warp checks them at the FFI)."""
+    also in coefficient blocks that are empty."""
     empty = jnp.zeros((0,), jnp.float32)
     constant = MixedIntervalPolynomial(
         real_coeffs=jnp.asarray([2.0], jnp.float32), interval_coeffs=Interval(empty, empty), dim=1

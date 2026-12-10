@@ -1,4 +1,4 @@
-"""Warp composition groupings over the original planned operations."""
+"""Native composition groupings over the original planned operations."""
 
 from __future__ import annotations
 
@@ -185,8 +185,6 @@ def _candidate(
 def candidates(graph: Graph, context: Context) -> dict[int, tuple[Fusion, ...]]:
     """Find single-use adjacent spans, preferring the longest eligible lowering."""
     if not context.optimize:
-        return {}
-    if context.arithmetic.selection.backend == "jax":
         return {}
     operations = graph.operations
     uses = Counter(

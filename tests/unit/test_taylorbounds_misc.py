@@ -121,7 +121,7 @@ def test_batched_bounds_returns_and_static_pytree(dtype: Any, case: str) -> None
         return jnp.reshape(jnp.sum(x**0), (1,)) + params
 
     build = taylor_bounds(
-        forward, 2, composition_algorithm="generic", batched=True, composition_implementation="jax",
+        forward, 2, composition_algorithm="generic", batched=True,
         interval_representation="endpoints",
     )
     for run in (build, jax.jit(build)):
@@ -137,15 +137,29 @@ def test_batched_bounds_returns_and_static_pytree(dtype: Any, case: str) -> None
         expected = jax.vmap(forward, in_axes=(None, 0))(params, points)
         poly = rebuilt.polynomial_enclosure
         assert poly.dim == centers.shape[-1]
-        assert poly.real_coeffs.shape == (3 if case == "identity" else 1, *expected.shape)
-        assert poly.interval_coeffs.lower.shape == (0, *expected.shape)
-        assert poly.interval_coeffs.upper.shape == (0, *expected.shape)
+        if case == "collapse":
+            # Native composition emits the full working layout for x**0 with exact zero top intervals.
+            assert poly.real_coeffs.shape == (3, *expected.shape)
+            assert poly.interval_coeffs.lower.shape == (3, *expected.shape)
+            assert poly.interval_coeffs.upper.shape == (3, *expected.shape)
+            np.testing.assert_array_equal(poly.interval_coeffs.lower, 0)
+            np.testing.assert_array_equal(poly.interval_coeffs.upper, 0)
+        else:
+            assert poly.real_coeffs.shape == (3 if case == "identity" else 1, *expected.shape)
+            assert poly.interval_coeffs.lower.shape == (0, *expected.shape)
+            assert poly.interval_coeffs.upper.shape == (0, *expected.shape)
         assert all(leaf.dtype == dtype for leaf in leaves)
         for evaluate in (lambda b, x: b(x), jax.jit(lambda b, x: b(x))):
             result = evaluate(rebuilt, points)
-            assert not isinstance(result, Interval)
-            assert result.shape == expected.shape
-            np.testing.assert_array_equal(result, expected)
+            if case == "collapse":
+                assert isinstance(result, Interval)
+                assert result.lower.shape == expected.shape
+                np.testing.assert_array_equal(result.lower, expected)
+                np.testing.assert_array_equal(result.upper, expected)
+            else:
+                assert not isinstance(result, Interval)
+                assert result.shape == expected.shape
+                np.testing.assert_array_equal(result, expected)
 
 
 @pytest.mark.parametrize("batched", [False, True])
@@ -259,15 +273,14 @@ def test_batched_bounds_rejects_invalid_shapes(argument: str, shape: tuple[int, 
             bounds(invalid)
 
 
-def test_batched_bounds_rejects_unsupported_warp_degree_at_factory():
-    # A constant function must reject too, before any Warp code is needed.
-    with pytest.raises(ValueError, match="Coefficient-major Warp batching"):
+@pytest.mark.parametrize("batched", [False, True])
+def test_bounds_rejects_degree_four_at_factory(batched):
+    with pytest.raises(NotImplementedError, match="[Dd]egree"):
         taylor_bounds(
             lambda x: 1.0,
             4,
             composition_algorithm="generic",
-            batched=True,
-            composition_implementation="warp",
+            batched=batched,
             interval_representation="endpoints",
         )
 
@@ -298,7 +311,6 @@ def test_bounds_preserves_weak_input_type_when_tracing(batched: bool) -> None:
 @pytest.mark.parametrize(
     "settings",
     [
-        {"composition_implementation": "invalid"},
         {"composition_algorithm": "invalid"},
         {"composition_algorithm": 123},
     ],

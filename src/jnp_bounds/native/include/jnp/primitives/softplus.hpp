@@ -372,13 +372,14 @@ template <Scalar T> struct Softplus {
     template <int Deg> JNP_HD JNP_FORCEINLINE static Jet<T, Deg> native_jet(T c) {
         using Native = math::NativeJax<T>;
         Jet<T, Deg> result{};
-        const T p0 = native_value(c);
+        const T e = math::exp(-math::fabs(c));
+        const T p0 = Native::add(math::fmax(c, T(0)), math::log1p(e));
         result.coeffs[0] = p0;
         if constexpr (Deg >= 2) {
-            const T p1 = math::exp(Native::add(c, -p0));
+            const T p1 = Native::div(c >= T(0) ? T(1) : e, Native::add(e, T(1)));
             result.coeffs[1] = p1;
             if constexpr (Deg >= 3) {
-                result.coeffs[2] = Native::mul(Native::add(T(1), -p1), p1) / T(2);
+                result.coeffs[2] = Native::mul(Native::mul(p1, Native::add(T(1), -p1)), T(0.5));
             }
         }
         return result;

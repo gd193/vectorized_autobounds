@@ -8,13 +8,12 @@ version = "0.1.0"
 authors = [
   { name="Eric Volkmann", email="volkmann@ml.jku.at" },
 ]
-description = "Vectorized auto-differentiable Taylor enclosures (jax + warp)."
+description = "Vectorized auto-differentiable Taylor enclosures (JAX + C++23 XLA FFI)."
 requires-python = ">=3.14"
 dependencies = [
     "jax",
     "jaxtyping",
     "numpy",
-    "warp-lang",
 ]
 
 [project.optional-dependencies]
@@ -29,4 +28,4 @@ where = ["."]
 include = ["jnp_bounds*"]
 
 [tool.setuptools.package-data]
-"*" = ["native/*.h", "include/jnp/**/*.hpp", "ffi/*.cpp"]
+"*" = ["include/jnp/**/*.hpp", "ffi/*.cpp"]

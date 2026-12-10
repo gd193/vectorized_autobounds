@@ -1,12 +1,12 @@
 """Rigorous bounds test suite for bunny_softplus.eqx (fp32 + fp64).
 
-Exercises the general-purpose `taylor_bounds` composition implementations
-on a real Equinox MLP (3 -> 32 -> 32 -> 32 -> 1, softplus). Tests:
+Exercises native `taylor_bounds` composition on a real Equinox MLP
+(3 -> 32 -> 32 -> 32 -> 1, softplus). Tests:
 
   1. Self-consistency:   lo <= hi, finite, real(0) == f(x0), monotonicity
   2. Validity:           uniform 10k + 26 boundary + PGD adversarial samples
                          must satisfy lo <= y_mlp <= hi
-  3. Path parity:        use_warp=True == use_warp=False (per dtype)
+  3. Batching parity:    coefficient-major batching agrees with outer vmap
   4. Cross precision:    fp32 vs fp64 agree within fp32 floor
 
 Each precision runs in a subprocess with --worker {fp32,fp64}, so JAX's
@@ -37,8 +37,8 @@ _WORKER_DTYPE = None
 for i, a in enumerate(sys.argv):
     if a == "--worker":
         _WORKER_DTYPE = sys.argv[i + 1]
-if _WORKER_DTYPE == "fp64":
-    jax.config.update("jax_enable_x64", True)
+if _WORKER_DTYPE is not None:
+    jax.config.update("jax_enable_x64", _WORKER_DTYPE == "fp64")
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -165,31 +165,24 @@ def make_eval_at_delta(dim, max_degree, dtype):
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# Bound builder (JAX coefficient-major; Warp query-major)
+# Bound builder
 # ─────────────────────────────────────────────────────────────────────────
 
 
-def build_batched_bound_fn(f, max_degree, use_warp):
-    """Returns jit'd batched bound: (x0_b, tr_size_scalar) -> TaylorBounds."""
-    implementation = "warp" if use_warp else "jax"
-    per_sample = ab.taylor_bounds(
+def build_batched_bound_fn(f, max_degree, *, batched=True):
+    """Build the bound with native batching or an outer vmap."""
+    bound = ab.taylor_bounds(
         f,
         max_degree,
-        composition_implementation=implementation,
         composition_algorithm="specialized",
-        batched=not use_warp,
+        batched=batched,
         interval_representation="endpoints",
     )
-    if not use_warp:
-        return jax.jit(lambda x0, ts: per_sample(x0, trust_region_size=ts))
-    # vmap over x0 only; trust_region_size scalar shared across batch
-    batched = jax.jit(
-        jax.vmap(
-            lambda x0, ts: per_sample(x0, trust_region_size=ts),
-            in_axes=(0, None),
-        )
-    )
-    return batched
+
+    def build(x0, ts):
+        return bound(x0, trust_region_size=ts)
+
+    return jax.jit(build if batched else jax.vmap(build, in_axes=(0, None)))
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -240,7 +233,6 @@ def adversarial_pgd(
     n_restarts=64,
     n_steps=32,
     seed=0,
-    coefficient_query_axis=0,
 ):
     """PGD that maximises violation. side='upper' -> max(f - hi); 'lower' -> max(lo - f)."""
     n_x0 = x0_b.shape[0]
@@ -262,7 +254,7 @@ def adversarial_pgd(
     # vmap over restart axis (inner), then x0 axis (outer)
     grad_fn = jax.grad(loss_for_one, argnums=4)
     grad_v_restarts = jax.vmap(grad_fn, in_axes=(None, None, None, None, 0))
-    grad_v_x0 = jax.jit(jax.vmap(grad_v_restarts, in_axes=(coefficient_query_axis,) * 3 + (0, 0)))
+    grad_v_x0 = jax.jit(jax.vmap(grad_v_restarts, in_axes=(1, 1, 1, 0, 0)))
 
     lr = jnp.asarray(radius / 8.0, dtype=dtype)
     for _ in range(n_steps):
@@ -299,18 +291,17 @@ def violation_stats(f_v, eval_v, real_b, lo_b, hi_b, x0_b, delta_b, tol):
     )
 
 
-def run_validity(label, f, max_degree, use_warp, dtype, x0_b, radius, n_uniform=10_000, seed=0):
-    coefficient_query_axis = 0 if use_warp else 1
+def run_validity(label, f, max_degree, dtype, x0_b, radius, n_uniform=10_000, seed=0):
     eval_at_delta = make_eval_at_delta(3, max_degree, dtype)
     eval_v_samples = jax.vmap(eval_at_delta, in_axes=(None, None, None, 0))
-    eval_v_x0 = jax.jit(jax.vmap(eval_v_samples, in_axes=(coefficient_query_axis,) * 3 + (0,)))
+    eval_v_x0 = jax.jit(jax.vmap(eval_v_samples, in_axes=(1, 1, 1, 0)))
 
     # build bound
-    bound_b = build_batched_bound_fn(f, max_degree, use_warp)
+    bound_b = build_batched_bound_fn(f, max_degree)
     ts = jnp.asarray(2 * radius, dtype=dtype)
     bounds = bound_b(x0_b, ts)
     enc = bounds.polynomial_enclosure
-    real_b = enc.real_coeffs  # JAX: (C, B, 1); Warp: (B, C, 1).
+    real_b = enc.real_coeffs  # (coefficients, queries, outputs)
     lo_b = enc.interval_coeffs.lower
     hi_b = enc.interval_coeffs.upper
 
@@ -360,7 +351,6 @@ def run_validity(label, f, max_degree, use_warp, dtype, x0_b, radius, n_uniform=
             dtype,
             side,
             seed=seed + (1 if side == "upper" else 2),
-            coefficient_query_axis=coefficient_query_axis,
         )
         mb, ma, nv, rb, ra = violation_stats(f_v, eval_v_x0, real_b, lo_b, hi_b, x0_b, d_adv, tol)
         mb_a = max(mb_a, mb)
@@ -387,12 +377,11 @@ def run_validity(label, f, max_degree, use_warp, dtype, x0_b, radius, n_uniform=
 # ─────────────────────────────────────────────────────────────────────────
 
 
-def run_self_consistency(label, f, max_degree, use_warp, dtype, x0_b, radii):
+def run_self_consistency(label, f, max_degree, dtype, x0_b, radii):
     """Per-(dtype, deg) cell, looped over radii to check monotonicity."""
-    bound_b = build_batched_bound_fn(f, max_degree, use_warp)
+    bound_b = build_batched_bound_fn(f, max_degree)
     eval_at_delta = make_eval_at_delta(3, max_degree, dtype)
-    coefficient_query_axis = 0 if use_warp else 1
-    eval_v = jax.vmap(eval_at_delta, in_axes=(coefficient_query_axis,) * 3 + (None,))
+    eval_v = jax.vmap(eval_at_delta, in_axes=(1, 1, 1, None))
 
     ok = True
     width_at_corner = []
@@ -455,35 +444,28 @@ def run_self_consistency(label, f, max_degree, use_warp, dtype, x0_b, radii):
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# Path parity: use_warp=True vs use_warp=False
+# Batching parity
 # ─────────────────────────────────────────────────────────────────────────
 
 
-def run_path_parity(label, f, max_degree, dtype, x0_b, radius):
+def run_batching_parity(label, f, max_degree, dtype, x0_b, radius):
     ts = jnp.asarray(2 * radius, dtype=dtype)
-    b_warp = build_batched_bound_fn(f, max_degree, use_warp=True)(x0_b, ts)
-    b_pure = build_batched_bound_fn(f, max_degree, use_warp=False)(x0_b, ts)
+    batched = build_batched_bound_fn(f, max_degree)(x0_b, ts).polynomial_enclosure
+    build_mapped = build_batched_bound_fn(f, max_degree, batched=False)
+    mapped = build_mapped(x0_b, ts).polynomial_enclosure
 
-    def diffs(a, b):
-        # Align query-major coefficients from outer Warp vmap to coefficient-major JAX.
-        return float(jnp.max(jnp.abs(jnp.moveaxis(a, 0, 1) - b)))
+    def diffs(query_major, coefficient_major):
+        return float(jnp.max(jnp.abs(jnp.moveaxis(query_major, 0, 1) - coefficient_major)))
 
-    d_real = diffs(b_warp.polynomial_enclosure.real_coeffs, b_pure.polynomial_enclosure.real_coeffs)
-    d_lo = diffs(
-        b_warp.polynomial_enclosure.interval_coeffs.lower,
-        b_pure.polynomial_enclosure.interval_coeffs.lower,
-    )
-    d_hi = diffs(
-        b_warp.polynomial_enclosure.interval_coeffs.upper,
-        b_pure.polynomial_enclosure.interval_coeffs.upper,
-    )
+    d_real = diffs(mapped.real_coeffs, batched.real_coeffs)
+    d_lo = diffs(mapped.interval_coeffs.lower, batched.interval_coeffs.lower)
+    d_hi = diffs(mapped.interval_coeffs.upper, batched.interval_coeffs.upper)
 
     # Same logic as validity: scale tolerance to coefficient magnitude.
-    # Both paths should agree within fp32 / fp64 round-off.
     max_coeff = float(
         jnp.maximum(
-            jnp.max(jnp.abs(b_warp.polynomial_enclosure.interval_coeffs.lower)),
-            jnp.max(jnp.abs(b_warp.polynomial_enclosure.interval_coeffs.upper)),
+            jnp.max(jnp.abs(batched.interval_coeffs.lower)),
+            jnp.max(jnp.abs(batched.interval_coeffs.upper)),
         )
     )
     if dtype == jnp.float32:
@@ -529,35 +511,23 @@ def run_worker(args):
     print(f"[{_WORKER_DTYPE}] model layers: {layer_shapes}")
     print(f"[{_WORKER_DTYPE}] x0 batch: {x0_b.shape}, x0[0]={np.asarray(x0_b[0])}")
 
-    warp_modes = [False] if args.skip_warp else [False, True]
-
-    # ── Test 1: self-consistency ─────────────────────────────────────────
     print(f"\n=== [{_WORKER_DTYPE}] TEST 1: self-consistency ===")
     for deg in degs:
-        for uw in warp_modes:
-            lbl = f"deg={deg} use_warp={uw}"
-            ok = run_self_consistency(lbl, fwd, deg, uw, dt, x0_b, radii)
-            if not ok:
-                fail_count += 1
+        if not run_self_consistency(f"deg={deg}", fwd, deg, dt, x0_b, radii):
+            fail_count += 1
 
-    # ── Test 2: validity ─────────────────────────────────────────────────
     print(f"\n=== [{_WORKER_DTYPE}] TEST 2: validity ===")
     for deg in degs:
         for r in radii:
-            for uw in warp_modes:
-                lbl = f"deg={deg} r={r} use_warp={uw}"
-                nv = run_validity(lbl, fwd, deg, uw, dt, x0_b, r, n_uniform=n_uniform)
-                if nv > 0:
-                    fail_count += 1
+            label = f"deg={deg} r={r}"
+            if run_validity(label, fwd, deg, dt, x0_b, r, n_uniform=n_uniform) > 0:
+                fail_count += 1
 
-    # ── Test 3: path parity ──────────────────────────────────────────────
-    if not args.skip_warp:
-        print(f"\n=== [{_WORKER_DTYPE}] TEST 3: warp-vs-pure-JAX parity ===")
-        for deg in degs:
-            for r in radii:
-                lbl = f"deg={deg} r={r}"
-                if not run_path_parity(lbl, fwd, deg, dt, x0_b, r):
-                    fail_count += 1
+    print(f"\n=== [{_WORKER_DTYPE}] TEST 3: batching parity ===")
+    for deg in degs:
+        for r in radii:
+            if not run_batching_parity(f"deg={deg} r={r}", fwd, deg, dt, x0_b, r):
+                fail_count += 1
 
     # ── Dump bounds + x0 for cross-precision orchestrator pass ──────────
     if args.dump_dir:
@@ -566,7 +536,7 @@ def run_worker(args):
         for deg in degs:
             for r in radii:
                 ts = jnp.asarray(2 * r, dtype=dt)
-                bound_b = build_batched_bound_fn(fwd, deg, use_warp=True)
+                bound_b = build_batched_bound_fn(fwd, deg)
                 bnd = bound_b(x0_b, ts)
                 enc = bnd.polynomial_enclosure
                 dump["bounds"][(deg, r)] = {
@@ -599,8 +569,6 @@ def run_orchestrator(args):
         cmd = [sys.executable, sys.argv[0], "--worker", dt, "--dump-dir", dump_dir]
         if args.quick:
             cmd.append("--quick")
-        if args.skip_warp:
-            cmd.append("--skip-warp")
         cmd += ["--n-uniform", str(args.n_uniform), "--n-x0", str(args.n_x0)]
         print(f"\n>>> Spawning worker: {' '.join(cmd)}")
         rc = subprocess.run(cmd, env=os.environ.copy(), check=False).returncode
@@ -609,7 +577,7 @@ def run_orchestrator(args):
             fail += 1
 
     # Cross-precision comparison from dumps
-    if not args.skip_fp64 and not args.skip_warp:
+    if not args.skip_fp64:
         print("\n=== TEST 4: fp32 vs fp64 cross-precision ===")
         with open(os.path.join(dump_dir, "fp32.pkl"), "rb") as fp:
             d32 = pickle.load(fp)
@@ -661,7 +629,6 @@ def main():
     parser.add_argument("--n-uniform", type=int, default=10_000)
     parser.add_argument("--n-x0", type=int, default=16)
     parser.add_argument("--skip-fp64", action="store_true")
-    parser.add_argument("--skip-warp", action="store_true")
     parser.add_argument("--worker", choices=["fp32", "fp64"], default=None)
     parser.add_argument("--dump-dir", default=None)
     args = parser.parse_args()
@@ -674,7 +641,7 @@ def main():
 
 import pytest
 
-pytestmark = pytest.mark.warp
+pytestmark = pytest.mark.cuda
 
 
 @pytest.mark.slow
@@ -685,7 +652,7 @@ def test_bunny_softplus_bounds_orchestrated():
     configuration. Each worker runs:
       1. Self-consistency (lo<=hi, finite, real(0)==f(x0), monotone width)
       2. Validity sweep (10k uniform + 26 boundary + 2x16x64 PGD samples)
-      3. Path parity (use_warp=True == use_warp=False)
+      3. Batching parity (native batching and outer vmap)
     Then a cross-precision pass compares fp32 vs fp64 dumps.
 
     The orchestrator returns 0 on success and nonzero on any FAIL row;

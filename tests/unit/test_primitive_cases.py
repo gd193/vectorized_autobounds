@@ -26,9 +26,15 @@ def test_profiles_expand_to_unique_explicit_groups():
     fractions = settings()["sampling"]["fractions"]
     assert 0 in fractions and 1 in fractions
     assert all(0 <= f <= 1 for f in fractions)
+    assert {(group.backend, group.representation) for group in groups} == {
+        ("cpu", "endpoints"),
+        ("cpu", "midpoint_radius"),
+        ("cuda", "endpoints"),
+        ("cuda", "midpoint_radius"),
+    }
     for group in groups:
         assert group.dtype in ("float32", "float64")
-        assert group.backend != "warp" or group.representation == "endpoints"
+        assert group.degree in (1, 2, 3)
         assert len(set(group.labels())) == len(group.cases)
         centers, lower, upper = group.inputs()
         assert centers.dtype == np.dtype(group.dtype) and np.all(lower <= upper)

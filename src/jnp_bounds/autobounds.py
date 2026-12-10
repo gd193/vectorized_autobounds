@@ -30,7 +30,7 @@ from jnp_bounds import (
     tracing,
 )
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.primitives import bindings, catalog, dispatch
+from jnp_bounds.primitives import bindings, dispatch, registry
 from jnp_bounds.types import (
     IntermediateEnclosure,
     Interval,
@@ -113,7 +113,6 @@ def taylor_bounds(
     composition_algorithm: dispatch.Algorithm,
     precision_mode: str | None = None,
     trace_hook: Callable[..., None] | None = None,
-    composition_implementation: dispatch.Backend | None = None,
     batched: bool = False,
     interval_representation: Literal["endpoints", "midpoint_radius"],
     providers: Mapping[str, str] | None = None,
@@ -139,10 +138,9 @@ def taylor_bounds(
         ``params`` to reuse the representation's point-weight operands. Prepare
         outside JIT and rebuild when parameters change.
       max_degree: the maximum degree TaylorEnclosure for the returned function
-      precision_mode: only meaningful for Warp implementations. One of:
+      precision_mode: storage and compute dtype for native enclosure arithmetic. One of:
 
-        * ``None`` (default): compute_dtype matches storage dtype — current
-          behaviour. Works for fp32 or fp64 input.
+        * ``None`` (default): use the operand dtype, fp32 or fp64.
         * ``"fp32"``: storage = fp32, compute = fp32. Errors on fp64 input.
         * ``"fp64"``: storage = fp64, compute = fp64. Errors on fp32 input.
 
@@ -160,19 +158,16 @@ def taylor_bounds(
         ``"generic"`` uses generic polynomial composition for every primitive.
         ``"specialized"`` selects registered primitive-specific transfers.
         Missing specializations use generic composition where supported.
-        Warp never falls back to JAX for an unsupported provider or layout.
-      composition_implementation: backend for the selected algorithm:
-        ``"jax"`` or ``"warp"``.
       batched: interpret independent queries with centers shaped ``[B, D]``.
         Coefficients stay ``[C, B, *output_shape]`` throughout the walk; parameters
         are shared. Regions match centers; widths may be scalar, ``[B, 1]``,
         or ``[B, D]``. The returned bound evaluates one point per query.
-        Supported by JAX and optimized Warp Softplus composition.
+        Native composition supports these batches on CPU and CUDA.
 
       interval_representation: Required storage choice, "endpoints" or "midpoint_radius".
         An explicit trust region must use the chosen representation.
       providers: primitive -> provider id for every primitive in this bound;
-        primitives left out use their default provider (``primitives.catalog``).
+        primitives left out use their default provider (``primitives.registry``).
       optimize: enable graph fusion independently of diagnostic observation.
 
     Returns:
@@ -192,14 +187,13 @@ def taylor_bounds(
       when comparing the two parameter-passing forms.
     """
     interval_type = _interval_type(interval_representation)
-    if max_degree < 0:
-        raise ValueError(max_degree)
+    if max_degree < 1:
+        raise ValueError("max_degree must be positive")
+    if max_degree > 3:
+        raise NotImplementedError("Degrees above 3 are not supported")
 
-    if batched:
-        dispatch.validate_batched_degree(composition_implementation, max_degree)
-    providers = catalog.providers(providers)
-
-    registry = bindings.snapshot()
+    selected_providers = registry.providers(providers)
+    graph_registry = bindings.snapshot()
     capture = jax.make_jaxpr(f, return_shape=True)
 
     def bound_fun(
@@ -265,21 +259,18 @@ def taylor_bounds(
                 region,
                 precision_mode=precision_mode,
                 composition_algorithm=composition_algorithm,
-                composition_implementation=composition_implementation,
-                providers=providers,
+                providers=selected_providers,
             )
 
         # Validate configuration even when the graph returns an input or constant.
         base_arithmetic = make_arithmetic(trust_region[0] if batched else trust_region)
-        if max_degree == 0:
-            raise NotImplementedError("max_degree=0 not implemented yet")
         query_spec = jax.ShapeDtypeStruct(
             x0.shape[1:] if batched else x0.shape,
             x0.dtype,
             weak_type=getattr(x0, "weak_type", False),
         )
         closed_jaxpr, output_spec = capture(*f_param_args, query_spec)
-        graph = tracing.plan(closed_jaxpr, registry)
+        graph = tracing.plan(closed_jaxpr, graph_registry)
         flat_param_leaves = jax.tree.leaves(f_param_args)
         inputs = tuple(
             interpreter.Value(
@@ -309,7 +300,7 @@ def taylor_bounds(
             arithmetic=base_arithmetic,
             make_arithmetic=make_arithmetic,
             region=trust_region,
-            registry=registry,
+            registry=graph_registry,
             batched=batched,
             optimize=optimize,
             trace_hook=trace_hook,

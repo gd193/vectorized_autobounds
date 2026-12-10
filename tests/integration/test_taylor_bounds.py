@@ -17,11 +17,6 @@ from tests._primitive_references import PRIMITIVES
 
 jax.config.update("jax_enable_x64", True)
 
-_BACKENDS = [
-    "jax",
-    pytest.param("warp", marks=pytest.mark.warp),
-]
-
 
 @pytest.mark.parametrize("spelling", ["division", "reciprocal", "integer_pow", "float_pow"])
 def test_public_reciprocal_spellings_and_native_coefficients(spelling):
@@ -37,8 +32,6 @@ def test_public_reciprocal_spellings_and_native_coefficients(spelling):
     bound_fn = ab.taylor_bounds(forward, degree, composition_algorithm="specialized", interval_representation="endpoints")
     build = lambda center: bound_fn(center, trust_region_size=dtype(0.5))
     build = jax.jit(build)
-    # Composition uses compiled native JAX even for an eager caller.
-    # Eager f64 float pow can differ by one ULP at the center.
     reference = jax.jit(forward)
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
     for center in (-1.25, 1.25):
@@ -62,46 +55,36 @@ def test_public_reciprocal_spellings_and_native_coefficients(spelling):
     check.finish()
 
 
-@pytest.mark.warp
 @pytest.mark.parametrize("degree", [2, 3])
 def test_float_pow_fixed_matches_compiled_native_at_reciprocal_centers(degree):
-    if jax.default_backend() != "gpu":
-        pytest.skip("Warp JAX FFI requires CUDA")
-
     def forward(x):
         return x**-1.0
 
-    def builder(backend):
-        bounds = ab.taylor_bounds(
-            forward,
-            degree,
-            composition_algorithm="specialized",
-            composition_implementation=backend,
-            interval_representation="endpoints",
-        )
-        return lambda x: bounds(x, trust_region_size=jnp.float64(0.5))
+    bounds = ab.taylor_bounds(
+        forward,
+        degree,
+        composition_algorithm="specialized",
+        interval_representation="endpoints",
+    )
 
-    eager = builder("jax")
-    compiled = jax.jit(eager)
-    warp = builder("warp")
+    def build(x):
+        return bounds(x, trust_region_size=jnp.float64(0.5))
+
+    compiled = jax.jit(build)
     reference = jax.jit(forward)
     for center in (-1.25, 1.25):
         x = jnp.asarray([center], jnp.float64)
-        fixed = np.asarray(eager(x).polynomial_enclosure.real_coeffs)
+        fixed = np.asarray(build(x).polynomial_enclosure.real_coeffs)
         np.testing.assert_array_equal(fixed[0], reference(x))
-        for build in (compiled, warp):
-            other = np.asarray(build(x).polynomial_enclosure.real_coeffs)
-            np.testing.assert_array_equal(other.view(np.uint64), fixed.view(np.uint64))
+        other = np.asarray(compiled(x).polynomial_enclosure.real_coeffs)
+        np.testing.assert_array_equal(other.view(np.uint64), fixed.view(np.uint64))
 
 
-@pytest.mark.parametrize("implementation", _BACKENDS)
 @pytest.mark.parametrize(
     "dtype,dim,shared_region", [(jnp.float32, 2, False), (jnp.float64, 3, True)]
 )
-def test_specialized_reciprocal_public_query_batches(dtype, implementation, dim, shared_region):
+def test_specialized_reciprocal_public_query_batches(dtype, dim, shared_region):
     """Per-query regions broadcast independently across three output features."""
-    if implementation != "jax" and jax.default_backend() != "gpu":
-        pytest.skip("Warp JAX FFI requires CUDA")
     shifts = jnp.asarray([0, 0.25, 0.5], dtype)
     weights = jnp.arange(1, dim + 1, dtype=dtype) / (dim * (dim + 1) / 2)
     forward = lambda x: 1 / ((x @ weights)[..., None] + shifts)
@@ -113,7 +96,6 @@ def test_specialized_reciprocal_public_query_batches(dtype, implementation, dim,
         2,
         batched=True,
         composition_algorithm="specialized",
-        composition_implementation=implementation,
         interval_representation="endpoints",
     )
     bound = jax.jit(lambda c, w: build(c, trust_region_size=w))(centers, widths)
@@ -138,7 +120,7 @@ def test_specialized_reciprocal_public_query_batches(dtype, implementation, dim,
             lower,
             upper,
             jax.jit(forward)(points),
-            msg=f"{implementation} {dtype} query batches fraction={fraction}",
+            msg=f"{dtype} query batches fraction={fraction}",
         )
     check.finish()
 
@@ -146,7 +128,6 @@ def test_specialized_reciprocal_public_query_batches(dtype, implementation, dim,
 @pytest.mark.parametrize(
     "dtype,width,batched,compiled,representation",
     [
-
         (jnp.float64, 3, True, False, "midpoint_radius"),
         (jnp.float32, 3, False, True, "endpoints"),
     ],
@@ -234,37 +215,37 @@ def test_scalar_nonlinearity_after_reduction(degree, dtype, representation):
 
 
 def binding_cases():
-    # Prefer the lowest declared degree for each spelling and JAX when available.
+    # Prefer the lowest declared degree for each spelling.
     cheapest = {}
-    for g in sorted(scalar_groups(), key=lambda g: (g.degree, g.backend == "warp", g.dtype)):
+    for g in sorted(scalar_groups(), key=lambda g: (g.degree, g.dtype)):
         cheapest.setdefault(g.primitive, g)
     for name, group in cheapest.items():
-        yield pytest.param(
-            group, id=name, marks=pytest.mark.warp if group.backend == "warp" else ()
-        )
+        yield pytest.param(group, id=name)
 
 
 @pytest.mark.parametrize("group", binding_cases())
 def test_public_primitive_binding(group, monkeypatch):
     """Each spelling must reach the expected provider with its static parameters."""
-    from jnp_bounds.primitives import dispatch
+    from jnp_bounds.primitives import dispatch, registry
 
     spec = PRIMITIVES[group.primitive]
+    assert spec.primitive is not None
+    expected = registry.select_target(
+        spec.primitive, "generic", spec.params, dim=1, degree=group.degree, dtype=group.dtype
+    )
     planned = []
     original = dispatch.plan
 
-    def record(primitive, *args, **kwargs):
-        plan = original(primitive, *args, **kwargs)
-        planned.append((primitive, plan.composition.params))
+    def record(primitive, inner, selection, params=(), **kwargs):
+        plan = original(primitive, inner, selection, params, **kwargs)
+        planned.append((plan.target, tuple(sorted(params))))
         return plan
 
     monkeypatch.setattr(dispatch, "plan", record)
-    backend = "warp" if group.backend == "warp" else "jax"
     build = ab.taylor_bounds(
         spec.native,
         group.degree,
         composition_algorithm="generic",
-        composition_implementation=backend,
         interval_representation="endpoints",
     )
     coefficients = jax.eval_shape(
@@ -274,7 +255,7 @@ def test_public_primitive_binding(group, monkeypatch):
         jax.ShapeDtypeStruct((1,), group.dtype),
         jax.ShapeDtypeStruct((), group.dtype),
     )
-    assert (spec.primitive, tuple(sorted(spec.params))) in planned
+    assert (expected, tuple(sorted(spec.params))) in planned
     assert coefficients.shape == (group.degree, 1) and coefficients.dtype == np.dtype(group.dtype)
 
 
@@ -296,7 +277,6 @@ def test_pow_bindings_fix_exponent_and_native_chain():
             bindings.pow_binding(rejected)
 
 
-@pytest.mark.parametrize("implementation", [pytest.param("warp", marks=pytest.mark.warp), "jax"])
 @pytest.mark.parametrize(
     "forward,centers",
     [
@@ -307,7 +287,7 @@ def test_pow_bindings_fix_exponent_and_native_chain():
     ],
     ids=["square", "negative", "large_positive", "large_negative"],
 )
-def test_ipow_nested_query_batch_dispatch(implementation, forward, centers):
+def test_ipow_nested_query_batch_dispatch(forward, centers):
     dtype = jnp.float32
     points = jnp.asarray(centers, dtype)[:, None]
     width = jnp.asarray([[0.25], [0.5]], dtype)
@@ -317,7 +297,6 @@ def test_ipow_nested_query_batch_dispatch(implementation, forward, centers):
         2,
         batched=True,
         composition_algorithm="specialized",
-        composition_implementation=implementation,
         interval_representation="endpoints",
     )
     bound = jax.jit(lambda x, size: build(x, trust_region_size=size))(points, width)
@@ -328,22 +307,18 @@ def test_ipow_nested_query_batch_dispatch(implementation, forward, centers):
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
     for t in (-0.5, 0.0, 0.5):
         x = points + dtype(t) * width
-        check.observe(*ia.endpoints(bound(x)), wrapped(x), msg=f"{implementation} t={t}")
+        check.observe(*ia.endpoints(bound(x)), wrapped(x), msg=f"t={t}")
     check.finish()
 
 
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_ipow_higher_degree_jax(dtype):
-    x0 = jnp.array([1.0], dtype=dtype)
-    build = ab.taylor_bounds(
-        lambda x: x**5, 4, composition_algorithm="generic", composition_implementation="jax",
-        interval_representation="endpoints",
-    )
-    bound = build(x0, trust_region_size=jnp.array(0.5, dtype=x0.dtype))
-    check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
-    for x in (x0 - 0.25, x0, x0 + 0.25):
-        check.observe(*ia.endpoints(bound(x)), x**5, msg="degree-four ipow")
-    check.finish()
+def test_ipow_rejects_degree_above_three():
+    with pytest.raises(NotImplementedError, match="Degrees above 3"):
+        ab.taylor_bounds(
+            lambda x: x**5,
+            4,
+            composition_algorithm="generic",
+            interval_representation="endpoints",
+        )
 
 
 @pytest.mark.parametrize("compiled", [False, True])
@@ -392,8 +367,7 @@ def test_pow_negative_region_contains_native(native, center, degree, dtype):
     check.finish()
 
 
-@pytest.mark.parametrize("implementation", _BACKENDS)
-def test_public_bounds_are_nan_outside_the_domain(implementation):
+def test_public_bounds_are_nan_outside_the_domain():
     """taylor_bounds of f(x) on batched regions: one inside the domain, one
     touching its boundary and one crossing it. Invalid lanes retain native fixed
     terms and have NaN top and evaluated bounds.
@@ -408,7 +382,6 @@ def test_public_bounds_are_nan_outside_the_domain(implementation):
         degree,
         composition_algorithm="generic",
         batched=True,
-        composition_implementation=implementation,
         interval_representation="endpoints",
     )
     bounds = jax.jit(lambda c, r: build(c, trust_region_size=r))(centers, sizes)
@@ -461,7 +434,6 @@ def test_batched_affine_coefficients_use_native_jvp_layout(dtype, lifted):
         forward if lifted else captured,
         2,
         composition_algorithm="generic",
-        composition_implementation="jax",
         interval_representation="endpoints",
     )
 
@@ -497,7 +469,9 @@ def test_fp64_nested_calls_are_handled_by_public_bound_api(native, wrapper) -> N
     """Call boundaries preserve the registered primitive or composition route."""
     x0 = jnp.asarray([0.2], dtype=jnp.float64)
     bound_fn = ab.taylor_bounds(
-        wrapper(native), 2, composition_algorithm="generic", composition_implementation="jax",
+        wrapper(native),
+        2,
+        composition_algorithm="generic",
         interval_representation="endpoints",
     )
     bounds = bound_fn(x0, trust_region_size=jnp.asarray(0.06, dtype=jnp.float64))
@@ -509,24 +483,17 @@ def test_fp64_nested_calls_are_handled_by_public_bound_api(native, wrapper) -> N
 
 
 @pytest.mark.parametrize(
-    "primitive,degree,dim,algorithm,implementation,depth,dtype",
+    "primitive,degree,dim,algorithm,depth,dtype",
     [
-        ("softplus", 3, 1, "generic", "jax", 1, jnp.float32),
-        ("softplus", 2, 2, "specialized", "jax", 4, jnp.float64),
-        pytest.param(
-            "softplus", 3, 1, "specialized", "warp", 2, jnp.float64, marks=pytest.mark.warp
-        ),
-        ("exp", 2, 3, "specialized", "jax", 2, jnp.float32),
-        pytest.param("log", 2, 2, "specialized", "warp", 2, jnp.float32, marks=pytest.mark.warp),
+        ("softplus", 3, 1, "generic", 1, jnp.float32),
+        ("softplus", 2, 2, "specialized", 4, jnp.float64),
+        ("softplus", 3, 1, "specialized", 2, jnp.float64),
+        ("exp", 2, 3, "specialized", 2, jnp.float32),
+        ("log", 2, 2, "specialized", 2, jnp.float32),
     ],
 )
-def test_public_primitive_chain_evaluation(
-    dtype, depth, algorithm, implementation, dim, degree, primitive
-):
+def test_public_primitive_chain_evaluation(dtype, depth, algorithm, dim, degree, primitive):
     """Compare the public point evaluator to a separately compiled JAX chain."""
-
-    if implementation != "jax" and jax.default_backend() != "gpu":
-        pytest.skip("Warp JAX FFI requires CUDA")
 
     def forward(x):
         for _ in range(depth):
@@ -540,7 +507,6 @@ def test_public_primitive_chain_evaluation(
     bound_fn = ab.taylor_bounds(
         forward,
         degree,
-        composition_implementation=implementation,
         composition_algorithm=algorithm,
         batched=True,
         interval_representation="endpoints",
@@ -604,9 +570,8 @@ def test_public_primitive_chain_evaluation(
     check.finish()
 
 
-@pytest.mark.parametrize("implementation", _BACKENDS)
 @pytest.mark.parametrize("dtype,degree,dim", [(jnp.float32, 2, 2), (jnp.float64, 1, 3)])
-def test_public_sin_affine_cos_against_exact_stored_weights(dtype, degree, dim, implementation):
+def test_public_sin_affine_cos_against_exact_stored_weights(dtype, degree, dim):
     """cos(sin(x @ W1 + b1) @ W2 + b2) through the default path: the sin/cos
     quadratic/generic transfer. Signed weights mix coordinates, so cross terms
     and sign changes enter both compositions; radii span many periods.
@@ -646,10 +611,10 @@ def test_public_sin_affine_cos_against_exact_stored_weights(dtype, degree, dim, 
     def forward(x):
         return jnp.cos(jnp.sin(x @ w1 + b1) @ w2 + b2)
 
-    if implementation != "jax" and jax.default_backend() != "gpu":
-        pytest.skip("Warp JAX FFI requires CUDA")
     bound_fn = ab.taylor_bounds(
-        forward, degree, composition_algorithm="generic", composition_implementation=implementation,
+        forward,
+        degree,
+        composition_algorithm="generic",
         interval_representation="endpoints",
     )
     build = jax.jit(lambda x0, size: bound_fn(x0, trust_region_size=size))
@@ -673,7 +638,7 @@ def test_public_sin_affine_cos_against_exact_stored_weights(dtype, degree, dim, 
                         np.asarray(result.lower).astype(object),
                         np.asarray(result.upper).astype(object),
                         truth,
-                        msg=f"{implementation} degree={degree} dim={dim} center={center} "
+                        msg=f"degree={degree} dim={dim} center={center} "
                         f"radius={radius}",
                     )
                 except AssertionError as exc:
@@ -723,7 +688,6 @@ def test_coefficient_major_batched_affine_matches_forward_ad(dtype, dim, width):
     )
 
 
-@pytest.mark.parametrize("implementation", _BACKENDS)
 @pytest.mark.parametrize(
     "step,depth,max_width",
     [
@@ -733,7 +697,7 @@ def test_coefficient_major_batched_affine_matches_forward_ad(dtype, dim, width):
         (lambda y: 2 - (y - 1) ** 2, 4, 0.16),
     ],
 )
-def test_positive_power_chain_width(step, depth, max_width, implementation):
+def test_positive_power_chain_width(step, depth, max_width):
     def forward(x):
         y = 1 + x[0] - 0.5 * x[1]
         for _ in range(depth):
@@ -741,7 +705,9 @@ def test_positive_power_chain_width(step, depth, max_width, implementation):
         return y
 
     build = ab.taylor_bounds(
-        forward, 2, composition_algorithm="specialized", composition_implementation=implementation,
+        forward,
+        2,
+        composition_algorithm="specialized",
         interval_representation="endpoints",
     )
     center = jnp.zeros(2, jnp.float64)
@@ -755,9 +721,8 @@ def test_positive_power_chain_width(step, depth, max_width, implementation):
     check.finish()
 
 
-@pytest.mark.parametrize("implementation", _BACKENDS)
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-def test_exp_composition_native_cancellation_limit(dtype, implementation):
+def test_exp_composition_native_cancellation_limit(dtype):
     """Retain the small absolute / large output-ULP scaled-exp limitation.
 
     This is an ordinary containment check, including the known f32 failure;
@@ -765,7 +730,9 @@ def test_exp_composition_native_cancellation_limit(dtype, implementation):
     """
     forward = lambda x: 0.25 - 0.25 * jnp.exp(x[0])
     build = ab.taylor_bounds(
-        forward, 2, composition_algorithm="specialized", composition_implementation=implementation,
+        forward,
+        2,
+        composition_algorithm="specialized",
         interval_representation="endpoints",
     )
     bound = jax.jit(build)(jnp.zeros(1, dtype), trust_region_size=dtype(0.2))
@@ -777,6 +744,6 @@ def test_exp_composition_native_cancellation_limit(dtype, implementation):
         ia.lower(bounds),
         ia.upper(bounds),
         reference,
-        msg=f"scaled exp native cancellation {dtype} {implementation}",
+        msg=f"scaled exp native cancellation {dtype}",
     )
     check.finish()

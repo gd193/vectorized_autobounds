@@ -1,93 +1,58 @@
-# Primitive providers
+# Native primitive providers
 
-```text
-primitives/
-├── catalog.py    # providers: (primitive, id) -> JAX and/or Warp implementation
-├── bindings.py   # JAX primitives and composite functions -> catalog primitive
-├── composition.py       # shared composition types and layout metadata
-├── composition_rules.py # built-in registrations and capability predicates
-└── dispatch.py   # Selection -> CompositionPlan, before tracing
-```
+A provider identifies a mathematical formulation by `(primitive, id)`. The
+same freestanding C++23 formulas run on CPU and CUDA. The runtime compiles
+the selected native kernel with Clang or NVRTC and binds it through XLA FFI.
 
-A **provider** is one mathematical formulation of a primitive, identified by
-`(primitive, id)`. It carries a `JaxImplementation`
-(`jax_enclosures/protocols.py`), a lazily loaded `WarpImplementation`
-(`warp_kernels/protocols.py`), or both. Each primitive has one default provider,
-which must cover every backend any of its providers covers. Registrations are
-permanent, so caches keyed on providers stay valid.
+- `registry.py` defines permanent `ProviderSpec` registrations, defaults, and
+  ordered `RuleSpec` predicates for specialized formulas. `select_target` resolves
+  the algorithm and primitive C++ types and their owning headers.
+- `bindings.py` maps JAX primitives and registered composite functions to a
+  primitive name and static parameters.
+- `composition.py` owns the shared coefficient layout rules and
+  `CompositionPlan`, which launches native composition and its optional
+  epilogues.
+- `dispatch.py` validates the bound walk's `Selection` and builds the plan from
+  the binding, dtype, dimension, degree, layout, and epilogue metadata.
 
-`taylor_bounds(..., providers={"softplus": "<id>"})` selects providers for one
-bound computation; other primitives use their default. The selection is static
-and part of every cache key. Required `composition_algorithm` (`"generic"`
-or `"specialized"`) and `composition_implementation`
-(`"jax"` by default, or `"warp"`) complete the `dispatch.Selection`.
+`taylor_bounds(..., providers={"softplus": "<id>"})` overrides the default
+provider for one primitive. `composition_algorithm="generic"` chooses the
+generic formula. `"specialized"` tries the provider's rules in order and uses
+the generic formula when no rule matches. Provider identity and canonical
+static parameters participate in kernel specialization.
 
-## Composition planning
-
-The catalog selects a provider by primitive and provider ID, then selects a
-composition using the algorithm selector and its degree, dimension and dtype
-predicates. `dispatch.plan` records the composition, sorted static parameters,
-dtype, degree, dimension, stored layout, bias presence and the contraction size for prepared matmul.
-Both backends launch through the plan and return an enclosure paired with the
-requested range or `None`. A
-request outside the selected backend's capabilities raises during setup.
-
-Each registered composition binds a JAX and Warp function with the signature
-`compose(P, X, Y) -> (enclosure, range)`. The functions own their preparation,
-fixed terms, interval arithmetic and selection. Generic composition and
-specialized path, centered, reciprocal and cubic formulas share this interface.
-Fixed-only inputs are normalized to fixed coefficients below degree `d`
-with interval coefficients at degree `d`.
-
-**Static parameters** (e.g. a pow exponent) are sorted `(name, value)` pairs.
-A graph binding fixes them: `Binding("pow", (("exponent", 0.5), ("native", "sqrt")))`
-for `sqrt_p`, where `native` names the JAX function whose JVP chain the fixed
-coefficients follow. `pow_p` takes its exponent as an operand:
-`bindings.pow_binding` binds it per equation when the walk finds a literal or
-closed-over constant, and raises for a runtime parameter or traced value.
-They travel through `dispatch.plan` into the selected implementation and are
-part of the plan key. Each scalar enclosure spec declares its parameter names
-and receives their values as keyword arguments. The Warp provider binds these
-values at build time.
-
-Resolve scalar enclosures through `catalog.jax_enclosure` and construct graph
-bounds through `taylor_bounds`. Scalar providers return a polynomial with
-static `dim=1`. Composition retains the inner polynomial's dimension.
+Every algorithm implements `compose(P, X, Y) -> (enclosure, range)`. `P` is
+the inner polynomial enclosure, `X` is the offset box, and `Y` is always an
+interval in registers. Native coefficient readers normalize supported stored
+layouts as they load them. The launcher includes a supplied-range buffer
+pair and image buffer pair only when requested. Standalone scalar enclosures
+take an absolute argument interval and produce a dimension-one polynomial.
 
 ## Adding a primitive
 
-1. JAX: a package in `jax_enclosures/primitives/<name>/` exporting
-   `IMPLEMENTATION = JaxImplementation(enclosures=(JaxEnclosureSpec(degree, fn,
-   ratio=ratio_fn), ...), hooks=...)`. Hooks supply native fixed terms and
-   optional path slope, centered ratio, image and other transfer hooks, plus
-   candidate bodies. `ratio` is the direct
-   remainder-ratio helper the shared ratio tests evaluate.
-2. Warp: a package in `warp_kernels/primitives/<name>/` whose `implementation()`
-   returns a `WarpImplementation` of `WarpEnclosureSpec(degree, factory,
-   ratio=ratio_factory)` entries and matching register-local hooks and candidates
-   (see `warp_kernels/README.md`).
-3. Register it in `catalog.py`:
-   `register(Provider("<name>", "<id>", <jax>.IMPLEMENTATION, _warp("<name>"), rules.ROWS), default=True)`.
-   Add ordered capability rules for specialized compositions. Bind complete
-   JAX and Warp functions and declare required hooks and candidates on the
-   composition factory. The catalog checks JAX registrations immediately and
-   checks Warp capabilities when the provider first loads.
-4. Bind its graph form with `bindings.register_primitive(jax_primitive, Binding(name, params))`
-   or `bindings.register_composite(function, Binding(name, params))` before constructing bounds.
-   Nested pure calls preserve known captures; the interpreter and batching need no edits.
-5. Add the independent reference in `tests/_primitive_references.py` and its
-   domain profile in `tests/data/primitive_cases.toml`. The scalar suite and
-   public binding tests pick up the reference automatically. Add a specific
-   formula witness for new specialized mathematics. See `tests/README.md`.
+1. Add one freestanding C++23 header under
+   `native/include/jnp/primitives/`. Follow the concepts required by the
+   selected algorithms and put primitive-specific formulas, fixed
+   derivatives, remainder bounds, and hooks in that header. Reuse shared
+   interval, degree reduction, and composition helpers.
+2. Register one `ProviderSpec` in `registry.py`. Give it the header name and
+   C++ primitive type, declare its static parameter names and any applicable
+   `RuleSpec` entries, and register it with `default=True` for a new
+   primitive. Add representative parameter values to the protocol suite if
+   the provider introduces a new static parameter signature.
+3. Register its graph binding in `bindings.py` with
+   `register_primitive(jax_primitive, Binding(name, params))` or
+   `register_composite(function, Binding(name, params))`. The interpreter
+   and fusion logic use the binding and dispatch plan.
+4. Add an independent reference in `tests/_primitive_references.py` and
+   its domain profile in `tests/data/primitive_cases.toml`. Exercise the
+   actual binding and add a witness case for any new specialized formula.
 
-Composite matching includes semantic parameters, captured values, dtype and
-weak type. Constant preparation before the callable input's first use is
-supported. JIT/checkpoint planning carries known captures across call arguments
-and returns, but does not treat runtime parameter arrays as static values.
-
-Opaque custom-derivative metadata must also match. Checkpoint can regenerate a
-custom-JVP thunk, causing an otherwise registered composite to be rejected.
-The matcher does not infer equal derivatives from equal primal graphs or from
-JAX cache identity. Robust equivalence of those derivative programs remains
-separate work; use the public extension tests to exercise the exact wrappers
-your primitive supports, including native forward/JVP checks.
+Static parameters are sorted `(name, value)` pairs. A square-root binding
+uses `Binding("pow", (("exponent", 0.5), ("native", "sqrt")))`. The
+`native` parameter selects the JAX operation used to match the fixed
+coefficients. The pow operand binding accepts a literal or closed-over
+constant exponent. Composite matching includes semantic parameters,
+captured values, dtype, weak type, and opaque custom-derivative metadata.
+JIT and checkpoint planning can carry known captures through call
+arguments and returns. Runtime parameter arrays remain dynamic.

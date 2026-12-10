@@ -1,8 +1,7 @@
 """Scalar enclosure and remainder-ratio checks against independent references."""
 
-import functools
 from collections import defaultdict
-from functools import cache
+from functools import cache, partial
 from itertools import product
 from math import factorial
 
@@ -13,10 +12,11 @@ import pytest
 from mpmath import mp
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.primitives import catalog
-from jnp_bounds.types import Interval, MidpointRadius
+from jnp_bounds.primitives import registry
+from jnp_bounds.runtime.compose import compose_enclosure, scalar_enclosure
+from jnp_bounds.runtime.ffi import KernelSpec, invoke_kernel
+from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from tests._containment import ContainmentCheck
-from tests._helpers import warp_plan
 from tests._primitive_cases import ScalarGroup, scalar_groups, settings
 from tests._primitive_references import (
     PRIMITIVES,
@@ -58,29 +58,10 @@ def exact_endpoints(interval) -> list[tuple[mp.mpf, mp.mpf]]:
                 return list(zip(lo, hi, strict=True))
 
 
-def jax_scalar(primitive: str, degree: int, dtype: str):
+def _scalar_enclosure(primitive, degree, centers, region):
     spec = PRIMITIVES[primitive]
-    return catalog.jax_enclosure(catalog.get(spec.primitive), degree, np.dtype(dtype), spec.params)
-
-
-def warp_batch(group: ScalarGroup, centers, lower, upper):
-    import warp as wp
-
-    from jnp_bounds.warp_kernels import build_enclosure_kernel
-
-    dtype = wp.float32 if group.dtype == "float32" else wp.float64
-    spec = PRIMITIVES[group.primitive]
     assert spec.primitive is not None
-    kernel = build_enclosure_kernel(spec.primitive, dtype, group.degree, params=spec.params, interval_representation="endpoints")
-    n = len(centers)
-    inputs = [wp.array(x, dtype=dtype, device="cuda:0") for x in (centers, lower, upper)]
-    outputs = [
-        wp.empty(shape, dtype=dtype, device="cuda:0")
-        for shape in ((group.degree, n), (1, n), (1, n))
-    ]
-    wp.launch(kernel, dim=n, inputs=inputs, outputs=outputs, device="cuda:0")
-    fixed, lo, hi = (x.numpy() for x in outputs)
-    return fixed.T, Interval(lo.reshape(-1), hi.reshape(-1))
+    return scalar_enclosure(spec.primitive, centers, region, degree=degree, params=spec.params)
 
 
 def scalar_executions(cases=GROUPS):
@@ -92,8 +73,23 @@ def scalar_executions(cases=GROUPS):
         yield pytest.param(
             profiles,
             id=f"{name}-d{degree}-{dtype}-{backend}-{storage}",
-            marks=pytest.mark.warp if backend == "warp" else (),
+            marks=pytest.mark.cuda if backend == "cuda" else (),
         )
+
+
+@pytest.fixture
+def scalar_device(groups):
+    backend = groups[0].backend
+    try:
+        devices = jax.local_devices(backend=backend)
+    except (RuntimeError, ValueError):
+        if backend == "cpu":
+            raise
+        pytest.skip("CUDA device required")
+    if not devices:
+        pytest.skip(f"{backend} device required")
+    with jax.default_device(devices[0]):
+        yield
 
 
 def grouped_inputs(groups):
@@ -104,7 +100,7 @@ def grouped_inputs(groups):
 def scalar_batch(groups):
     group = groups[0]
     primitive, degree, dtype = group.primitive, group.degree, group.dtype
-    backend, representation = group.backend, group.representation
+    representation = group.representation
     centers, lower, upper = grouped_inputs(groups)
     # Pad to a power-of-two bucket by repeating the last valid case: eager JAX ops
     # compile per shape, so shared shapes reuse compilations across executions.
@@ -116,16 +112,12 @@ def scalar_batch(groups):
     region = ia.from_endpoints(
         jnp.asarray(lower), jnp.asarray(upper), like=REPRESENTATIONS[representation]
     )
-    if backend == "warp":
-        fixed, top = warp_batch(groups[0], centers, lower, upper)
-    else:
-        batched = jax.vmap(jax_scalar(primitive, degree, dtype))
-        if backend == "jax_jit":
-            batched = jax.jit(batched)
-        enclosure = batched(jnp.asarray(centers), region)
-        top = enclosure.interval_coeffs
-        assert type(top) is REPRESENTATIONS[representation]
-        fixed = np.asarray(enclosure.real_coeffs).reshape(len(centers), degree)
+    enclosure = jax.jit(partial(_scalar_enclosure, primitive, degree))(
+        jnp.asarray(centers), region
+    )
+    top = enclosure.interval_coeffs
+    assert type(top) is REPRESENTATIONS[representation]
+    fixed = np.asarray(enclosure.real_coeffs).T
     assert fixed.shape == (size, degree) and fixed.dtype == np.dtype(dtype)
     assert all(x.dtype == np.dtype(dtype) for x in jax.tree.leaves(top))
     native = native_coefficients(primitive, degree)(jnp.asarray(centers))
@@ -149,6 +141,7 @@ def stored_samples(group: ScalarGroup, c, lo, hi) -> list[mp.mpf]:
     return [mp.mpf(float(np.asarray(float(x), dtype=group.dtype))) for x in points]
 
 
+@pytest.mark.usefixtures("scalar_device")
 @pytest.mark.parametrize("groups", scalar_executions())
 def test_scalar_enclosure(groups, subtests):
     centers, fixed, native, regions, tops = scalar_batch(groups)
@@ -195,56 +188,44 @@ def test_scalar_enclosure(groups, subtests):
                     check_width(group, c, lo, hi, a, b)
 
 
+@pytest.mark.usefixtures("scalar_device")
 @pytest.mark.parametrize("groups", scalar_executions(g for g in GROUPS if g.degree == 1))
 def test_actual_value_image_contains_native(groups, subtests):
-    """Audit independent range construction using the existing scalar input profiles."""
+    """Check value ranges from composition on the scalar input profiles."""
     group = groups[0]
     centers, lower, upper = map(jnp.asarray, grouped_inputs(groups))
     region = ia.from_endpoints(lower, upper, like=REPRESENTATIONS[group.representation])
     spec = PRIMITIVES[group.primitive]
-    params = dict(spec.params)
-    provider = catalog.get(spec.primitive)
-    if group.backend == "warp":
-        import warp as wp
+    assert spec.primitive is not None
+    representation = REPRESENTATIONS[group.representation]
 
-        from jnp_bounds.types import MixedIntervalPolynomial
-        from jnp_bounds.warp_kernels.api import compose_enclosure
-
-        image = catalog.warp_implementation(provider).value_range
-        if image is None or image(wp.dtype_from_jax(region.dtype), **params) is None:
-            pytest.skip("Provider has no independent image for these parameters")
-
-        @jax.jit
-        def run(value):
-            # P(z) = lower + (upper - lower) * z over [0, 1] covers the test interval.
-            lower, upper = ia.endpoints(value)
-            slope = ia.subtract(ia.from_point(upper[None]), ia.from_point(lower[None]))
-            inner = MixedIntervalPolynomial(lower[None], slope, dim=1)
-            return compose_enclosure(
-                warp_plan(
-                    inner,
-                    degree=1,
-                    primitive=spec.primitive,
-                    params=spec.params,
-                    algorithm="generic",
-                ),
-                inner,
-                Interval(jnp.array([0], value.dtype), jnp.array([1], value.dtype)),
-                supplied_range=value,
-                return_value_range=True,
-            )[1]
-
-    else:
-        if provider.jax.value_range is None:
-            pytest.skip("Provider has no independent image")
-        image = functools.partial(provider.jax.value_range, **params)
-        run = jax.jit(image) if group.backend == "jax_jit" else image
+    @jax.jit
+    def run(value):
+        # P(z) = lower + (upper - lower) * z over [0, 1] covers value.
+        lower, upper = ia.endpoints(value)
+        slope = ia.subtract(
+            ia.from_point(upper[None], like=representation),
+            ia.from_point(lower[None], like=representation),
+        )
+        inner = MixedIntervalPolynomial(lower[None], slope, dim=1)
+        offset_box = ia.from_endpoints(
+            jnp.array([0], value.dtype), jnp.array([1], value.dtype), like=representation
+        )
+        return compose_enclosure(
+            spec.primitive,
+            inner,
+            offset_box,
+            value,
+            degree=1,
+            algorithm="generic",
+            params=spec.params,
+            return_value_range=True,
+        )[1]
 
     points = jnp.stack((ia.lower(region), centers, ia.upper(region)))
     box = run(region)
-    if box is None:
-        pytest.skip("Provider has no independent image for these parameters")
-    point_images = run(ia.from_point(points, like=REPRESENTATIONS[group.representation]))
+    point_images = run(ia.from_point(points, like=representation))
+    assert box is not None and point_images is not None
     reference = np.asarray(jax.jit(PRIMITIVES[group.primitive].native)(points))
     box_lo, box_hi = (np.asarray(x) for x in ia.endpoints(box))
     point_lo, point_hi = (np.asarray(x) for x in ia.endpoints(point_images))
@@ -318,58 +299,57 @@ def test_native_range_behavior(case):
                 pytest.fail(f"Unknown native expectation: {case['expectation']}")
 
 
-def ratio_bounds(backend: str, primitive: str, degree: int, centers, points):
-    """Evaluate the provider's registered ratio helper on arrays; returns (lower, upper).
-
-    The helper is (x0, x) -> Interval in JAX and a (c, x) -> vec2 Warp function,
-    both bound to the reference's static parameters.
-    """
+def ratio_bounds(primitive: str, degree: int, centers, points):
+    """Call the registered native primitive's ratio helper on stored inputs."""
     spec = PRIMITIVES[primitive]
-    provider, params = catalog.get(spec.primitive), dict(spec.params)
-    if backend == "jax":
-        helper = functools.partial(provider.jax.spec(degree).ratio, **params)
-        bounds = jax.jit(helper)(jnp.asarray(centers), jnp.asarray(points))
-        return np.asarray(bounds.lower), np.asarray(bounds.upper)
-    import warp as wp
+    assert spec.primitive is not None
+    dtype = centers.dtype
+    target = registry.select_target(
+        spec.primitive, "generic", spec.params, dim=1, degree=degree, dtype=dtype
+    )
+    cpp_type = "float" if dtype == np.float32 else "double"
+    source = f"""
+#include "jnp/core/launch.hpp"
+#include "jnp/primitives/{target.prim_header}"
 
-    dtype = wp.float32 if centers.dtype == np.float32 else wp.float64
-    implementation = catalog.warp_implementation(provider)
-    ratio = implementation.spec(degree).ratio(dtype, **params)
-    headers = implementation.native_headers
-    arr = wp.array(dtype=dtype)
+using T = {cpp_type};
+{target.extra_cpp}
+using Prim = {target.prim_cpp};
+using namespace jnp;
 
-    @wp.kernel(enable_backward=False, module="unique", module_options={
-        "extra_build_options": headers.to_build_options() if headers else None,
-    })
-    def kernel(c: arr, x: arr, lower: arr, upper: arr):
-        i = wp.tid()
-        bounds = ratio(c[i], x[i])
-        lower[i] = bounds[0]
-        upper[i] = bounds[1]
+JNP_HD void body(const LaunchArgs& args, i64 i) {{
+    const auto c = args.input_ptr<T>(0)[i];
+    const auto x = args.input_ptr<T>(1)[i];
+    const auto bounds = Prim::template ratio<{degree}>(c, x);
+    args.output_ptr<T>(0)[i] = bounds.lo;
+    args.output_ptr<T>(1)[i] = bounds.hi;
+}}
+JNP_DEFINE_KERNEL(body)
+"""
+    shape = jax.ShapeDtypeStruct(centers.shape, dtype)
+    lower, upper = invoke_kernel(
+        KernelSpec(f"ratio_{spec.primitive}", source),
+        (jnp.asarray(centers), jnp.asarray(points)),
+        (shape, shape),
+        batch=centers.size,
+        in_ranks=(1, 1),
+        out_ranks=(1, 1),
+    )
+    return np.asarray(lower), np.asarray(upper)
 
-    inputs = [wp.array(v, dtype=dtype, device="cuda:0") for v in (centers, points)]
-    outputs = [wp.empty(len(centers), dtype=dtype, device="cuda:0") for _ in range(2)]
-    wp.launch(kernel, dim=len(centers), inputs=inputs, outputs=outputs, device="cuda:0")
-    return tuple(v.numpy() for v in outputs)
 
-
-@pytest.mark.parametrize(
-    "backend,primitive,dtype,degree",
-    [
-        pytest.param(
-            backend,
-            primitive,
-            dtype,
-            degree,
-            marks=[pytest.mark.warp] if backend == "warp" else [],
-        )
-        for primitive, degrees in settings()["ratio"]["degrees"].items()
-        for backend in settings()["ratio"]["backends"][primitive]
-        for dtype in settings()["ratio"]["dtypes"]
+def ratio_params(config_name):
+    config = settings()[config_name]
+    return [
+        (primitive, dtype, degree)
+        for primitive, degrees in config["degrees"].items()
+        for dtype in config["dtypes"]
         for degree in degrees
-    ],
-)
-def test_remainder_ratio(backend, primitive, dtype, degree):
+    ]
+
+
+@pytest.mark.parametrize("primitive,dtype,degree", ratio_params("ratio"))
+def test_remainder_ratio(primitive, dtype, degree):
     """Outward ratio bounds at extreme centers and offsets down to 1e-12, incl. x = x0."""
     config = settings()["ratio"]
     if relative := config.get("relative", {}).get(primitive):
@@ -389,11 +369,11 @@ def test_remainder_ratio(backend, primitive, dtype, degree):
         inputs = np.asarray(
             [(c, c + t) for c, t in product(config["centers"], config["offsets"])], dtype=dtype
         )
-    _check_ratios(backend, primitive, degree, dtype, inputs)
+    _check_ratios(primitive, degree, dtype, inputs)
 
 
-def _check_ratios(backend, primitive, degree, dtype, inputs):
-    lower, upper = ratio_bounds(backend, primitive, degree, inputs[:, 0], inputs[:, 1])
+def _check_ratios(primitive, degree, dtype, inputs):
+    lower, upper = ratio_bounds(primitive, degree, inputs[:, 0], inputs[:, 1])
     failures = [
         f"center={c}, x={x}, ratio={mp.nstr(value, 17)}, bounds=({lo},{hi})"
         for (c, x), lo, hi in zip(inputs, lower, upper, strict=True)
@@ -402,121 +382,92 @@ def _check_ratios(backend, primitive, degree, dtype, inputs):
         <= float(hi)
     ]
     assert not failures, (
-        f"{backend} {primitive} {dtype} degree={degree}: {len(failures)}/{len(inputs)} "
+        f"{primitive} {dtype} degree={degree}: {len(failures)}/{len(inputs)} "
         f"ratios outside bounds; first: {failures[0]}"
     )
 
 
-@pytest.mark.warp
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_polynomial_ratio_tables_keep_distinct_coefficients(dtype):
     """Equal-size Horner tables (2,1) and (3,1) must not share generated code."""
     centers = np.asarray([0.5, 2, -0.5, -2], dtype=dtype)
     points = np.asarray([0.25, 4, -0.25, -4], dtype=dtype)
     for primitive, degree, factor in (("pow_2", 1, 1), ("pow_3", 2, 2), ("pow_2", 1, 1)):
-        lower, upper = ratio_bounds("warp", primitive, degree, centers, points)
+        lower, upper = ratio_bounds(primitive, degree, centers, points)
         # Dyadic inputs make these polynomial divided differences exact.
         expected = factor * centers + points
         assert np.all(lower <= expected) and np.all(expected <= upper)
 
 
-@pytest.mark.warp
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_turning_point_tables_keep_distinct_values(dtype):
-    """Shared range factories must retain every value in a static turning-point table."""
-    import warp as wp
+    """Native turning-point ranges must retain every value in their tables."""
+    cpp_type = "float" if dtype == np.float32 else "double"
 
-    from jnp_bounds.warp_kernels.common.scalar_enclosures import turning_point_range_function
-    from jnp_bounds.warp_kernels.common.types import dtype_to_vec2_map
+    def evaluate(peak):
+        source = f"""
+#include "jnp/core/launch.hpp"
+#include "jnp/math/scalar_rules.hpp"
 
-    wd = wp.float32 if dtype == np.float32 else wp.float64
-    interval = dtype_to_vec2_map[wd]
+using T = {cpp_type};
+using namespace jnp;
 
-    @wp.func
-    def ratio(c: wd, x: wd) -> interval:
-        return interval(wd(0), wd(0))
+JNP_HD void body(const LaunchArgs& args, i64) {{
+    constexpr rules::TurningPoint<T> turns[] = {{
+        {{-1, -1, {peak}, {peak}}},
+        {{1, 1, 1, 1}},
+    }};
+    const auto ratio = [](T, T) {{ return Interval<T>::point(0); }};
+    const auto range = rules::turning_point_range(T(0), T(-2), T(2), ratio, turns);
+    args.output_ptr<T>(0)[0] = range.hi;
+}}
+JNP_DEFINE_KERNEL(body)
+"""
+        (value,) = invoke_kernel(
+            KernelSpec("turning_point_range", source),
+            (),
+            (jax.ShapeDtypeStruct((1,), dtype),),
+            batch=1,
+            in_ranks=(),
+            out_ranks=(1,),
+        )
+        return np.asarray(value).item()
 
-    first = turning_point_range_function(wd, ratio, ((-1.0, 2.0), (1.0, 1.0)))
-    second = turning_point_range_function(wd, ratio, ((-1.0, 3.0), (1.0, 1.0)))
-    arr = wp.array(dtype=wd)
-
-    @wp.kernel(enable_backward=False, module="unique")
-    def kernel(output: arr):
-        output[0] = first(wd(0), wd(-2), wd(2))[1]
-        output[1] = second(wd(0), wd(-2), wd(2))[1]
-        output[2] = first(wd(0), wd(-2), wd(2))[1]
-
-    output = wp.empty(3, dtype=wd, device="cuda:0")
-    wp.launch(kernel, dim=1, outputs=[output], device="cuda:0")
-    actual = output.numpy()
+    actual = np.asarray([evaluate(peak) for peak in (2, 3, 2)], dtype=dtype)
     expected = np.asarray([2, 3, 2], dtype=dtype)
     assert np.all(actual >= expected)
     np.testing.assert_allclose(actual, expected, rtol=64 * np.finfo(dtype).eps, atol=0)
 
 
-@pytest.mark.warp
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_pow_factory_preserves_dtype_of_static_exponents(dtype):
-    """Distinct f64 powers within one f32 binade retain separate device functions."""
-    import warp as wp
-
-    from jnp_bounds.warp_kernels.primitives.pow.enclosures import POW
-
-    wd = wp.float32 if dtype == np.float32 else wp.float64
+    """Distinct powers retain separate native jets and linear remainder bounds."""
     p = 2.5
     q = float(np.nextafter(dtype(p), dtype(np.inf))) if dtype == np.float32 else p + 2**-30
-    first = POW.functions(wd, 1, exponent=p, native="pow")["native"]
-    second = POW.functions(wd, 1, exponent=q, native="pow")["native"]
-    ratio_first = POW.ratio(wd, 1, exponent=p, native="pow")
-    ratio_second = POW.ratio(wd, 1, exponent=q, native="pow")
-    arr = wp.array2d(dtype=wd)
-
-    @wp.kernel(enable_backward=False, module="unique")
-    def kernel(output: arr):
-        _, slope_first, _ = first(wd(1))
-        _, slope_second, _ = second(wd(1))
-        value_first, _, _ = first(wd(4))
-        value_second, _, _ = second(wd(4))
-        bound_first = ratio_first(wd(1), wd(1))
-        bound_second = ratio_second(wd(1), wd(1))
-        output[0, 0] = slope_first
-        output[0, 1] = bound_first[0]
-        output[0, 2] = bound_first[1]
-        output[0, 3] = value_first
-        output[1, 0] = slope_second
-        output[1, 1] = bound_second[0]
-        output[1, 2] = bound_second[1]
-        output[1, 3] = value_second
-
-    output = wp.empty((2, 4), dtype=wd, device="cuda:0")
-    wp.launch(kernel, dim=1, outputs=[output], device="cuda:0")
-    actual = output.numpy()
     expected = np.asarray([p, q], dtype=dtype)
-    # At c=1 both the native JVP and the linear ratio's center limit are p.
-    np.testing.assert_array_equal(actual[:, 0], expected)
-    assert np.all(actual[:, 1] <= expected) and np.all(expected <= actual[:, 2])
-    # A non-unit center also exercises the literal exponent in native pow.
+    centers = jnp.asarray([1, 4], dtype=dtype)
+    region = ia.from_point(centers, like=Interval)
+    slopes, values, ratios = [], [], []
+    for exponent in (p, q):
+        params = (("exponent", exponent), ("native", "pow"))
+        jet = scalar_enclosure("pow", centers, region, degree=2, params=params)
+        linear = scalar_enclosure("pow", centers, region, degree=1, params=params)
+        slopes.append(jet.real_coeffs[1, 0])
+        values.append(np.asarray(jet.real_coeffs)[0, 1])
+        ratios.append([side[0, 0] for side in ia.endpoints(linear.interval_coeffs)])
+    np.testing.assert_array_equal(slopes, expected)
+    lower, upper = np.asarray(ratios).T
+    assert np.all(lower <= expected) and np.all(expected <= upper)
+
+    # A non-unit center exercises the literal exponent in native pow.
     native = np.asarray(jax.jit(lambda exponents: jnp.power(dtype(4), exponents))(expected))
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
-    check.observe(actual[:, 3], actual[:, 3], native, msg="static pow exponent at c=4")
+    check.observe(values, values, native, msg="static pow exponent at c=4")
     check.finish()
 
 
-def _relative_ratio_params():
-    config = settings()["relative_ratio"]
-    return [
-        pytest.param(
-            backend, primitive, dtype, degree, marks=[pytest.mark.warp] if backend == "warp" else []
-        )
-        for primitive, degrees in config["degrees"].items()
-        for backend in config["backends"][primitive]
-        for dtype in config["dtypes"]
-        for degree in degrees
-    ]
-
-
-@pytest.mark.parametrize("backend,primitive,dtype,degree", _relative_ratio_params())
-def test_relative_remainder_ratio(backend, primitive, dtype, degree):
+@pytest.mark.parametrize("primitive,dtype,degree", ratio_params("relative_ratio"))
+def test_relative_remainder_ratio(primitive, dtype, degree):
     """Positive-domain ratio helpers at x = c*(1 + t), and at (-c, -x) where defined."""
     config = settings()["relative_ratio"]
     signs = (1, -1) if primitive in config["negative"] else (1,)
@@ -527,26 +478,25 @@ def test_relative_remainder_ratio(backend, primitive, dtype, degree):
         ],
         dtype=dtype,
     )
-    _check_ratios(backend, primitive, degree, dtype, inputs)
+    _check_ratios(primitive, degree, dtype, inputs)
 
 
 def _invalid_params():
     for case in settings().get("invalid", []):
-        for dtype, degree, backend in product(case["dtypes"], case["degrees"], case["backends"]):
-            for representation in settings()["executions"][backend]:
-                yield pytest.param(
-                    case,
-                    dtype,
-                    degree,
-                    backend,
-                    representation,
-                    id=f"{case['primitive']}-{dtype}-d{degree}-{backend}-{representation}",
-                    marks=[pytest.mark.warp] if backend == "warp" else [],
-                )
+        for dtype, degree, representation in product(
+            case["dtypes"], case["degrees"], REPRESENTATIONS
+        ):
+            yield pytest.param(
+                case,
+                dtype,
+                degree,
+                representation,
+                id=f"{case['primitive']}-{dtype}-d{degree}-{representation}",
+            )
 
 
-@pytest.mark.parametrize("case,dtype,degree,backend,representation", list(_invalid_params()))
-def test_invalid_domain_lanes_are_nan(case, dtype, degree, backend, representation):
+@pytest.mark.parametrize("case,dtype,degree,representation", list(_invalid_params()))
+def test_invalid_domain_lanes_are_nan(case, dtype, degree, representation):
     """Invalid lanes have NaN top endpoints, and fixed coefficients where required.
 
     The valid regions share the batch and must stay finite: invalidity is per
@@ -554,20 +504,15 @@ def test_invalid_domain_lanes_are_nan(case, dtype, degree, backend, representati
     """
     invalid, valid = case["regions"], case.get("valid", [])
     centers, lower, upper = np.asarray(invalid + valid, dtype=dtype).T
-    if backend == "warp":
-        group = ScalarGroup("invalid", case["primitive"], dtype, degree, backend, "endpoints", ())
-        fixed, top = warp_batch(group, centers, lower, upper)
-    else:
-        region = ia.from_endpoints(
-            jnp.asarray(lower), jnp.asarray(upper), like=REPRESENTATIONS[representation]
-        )
-        batched = jax.vmap(jax_scalar(case["primitive"], degree, dtype))
-        if backend == "jax_jit":
-            batched = jax.jit(batched)
-        enclosure = batched(jnp.asarray(centers), region)
-        top = enclosure.interval_coeffs
-        assert type(top) is REPRESENTATIONS[representation]
-        fixed = np.asarray(enclosure.real_coeffs).reshape(len(centers), degree)
+    region = ia.from_endpoints(
+        jnp.asarray(lower), jnp.asarray(upper), like=REPRESENTATIONS[representation]
+    )
+    enclosure = jax.jit(partial(_scalar_enclosure, case["primitive"], degree))(
+        jnp.asarray(centers), region
+    )
+    top = enclosure.interval_coeffs
+    assert type(top) is REPRESENTATIONS[representation]
+    fixed = np.asarray(enclosure.real_coeffs).T
     lo, hi = (np.asarray(x).reshape(-1) for x in ia.endpoints(top))
     values = np.column_stack([fixed, lo, hi])
     invalid_values = values if case.get("all_coefficients", False) else np.column_stack([lo, hi])
@@ -576,49 +521,43 @@ def test_invalid_domain_lanes_are_nan(case, dtype, degree, backend, representati
         f"plausible bounds for invalid lanes:\n{values[:n]}"
     )
     assert np.all(np.isfinite(values[n:])), f"invalid lanes leaked into valid ones:\n{values[n:]}"
-    if case.get("ratio_points") and backend != "jax_jit" and representation == "endpoints":
+    if case.get("ratio_points") and representation == "endpoints":
         c, x = np.asarray(case["ratio_points"], dtype=dtype).T
-        ratio = ratio_bounds(
-            "warp" if backend == "warp" else "jax", case["primitive"], degree, c, x
-        )
+        ratio = ratio_bounds(case["primitive"], degree, c, x)
         assert np.all(np.isnan(ratio)), f"ratio bounds off the domain: {ratio}"
 
 
 @pytest.mark.parametrize(
-    "dtype,dim,implementation,storage,primitive,supplied",
+    "dtype,dim,storage,primitive,supplied",
     [
         case
         for name in _COMPOSITION["cases"]
         for case in (
-            pytest.param(
-                jnp.float64, 1, "jax", None, name, False, id=f"float64-1-jax-None-{name}"
-            ),
-            (jnp.float32, 2, "jax", MidpointRadius, name, True),
-            pytest.param(jnp.float64, 2, "warp", Interval, name, True, marks=pytest.mark.warp),
+            pytest.param(jnp.float64, 1, None, name, False, id=f"float64-1-{name}"),
+            (jnp.float32, 2, MidpointRadius, name, True),
+            (jnp.float64, 2, Interval, name, True),
         )
     ] + [
-        pytest.param(jnp.float64, 1, "jax", None, name, True, id=f"{name}-float64-1-jax-clipped")
+        pytest.param(jnp.float64, 1, None, name, True, id=f"{name}-float64-1-clipped")
         for name in _COMPOSITION["sharp_scalar"]
         if name != "softplus"
     ] + [
         pytest.param(
-            jnp.float32, 1, "warp", storage, name, storage is not None,
-            id=f"{name}-float32-1-warp-{label}", marks=pytest.mark.warp,
+            jnp.float32, 1, storage, name, storage is not None, id=f"{name}-float32-1-{label}"
         )
         for name in _COMPOSITION["sharp_scalar"] + _COMPOSITION["warp_sharp_providers"]
         for storage, label in ((None, "None"), (MidpointRadius, "MidpointRadius"))
     ],
 )
-def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, storage, supplied):
+def test_quadratic_composition_quotient(primitive, dtype, dim, storage, supplied):
     """Exact mathematical quotient of stored inputs, not the rounded native function."""
 
     from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
-    from jnp_bounds.types import MixedIntervalPolynomial
     from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
 
-    implementation_case = primitive
-    primitive, separator, _ = implementation_case.partition("/")
-    providers = {primitive: implementation_case} if separator else None
+    provider_case = primitive
+    primitive, separator, _ = provider_case.partition("/")
+    providers = {primitive: provider_case} if separator else None
     spec = PRIMITIVES[primitive]
     profiles = _COMPOSITION["primitives"]
     profile = _COMPOSITION | profiles.get(spec.primitive, {}) | profiles.get(primitive, {})
@@ -627,8 +566,6 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
         profile = profile | profile["clipped"]
     elif storage is not None and profile.get("restrict_storage", True):
         profile = profile | {"states": [[0.1, -4.0, 8.0]], "boxes": [[-1.0, 1.0]]}
-    if implementation != "jax" and jax.default_backend() != "gpu":
-        pytest.skip("Warp JAX FFI requires CUDA")
     exponents = np.asarray(dim_degree_to_exponents_cache.static[dim, 2][0])
     directions = [np.ones(dim)]
     if dim > 1:
@@ -642,7 +579,6 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
             2,
             region,
             composition_algorithm="specialized",
-            composition_implementation=implementation,
             providers=providers,
         )
         return arithmetic.get_elementwise_fun(spec.primitive, params=spec.params)(inner, actual)
@@ -696,7 +632,7 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
             out.real_coeffs,
             out.real_coeffs,
             expected_fixed,
-            msg=f"{primitive} {implementation} fixed vs native JVP",
+            msg=f"{provider_case} fixed vs native JVP",
         )
         lows, highs, truths = [], [], []
         with mp.workdps(140):
@@ -772,7 +708,7 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, implementation, s
                     lows,
                     highs,
                     truths,
-                    msg=f"{primitive} {implementation} quotient dim={dim} {dtype} Z=({zl},{zh}); "
+                    msg=f"{provider_case} quotient dim={dim} {dtype} Z=({zl},{zh}); "
                     f"index=(ray*states+state)*{2 * _COMPOSITION['samples']}+a_endpoint*{_COMPOSITION['samples']}+z_index",
                 )
             except AssertionError as exc:

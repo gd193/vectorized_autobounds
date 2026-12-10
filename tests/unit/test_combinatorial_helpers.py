@@ -2,7 +2,7 @@
 
 These helpers define coefficient layout, power expansion, bilinear exponent
 coalescing, and degree-reduction metadata used by the polynomial arithmetic and
-Warp kernels. They are mostly exercised indirectly by higher-level tests; this
+native kernels. They are mostly exercised indirectly by higher-level tests; this
 file pins their small, reviewable contracts directly.
 """
 

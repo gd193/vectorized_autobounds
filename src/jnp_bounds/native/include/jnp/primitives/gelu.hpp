@@ -50,48 +50,8 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE constexpr GeluTurns<T> gelu_turns() {
     }
 }
 
-// XLA GPU erfc with separately rounded products and additions.
-// Keep the FP32 polynomial temporaries local to each call.
-JNP_HD JNP_NOINLINE inline float gelu_native_erfc(float y) {
-    using Native = math::NativeJax<float>;
-    float a = math::fabs(y);
-    float x2 = Native::mul(y, y);
-    if (a < 1.f) {
-        float p = Native::add(Native::mul(x2, 7.85386146e-05f), -0.000801019371f);
-        p = Native::add(Native::mul(p, x2), 0.00518832775f);
-        p = Native::add(Native::mul(p, x2), -0.0268538129f);
-        p = Native::add(Native::mul(p, x2), 0.112835854f);
-        p = Native::add(Native::mul(p, x2), -0.37612626f);
-        p = Native::add(Native::mul(p, x2), 1.12837911f);
-        return Native::add(1.0f, -Native::mul(y, p));
-    }
-    float n = -x2;
-    float ea = Native::mul(math::exp(n), Native::div(1.0f, a));
-    float q = Native::div(1.0f, x2);
-    float r;
-    if (a < 2.0f) {
-        r = Native::add(Native::mul(q, 0.0232682f), -0.138703942f);
-        r = Native::add(Native::mul(r, q), 0.368742466f);
-        r = Native::add(Native::mul(r, q), -0.582473278f);
-        r = Native::add(Native::mul(r, q), 0.621000469f);
-        r = Native::add(Native::mul(r, q), -0.494451523f);
-        r = Native::add(Native::mul(r, q), 0.340488f);
-        r = Native::add(Native::mul(r, q), -0.274112701f);
-        r = Native::add(Native::mul(r, q), 0.563825965f);
-    } else {
-        r = Native::add(Native::mul(q, -10.477664f), 12.9772f);
-        r = Native::add(Native::mul(r, q), -7.49551868f);
-        r = Native::add(Native::mul(r, q), 2.92101908f);
-        r = Native::add(Native::mul(r, q), -1.01526523f);
-        r = Native::add(Native::mul(r, q), 0.42184633f);
-        r = Native::add(Native::mul(r, q), -0.282076746f);
-        r = Native::add(Native::mul(r, q), 0.564189494f);
-    }
-    r = Native::mul(ea, r);
-    r = n < -88.7228394f ? 0.0f : r;
-    r = y < 0.0f ? Native::add(2.0f, -r) : r;
-    return r;
-}
+// JAX 0.12+ float32 erfc agrees with standard libdevice/libm erfcf within 2 ULPs.
+JNP_HD JNP_FORCEINLINE float gelu_native_erfc(float y) { return math::erfc(y); }
 
 JNP_HD JNP_FORCEINLINE double gelu_native_erfc(double y) {
     using Native = math::NativeJax<double>;

@@ -1,8 +1,8 @@
-"""Parameterized smoke for the (precision_mode × x64 × use_warp) matrix.
+"""Parameterized smoke for the (precision mode × storage dtype × algorithm) matrix.
 
 Exercises elementwise rewrite rules on fp32 and fp64 input jaxprs.
 
-Each (mode, x64) cell runs in its own subprocess — `jax_enable_x64` is
+Each cell runs in its own subprocess — `jax_enable_x64` is
 process-wide and frozen once jax is imported.
 
 Run:
@@ -23,6 +23,15 @@ from typing import Any
 WORKER_FLAG = "--worker"
 _THIS_FILE = Path(__file__).resolve()
 _REPO_ROOT = _THIS_FILE.parents[2]
+PRECISION_CELLS = (
+    (None, "float32", False),
+    (None, "float32", True),
+    (None, "float64", True),
+    ("fp32", "float32", False),
+    ("fp32", "float32", True),
+    ("fp64", "float64", True),
+)
+ALGORITHMS = ("generic", "specialized")
 
 # ─── Worker mode ─────────────────────────────────────────────────────
 
@@ -30,8 +39,9 @@ if WORKER_FLAG in sys.argv:
     i = sys.argv.index(WORKER_FLAG)
     precision_mode = sys.argv[i + 1]
     x64 = sys.argv[i + 2] == "1"
-    use_warp = sys.argv[i + 3] == "1"
-    out_path = sys.argv[i + 4]
+    dtype = sys.argv[i + 3]
+    algorithm = sys.argv[i + 4]
+    out_path = sys.argv[i + 5]
 
     if precision_mode == "None":
         precision_mode = None
@@ -46,11 +56,10 @@ if WORKER_FLAG in sys.argv:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
     from jnp_bounds import autobounds as ab
 
-    storage_dt = jnp.float64 if precision_mode == "fp64" else jnp.float32
-    NP_DT = np.float64 if storage_dt == jnp.float64 else np.float32
+    storage_dt = np.dtype(dtype)
 
     rng = np.random.default_rng(0)
-    W = jnp.asarray(rng.normal(size=(32, 3)).astype(NP_DT) * 0.5)
+    W = jnp.asarray(rng.normal(size=(32, 3)).astype(storage_dt) * 0.5)
 
     def f(x: jax.Array) -> jax.Array:
         return jax.nn.softplus(W @ x)
@@ -59,16 +68,15 @@ if WORKER_FLAG in sys.argv:
         "precision_mode": precision_mode,
         "x64": x64,
         "actual_x64": jax.config.x64_enabled,
-        "use_warp": use_warp,
+        "dtype": dtype,
+        "algorithm": algorithm,
     }
     try:
-        implementation = "warp" if use_warp else "jax"
         bound_fn = ab.taylor_bounds(
             f,
             2,
             precision_mode=precision_mode,
-            composition_implementation=implementation,
-            composition_algorithm="specialized" if use_warp else "generic",
+            composition_algorithm=algorithm,
             interval_representation="endpoints",
         )
         x0 = jnp.array([0.1, -0.05, 0.2], dtype=storage_dt)
@@ -109,14 +117,17 @@ def _worker_error(
     err_type: str,
     precision_mode: str | None,
     x64: bool,
-    use_warp: bool,
+    dtype: str,
+    algorithm: str,
     detail: str = "",
 ) -> dict[str, Any]:
-    cell = f"precision_mode={precision_mode!r}, x64={x64}, use_warp={use_warp}"
+    cell = f"precision_mode={precision_mode!r}, x64={x64}, dtype={dtype}, algorithm={algorithm}"
     return {"ok": False, "err_type": err_type, "err": f"{cell}: {detail}"}
 
 
-def _run_cell(precision_mode: str | None, x64: bool, use_warp: bool) -> dict[str, Any]:
+def _run_cell(
+    precision_mode: str | None, x64: bool, dtype: str, algorithm: str
+) -> dict[str, Any]:
     """Spawn one worker subprocess; return its parsed result dictionary."""
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as fp:
         out = Path(fp.name)
@@ -127,7 +138,8 @@ def _run_cell(precision_mode: str | None, x64: bool, use_warp: bool) -> dict[str
         WORKER_FLAG,
         "None" if precision_mode is None else precision_mode,
         "1" if x64 else "0",
-        "1" if use_warp else "0",
+        dtype,
+        algorithm,
         str(out),
     ]
     try:
@@ -143,7 +155,8 @@ def _run_cell(precision_mode: str | None, x64: bool, use_warp: bool) -> dict[str
                 "WorkerTimeout",
                 precision_mode,
                 x64,
-                use_warp,
+                dtype,
+                algorithm,
                 "worker exceeded 120 seconds",
             )
 
@@ -154,26 +167,19 @@ def _run_cell(precision_mode: str | None, x64: bool, use_warp: bool) -> dict[str
             detail = f"exit code {completed.returncode}"
             if output:
                 detail += f"; output tail: {output}"
-            return _worker_error("WorkerCrash", precision_mode, x64, use_warp, detail)
+            return _worker_error("WorkerCrash", precision_mode, x64, dtype, algorithm, detail)
         if not out.exists() or out.stat().st_size == 0:
             detail = "worker produced no JSON output"
             if output:
                 detail += f"; output tail: {output}"
-            return _worker_error("WorkerEmptyOutput", precision_mode, x64, use_warp, detail)
+            return _worker_error("WorkerEmptyOutput", precision_mode, x64, dtype, algorithm, detail)
         try:
             with out.open() as fp:
                 return json.load(fp)
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            return _worker_error("WorkerInvalidOutput", precision_mode, x64, use_warp, str(exc))
+            return _worker_error("WorkerInvalidOutput", precision_mode, x64, dtype, algorithm, str(exc))
     finally:
         out.unlink(missing_ok=True)
-
-
-def _expected_skip(precision_mode: str | None, x64: bool) -> str | None:
-    """Return reason if combo is invalid, else None."""
-    if precision_mode == "fp64" and not x64:
-        return "fp64 storage requires x64=True"
-    return None
 
 
 # ─── pytest entry ────────────────────────────────────────────────────
@@ -181,25 +187,15 @@ def _expected_skip(precision_mode: str | None, x64: bool) -> str | None:
 try:
     import pytest
 
-    @pytest.mark.parametrize("precision_mode", [None, "fp32", "fp64"])
-    @pytest.mark.parametrize("x64", [False, True])
-    @pytest.mark.parametrize("use_warp", [False, pytest.param(True, marks=pytest.mark.warp)])
-    def test_taylor_bounds_dispatch(precision_mode, x64, use_warp, monkeypatch):
-        skip = _expected_skip(precision_mode, x64)
-        if skip:
-            pytest.skip(skip)
+    @pytest.mark.parametrize("precision_mode,dtype,x64", PRECISION_CELLS)
+    @pytest.mark.parametrize("algorithm", ALGORITHMS)
+    def test_taylor_bounds_dispatch(precision_mode, dtype, x64, algorithm, monkeypatch):
         monkeypatch.setenv("JAX_ENABLE_X64", "0" if x64 else "1")
-        r = _run_cell(precision_mode, x64, use_warp)
-        assert r.get("actual_x64") is x64, r
-        assert r["ok"], (
-            f"precision_mode={precision_mode!r} x64={x64} use_warp={use_warp}: "
-            f"{r.get('err_type')}: {r.get('err')}"
-        )
-        assert r["real_finite"], "non-finite bound coefficients"
-        expected_dt = "float64" if precision_mode == "fp64" else "float32"
-        assert r["real_dtype"] == expected_dt, (
-            f"expected {expected_dt}, got {r['real_dtype']} for precision_mode={precision_mode!r}"
-        )
+        result = _run_cell(precision_mode, x64, dtype, algorithm)
+        assert result.get("actual_x64") is x64, result
+        assert result["ok"], result
+        assert result["real_finite"], result
+        assert result["real_dtype"] == dtype, result
 
     def test_run_cell_invokes_this_module_and_cleans_output(
         monkeypatch: pytest.MonkeyPatch,
@@ -216,7 +212,7 @@ try:
         monkeypatch.setattr(sys, "argv", ["/path/to/pytest", "-q"])
         monkeypatch.setattr(subprocess, "run", fake_run)
 
-        result = _run_cell("fp32", False, False)
+        result = _run_cell("fp32", False, "float32", "generic")
 
         assert result["ok"]
         assert seen["argv"][1] == str(_THIS_FILE)
@@ -233,7 +229,7 @@ try:
 
         monkeypatch.setattr(subprocess, "run", fake_run)
 
-        result = _run_cell(None, True, False)
+        result = _run_cell(None, True, "float64", "specialized")
 
         assert not result["ok"]
         assert result["err_type"] == "WorkerCrash"
@@ -248,25 +244,20 @@ except ImportError:
 # ─── direct-run fallback (no pytest) ─────────────────────────────────
 
 if __name__ == "__main__" and WORKER_FLAG not in sys.argv:
-    print(f"{'precision_mode':>16s} {'x64':>5s} {'use_warp':>10s}  result")
+    print(f"{'precision_mode':>16s} {'x64':>5s} {'dtype':>8s} {'algorithm':>11s}  result")
     print("-" * 60)
     fails = 0
-    for pm, x64, uw in product([None, "fp32", "fp64"], [False, True], [False, True]):
-        skip = _expected_skip(pm, x64)
-        if skip:
-            print(f"{pm!s:>16s} {x64!s:>5s} {uw!s:>10s}  SKIP ({skip})")
-            continue
-        r = _run_cell(pm, x64, uw)
-        if r["ok"] and r.get("real_finite"):
-            expected_dt = "float64" if pm == "fp64" else "float32"
-            if r["real_dtype"] == expected_dt:
-                print(f"{pm!s:>16s} {x64!s:>5s} {uw!s:>10s}  OK")
+    for (mode, dtype, x64), algorithm in product(PRECISION_CELLS, ALGORITHMS):
+        result = _run_cell(mode, x64, dtype, algorithm)
+        label = f"{mode!s:>16s} {x64!s:>5s} {dtype:>8s} {algorithm:>11s}"
+        if result["ok"] and result.get("real_finite"):
+            if result["real_dtype"] == dtype:
+                print(f"{label}  OK")
                 continue
-            else:
-                msg = f"dtype mismatch: expected {expected_dt}, got {r['real_dtype']}"
+            msg = f"dtype mismatch: expected {dtype}, got {result['real_dtype']}"
         else:
-            msg = f"{r.get('err_type', '?')}: {str(r.get('err', '?'))[:80]}"
-        print(f"{pm!s:>16s} {x64!s:>5s} {uw!s:>10s}  FAIL — {msg}")
+            msg = f"{result.get('err_type', '?')}: {str(result.get('err', '?'))[:80]}"
+        print(f"{label}  FAIL — {msg}")
         fails += 1
     print()
     print(f"{'PASS' if fails == 0 else f'FAIL ({fails} failures)'}")

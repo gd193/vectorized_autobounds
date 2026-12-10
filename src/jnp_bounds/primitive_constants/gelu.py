@@ -30,9 +30,9 @@ _K_GELU_ERFC_ARG = 2
 # c**2/2 condition of exp on the rounded square: (_K_GELU_DENSITY + c**2)*eps.
 _K_GELU_DENSITY = 8
 # Multiples of eps on the series majorant S_d (series), and the factor on the
-# first-order propagated error of the direct difference quotients (direct); see
-# jax_enclosures.primitives.gelu.enclosures._cdf_ratios. Against mpmath on 3.8k
-# center/offset pairs per dtype and degree (|x0| <= 1000, 1e-12 <= |t| <= 1000,
+# first-order propagated error of the direct difference quotients (direct).
+# Against mpmath on 3.8k center/offset pairs per dtype and degree
+# (|x0| <= 1000, 1e-12 <= |t| <= 1000,
 # both sides of the series switch), the worst actual error of R_Phi,d was 0.46
 # of the modeled bound with a direct factor of 1. Sampled evidence, not a proof.
 _K_GELU_SERIES = 8

@@ -12,8 +12,8 @@ from mpmath import mp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds import polynomial_roots as jax_roots
-from jnp_bounds.primitives import catalog, dispatch, registry
+from jnp_bounds import polynomial_roots
+from jnp_bounds.primitives import registry
 from jnp_bounds.primitives.composition import working_coefficient_layout
 from jnp_bounds.runtime import roots, stages
 from jnp_bounds.runtime.compiler import compile_cuda_ptx
@@ -69,7 +69,7 @@ _SCALARS = (
 )
 
 
-@pytest.fixture(params=("cpu", pytest.param("cuda", marks=pytest.mark.warp)))
+@pytest.fixture(params=("cpu", pytest.param("cuda", marks=pytest.mark.cuda)))
 def backend(request: pytest.FixtureRequest) -> Iterator[Backend]:
     platform = request.param
     try:
@@ -160,51 +160,6 @@ def test_sin_sharp_uses_fp32_scalar_specialization(
     assert target.prim_cpp == f"jnp::prim::{cpp_primitive}"
 
 
-def _close(actual, expected, dtype, *, budget=96):
-    eps = budget * np.finfo(dtype).eps
-    np.testing.assert_allclose(actual, expected, rtol=eps, atol=eps, equal_nan=False)
-
-
-def _interval_close(actual, expected, dtype, *, budget=96):
-    for a, b in zip(ia.endpoints(actual), ia.endpoints(expected), strict=True):
-        _close(a, b, dtype, budget=budget)
-
-
-def _poly_close(actual, expected, *, budget=96):
-    assert (actual.dim, actual.degree, actual.dtype) == (
-        expected.dim,
-        expected.degree,
-        expected.dtype,
-    )
-    _close(actual.real_coeffs, expected.real_coeffs, actual.dtype, budget=budget)
-    _interval_close(actual.interval_coeffs, expected.interval_coeffs, actual.dtype, budget=budget)
-
-
-def _warp_scalar(reference, center, box, degree):
-    import warp as wp
-
-    from jnp_bounds.warp_kernels import build_enclosure_kernel
-
-    ordinal = getattr(next(iter(center.devices())), "local_hardware_id", None)
-    assert ordinal is not None
-    device = wp.get_device(f"cuda:{ordinal}")
-    dtype = wp.float32 if center.dtype == np.dtype(np.float32) else wp.float64
-    kernel = build_enclosure_kernel(
-        _primitive(reference),
-        dtype,
-        degree,
-        params=reference.params,
-        interval_representation=Interval,
-    )
-    inputs = [
-        wp.array(np.asarray(x), dtype=dtype, device=device) for x in (center, *ia.endpoints(box))
-    ]
-    outputs = [wp.empty((n, center.size), dtype=dtype, device=device) for n in (degree, 1, 1)]
-    wp.launch(kernel, dim=center.size, inputs=inputs, outputs=outputs, device=device)
-    real, lo, hi = (jnp.asarray(value.numpy()) for value in outputs)
-    return MixedIntervalPolynomial(real, Interval(lo, hi), dim=1)
-
-
 def _scalar_centers(name, reference):
     if name in ("cbrt", "reciprocal", "ipow_m1", "ipow_m2", "pow_m2"):
         # Both signs in one call, with each box separated from the singularity.
@@ -233,8 +188,6 @@ def test_scalar_enclosure(backend, name, degree, dtype):
     assert actual.real_coeffs.shape == (degree, len(centers))
     assert actual.interval_coeffs.shape == (1, len(centers))
     assert actual.dtype == np.dtype(dtype) and isinstance(actual.interval_coeffs, Interval)
-    if backend == "cuda":
-        _poly_close(actual, _warp_scalar(reference, center, box, degree), budget=256)
 
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
     exponents = tuple((k,) for k in range(degree + 1))
@@ -381,18 +334,6 @@ def test_composition_enclosure(backend, name, provider, dim, degree, algorithm, 
         assert np.all(hi - lo < wide_hi - wide_lo)
     else:
         assert image is None
-    if backend == "cuda":
-        providers = catalog.providers({_primitive(reference): provider} if provider else {})
-        selection = dispatch.Selection(degree, dim, algorithm, "warp", providers)
-        plan = dispatch.plan(_primitive(reference), inner, selection, reference.params)
-        expected, warp_image = plan.launch(inner, box, supplied, return_value_range=clipped)
-        assert isinstance(expected, MixedIntervalPolynomial)
-        _poly_close(actual, expected, budget=256)
-        if image is not None:
-            assert warp_image is not None
-            _interval_close(image, warp_image, dtype, budget=256)
-        else:
-            assert warp_image is None
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
     _composition_truth(check, name, inner, actual, box, supplied, image)
     check.finish()
@@ -425,11 +366,6 @@ def test_native_product(backend, dim, degree, codec, layout):
     )
     np.testing.assert_array_equal(actual.real_coeffs, reference.real_coeffs)
     _no_wider(actual.interval_coeffs, reference.interval_coeffs, dtype)
-    if backend == "cuda":
-        from jnp_bounds.warp_kernels import api as warp_api
-
-        if warp_api.supported_product(a, b, degree):
-            _poly_close(actual, warp_api.multiply_enclosures(a, b, box, degree=degree), budget=16)
 
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
     points = _sample_points(*(np.asarray(x) for x in ia.endpoints(box)))
@@ -465,15 +401,8 @@ def test_native_polynomial_range(backend, dim, degree, codec, batched):
     assert stages.supported_range(poly)
     actual = stages.polynomial_range(poly, box, batched=batched)
     assert type(actual) is codec and actual.shape == ((2, 2) if batched else (2,))
-    reference = ipoly.range_over_box(poly, box, batched=batched, implementation="jax")
+    reference = jax.vmap(lambda box: ipoly.eval(poly, box))(box) if batched else ipoly.eval(poly, box)
     _no_wider(actual, reference, dtype)
-    if backend == "cuda":
-        expected = ipoly.range_over_box(poly, box, batched=batched, implementation="warp")
-        if (dim, degree) == (1, 2):
-            # v2 uses exact univariate quadratic extrema, which is tighter than Warp's monomial box.
-            _no_wider(actual, expected, dtype)
-        else:
-            _interval_close(actual, expected, dtype, budget=16)
 
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
     ranges = [actual[i] for i in range(2)] if batched else [actual]
@@ -550,17 +479,10 @@ def test_native_ray_envelope_roots(backend, dim, degree, dtype, codec, fixed_onl
         "level": jnp.asarray(0.25, dtype),
     }
     actual = roots.ray_envelope_roots(poly, directions, **query)
-    _roots_close(
-        actual, jax_roots.ray_envelope_roots(poly, directions, implementation="jax", **query), dtype
-    )
-    np.testing.assert_array_equal(actual.status, jax_roots.RootStatus.OK)
+    reference = polynomial_roots.envelope_roots(ipoly.restrict_to_line(poly, directions), **query)
+    _roots_close(actual, reference, dtype)
+    np.testing.assert_array_equal(actual.status, polynomial_roots.RootStatus.OK)
     assert np.all(np.any(np.asarray(actual.valid), axis=0))
-    if backend == "cuda":
-        _roots_close(
-            actual,
-            jax_roots.ray_envelope_roots(poly, directions, implementation="warp", **query),
-            dtype,
-        )
 
 
 @pytest.mark.parametrize("codec,fixed_only", ((Interval, False), (MidpointRadius, True)))
@@ -585,22 +507,15 @@ def test_native_ray_root_statuses(backend, codec, fixed_only, lower_open):
         "level": jnp.asarray(1.0, dtype),
     }
     actual = roots.ray_envelope_roots(poly, direction, **query)
-    status = jax_roots.RootStatus
+    status = polynomial_roots.RootStatus
     np.testing.assert_array_equal(
         actual.status,
         [status.OK, status.IDENTICALLY_ZERO, status.INVALID_INPUT, status.INVALID_INPUT, status.OK],
     )
     assert bool(np.any(np.asarray(actual.valid)[:, 0])) is (not lower_open)
-    assert float(jax_roots.first_root(actual)[1][-1]) == 1
-    _roots_close(
-        actual, jax_roots.ray_envelope_roots(poly, direction, implementation="jax", **query), dtype
-    )
-    if backend == "cuda":
-        _roots_close(
-            actual,
-            jax_roots.ray_envelope_roots(poly, direction, implementation="warp", **query),
-            dtype,
-        )
+    assert float(polynomial_roots.first_root(actual)[1][-1]) == 1
+    reference = polynomial_roots.envelope_roots(ipoly.restrict_to_line(poly, direction), **query)
+    _roots_close(actual, reference, dtype)
 
 
 def _distance_close(actual, expected, dtype):
@@ -634,17 +549,9 @@ def test_native_cubic_bound(backend, dtype):
     assert np.all(np.isnan(actual[3:6]))
     root_exponent = 2 * exponent // 3
     _distance_close(actual[6:], np.asarray([2.0**root_exponent, 2.0**-root_exponent], dtype), dtype)
-    _distance_close(
-        actual,
-        jax_roots.solve_3rd_order_bound(*coefficients, steps=8, implementation="jax"),
-        dtype,
-    )
-    if backend == "cuda":
-        _distance_close(
-            actual,
-            jax_roots.solve_3rd_order_bound(*coefficients, steps=8, implementation="warp"),
-            dtype,
-        )
+    radius = float(actual[0])
+    residual = radius * (2 + radius * (1 + radius)) - 1
+    assert abs(residual) <= 16 * np.finfo(dtype).eps
 
 
 @pytest.mark.parametrize("dim", (1, 2, 3))
@@ -664,11 +571,10 @@ def test_native_quadratic_distance(backend, dim, dtype):
     assert bool(jnp.isposinf(actual[2]))
     assert 0 < float(actual[3]) < 1
     assert np.all(np.isnan(actual[4:]))
-    _distance_close(actual, jax_roots.quadratic_distance_root(*args, implementation="jax"), dtype)
-    if backend == "cuda":
-        _distance_close(
-            actual, jax_roots.quadratic_distance_root(*args, implementation="warp"), dtype
-        )
+    # On a sphere of radius r, the hard-case quadratic minimizes to
+    # 1 - 2*r**2 + min_y(3*y**2 + y), with y=-1/6 when present.
+    expected = dtype(np.sqrt(0.5 if dim == 1 else 11 / 24))
+    _distance_close(actual[3], expected, dtype)
 
 
 def _assert_offline_fp32(spec: KernelSpec):

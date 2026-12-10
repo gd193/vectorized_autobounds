@@ -1,4 +1,4 @@
-"""Frozen graph registrations for catalog transfer rules."""
+"""Frozen graph registrations for native primitive transfers."""
 
 import inspect
 from collections.abc import Callable, Mapping
@@ -10,13 +10,13 @@ import jax
 import jax.extend as jex
 import numpy as np
 
-from jnp_bounds.primitives import catalog
+from jnp_bounds.primitives import registry
 
 
 @dataclass(frozen=True)
 class Binding:
     primitive: str
-    params: catalog.Params = ()
+    params: registry.Params = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "params", tuple(sorted(self.params)))

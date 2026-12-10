@@ -9,10 +9,10 @@ import numpy as np
 from numpy.typing import DTypeLike
 
 from jnp_bounds.primitive_constants.pow import inverse_parameters
+from jnp_bounds.primitives.composition import Params as Params
 from jnp_bounds.runtime import pow_codegen
 
 Providers = tuple[tuple[str, str], ...]
-Params = tuple[tuple[str, Hashable], ...]
 Algorithm = Literal["generic", "specialized"]
 ALGORITHMS = ("generic", "specialized")
 
@@ -243,7 +243,6 @@ register(
         rules=(
             _SHARP_SCALAR,
             _rule(2, "PathConvex", "path.hpp", (2, 3)),
-            _PATH,
             _rule(3, "Cubic", "path.hpp", (1,)),
         ),
     ),

@@ -358,22 +358,22 @@ np.testing.assert_array_equal(result, 3 * values)
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.warp
+@pytest.mark.cuda
 def test_cuda_mixed_io_multi_output_and_scalars(cuda_device: jax.Device) -> None:
     _check_mixed_io(cuda_device, "cuda")
 
 
-@pytest.mark.warp
+@pytest.mark.cuda
 def test_cuda_nested_mixed_axis_vmap_expand_dims(cuda_device: jax.Device) -> None:
     _check_nested_vmap(cuda_device, "cuda")
 
 
-@pytest.mark.warp
+@pytest.mark.cuda
 def test_cuda_empty_and_large_batch(cuda_device: jax.Device) -> None:
     _check_batches(cuda_device, "cuda", 200_000)
 
 
-@pytest.mark.warp
+@pytest.mark.cuda
 def test_cuda_repeated_jit_execution_and_different_buffers(cuda_device: jax.Device) -> None:
     original = np.arange(4096, dtype=np.float32)
     inputs = [jax.device_put(original + step, cuda_device) for step in range(5)]
@@ -382,7 +382,7 @@ def test_cuda_repeated_jit_execution_and_different_buffers(cuda_device: jax.Devi
         np.testing.assert_array_equal(run(values), 3 * (original + step))
 
 
-@pytest.mark.warp
+@pytest.mark.cuda
 def test_cuda_concurrent_executions(cuda_device: jax.Device) -> None:
     original = np.arange(200_000, dtype=np.float32)
     inputs = [jax.device_put(original + step, cuda_device) for step in range(4)]
