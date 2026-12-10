@@ -105,12 +105,15 @@ def hull(dtype):
 
 
 @cache
-def _range_evaluation(dtype, dim, degree):
-    """Bind the natural range rule and its shared linear-offset calculation."""
+def _parts_and_range(dtype, dim, degree):
+    """Bind the natural polynomial range evaluator and working-parts helper."""
     types = layout(dtype, dim, degree)
-    real, top, region, interval = types.real, types.top, types.region, types.interval
+    real, top, region, interval, prepared = (
+        types.real, types.top, types.region, types.interval, types.prepared,
+    )
     rows, pairs, count = types.gradient_rows, types.pairs, types.count
     add, _, point, mul, square, mul_nonneg, _, _ = corrected_interval_arithmetic(dtype)
+    intersect = value_range_intersection(dtype)
 
     @wp.func(module="unique")
     def linear_offset(r: real, lo: region, hi: region) -> interval:
@@ -141,8 +144,7 @@ def _range_evaluation(dtype, dim, degree):
                 else:
                     term = mul(coefficient, mul(interval(lo[i], hi[i]), interval(lo[j], hi[j])))
                 quadratic = add(quadratic, term)
-            v = add(interval(r[0], r[0]), linear_offset(r, lo, hi))
-            return add(v, quadratic)
+            return add(add(interval(r[0], r[0]), linear_offset(r, lo, hi)), quadratic)
 
     elif rule == "scalar_cubic":
         (cube,) = interval_power_functions(dtype)
@@ -150,40 +152,16 @@ def _range_evaluation(dtype, dim, degree):
         @wp.func
         def evaluate(r: real, a: top, lo: region, hi: region) -> interval:
             z = interval(lo[0], hi[0])
-            offset = linear_offset(r, lo, hi)
             return add(
                 interval(r[0], r[0]),
-                add(offset, add(point(square(z), r[2]), mul(interval(a[0], a[1]), cube(z)))),
+                add(
+                    linear_offset(r, lo, hi),
+                    add(point(square(z), r[2]), mul(interval(a[0], a[1]), cube(z))),
+                ),
             )
 
     else:
-        polynomial_range = polynomial_range_function(dtype, dim, degree)
-
-        @wp.func
-        def evaluate(r: real, a: top, lo: region, hi: region) -> interval:
-            return polynomial_range(r, a, lo, hi)
-
-    return linear_offset, evaluate
-
-
-def enclosure_range(dtype, dim, degree):
-    """Evaluate the natural range directly from enclosure coefficients and box."""
-    return _range_evaluation(as_warp_dtype(dtype), int(dim), int(degree))[1]
-
-
-def parts(dtype, dim, degree):
-    return _parts(as_warp_dtype(dtype), int(dim), int(degree))
-
-
-@cache
-def _parts(dtype, dim, degree):
-    """Compute the working ranges and apply the supplied range once."""
-    types = layout(dtype, dim, degree)
-    real, top, region, interval = types.real, types.top, types.region, types.interval
-    prepared = types.prepared
-    linear_offset, evaluate = _range_evaluation(dtype, dim, degree)
-    add, *_ = corrected_interval_arithmetic(dtype)
-    intersect = value_range_intersection(dtype)
+        evaluate = polynomial_range_function(dtype, dim, degree)
 
     @wp.func(module="unique")
     def prepare(r: real, a: top, lo: region, hi: region, admitted: interval) -> prepared:
@@ -201,7 +179,15 @@ def _parts(dtype, dim, degree):
             )
         return prepared(r, a, lo, hi, offset, v, u, restriction)
 
-    return prepare
+    return prepare, evaluate
+
+
+def parts(dtype, dim, degree):
+    return _parts_and_range(as_warp_dtype(dtype), int(dim), int(degree))[0]
+
+
+def enclosure_range(dtype, dim, degree):
+    return _parts_and_range(as_warp_dtype(dtype), int(dim), int(degree))[1]
 
 
 def _require_score_layout(dim, degree):
