@@ -113,18 +113,18 @@ def emit_compose_kernel(
             alpha, beta = ia.midpoint_radius_matmul_factors(contraction_size, dtype)
             cpp += f"constexpr T alpha = {hexfloat(alpha, dtype)}, beta = {hexfloat(beta, dtype)};\n"
 
-    def inp(slot: int, scalar: str = "T") -> str:
-        return f"args.input_ptr<{scalar}>({slot}, args.input_vmap_offset({slot}, lane))"
+    def inp(slot: int, scalar: str = "T", *, lane: str = "lane") -> str:
+        return f"args.input_ptr<{scalar}>({slot}, args.input_vmap_offset({slot}, {lane}))"
 
     def out(slot: int) -> str:
-        return f"args.output_ptr<T>({slot}, args.output_vmap_offset({slot}, lane))"
+        return f"args.output_ptr<T>({slot}, args.output_vmap_offset({slot}, out_lane))"
 
-    def addressing(start: int, count: int) -> str:
+    def addressing(start: int, count: int, *, word: str = "word") -> str:
         if not count:
             return "{}, {}"
         if address_buffer:
             values = [
-                [f"word({4 * i + offset})" for i in range(start, start + count)]
+                [f"{word}({4 * i + offset})" for i in range(start, start + count)]
                 for offset in (0, 2)
             ]
         else:
@@ -150,8 +150,8 @@ def emit_compose_kernel(
             "p.fixed[0] += bias.load(lane.tid);",
         ]
         next_input += 1
-    if address_buffer:
-        metadata_slot = next_input + (2 if range_axes is not None else 0)
+    metadata_slot = next_input + (2 if range_axes is not None else 0)
+    if address_buffer and range_axes is not None and range_axes > 0:
         body += [
             f"const auto* address = {inp(metadata_slot, 'u32')};",
             "const auto word = [&](int i) { return i64((u64(address[i + 1]) << 32) | address[i]); };",
@@ -174,13 +174,19 @@ def emit_compose_kernel(
     body += [
         "const auto X = region.load(shared_col(lane.tid, features));",
         f"const auto result = {target.algo_cpp}::template compose<Prim>(p, X, supplied);",
+        "const auto out_lane = args.decode_lane(index);",
     ]
     if pack:
-        indices = addressing(max(0, range_axes or 0), perm_axes)
+        if address_buffer and perm_axes:
+            body += [
+                f"const auto* out_address = {inp(metadata_slot, 'u32', lane='out_lane')};",
+                "const auto out_word = [&](int i) { return i64((u64(out_address[i + 1]) << 32) | out_address[i]); };",
+            ]
+        indices = addressing(max(0, range_axes or 0), perm_axes, word="out_word")
         body += [
             f"const PackedEndpointWriter<T, {dim}, {degree}, {perm_axes}> output"
             f"{{{out(0)}, {out(1)}, args.batch, args.scalars[2], padding, {indices}}};",
-            "output.store(lane.tid, result.enclosure);",
+            "output.store(out_lane.tid, result.enclosure);",
         ]
     else:
         body.append(
@@ -188,14 +194,14 @@ def emit_compose_kernel(
             f"{{{out(0)}, {out(1)}, {out(2)}, args.batch}};"
         )
         if contraction_size is None:
-            body.append("output.store(lane.tid, result.enclosure);")
+            body.append("output.store(out_lane.tid, result.enclosure);")
         else:
-            body.append("output.store_prepared_midrad(lane.tid, result.enclosure, alpha, beta);")
+            body.append("output.store_prepared_midrad(out_lane.tid, result.enclosure, alpha, beta);")
     if return_value_range:
         first = 2 if pack else 3
         body += [
             f"const IntervalWriter<T, Codec> image{{{out(first)}, {out(first + 1)}, args.batch}};",
-            "image.store(lane.tid, result.range);",
+            "image.store(out_lane.tid, result.range);",
         ]
     code = "\n".join(f"    {line}" for line in body)
     source = f"""{cpp}
@@ -514,11 +520,12 @@ JNP_HD JNP_FORCEINLINE void body(const LaunchArgs& args, i64 index) {{
     Enclosure<T, 1, {degree}> result{{}};
     result.fixed = jet.coeffs;
     result.top[0] = Prim::template top_coeff<{degree}>(c, dom);
+    const auto out_lane = args.decode_lane(index);
     const CoeffWriter<T, 1, {degree}, Codec> output{{
-        args.output_ptr<T>(0, args.output_vmap_offset(0, lane)),
-        args.output_ptr<T>(1, args.output_vmap_offset(1, lane)),
-        args.output_ptr<T>(2, args.output_vmap_offset(2, lane)), args.batch}};
-    output.store(tid, result);
+        args.output_ptr<T>(0, args.output_vmap_offset(0, out_lane)),
+        args.output_ptr<T>(1, args.output_vmap_offset(1, out_lane)),
+        args.output_ptr<T>(2, args.output_vmap_offset(2, out_lane)), args.batch}};
+    output.store(out_lane.tid, result);
 }}
 JNP_DEFINE_KERNEL(body)
 """

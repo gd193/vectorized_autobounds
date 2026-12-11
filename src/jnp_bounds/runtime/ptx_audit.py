@@ -9,9 +9,11 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+from .ffi import DEFAULT_BLOCK_SIZE
 
 
 @dataclass(frozen=True)
@@ -109,6 +111,7 @@ _SASS_LINE = re.compile(r"/\*([0-9a-fA-F]+)\*/\s+(?:@!?U?P\d+\s+)?([A-Z][A-Z0-9_
 _SASS_F64 = re.compile(r"^(?:DADD|DMUL|DFMA|DSETP|DMNMX)(?:\.|$)|^(?:F2F|I2F|F2I)\..*F64")
 _SASS_LIFE = re.compile(r"//\s*\|\s*(\d*)\s[^|]*\|[^|]*\|\s*(\d*)")
 _SASS_SOURCE = re.compile(r'//##\s*File\s+"([^"]+)",\s*line\s+(\d+)')
+_SASS_SECTION = re.compile(r"^\s*\.section\s+(\.text\.[^,\s]+)")
 _UNIFORM_OPS = frozenset(
     {"ULDC", "UIMAD", "UIADD3", "UMOV", "USHF", "ULEA", "USEL", "UISETP", "UPLOP3", "ULOP3"}
 )
@@ -165,7 +168,7 @@ def _active_blocks_for_regs(
 
 
 def estimate_occupancy(
-    arch: str, registers: int, *, block_size: int = 256
+    arch: str, registers: int, *, block_size: int = DEFAULT_BLOCK_SIZE
 ) -> OccupancyEstimate | None:
     """Compute theoretical register-limited occupancy and headroom to the next tier."""
     spec = _ARCH_SPECS.get(arch.rstrip("a"))
@@ -212,26 +215,32 @@ def _mem_op_bytes(op: str) -> int:
     return 4
 
 
-def _parse_sass(text: str) -> SassStats:
+def _sass_instructions(
+    text: str,
+) -> Iterator[tuple[tuple[str | None, str], str | None, str, str, str]]:
+    section = None
+    source = None
+    for line in text.splitlines():
+        if match := _SASS_SECTION.match(line):
+            section = match[1]
+            source = None
+        if match := _SASS_SOURCE.search(line):
+            source = f"{Path(match[1]).name}:{match[2]}"
+        if match := _SASS_LINE.search(line):
+            yield (section, match[1]), source, match[2], match[3].strip(), line
+
+
+def _parse_sass(text: str, line_info: str = "") -> SassStats:
     total = f64 = ldl = stl = ldg = stg = mufu = bra = 0
     bytes_ld = bytes_st = vec_global = flops = 0
     uniform = int_addr = pred_sel = div_sync = 0
     mufu_counts: Counter[str] = Counter()
     peak_gpr: int | None = None
     peak_ugpr: int | None = None
-    peak_pc: str | None = None
+    peak_location: tuple[str | None, str] | None = None
     peak_inst: str | None = None
     peak_src: str | None = None
-    current_src: str | None = None
-
-    for line in text.splitlines():
-        src_match = _SASS_SOURCE.search(line)
-        if src_match is not None:
-            current_src = f"{Path(src_match[1]).name}:{src_match[2]}"
-        match = _SASS_LINE.search(line)
-        if match is None:
-            continue
-        pc, op, rest = match[1], match[2], match[3].strip()
+    for location, source, op, rest, line in _sass_instructions(text):
         base = op.partition(".")[0]
         total += 1
         if _SASS_F64.search(op):
@@ -279,14 +288,19 @@ def _parse_sass(text: str) -> SassStats:
                 live_gpr = int(life[1])
                 if peak_gpr is None or live_gpr > peak_gpr:
                     peak_gpr = live_gpr
-                    peak_pc = pc
+                    peak_location = location
                     peak_inst = f"{op} {rest}".strip()
-                    peak_src = current_src
+                    peak_src = source
             if life[2]:
                 live_ugpr = int(life[2])
                 if peak_ugpr is None or live_ugpr > peak_ugpr:
                     peak_ugpr = live_ugpr
 
+    if peak_src is None and peak_location is not None:
+        peak_src = next(
+            (source for location, source, *_ in _sass_instructions(line_info) if location == peak_location),
+            None,
+        )
     total_bytes = bytes_ld + bytes_st
     intensity = flops / total_bytes if total_bytes > 0 else None
     return SassStats(
@@ -310,7 +324,7 @@ def _parse_sass(text: str) -> SassStats:
         mufu_breakdown=tuple(sorted(mufu_counts.items())),
         peak_live_gprs=peak_gpr,
         peak_live_ugprs=peak_ugpr,
-        peak_gpr_pc=peak_pc,
+        peak_gpr_pc=peak_location[1] if peak_location is not None else None,
         peak_gpr_instruction=peak_inst,
         peak_gpr_source=peak_src,
     )
@@ -344,14 +358,25 @@ def _assemble_verbose(
             nvdisasm = _find_tool("nvdisasm")
             cuobjdump = None if nvdisasm is not None else _find_tool("cuobjdump")
             dis_cmd = (
-                [nvdisasm, "--print-life-ranges", "--print-code", "--print-line-info", str(cubin)]
+                [nvdisasm, "--print-life-ranges", "--print-code", str(cubin)]
                 if nvdisasm is not None
                 else ([cuobjdump, "--dump-sass", str(cubin)] if cuobjdump is not None else None)
             )
             if dis_cmd is not None:
                 dis = subprocess.run(dis_cmd, capture_output=True, text=True, check=False)
                 if dis.returncode == 0:
-                    sass_stats = _parse_sass(dis.stdout)
+                    line_info = ""
+                    if nvdisasm is not None:
+                        # CUDA 13.4 ignores line info when life ranges are also requested.
+                        lines = subprocess.run(
+                            [nvdisasm, "--print-line-info", "--print-code", str(cubin)],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if lines.returncode == 0:
+                            line_info = lines.stdout
+                    sass_stats = _parse_sass(dis.stdout, line_info)
     return result.stderr, sass_stats
 
 
@@ -364,7 +389,7 @@ def sweep_maxrregcount(
     *,
     arch: str = "sm_90",
     caps: Sequence[int] | None = None,
-    block_size: int = 256,
+    block_size: int = DEFAULT_BLOCK_SIZE,
     max_tiers: int = 3,
 ) -> tuple[MaxRegSweepEntry, ...]:
     """Sweep ptxas --maxrregcount across occupancy tier ceilings to check for spill-free wins."""
@@ -479,7 +504,7 @@ def audit_ptx(
     arch: str = "sm_90",
     run_ptxas: bool = True,
     include_sass: bool = False,
-    block_size: int = 256,
+    block_size: int = DEFAULT_BLOCK_SIZE,
 ) -> PtxAuditReport:
     f64: list[str] = []
     local: list[str] = []

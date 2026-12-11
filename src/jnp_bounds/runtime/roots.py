@@ -124,11 +124,11 @@ def _ray_body(
     const auto result = jnp::roots::ray_envelope_roots<T, {dim}, {degree},
         {str(interval_top).lower()}, {str(lower_open).lower()}>(
         {enclosure}, direction, {side}, {lo}, {hi}, {level});
-    auto* roots = {_output(0)};
+    auto* roots = {_output(0, lane="lane")};
     for (int i = 0; i < 3; ++i) {{
         roots[i * args.batch + tid] = result.roots[i];
     }}
-    {_output(1, "i32")}[tid] = result.status;"""
+    {_output(1, "i32", lane="lane")}[tid] = result.status;"""
 
 
 def _broadcast_vector(value: jax.Array, shape: tuple[int, ...]) -> jax.Array:
@@ -293,16 +293,22 @@ def _emit_fused_compose_ray_root_kernel(
         "        const auto stored = Codec::pack(composed.enclosure.top[row]);",
         "        composed.enclosure.top[row] = Codec::unpack(stored[0], stored[1]);",
         "    }",
-        _ray_body(dim, degree, slot, True, lower_open, enclosure="composed.enclosure"),
     ))
     header = _header(target, dtype, representation, composition=True)
-    body_cpp = "\n".join(body)
+    compose_cpp = "\n".join(f"    {line}" for part in body for line in part.splitlines())
+    ray_cpp = _ray_body(dim, degree, slot, True, lower_open, enclosure="enclosure")
     source = f"""#include "{_ROOTS_HEADER}"
 {header}
 JNP_HD JNP_FORCEINLINE void body(const LaunchArgs& args, i64 index) {{
+    const auto enclosure = [&] {{
+        const auto lane = args.decode_lane(index);
+        const i64 tid = lane.tid;
+{compose_cpp}
+        return composed.enclosure;
+    }}();
     const auto lane = args.decode_lane(index);
     const i64 tid = lane.tid;
-{body_cpp}
+{ray_cpp}
 }}
 JNP_DEFINE_KERNEL(body)
 """
@@ -430,7 +436,7 @@ def emit_cubic_bound_kernel(*, dtype: np.dtype, steps: int) -> KernelSpec:
 @cache
 def _emit_cubic_bound_kernel(dtype: np.dtype, steps: int) -> KernelSpec:
     operands = ", ".join(f"{_input(slot)}[tid]" for slot in range(4))
-    body = f"    {_output(0)}[tid] = jnp::roots::cubic_bound<T, {steps}>({operands});"
+    body = f"    {_output(0, lane='lane')}[tid] = jnp::roots::cubic_bound<T, {steps}>({operands});"
     return _kernel("solve_3rd_order_bound", dtype, _ROOTS_HEADER, body)
 
 
@@ -476,7 +482,7 @@ def _emit_quadratic_distance_kernel(dtype: np.dtype, dim: int, steps: int) -> Ke
         v[axis] = gradient[column];
         lam[axis] = eigenvalues[column];
     }}
-    {_output(0)}[tid] = jnp::roots::quadratic_distance<T, {dim}, {steps}>(
+    {_output(0, lane="lane")}[tid] = jnp::roots::quadratic_distance<T, {dim}, {steps}>(
         {_input(0)}[tid], v, lam, {_input(3)}[tid]);"""
     return _kernel("quadratic_distance_root", dtype, _ROOTS_HEADER, body)
 

@@ -51,10 +51,10 @@ template <auto Fn, class Sig> struct Dispatch<Inline::Auto, Fn, Sig> {
     }
 };
 
-template <auto Fn, class Sig> struct Dispatch<Inline::No, Fn, Sig> {
-    template <class... Args>
-    JNP_HD JNP_NOINLINE static constexpr decltype(auto) call(Args &&...args) {
-        return Fn(static_cast<Args &&>(args)...);
+// Preserve the callee's parameter types across the out-of-line ABI boundary.
+template <auto Fn, class Ret, class... Params> struct Dispatch<Inline::No, Fn, Ret (*)(Params...)> {
+    JNP_HD JNP_NOINLINE static constexpr Ret call(Params... args) {
+        return Fn(static_cast<Params &&>(args)...);
     }
 };
 

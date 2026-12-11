@@ -310,6 +310,7 @@ def test_ptx_audit_instruction_mix_occupancy_and_sass() -> None:
     assert full.mix is not None and full.mix.global_loads >= 1 and full.mix.global_stores >= 1
     assert full.mix.cmem_bytes is not None and full.mix.cmem_bytes >= 0
     assert full.occupancy is not None and full.occupancy.occupancy >= 0.5
+    assert full.occupancy.block_size == _SCALE.block_size
     assert full.sass is not None
     assert full.sass.total_instructions > 0
     assert full.sass.f64_ops == 0
@@ -320,6 +321,7 @@ def test_ptx_audit_instruction_mix_occupancy_and_sass() -> None:
     assert full.sass.uniform_ops >= 1
     assert full.sass.peak_live_gprs is not None and full.sass.peak_live_gprs > 0
     assert full.sass.peak_gpr_pc is not None and full.sass.peak_gpr_instruction is not None
+    assert full.sass.peak_gpr_source is not None
     with pytest.raises(AssertionError, match="occupancy"):
         assert_fp32_clean(full, min_occupancy=1.1)
 
@@ -329,6 +331,7 @@ def test_ptx_audit_instruction_mix_occupancy_and_sass() -> None:
     assert sweep[0].cap is None and sweep[0].registers is not None
     assert sweep[1].cap == 32 and sweep[1].registers is not None and sweep[1].registers <= 32
     assert sweep[1].occupancy is not None
+    assert sweep[1].occupancy.block_size == _SCALE.block_size
 
 
 def test_profile_ncu_handles_permission_denied(monkeypatch: pytest.MonkeyPatch) -> None:

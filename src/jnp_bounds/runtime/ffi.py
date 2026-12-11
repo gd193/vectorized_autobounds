@@ -97,13 +97,16 @@ def register_compiled_artifact(artifact: CompiledArtifact) -> None:
         )
 
 
+DEFAULT_BLOCK_SIZE = 128
+
+
 @dataclass(frozen=True)
 class KernelSpec:
     name: str
     source: str
     fast_math: bool = False
     maxrregcount: int | None = None
-    block_size: int = 128
+    block_size: int = DEFAULT_BLOCK_SIZE
 
 
 def invoke_kernel(

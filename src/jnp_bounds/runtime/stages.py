@@ -71,12 +71,12 @@ def supported_range(poly: MixedIntervalPolynomial) -> bool:
     return 1 <= poly.dim <= 3 and 1 <= degree <= 3 and _readable(poly, degree)
 
 
-def _input(slot: int, scalar: str = "T") -> str:
-    return f"args.input_ptr<{scalar}>({slot}, args.input_vmap_offset({slot}, lane))"
+def _input(slot: int, scalar: str = "T", *, lane: str = "lane") -> str:
+    return f"args.input_ptr<{scalar}>({slot}, args.input_vmap_offset({slot}, {lane}))"
 
 
-def _output(slot: int, scalar: str = "T") -> str:
-    return f"args.output_ptr<{scalar}>({slot}, args.output_vmap_offset({slot}, lane))"
+def _output(slot: int, scalar: str = "T", *, lane: str = "out_lane") -> str:
+    return f"args.output_ptr<{scalar}>({slot}, args.output_vmap_offset({slot}, {lane}))"
 
 
 def _kernel(
@@ -157,9 +157,10 @@ def _emit_product_kernel(
     const auto pa = a.load(tid);
     const auto pb = b.load(tid);
     const auto product = jnp::algebra::reduced_product(pa, pb, X);
+    const auto out_lane = args.decode_lane(index);
     const CoeffWriter<T, {dim}, {degree}, Codec> output{{
         {_output(0)}, {_output(1)}, {_output(2)}, args.batch}};
-    output.store(tid, product);"""
+    output.store(out_lane.tid, product);"""
     return _kernel("multiply_enclosures", dtype, "jnp/algebra/arithmetic.hpp", body, representation)
 
 
@@ -189,8 +190,10 @@ def _emit_range_kernel(
                              : ((tid | columns) <= 0x7fffffffLL ? i64(u32(tid) % u32(columns))
                                                                 : tid % columns);
     const auto p = coefficients.load(poly_tid);
+    const auto range = jnp::comp::enclosure_range(p, X);
+    const auto out_lane = args.decode_lane(index);
     const IntervalWriter<T, Codec> output{{{_output(0)}, {_output(1)}, args.batch}};
-    output.store(tid, jnp::comp::enclosure_range(p, X));"""
+    output.store(out_lane.tid, range);"""
     return _kernel("polynomial_range", dtype, "jnp/composition/ranges.hpp", body, representation)
 
 

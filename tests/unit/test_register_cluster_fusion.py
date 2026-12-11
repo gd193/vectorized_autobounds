@@ -168,6 +168,16 @@ def _assert_same_polynomial(actual: TaylorBounds, expected: TaylorBounds) -> Non
         np.testing.assert_array_equal(left, right)
 
 
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_cluster_nested_vmap_matches_individual_queries(backend: Platform) -> None:
+    with jax.default_device(_device(backend)):
+        centers = jnp.linspace(-0.75, 0.75, 6, dtype=jnp.float32).reshape(2, 3, 1)
+        build = _builder(_activation_product)
+        mapped = jax.jit(jax.vmap(jax.vmap(build)))(centers)
+        for i, j in product(range(2), range(3)):
+            _assert_same_polynomial(jax.tree.map(lambda leaf: leaf[i, j], mapped), build(centers[i, j]))
+
+
 @pytest.mark.parametrize(
     "forward, unfused_calls",
     (
@@ -567,7 +577,7 @@ def test_register_cluster_compiler_remains_primitive_blind() -> None:
             assert not primitive.search(spelling), (path, node.lineno, spelling)
 
 
-def _audit_fp32(kernel: KernelSpec) -> None:
+def _audit_fp32(kernel: KernelSpec, *, stackless: bool = False) -> None:
     local_ptxas = Path(sys.executable).resolve().with_name("ptxas")
     if not local_ptxas.is_file() and shutil.which("ptxas") is None:
         pytest.skip("Offline spill audit requires ptxas")
@@ -582,9 +592,11 @@ def _audit_fp32(kernel: KernelSpec) -> None:
         if str(error).startswith("Could not load CUDA NVRTC"):
             pytest.skip(str(error))
         raise
-    report = audit_ptx(ptx, arch="sm_90")
+    report = audit_ptx(ptx, arch="sm_90", block_size=kernel.block_size)
     assert report.registers is not None, report
     assert report.spill_stores_bytes == report.spill_loads_bytes == 0, report
+    if stackless:
+        assert report.stack_frame_bytes == 0, report
     assert_fp32_clean(report, max_registers=255)
 
 
@@ -611,6 +623,17 @@ def test_register_cluster_fp32_ptx(cpu_device, monkeypatch, case, dim, represent
         assert spec.cpp_codec in kernel.source
         assert "::store_prepared(" in kernel.source
     _audit_fp32(kernel)
+
+
+@pytest.mark.parametrize(
+    "name, activation",
+    (("gelu", lambda x: jax.nn.gelu(x, approximate=False)), ("swish", jax.nn.swish)),
+)
+def test_sharp_residual_dispatch_is_stackless(cpu_device, monkeypatch, name, activation) -> None:
+    calls = _record_launches(monkeypatch)
+    _builder(lambda x: activation(x) + x, providers={name: f"{name}/sharp"})(_center(1))
+    (kernel,) = calls
+    _audit_fp32(kernel, stackless=True)
 
 
 @pytest.mark.parametrize(

@@ -102,12 +102,6 @@ def _emit_cluster_kernel(key: tuple) -> KernelSpec:
         else:
             body.append(f"const T b{i} = {_input(slot)}[tid];")
         slot += 1
-    if any(output[4] for output in outputs):
-        body.extend((
-            f"const auto* address = {_input(slot, 'u32')};",
-            "const auto word = [&](int i) { return i64((u64(address[i + 1]) << 32) | address[i]); };",
-        ))
-
     consumers = {
         source
         for op in ops
@@ -186,6 +180,13 @@ def _emit_cluster_kernel(key: tuple) -> KernelSpec:
                 body.append(f"const auto r{i} = interval::{interval_op}({read_range[lhs]}, {read_range[rhs]});")
             ranges.append(has_range)
 
+    # Keep the decoded input coordinates out of the register math's live set.
+    body.append("const auto out_lane = args.decode_lane(index);")
+    if any(output[4] for output in outputs):
+        body.extend((
+            f"const auto* address = {_input(slot, 'u32', lane='out_lane')};",
+            "const auto word = [&](int i) { return i64((u64(address[i + 1]) << 32) | address[i]); };",
+        ))
     slot = 0
     address_axis = 0
     for i, (node, representation, want_range, size, axes) in enumerate(outputs):
@@ -200,23 +201,23 @@ def _emit_cluster_kernel(key: tuple) -> KernelSpec:
             ]
             constants = boundary.emit_constants(size, dtype)
             fields = ", ".join((coeffs, "args.batch", str(size), constants, *arrays))
-            body.append(f"{alias}::store_prepared({{{fields}}}, tid, p{node});")
+            body.append(f"{alias}::store_prepared({{{fields}}}, out_lane.tid, p{node});")
             slot += 2
         else:
             fields = f"{coeffs}, {_output(slot + 2)}, args.batch"
             if size is None:
-                body.append(f"{alias}::store({{{fields}}}, tid, p{node});")
+                body.append(f"{alias}::store({{{fields}}}, out_lane.tid, p{node});")
             else:
                 constants = boundary.emit_constants(size, dtype)
                 prepared = f"{{{{{fields}}}, {constants}}}"
-                body.append(f"{alias}::store_prepared({prepared}, tid, p{node});")
+                body.append(f"{alias}::store_prepared({prepared}, out_lane.tid, p{node});")
             slot += 3
         address_axis += axes
         if want_range:
             body.extend((
                 f"const IntervalWriter<T, {boundary.cpp_codec}> image_{i}"
                 f"{{{_output(slot)}, {_output(slot + 1)}, args.batch}};",
-                f"image_{i}.store(tid, r{node});",
+                f"image_{i}.store(out_lane.tid, r{node});",
             ))
             slot += 2
 
