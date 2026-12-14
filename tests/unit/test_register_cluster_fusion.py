@@ -135,8 +135,8 @@ def _builder(
         trace_hook=trace_hook,
     )
 
-    def build(center):
-        return bound(center, trust_region_size=jnp.asarray(2 * _HALF_WIDTH, dtype=center.dtype))
+    def build(center, widths: float | jax.Array = 2 * _HALF_WIDTH):
+        return bound(center, trust_region_size=jnp.asarray(widths, dtype=center.dtype))
 
     return build
 
@@ -255,6 +255,25 @@ def test_cluster_reuses_the_cached_artifact_across_batch_sizes(cpu_device) -> No
         result = build(center)
         assert result.polynomial_enclosure.data_shape == (batch, 1)
     assert len(keys) == 1
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_cluster_query_columns_and_broadcast_bias(backend, monkeypatch) -> None:
+    with jax.default_device(_device(backend)):
+        # Five distinct boxes and three distinct biases exercise both indices.
+        center = _center(3, batch=5)
+        widths = jnp.arange(1, 16, dtype=center.dtype).reshape(center.shape) / 32
+        bias = jnp.asarray([0.25, -0.5, 0.125], dtype=center.dtype)
+
+        def forward(x):
+            return _residual(x + bias)
+
+        calls = _record_launches(monkeypatch, execute=True)
+        fused = _builder(forward, batched=True)(center, widths)
+        (kernel,) = calls
+        assert kernel.name == "register_cluster"
+        unfused = _builder(forward, optimize=False, batched=True)(center, widths)
+        _assert_same_polynomial(fused, unfused)
 
 
 def _check_sampled_containment(forward, bound: TaylorBounds, check: ContainmentCheck, label: str):

@@ -115,10 +115,11 @@ def _coefficient_reader(
     )
 
 
-def _region_reader(dim: int) -> str:
+def _region_reader(dim: int, *, columns: str = "args.batch / features") -> str:
     return f"""    const i64 features = args.scalars[0];
-    const RegionReader<T, {dim}, Codec> region{{{_input(0)}, {_input(1)}, args.batch / features}};
-    const auto X = region.load(shared_col(tid, features));"""
+    const RegionReader<T, {dim}, Codec> region{{{_input(0)}, {_input(1)}, {columns}}};
+    const i64 query = shared_col(tid, features);
+    const auto X = region.load(query);"""
 
 
 def emit_product_kernel(

@@ -9,7 +9,6 @@ from typing import cast
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
@@ -83,7 +82,7 @@ def _emit_cluster_kernel(key: tuple) -> KernelSpec:
     ranges = []
     read_poly = [f"p{i}" for i in range(len(inputs))]
     read_range = [f"r{i}" for i in range(len(inputs))]
-    body = [_region_reader(dim)]
+    body = [_region_reader(dim, columns="args.scalars[1]")]
     slot = 2
     for i, (stored, has_range) in enumerate(inputs):
         body.append(_coefficient_reader(f"reader_{i}", dim, degree, stored, slot))
@@ -98,7 +97,8 @@ def _emit_cluster_kernel(key: tuple) -> KernelSpec:
             slot += 2
     for i, broadcast in enumerate(params):
         if broadcast:
-            body.append(f"const T b{i} = BiasReader<T>{{{_input(slot)}, features}}.load(tid);")
+            # The box and broadcast parameters share the same feature grouping.
+            body.append(f"const T b{i} = {_input(slot)}[tid - query * features];")
         else:
             body.append(f"const T b{i} = {_input(slot)}[tid];")
         slot += 1
@@ -299,7 +299,7 @@ def launch_cluster(
         batch=batch,
         in_ranks=ranks,
         out_ranks=tuple(map(len, output_shapes)),
-        scalars=(features,),
+        scalars=(features, box[0].shape[1]),
         platform=_traced_platform(inputs),
     ))
     intermediates = []
