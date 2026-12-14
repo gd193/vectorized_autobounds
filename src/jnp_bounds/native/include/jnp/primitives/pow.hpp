@@ -1142,7 +1142,7 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
             }
         } else if constexpr (kind == PowKind::Sqrt) {
             if (yl <= T(0) && T(0) <= yu) {
-                const auto roots = comp::sharp::preimages(g, a, -c);
+                const auto roots = math::quadratic_preimages(g, a, -c);
                 for (int i = 0; i < 2; ++i) {
                     const T t = roots[i];
                     if (t != T(0) && lo <= t && t <= hi) {
@@ -1152,8 +1152,8 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
             }
         } else if constexpr (C::sharp_is_three) {
             if (a != T(0)) {
-                const auto roots = comp::sharp::preimages(T(5) * a * g, T(4) * a * a,
-                                                           -math::fma(T(6) * a, c, g * g));
+                const auto roots = math::quadratic_preimages(T(5) * a * g, T(4) * a * a,
+                                                             -math::fma(T(6) * a, c, g * g));
                 for (int i = 0; i < 2; ++i) {
                     const T t = roots[i];
                     if (t != T(0) && lo <= t && t <= hi) {
@@ -1352,7 +1352,7 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
         if (delta == du) {
             return right;
         }
-        const auto roots = comp::sharp::preimages(p.g, p.a, delta);
+        const auto roots = math::quadratic_preimages(p.g, p.a, delta);
         return roots[near ? 0 : 1];
     }
 

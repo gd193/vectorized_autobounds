@@ -75,7 +75,7 @@ namespace jnp::algo {
 
 struct Centered {
     template <class Prim, Scalar T, int Dim, Form F>
-        requires concepts::Primitive<Prim, 2> && same_as<T, typename Prim::Scalar>
+        requires concepts::CenteredPrimitive<Prim, Dim> && same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
     compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);
@@ -88,7 +88,8 @@ struct Centered {
 
 struct LogPath {
     template <class Prim, Scalar T, int Dim, Form F>
-        requires concepts::MonotonePathPrimitive<Prim> && same_as<T, typename Prim::Scalar>
+        requires concepts::MonotonePathPrimitive<Prim> && concepts::CenteredPrimitive<Prim, Dim> &&
+                 same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
     compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);
@@ -114,7 +115,7 @@ struct LogPath {
 
 struct Reciprocal {
     template <class Prim, Scalar T, int Dim, Form F>
-        requires concepts::Primitive<Prim, 2> && same_as<T, typename Prim::Scalar>
+        requires concepts::ReciprocalPrimitive<Prim, Dim> && same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
     compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
         using I = Interval<T>;
@@ -171,7 +172,7 @@ struct Reciprocal {
 
 struct PositivePower {
     template <class Prim, Scalar T, int Dim, Form F>
-        requires concepts::Primitive<Prim, 2> && same_as<T, typename Prim::Scalar>
+        requires concepts::PositivePowerPrimitive<Prim, Dim> && same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
     compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);

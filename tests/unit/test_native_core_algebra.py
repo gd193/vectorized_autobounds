@@ -400,6 +400,7 @@ JNP_DEFINE_KERNEL(body)
 
 _VIEWS_KERNEL = """
 #include "jnp/core/views.hpp"
+#include "jnp/codecs/endpoint.hpp"
 
 using jnp::i64;
 using jnp::codecs::Endpoint;
@@ -424,7 +425,7 @@ JNP_HD void body(const jnp::LaunchArgs& args, i64 tid) {
     auto enc = promoted.load(tid);
     const auto supplied = range.load(tid);
     enc.top[2] = supplied;
-    PackedEndpointWriter<float, 2, 2, @AXES@> writer{
+    PackedWriter<float, 2, 2, jnp::codecs::Endpoint, @AXES@> writer{
         args.output_ptr<float>(0), args.output_ptr<float>(1), batch, args.scalars[0],
         @PADDING@, @PERM_STRIDES@, @PERM_SIZES@,
     };
@@ -541,6 +542,7 @@ def test_views_fixed_only_padding_and_packed_endpoint_store(
 def test_core_headers_fp32_ptx_clean() -> None:
     source = """
 #include "jnp/core/views.hpp"
+#include "jnp/codecs/endpoint.hpp"
 #include "jnp/codecs/midpoint_radius.hpp"
 #include "jnp/math/native_jax.hpp"
 #include "jnp/math/root_finding.hpp"
@@ -568,7 +570,7 @@ JNP_HD void body(const jnp::LaunchArgs& args, jnp::i64 tid) {
     enc.fixed[1] = jnp::math::illinois_root<40, 16>(Residual{target}, 0.0f, 2.0f, -target,
                                                    4.0f - target);
     constexpr float padding = 0x1p-20f;
-    const PackedEndpointWriter<float, 2, 2, 0> writer{
+    const PackedWriter<float, 2, 2, jnp::codecs::Endpoint, 0> writer{
         args.output_ptr<float>(0), args.output_ptr<float>(1), args.batch, args.scalars[0],
         padding, {}, {},
     };

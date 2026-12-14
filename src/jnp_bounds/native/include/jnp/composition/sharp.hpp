@@ -1,31 +1,10 @@
 #pragma once
 
+#include "jnp/math/quadratic_preimages.hpp"
 #include "jnp/composition/parts.hpp"
 #include "jnp/math/root_finding.hpp"
 
 namespace jnp::comp::sharp {
-
-template <Scalar T> JNP_HD JNP_FORCEINLINE Vec<T, 2> preimages(T g, T a, T delta) {
-    const T inf = pos_inf<T>();
-    if (a == T(0)) {
-        return {{g == T(0) ? inf : math::fast_div(delta, g), inf}};
-    }
-    if (delta == T(0)) {
-        return {{T(0), math::fast_div(-g, a)}};
-    }
-    const T discriminant = math::fma(T(4) * a, delta, g * g);
-    if (discriminant < T(0)) {
-        return {{inf, inf}};
-    }
-    // Compute the far root from like-signed terms and recover the near root by Vieta.
-    const T q = T(0.5) * (g + math::copysign(math::sqrt(discriminant), g));
-    return {{math::fast_div(delta, q), math::fast_div(-q, a)}};
-}
-
-template <Scalar T> struct SharpResult {
-    T lo;
-    T hi;
-};
 
 template <Scalar T> struct DefaultSharpPolicy {
     static constexpr T argument_scale = T(1);
@@ -71,14 +50,14 @@ JNP_HD JNP_FORCEINLINE T coefficient(const typename Policy::State &state, T g, T
 }
 
 template <Scalar T> JNP_HD JNP_FORCEINLINE Vec<T, 4> clip_cuts(T g, T a, T c, T yl, T yu) {
-    const auto lower = preimages(g, a, yl - c);
-    const auto upper = preimages(g, a, yu - c);
+    const auto lower = math::quadratic_preimages(g, a, yl - c);
+    const auto upper = math::quadratic_preimages(g, a, yu - c);
     return {{lower[0], lower[1], upper[0], upper[1]}};
 }
 
 template <class Policy, Scalar T>
-JNP_HD JNP_FORCEINLINE SharpResult<T> candidate_hull(T c, T g, T al, T au, T lo, T hi, T yl, T yu,
-                                                     bool clip, bool rises) {
+JNP_HD JNP_FORCEINLINE Hull<T> candidate_hull(T c, T g, T al, T au, T lo, T hi, T yl, T yu,
+                                              bool clip, bool rises) {
     const T inf = pos_inf<T>();
     const Vec<T, 4> unset{{inf, inf, inf, inf}};
     const auto lower_cuts = clip ? clip_cuts(g, al, c, yl, yu) : unset;
@@ -87,7 +66,7 @@ JNP_HD JNP_FORCEINLINE SharpResult<T> candidate_hull(T c, T g, T al, T au, T lo,
     const T amax = rises ? au : al;
     const auto low_cuts = rises ? lower_cuts : upper_cuts;
     const auto high_cuts = rises ? upper_cuts : lower_cuts;
-    SharpResult<T> result{inf, -inf};
+    auto result = Hull<T>::empty();
     typename Policy::State state{};
     Policy::stationary(c, g, amin, amax, lo, hi, yl, yu, clip, low_cuts, high_cuts, result.lo,
                        result.hi, state);
@@ -204,7 +183,7 @@ JNP_HD JNP_FORCEINLINE Interval<T> transfer(const Prepared<T, 1, 2> &p) {
         }
     }
 
-    SharpResult<T> result{pos_inf<T>(), -pos_inf<T>()};
+    auto result = Hull<T>::empty();
     const auto accumulate = [&]<usize Index>() {
         const auto [bl, bu, rises] = detail::band_limits<Policy, Index>(center, lower, upper);
         // A single band covers the entire admitted interval. Only a

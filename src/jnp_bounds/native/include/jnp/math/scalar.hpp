@@ -42,6 +42,7 @@ JNP_DEFINE_SCALAR_UNARY(log)
 JNP_DEFINE_SCALAR_UNARY(log1p)
 JNP_DEFINE_SCALAR_UNARY(sin)
 JNP_DEFINE_SCALAR_UNARY(cos)
+JNP_DEFINE_SCALAR_UNARY(atan)
 JNP_DEFINE_SCALAR_BINARY(atan2)
 JNP_DEFINE_SCALAR_UNARY(tanh)
 JNP_DEFINE_SCALAR_UNARY(cbrt)
@@ -114,6 +115,22 @@ template <bool Upper, Scalar T> JNP_HD JNP_FORCEINLINE T nextafter_outward(T x) 
     }
 }
 
+template <Scalar T> JNP_HD JNP_FORCEINLINE T frexp(T x, int &exponent) {
+    if constexpr (same_as<T, float>) {
+        return JNP_SCALAR_MATH_FN(frexpf)(x, &exponent);
+    } else {
+        return JNP_SCALAR_MATH_FN(frexp)(x, &exponent);
+    }
+}
+
+template <Scalar T> JNP_HD JNP_FORCEINLINE T ldexp(T x, int exponent) {
+    if constexpr (same_as<T, float>) {
+        return JNP_SCALAR_MATH_FN(ldexpf)(x, exponent);
+    } else {
+        return JNP_SCALAR_MATH_FN(ldexp)(x, exponent);
+    }
+}
+
 #undef JNP_DEFINE_SCALAR_BINARY
 #undef JNP_DEFINE_SCALAR_UNARY
 #undef JNP_SCALAR_MATH_FN
@@ -131,13 +148,18 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE T upper_fma(T a, T b, T c) {
 }
 
 // Coefficients are stored in ascending powers of x.
-template <Scalar T, int N> JNP_HD JNP_FORCEINLINE T horner(T x, const T (&coeffs)[N]) {
+template <bool ExplicitFma = false, Scalar T, int N>
+JNP_HD JNP_FORCEINLINE T horner(T x, const T (&coeffs)[N]) {
     T value = coeffs[N - 1];
 #if defined(__CUDA_ARCH__)
 #pragma unroll
 #endif
     for (int i = N - 2; i >= 0; --i) {
-        value = value * x + coeffs[i];
+        if constexpr (ExplicitFma) {
+            value = math::fma(x, value, coeffs[i]);
+        } else {
+            value = value * x + coeffs[i];
+        }
     }
     return value;
 }

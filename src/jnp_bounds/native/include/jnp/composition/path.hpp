@@ -25,7 +25,7 @@ path_coefficients(const Prepared<T, Dim, 2> &p, Interval<T> curve, Slope slope) 
             term = Point(term, T(2));
         }
         if constexpr (F == Form::Taylor) {
-            term = Add(term, Product(secant, p.a[K]));
+            term = Add(term, Product(p.a[K], secant));
         }
         result[K] = term;
     };
@@ -150,7 +150,7 @@ struct PathConvex {
         const auto curve = Prim::path_convex_curve(elemental);
         const auto jet = Prim::template native_jet<2>(p.r[0]);
         auto top = comp::detail::path_coefficients<F, interval::mul_point<T>,
-                                                   interval::nonneg_mul<T>, interval::add<T>>(
+                                                   interval::mul_nonneg<T>, interval::add<T>>(
             p, curve, [](const auto &parts) { return Prim::path_slope(parts.V, parts.U); });
         // With no inherited quadratic the zero anchor can only widen the result.
         if constexpr (F == Form::Taylor) {

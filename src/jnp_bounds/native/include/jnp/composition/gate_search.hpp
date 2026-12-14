@@ -1,5 +1,7 @@
 #pragma once
 
+#include "jnp/core/enclosure.hpp"
+#include "jnp/math/quadratic_preimages.hpp"
 #include "jnp/math/root_finding.hpp"
 
 namespace jnp::comp::gate {
@@ -61,25 +63,6 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
                 out.add(AtCoefficient::call(p, t));
         }
     }
-    JNP_HD JNP_FORCEINLINE static void level_preimages(State p, T d, T &x, T &y) {
-        x = y = pos_inf<float>();
-        if (p.a == 0) {
-            if (p.s != 0)
-                x = math::fast_div(d, p.s);
-            return;
-        }
-        if (d == 0) {
-            x = 0;
-            y = math::fast_div(-p.s, p.a);
-            return;
-        }
-        T disc = math::fma(4 * p.a, d, p.s * p.s);
-        if (disc >= 0) {
-            T k = (p.s + math::copysign(root_sqrt(disc), p.s)) / 2;
-            x = math::fast_div(d, k);
-            y = math::fast_div(-k, p.a);
-        }
-    }
     JNP_HD JNP_FORCEINLINE static void nextcut(T &u, T l, T cut) {
         if (cut > l)
             u = math::fmin(u, cut);
@@ -99,10 +82,10 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
                 target = Root::call(curvature_level, p, yl, yr, gl, gr);
             else
                 target = Root::call(curvature_level, p, yr, yl, gr, gl);
-            T x, y;
-            level_preimages(p, target - p.c, x, y);
-            nextcut(cut, l, x);
-            nextcut(cut, l, y);
+            const auto roots =
+                math::quadratic_preimages<Activation>(p.s, p.a, target - p.c);
+            nextcut(cut, l, roots[0]);
+            nextcut(cut, l, roots[1]);
         }
         for (int i = 0; i < 2; ++i) {
             T left = i ? cut : l, right = i ? r : cut;
@@ -162,15 +145,16 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
     JNP_HD JNP_FORCEINLINE static T partition_end_impl(State p, T l, T r) {
         constexpr T alpha = T(Activation::inflection);
         T vertex = p.a != 0 ? math::fast_div(-p.s, 2 * p.a) : T(0);
-        T x1, y1, x2, y2;
-        level_preimages(p, -alpha - p.c, x1, y1);
-        level_preimages(p, alpha - p.c, x2, y2);
+        const auto left =
+            math::quadratic_preimages<Activation>(p.s, p.a, -alpha - p.c);
+        const auto right =
+            math::quadratic_preimages<Activation>(p.s, p.a, alpha - p.c);
         nextcut(r, l, 0);
         nextcut(r, l, vertex);
-        nextcut(r, l, x1);
-        nextcut(r, l, x2);
-        nextcut(r, l, y1);
-        nextcut(r, l, y2);
+        nextcut(r, l, left[0]);
+        nextcut(r, l, right[0]);
+        nextcut(r, l, left[1]);
+        nextcut(r, l, right[1]);
         return r;
     }
     using PartitionEnd = Dispatch<Policy::partition_end, partition_end_impl>;
@@ -263,8 +247,9 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
                     if (b && q.al == q.au)
                         break;
                     p.a = b ? q.au : q.al;
-                    T x, z;
-                    level_preimages(p, d, x, z);
+                    const auto roots =
+                        math::quadratic_preimages<Activation>(p.s, p.a, d);
+                    const T x = roots[0], z = roots[1];
                     // At an endpoint preimage the level value equals the moving value.
                     if (q.l <= x && x <= q.u && x != 0)
                         out.add(AtCoefficient::call(p, x));
@@ -282,6 +267,23 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
             }
         }
         return out.interval();
+    }
+};
+
+template <class Primitive, class Activation> struct SharpGate : Primitive {
+    static constexpr bool sharp_affine_remainder = true;
+
+    JNP_HD JNP_FORCEINLINE static Interval<float> sharp_quadratic(const Prepared<float, 1, 2> &p) {
+        const auto [lo, hi] = p.X[0];
+        const auto [al, au] = p.a[0];
+        const auto [yl, yu] = p.restriction;
+        const float c = p.r[0];
+        const float s = p.r[1];
+        if (!(al <= au && lo <= 0.0f && hi >= 0.0f && yl <= c && c <= yu && math::isfinite(c) &&
+              math::isfinite(s))) {
+            return Interval<float>::nan();
+        }
+        return GateSearch<Activation>::compose({c, s, al, au, lo, hi, yl, yu});
     }
 };
 

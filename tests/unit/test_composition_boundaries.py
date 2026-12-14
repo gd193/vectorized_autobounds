@@ -366,6 +366,7 @@ def test_prepared_broadcast_layout_reuses_kernel_across_batches(
 _EMBEDDED = """\
 #include "jnp/core/launch.hpp"
 #include "jnp/core/views.hpp"
+#include "jnp/codecs/endpoint.hpp"
 #include "jnp/composition/sharp.hpp"
 #include "jnp/primitives/exp.hpp"
 #include "jnp/primitives/softplus.hpp"

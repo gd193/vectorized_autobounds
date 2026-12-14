@@ -1,6 +1,8 @@
 """Regenerate native Taylor tables from exact rationals, independently of codegen."""
 
 import re
+import shutil
+import subprocess
 from fractions import Fraction
 from math import comb, factorial
 from pathlib import Path
@@ -14,7 +16,7 @@ _HEADERS = Path(__file__).parents[2] / "src/jnp_bounds/native/include/jnp"
 def _bernoulli(m: int) -> list[Fraction]:
     numbers = [Fraction(1)]
     for n in range(1, m + 1):
-        numbers.append(-sum(comb(n + 1, k) * numbers[k] for k in range(n)) / (n + 1))
+        numbers.append(-sum((comb(n + 1, k) * numbers[k] for k in range(n)), Fraction(0)) / (n + 1))
     return numbers
 
 
@@ -57,15 +59,43 @@ def test_exponential_and_logarithmic_series(dtype):
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_trigonometric_series(dtype):
+    compiler = shutil.which("clang++")
+    if not compiler:
+        pytest.skip("Static coefficient checks require Clang")
+    scalar = "float" if dtype == np.float32 else "double"
     terms = 7 if dtype == np.float32 else 11
-    _check(
-        "primitives/sin_cos",
-        "trig_series",
-        dtype,
-        *(
-            [Fraction((-1) ** (j + (first < 4)), factorial(2 * j + first)) for j in range(terms)]
-            for first in (2, 3, 4)
-        ),
+    cases = [(first, 0, terms) for first in (2, 3, 4)]
+    if dtype == np.float32:
+        cases += [(2, 0, 6), (3, 0, 5), (3, 1, 5), (4, 1, 5), (4, 2, 5), (5, 2, 4)]
+    source = [
+        '#include "jnp/primitives/sin_cos.hpp"',
+        "using jnp::prim::detail::trig_coefficients;",
+    ]
+    for first, derivative, count in cases:
+        for i in range(count):
+            order = first + 2 * i
+            factor = factorial(order - 2) // factorial(order - 2 - derivative)
+            expected = Fraction((-1) ** (order // 2) * factor, factorial(order))
+            literal = float(dtype(float(expected))).hex() + ("f" if scalar == "float" else "")
+            source.append(
+                f"static_assert(trig_coefficients<{scalar}, {first}, {derivative}, {count}>()"
+                f"[{i}] == {literal});"
+            )
+    subprocess.run(
+        [
+            compiler,
+            "-std=c++23",
+            "-nostdinc++",
+            "-fsyntax-only",
+            "-I",
+            str(_HEADERS.parent),
+            "-x",
+            "c++",
+            "-",
+        ],
+        input="\n".join(source),
+        text=True,
+        check=True,
     )
 
 
@@ -75,7 +105,7 @@ def test_hyperbolic_series(dtype):
     count = 10 if single else 19
     numbers = _bernoulli(2 * count)
     coth = [numbers[2 * k] / factorial(2 * k) for k in range(1, count + 1)]
-    _check("primitives/exp", "exp_coth_series", dtype, coth)
+    _check("math/coth", "exp_coth_series", dtype, coth)
     _check(
         "primitives/tanh",
         "tanh_coth_derivative",

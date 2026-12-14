@@ -1,12 +1,13 @@
 #pragma once
 
+#include "jnp/math/coth.hpp"
 #include "jnp/composition/sharp.hpp"
 #include "jnp/math/root_finding.hpp"
 
 namespace jnp::prim {
 namespace detail {
 
-// The exponential tail uses 1/k!. The even coth tail uses B_2k/(2k)!.
+// The exponential tail uses 1/k!.
 template <int Deg, Scalar T, int N>
 JNP_HD JNP_FORCEINLINE T exp_horner(T x, const T (&reciprocal_factorials)[N]) {
     // The full table covers all three degree offsets, so each uses N-2 terms.
@@ -48,29 +49,6 @@ template <int Deg, Scalar T> JNP_HD JNP_FORCEINLINE T exp_series(T x) {
     }
 }
 
-template <Scalar T> JNP_HD JNP_FORCEINLINE T exp_coth_series(T x) {
-    if constexpr (same_as<T, float>) {
-        constexpr T table[] = {
-            0x1.5555560000000p-4f, -0x1.6c16c20000000p-10f, 0x1.1566ac0000000p-15f,
-            -0x1.bbd77a0000000p-21f, 0x1.66a8f20000000p-26f, -0x1.22805e0000000p-31f,
-            0x1.d6db2c0000000p-37f, -0x1.7da4e20000000p-42f, 0x1.3558720000000p-47f,
-            -0x1.f57d960000000p-53f,
-        };
-        return math::horner(x, table);
-    } else {
-        constexpr T table[] = {
-            0x1.5555555555555p-4, -0x1.6c16c16c16c17p-10, 0x1.1566abc011567p-15,
-            -0x1.bbd779334ef0bp-21, 0x1.66a8f2bf70ebep-26, -0x1.22805d644267fp-31,
-            0x1.d6db2c4e09162p-37, -0x1.7da4e1f79955cp-42, 0x1.355871d652e9ep-47,
-            -0x1.f57d968caacf1p-53, 0x1.967e1f09c376fp-58, -0x1.497d9033a2b5cp-63,
-            0x1.0b132d7c6ad06p-68, -0x1.b0f72d59f1c16p-74, 0x1.5ef2da4cca26dp-79,
-            -0x1.1c77df96de38bp-84, 0x1.cd299de521b62p-90, -0x1.75cde656574a7p-95,
-            0x1.2efe8db3b4adfp-100,
-        };
-        return math::horner(x, table);
-    }
-}
-
 template <Scalar T> struct ExpSharpPolicy : comp::sharp::DefaultSharpPolicy<T> {
     using State = T;
 
@@ -101,7 +79,7 @@ template <Scalar T> struct ExpSharpPolicy : comp::sharp::DefaultSharpPolicy<T> {
             const T d = t * h;
             if (math::fabs(d) <= T(2)) {
                 // Cancel the removable zero using C(d) = ((d/2)coth(d/2)-1)/d².
-                return math::fma(T(2) * h, h * exp_coth_series(d * d), a);
+                return math::fma(T(2) * h, h * math::exp_coth_series(d * d), a);
             }
             const T at_y = math::fma(t, math::fma(a, t, h), T(-2));
             const T at_c = math::fma(t, g, T(2));

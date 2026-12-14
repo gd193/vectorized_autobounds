@@ -543,21 +543,6 @@ template <Scalar T> struct Gelu {
     }
 };
 
-struct GeluSharp : Gelu<float> {
-    static constexpr bool sharp_affine_remainder = true;
-
-    JNP_HD JNP_FORCEINLINE static Interval<float> sharp_quadratic(const Prepared<float, 1, 2> &p) {
-        const auto [lo, hi] = p.X[0];
-        const auto [al, au] = p.a[0];
-        const auto [yl, yu] = p.restriction;
-        const float c = p.r[0];
-        const float s = p.r[1];
-        if (!(al <= au && lo <= 0.0f && hi >= 0.0f && yl <= c && c <= yu &&
-              math::isfinite(c) && math::isfinite(s))) {
-            return Interval<float>::nan();
-        }
-        return comp::gate::GateSearch<detail::GeluGate>::compose({c, s, al, au, lo, hi, yl, yu});
-    }
-};
+using GeluSharp = comp::gate::SharpGate<Gelu<float>, detail::GeluGate>;
 
 } // namespace jnp::prim

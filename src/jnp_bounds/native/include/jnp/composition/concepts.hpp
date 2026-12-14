@@ -45,6 +45,32 @@ concept ConvexPathPrimitive =
         } -> same_as<Vec<Interval<typename P::Scalar>, MonomialBasis<Dim, 2>::n_top>>;
     };
 
+template <class P, int Dim>
+concept CenteredPrimitive =
+    Primitive<P, 2> &&
+    requires(const Prepared<typename P::Scalar, Dim, 2> &p, Interval<typename P::Scalar> curve,
+             typename P::Scalar slope, const Enclosure<typename P::Scalar, Dim, 2> &out) {
+        { P::template centered_top<Dim>(p, curve, slope, out.fixed) } -> same_as<decltype(out.top)>;
+    };
+
+template <class P, int Dim>
+concept ReciprocalPrimitive =
+    Primitive<P, 2> &&
+    requires(const Prepared<typename P::Scalar, Dim, 2> &p, typename P::Scalar slope,
+             const Enclosure<typename P::Scalar, Dim, 2> &out) {
+        { P::template reciprocal_valid<Dim>(p, slope, out.fixed) } -> same_as<bool>;
+    };
+
+template <class P, int Dim>
+concept PositivePowerPrimitive =
+    CenteredPrimitive<P, Dim> &&
+    requires(const Prepared<typename P::Scalar, Dim, 2> &p, Interval<typename P::Scalar> curve,
+             typename P::Scalar slope, const Enclosure<typename P::Scalar, Dim, 2> &out) {
+        { P::template centered_valid<Dim>(p, slope, out.fixed, curve) } -> same_as<bool>;
+        { P::template inverse_map_candidate<Dim>(p) } -> same_as<decltype(out.top)>;
+        { P::template endpoint_curvature_candidate<Dim>(p) } -> same_as<decltype(out.top)>;
+    };
+
 template <class P>
 concept SharpScalarPrimitive =
     Primitive<P, 2> && requires(const Prepared<typename P::Scalar, 1, 2> &p) {

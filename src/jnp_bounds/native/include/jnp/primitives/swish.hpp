@@ -1,5 +1,6 @@
 #pragma once
 
+#include "jnp/math/coth.hpp"
 #include "jnp/composition/gate_search.hpp"
 #include "jnp/math/quadratic_extrema.hpp"
 #include "jnp/primitives/sigmoid.hpp"
@@ -148,22 +149,8 @@ struct SwishGate {
         }
         return {c, s, float(0), c < 0 ? tail : math::fast_div(1.0f, den), d, slope, base, c * z};
     }
-    // Even series for (coth(d/2)/2 - 1/d)/d on |d| <= 2.
-    JNP_HD JNP_FORCEINLINE static float coth_series(float d) {
-        const float z = d * d;
-        float c = -0x1.f57d96p-53f;
-        c = math::fma(z, c, 0x1.355872p-47f);
-        c = math::fma(z, c, -0x1.7da4e2p-42f);
-        c = math::fma(z, c, 0x1.d6db2cp-37f);
-        c = math::fma(z, c, -0x1.22805ep-31f);
-        c = math::fma(z, c, 0x1.66a8f2p-26f);
-        c = math::fma(z, c, -0x1.bbd77ap-21f);
-        c = math::fma(z, c, 0x1.1566acp-15f);
-        c = math::fma(z, c, -0x1.6c16c2p-10f);
-        return math::fma(z, c, 0x1.555556p-4f);
-    }
     JNP_HD JNP_FORCEINLINE static float ratio(State p, float d) {
-        float A = math::fma(-d, coth_series(d), 0.5f - p.sigmoid);
+        float A = math::fma(-d, math::exp_coth_series<true>(d * d), 0.5f - p.sigmoid);
         return math::fast_div(p.sigmoid_derivative * math::fma(p.c, A, float(1)), math::fma(-d, A, float(1)));
     }
     JNP_HD JNP_FORCEINLINE static float at_coefficient(State p, float t) {
@@ -184,7 +171,7 @@ struct SwishGate {
         float h = math::fma(p.a, t, p.s), d = t * h, v = math::fma(p.a, t, h), y = math::fma(t, h, p.c);
         if (near_center(p, d)) {
             // R' times K^2 / sigmoid'(c), with j = (d*C)'.
-            float C = coth_series(d), A = math::fma(-d, C, 0.5f - p.sigmoid),
+            float C = math::exp_coth_series<true>(d * d), A = math::fma(-d, C, 0.5f - p.sigmoid),
                   B = math::fma(p.c, A, float(1));
             float j = math::fma(-d * d, C * C, math::fma(-2.f, C, .25f));
             return h * math::fma(B, math::fma(p.s * h, A, 2 * p.a), -h * v * y * j);
@@ -199,7 +186,7 @@ struct SwishGate {
             // Reverse the divided difference of SiLU' about y and clear its
             // denominators. W/K = 1-2*sigmoid(y), J/K^2 = sigmoid'(y)/sigmoid'(c).
             // The result is (N'/t^2)*K^3/sigmoid'(c), including its limit at zero.
-            float C = coth_series(d), A = math::fma(-d, C, 0.5f - p.sigmoid),
+            float C = math::exp_coth_series<true>(d * d), A = math::fma(-d, C, 0.5f - p.sigmoid),
                   K = math::fma(-d, A, float(1));
             float M = math::fma(d * d, C, float(1)), w = 1 - 2 * p.sigmoid;
             float W = math::fma(w, M, -d / 2), J = (M + d / 2) * (M - d / 2);
@@ -342,21 +329,6 @@ template <Scalar T> struct Swish {
     }
 };
 
-struct SwishSharp : Swish<float> {
-    static constexpr bool sharp_affine_remainder = true;
-
-    JNP_HD JNP_FORCEINLINE static Interval<float> sharp_quadratic(const Prepared<float, 1, 2> &p) {
-        const auto [lo, hi] = p.X[0];
-        const auto [al, au] = p.a[0];
-        const auto [yl, yu] = p.restriction;
-        const float c = p.r[0];
-        const float s = p.r[1];
-        if (!(al <= au && lo <= 0.0f && hi >= 0.0f && yl <= c && c <= yu &&
-              math::isfinite(c) && math::isfinite(s))) {
-            return Interval<float>::nan();
-        }
-        return comp::gate::GateSearch<detail::SwishGate>::compose({c, s, al, au, lo, hi, yl, yu});
-    }
-};
+using SwishSharp = comp::gate::SharpGate<Swish<float>, detail::SwishGate>;
 
 } // namespace jnp::prim

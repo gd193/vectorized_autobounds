@@ -32,9 +32,9 @@ struct PreparedBoundary<T, Dim, Deg, Codec, PermAxes, false> {
     };
 };
 
-template <Scalar T, int Dim, int Deg, int PermAxes>
-struct PreparedBoundary<T, Dim, Deg, Endpoint, PermAxes, true> {
-    using Writer = views::PackedEndpointWriter<T, Dim, Deg, PermAxes>;
+template <Scalar T, int Dim, int Deg, class Codec, int PermAxes>
+struct PreparedBoundary<T, Dim, Deg, Codec, PermAxes, true> {
+    using Writer = views::PackedWriter<T, Dim, Deg, Codec, PermAxes>;
 };
 
 } // namespace detail

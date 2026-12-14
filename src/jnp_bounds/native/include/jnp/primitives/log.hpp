@@ -97,22 +97,6 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE LogInput log_input_kind(T x) {
     return bits < bit_cast<UInt>(tiny_normal<T>()) ? LogInput::Subnormal : LogInput::Normal;
 }
 
-JNP_HD JNP_FORCEINLINE float log_fraction(float x, int &exponent) {
-#if defined(__CUDA_ARCH__)
-    return ::frexpf(x, &exponent);
-#else
-    return __builtin_frexpf(x, &exponent);
-#endif
-}
-
-JNP_HD JNP_FORCEINLINE float log_binary_scale(float x, int exponent) {
-#if defined(__CUDA_ARCH__)
-    return ::ldexpf(x, exponent);
-#else
-    return __builtin_ldexpf(x, exponent);
-#endif
-}
-
 struct LogFloatCuts {
     struct Pair {
         float head, tail;
@@ -144,14 +128,14 @@ struct LogFloatCuts {
         // Scale ac and g² so the larger product is in [1/4, 1). Preserve both product
         // tails when testing root multiplicity (g²-4ac) and a center root (g²-3ac).
         int ea = 0, ec = 0, eg = 0;
-        const float a = log_fraction(a0, ea);
-        log_fraction(c0, ec);
-        const float g = log_fraction(g0, eg);
+        const float a = math::frexp(a0, ea);
+        math::frexp(c0, ec);
+        const float g = math::frexp(g0, eg);
         const int ac_exp = ea + ec;
         const int gg_exp = 2 * eg;
         const int k = ac_exp > gg_exp ? ac_exp : gg_exp;
-        const float ca = log_binary_scale(c0, ea - k);
-        const float gs = log_binary_scale(g0, eg - k);
+        const float ca = math::ldexp(c0, ea - k);
+        const float gs = math::ldexp(g0, eg - k);
         const float ac = math::fma(a, ca, 0.f);
         const float gg = math::fma(g, gs, 0.f);
         const float ace = math::fma(a, ca, -ac);
@@ -175,11 +159,10 @@ struct LogFloatCuts {
         const auto [q, qe_sum] = two_sum(b, math::copysign(s, b));
         const float qe = qe_sum + (be + math::copysign(1.f, b) * se);
         const float den = math::fma(a, g, 0.f);
-        const float t = log_binary_scale(quotient({-q, -qe}, {den, math::fma(a, g, -den)}),
-                                         k - ea - eg);
+        const float t = math::ldexp(quotient({-q, -qe}, {den, math::fma(a, g, -den)}), k - ea - eg);
         const float p = math::fma(-g, n, 0.f);
         const float aq = math::fma(a, q, 0.f);
-        const float u = log_binary_scale(
+        const float u = math::ldexp(
             quotient({p, math::fma(-g, n, -p) - g * ne}, {aq, math::fma(a, q, -aq) + a * qe}),
             eg - ea);
         const auto left = interval::outward_step(Interval<float>::point(math::fmin(t, u)));
@@ -238,7 +221,7 @@ template <Scalar T> struct LogSharpPolicy : comp::sharp::DefaultSharpPolicy<T> {
             if (d == du) {
                 return right;
             }
-            return comp::sharp::preimages(g, a, d)[near ? 0 : 1];
+            return math::quadratic_preimages(g, a, d)[near ? 0 : 1];
         }
     };
 
@@ -354,10 +337,12 @@ template <Scalar T> struct LogSharpPolicy : comp::sharp::DefaultSharpPolicy<T> {
                 } else {
                     const bool near = (dl <= du) == (g > 0.f);
                     if (dl < lower || dl > higher) {
-                        l = comp::sharp::preimages(g, a, math::clamp(dl, lower, higher))[near ? 0 : 1];
+                        l = math::quadratic_preimages(g, a,
+                                                      math::clamp(dl, lower, higher))[near ? 0 : 1];
                     }
                     if (du < lower || du > higher) {
-                        u = comp::sharp::preimages(g, a, math::clamp(du, lower, higher))[near ? 0 : 1];
+                        u = math::quadratic_preimages(g, a,
+                                                      math::clamp(du, lower, higher))[near ? 0 : 1];
                     }
                 }
             }

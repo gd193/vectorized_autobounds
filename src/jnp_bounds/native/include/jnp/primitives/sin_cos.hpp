@@ -1,5 +1,6 @@
 #pragma once
 
+#include "jnp/math/quadratic_preimages.hpp"
 #include "jnp/core/enclosure.hpp"
 #include "jnp/math/interval.hpp"
 #include "jnp/math/quadratic_extrema.hpp"
@@ -9,61 +10,41 @@
 namespace jnp::prim {
 namespace detail {
 
-// Alternating reciprocal factorials for cosine and sine tails in ascending powers of t².
-template <int First, Scalar T> JNP_HD JNP_FORCEINLINE T trig_series(T u) {
-    static_assert(First >= 2 && First <= 4);
-    if constexpr (First == 2) {
-        if constexpr (same_as<T, float>) {
-            constexpr T table[] = {
-                -0x1.0000000000000p-1f, 0x1.5555560000000p-5f, -0x1.6c16c20000000p-10f,
-                0x1.a01a020000000p-16f, -0x1.27e4fc0000000p-22f, 0x1.1eed8e0000000p-29f,
-                -0x1.93974a0000000p-37f,
-            };
-            return math::horner(u, table);
-        } else {
-            constexpr T table[] = {
-                -0x1.0000000000000p-1, 0x1.5555555555555p-5, -0x1.6c16c16c16c17p-10,
-                0x1.a01a01a01a01ap-16, -0x1.27e4fb7789f5cp-22, 0x1.1eed8eff8d898p-29,
-                -0x1.93974a8c07c9dp-37, 0x1.ae7f3e733b81fp-45, -0x1.6827863b97d97p-53,
-                0x1.e542ba4020225p-62, -0x1.0ce396db7f853p-70,
-            };
-            return math::horner(u, table);
+// Taylor tails in powers of d². Differentiate d^(order-2) before rounding
+// the coefficients to the kernel type. The periodic search stops at order 12.
+template <Scalar T, int First, int Derivative, int Terms>
+JNP_HD consteval Vec<T, Terms> trig_coefficients() {
+    static_assert(First >= 2 && First <= 5 && Derivative >= 0 && Derivative <= 2);
+    constexpr double cosine[] = {
+        -0x1.0000000000000p-1,  0x1.5555555555555p-5,   -0x1.6c16c16c16c17p-10,
+        0x1.a01a01a01a01ap-16,  -0x1.27e4fb7789f5cp-22, 0x1.1eed8eff8d898p-29,
+        -0x1.93974a8c07c9dp-37, 0x1.ae7f3e733b81fp-45,  -0x1.6827863b97d97p-53,
+        0x1.e542ba4020225p-62,  -0x1.0ce396db7f853p-70, 0x1.f2cf01972f578p-80,
+    };
+    constexpr double sine[] = {
+        -0x1.5555555555555p-3,  0x1.1111111111111p-7,   -0x1.a01a01a01a01ap-13,
+        0x1.71de3a556c734p-19,  -0x1.ae64567f544e4p-26, 0x1.6124613a86d09p-33,
+        -0x1.ae7f3e733b81fp-41, 0x1.952c77030ad4ap-49,  -0x1.2f49b46814157p-57,
+        0x1.71b8ef6dcf572p-66,  -0x1.761b41316381ap-75,
+    };
+    Vec<T, Terms> coefficients{};
+    for (int i = 0; i < Terms; ++i) {
+        const int order = First + 2 * i;
+        double coefficient = order % 2 ? sine[(order - 3) / 2] : cosine[(order - 2) / 2];
+        for (int j = 0; j < Derivative; ++j) {
+            coefficient *= order - 2 - j;
         }
-    } else if constexpr (First == 3) {
-        if constexpr (same_as<T, float>) {
-            constexpr T table[] = {
-                -0x1.5555560000000p-3f, 0x1.1111120000000p-7f, -0x1.a01a020000000p-13f,
-                0x1.71de3a0000000p-19f, -0x1.ae64560000000p-26f, 0x1.6124620000000p-33f,
-                -0x1.ae7f3e0000000p-41f,
-            };
-            return math::horner(u, table);
-        } else {
-            constexpr T table[] = {
-                -0x1.5555555555555p-3, 0x1.1111111111111p-7, -0x1.a01a01a01a01ap-13,
-                0x1.71de3a556c734p-19, -0x1.ae64567f544e4p-26, 0x1.6124613a86d09p-33,
-                -0x1.ae7f3e733b81fp-41, 0x1.952c77030ad4ap-49, -0x1.2f49b46814157p-57,
-                0x1.71b8ef6dcf572p-66, -0x1.761b41316381ap-75,
-            };
-            return math::horner(u, table);
-        }
-    } else {
-        if constexpr (same_as<T, float>) {
-            constexpr T table[] = {
-                0x1.5555560000000p-5f, -0x1.6c16c20000000p-10f, 0x1.a01a020000000p-16f,
-                -0x1.27e4fc0000000p-22f, 0x1.1eed8e0000000p-29f, -0x1.93974a0000000p-37f,
-                0x1.ae7f3e0000000p-45f,
-            };
-            return math::horner(u, table);
-        } else {
-            constexpr T table[] = {
-                0x1.5555555555555p-5, -0x1.6c16c16c16c17p-10, 0x1.a01a01a01a01ap-16,
-                -0x1.27e4fb7789f5cp-22, 0x1.1eed8eff8d898p-29, -0x1.93974a8c07c9dp-37,
-                0x1.ae7f3e733b81fp-45, -0x1.6827863b97d97p-53, 0x1.e542ba4020225p-62,
-                -0x1.0ce396db7f853p-70, 0x1.f2cf01972f578p-80,
-            };
-            return math::horner(u, table);
-        }
+        coefficients[i] = static_cast<T>(coefficient);
     }
+    return coefficients;
+}
+
+template <int First, int Derivative = 0, int Terms = 0, Scalar T>
+JNP_HD JNP_FORCEINLINE T trig_series(T u) {
+    constexpr int n = Terms ? Terms : (same_as<T, float> ? 7 : 11);
+    constexpr auto table = trig_coefficients<T, First, Derivative, n>();
+    // The short stationary-search tails require explicit FMA evaluation.
+    return math::horner<(Terms != 0)>(u, table.data);
 }
 
 template <Scalar T> JNP_HD JNP_FORCEINLINE constexpr T trig_pi() {
@@ -82,41 +63,10 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE constexpr T trig_phase_window() {
     }
 }
 
-template <Scalar T> JNP_HD JNP_FORCEINLINE T trig_phase(T ratio) {
-#if defined(__CUDA_ARCH__)
-    if constexpr (same_as<T, float>) {
-        return ::atanf(ratio);
-    } else {
-        return ::atan(ratio);
-    }
-#else
-    if constexpr (same_as<T, float>) {
-        return __builtin_atanf(ratio);
-    } else {
-        return __builtin_atan(ratio);
-    }
-#endif
-}
-
 template <Scalar T> JNP_HD JNP_FORCEINLINE T trig_endpoint_ulp(T x) {
-    int exponent = 0;
-#if defined(__CUDA_ARCH__)
-    if constexpr (same_as<T, float>) {
-        ::frexpf(x, &exponent);
-        return ::ldexpf(machine_eps<T>(), exponent - 1);
-    } else {
-        ::frexp(x, &exponent);
-        return ::ldexp(machine_eps<T>(), exponent - 1);
-    }
-#else
-    if constexpr (same_as<T, float>) {
-        __builtin_frexpf(x, &exponent);
-        return __builtin_ldexpf(machine_eps<T>(), exponent - 1);
-    } else {
-        __builtin_frexp(x, &exponent);
-        return __builtin_ldexp(machine_eps<T>(), exponent - 1);
-    }
-#endif
+    int exponent;
+    math::frexp(x, exponent);
+    return math::ldexp(machine_eps<T>(), exponent - 1);
 }
 
 template <int Order, Scalar T> JNP_HD JNP_FORCEINLINE T trig_derivative(const Vec<T, 2> &sc) {
@@ -247,41 +197,16 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
         dy = math::fma(-f, sn, k * cs);
     }
     // G(d)=(f(c+d)-f(c)-k*d)/d^2 and its derivatives at fixed c.
-    JNP_HD JNP_FORCEINLINE static float series0(float f, float k, float d) {
+    template <int Derivative>
+    JNP_HD JNP_FORCEINLINE static float series(float f, float k, float d) {
         const float z = d * d;
-        float sine = math::fma(z, -2.50521083854417e-08f, 2.75573192239859e-06f);
-        sine = math::fma(z, sine, -1.98412698412698e-04f);
-        sine = math::fma(z, sine, 8.33333333333333e-03f);
-        sine = math::fma(z, sine, -1.66666666666667e-01f);
-        float cosine = math::fma(z, 2.08767569878681e-09f, -2.75573192239859e-07f);
-        cosine = math::fma(z, cosine, 2.48015873015873e-05f);
-        cosine = math::fma(z, cosine, -1.38888888888889e-03f);
-        cosine = math::fma(z, cosine, 4.16666666666667e-02f);
-        cosine = math::fma(z, cosine, -5.00000000000000e-01f);
-        return math::fma(k * d, sine, f * cosine);
-    }
-    JNP_HD JNP_FORCEINLINE static float series1(float f, float k, float d) {
-        const float z = d * d;
-        float sine = math::fma(z, 2.08767569878681e-08f, -2.20458553791887e-06f);
-        sine = math::fma(z, sine, 1.48809523809524e-04f);
-        sine = math::fma(z, sine, -5.55555555555556e-03f);
-        sine = math::fma(z, sine, 8.33333333333333e-02f);
-        float cosine = math::fma(z, -2.25468975468975e-07f, 1.92901234567901e-05f);
-        cosine = math::fma(z, cosine, -9.92063492063492e-04f);
-        cosine = math::fma(z, cosine, 2.50000000000000e-02f);
-        cosine = math::fma(z, cosine, -1.66666666666667e-01f);
-        return math::fma(f * d, sine, k * cosine);
-    }
-    JNP_HD JNP_FORCEINLINE static float series2(float f, float k, float d) {
-        const float z = d * d;
-        float sine = math::fma(z, -1.80375180375180e-06f, 1.15740740740741e-04f);
-        sine = math::fma(z, sine, -3.96825396825397e-03f);
-        sine = math::fma(z, sine, 5.00000000000000e-02f);
-        float cosine = math::fma(z, 1.87890812890813e-07f, -1.54320987654321e-05f);
-        cosine = math::fma(z, cosine, 7.44047619047619e-04f);
-        cosine = math::fma(z, cosine, -1.66666666666667e-02f);
-        cosine = math::fma(z, cosine, 8.33333333333333e-02f);
-        return math::fma(k * d, sine, f * cosine);
+        if constexpr (Derivative == 0) {
+            return math::fma(k * d, trig_series<3, 0, 5>(z), f * trig_series<2, 0, 6>(z));
+        } else if constexpr (Derivative == 1) {
+            return math::fma(f * d, trig_series<4, 1, 5>(z), k * trig_series<3, 1, 5>(z));
+        } else {
+            return math::fma(k * d, trig_series<5, 2, 4>(z), f * trig_series<4, 2, 5>(z));
+        }
     }
     JNP_HD JNP_FORCEINLINE static float eval_impl(float f, float k, float s, int n, float a,
                                                         float t) {
@@ -292,16 +217,16 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
             return -math::fma(v * v, dy, 6 * a * y);
         }
         if (math::fabs(d) <= 1.f) {
-            float g = series0(f, k, d);
+            float g = series<0>(f, k, d);
             if (n == 0) {
                 return math::fma(h * h, g, a * k);
             }
-            float gd = series1(f, k, d), first = h * math::fma(h * v, gd, 2 * a * g);
+            float gd = series<1>(f, k, d), first = h * math::fma(h * v, gd, 2 * a * g);
             if (n == 1) {
                 return first;
             }
             const float second = 2 * a * math::fma(h * (2 * v + h), gd, a * g);
-            return math::fma(t, math::fma(h * h * v * v, series2(f, k, d), second), 3 * first);
+            return math::fma(t, math::fma(h * h * v * v, series<2>(f, k, d), second), 3 * first);
         }
         float y, dy;
         sc(f, k, d, y, dy);
@@ -357,17 +282,6 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
         }
     }
     // Stable inverse on the selected side of the vertex.
-    JNP_HD JNP_FORCEINLINE static float inv(float s, float a, float d, bool positive) {
-        if (a == 0) {
-            return math::fast_div(d, s);
-        }
-        float v = math::sqrt(math::fmax(0.f, math::fma(4 * a, d, s * s)));
-        if (!positive) {
-            v = -v;
-        }
-        return (s >= 0) == positive && s + v != 0 ? math::fast_div(2 * d, s + v)
-                                                  : math::fast_div(v - s, 2 * a);
-    }
     // The displacement is monotone between x and z.
     JNP_HD JNP_FORCEINLINE static Vec<float, 2> clip_face(float s, float a, float x, float z,
                                                             float yl, float yu) {
@@ -378,7 +292,7 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
             return {{pos_inf<float>(), -pos_inf<float>()}};
         }
         if (yl > low) {
-            float t = inv(s, a, yl, up);
+            float t = math::quadratic_preimage_on_branch(s, a, yl, up);
             if (up) {
                 x = t;
             } else {
@@ -386,7 +300,7 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
             }
         }
         if (yu < high) {
-            float t = inv(s, a, yu, up);
+            float t = math::quadratic_preimage_on_branch(s, a, yu, up);
             if (up) {
                 z = t;
             } else {
@@ -423,9 +337,10 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
                 float d = math::disp(s, a, t), ld = math::fmax(math::fmin(dx, dz), d - 2 * pi),
                       ud = math::fmin(math::fmax(dx, dz), d + 2 * pi);
                 float start =
-                    up ? (ld <= dx ? x : inv(s, a, ld, up)) : (ud >= dx ? x : inv(s, a, ud, up));
-                float stop =
-                    up ? (ud >= dz ? z : inv(s, a, ud, up)) : (ld <= dz ? z : inv(s, a, ld, up));
+                    up ? (ld <= dx ? x : math::quadratic_preimage_on_branch(s, a, ld, up))
+                       : (ud >= dx ? x : math::quadratic_preimage_on_branch(s, a, ud, up));
+                float stop = up ? (ud >= dz ? z : math::quadratic_preimage_on_branch(s, a, ud, up))
+                                : (ld <= dz ? z : math::quadratic_preimage_on_branch(s, a, ld, up));
                 start = math::fmax(start, cursor);
                 if (stop > start && (start < b || (start == b && stop > e))) {
                     b = start;
@@ -473,8 +388,9 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
     JNP_HD JNP_FORCEINLINE static Vec<float, 2> jet(float f, float k, float s, float a, float t) {
         float h = math::fma(a, t, s), v = math::fma(2 * a, t, s), d = t * h;
         if (math::fabs(d) <= 1) {
-            float g = series0(f, k, d);
-            return {{math::fma(h * h, g, a * k), h * math::fma(h * v, series1(f, k, d), 2 * a * g)}};
+            float g = series<0>(f, k, d);
+            return {
+                {math::fma(h * h, g, a * k), h * math::fma(h * v, series<1>(f, k, d), 2 * a * g)}};
         }
         float y, dy;
         sc(f, k, d, y, dy);
@@ -589,7 +505,8 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
                     for (int i = 0; i < 9; ++i) {
                         float delta = math::fma(static_cast<float>(i), step, d), next = end;
                         if (!one && (up ? delta < de - db : delta > de - db)) {
-                            next = math::fmin(end, inv(s, a, db + delta, up));
+                            next = math::fmin(
+                                end, math::quadratic_preimage_on_branch(s, a, db + delta, up));
                             if (next <= t) {
                                 continue;
                             }
@@ -617,7 +534,7 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
             float y, dy;
             sc(f, k, d, y, dy);
             bool small = math::fabs(d) <= 1;
-            float g = small ? series0(f, k, d) : 0;
+            float g = small ? series<0>(f, k, d) : 0;
             float diff = small ? d * math::fma(d, g, k) : y - f;
             for (int i = 0; i < 3; ++i) {
                 float t = i == 0 ? l : i == 1 ? r : math::fast_div(2 * diff, k * s);
@@ -739,7 +656,7 @@ template <Scalar T, bool IsCos> struct Trig {
         // 4(u cos u - sin u)(k cos u - s sin u). At tan u=u, t²R''=2(R-R(0)),
         // so that family cannot improve the hull containing R(0). At every
         // reflection (second factor zero), R=-k/t, monotone on each half-line.
-        const T principal = T(2) * detail::trig_phase(math::fast_div(k, s));
+        const T principal = T(2) * math::atan(math::fast_div(k, s));
         const T left = principal < T(0) ? principal : principal - period;
         const T right = principal > T(0) ? principal : principal + period;
         // Two clipped reflections suffice for symmetric boxes or once both
@@ -764,7 +681,7 @@ template <Scalar T, bool IsCos> struct Trig {
         if constexpr (Deg == 2) {
             // The zero of f' nearest the midpoint defines the Theorem 2 window.
             constexpr T pi = detail::trig_pi<T>();
-            const T delta = detail::trig_phase(k / s);
+            const T delta = math::atan(k / s);
             const T turns = math::round(((ta + tb) / T(2) - delta) / pi);
             turning = delta + turns * pi;
             if (!(ta >= turning - window && tb <= turning + window)) {

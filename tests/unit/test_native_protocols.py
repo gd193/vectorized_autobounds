@@ -108,6 +108,8 @@ def test_native_headers_are_freestanding_and_hygienic() -> None:
             assert resolved == include_root / dependency, (header, dependency)
             if header.parts[1] in generic_layers:
                 assert dependency.parts[:2] != ("jnp", "primitives"), (header, dependency)
+            if header.parts[1] == "core":
+                assert dependency.parts[1] != "codecs", (header, dependency)
             includes[header].append(dependency)
 
     visited: set[Path] = set()
@@ -346,6 +348,22 @@ def test_selection_and_plan_retire_degree_above_three(cpu_device: None) -> None:
         taylor_bounds(jnp.exp, 4, composition_algorithm="generic", interval_representation="endpoints")
 
 
+@pytest.mark.no_required_axes
+@pytest.mark.parametrize("degree", [1, 3])
+def test_power_specialization_needs_only_the_requested_degree(degree: int) -> None:
+    # NVRTC instantiates static policy members even when only the scalar kernel
+    # is used. A nonquadratic power has no Plan2::kind.
+    target = registry.select_target("pow", "generic", _SQRT, dtype=_FP32, dim=1, degree=degree)
+    kernel = compose.emit_scalar_kernel(target, dtype=_FP32, degree=degree)
+    try:
+        ptx = compile_cuda_ptx(kernel.source)
+    except RuntimeError as error:
+        if str(error).startswith("Could not load CUDA NVRTC"):
+            pytest.skip(str(error))
+        raise
+    assert "jnp_entry" in ptx
+
+
 def _fp32_kernel(name: str) -> KernelSpec:
     if name.startswith(("quadratic/", "affine/")):
         form, primitive = name.split("/")
@@ -499,6 +517,7 @@ def test_input_forms_specialize_before_codegen() -> None:
         pytest.skip("Static input checks require clang++")
     source = r"""
 #include "jnp/core/views.hpp"
+#include "jnp/codecs/endpoint.hpp"
 #include "jnp/algebra/arithmetic.hpp"
 #include "jnp/composition/path.hpp"
 #include "jnp/composition/sharp.hpp"

@@ -1,10 +1,10 @@
 #pragma once
 
+#include "jnp/math/coth.hpp"
 #include "jnp/composition/sharp.hpp"
 #include "jnp/math/native_jax.hpp"
 #include "jnp/math/quadratic_extrema.hpp"
 #include "jnp/math/scalar_rules.hpp"
-#include "jnp/primitives/exp.hpp"
 
 namespace jnp::prim {
 namespace detail {
@@ -65,7 +65,7 @@ JNP_HD JNP_FORCEINLINE TanhChange<T> tanh_change(T c, T x, T t, T q) {
 }
 
 template <Scalar T> JNP_HD JNP_FORCEINLINE T tanh_coth_derivative(T z) {
-    // Derivative of d*C(d), where C(d) is exp_coth_series(d*d).
+    // Derivative of d*C(d), where C(d) is math::exp_coth_series(d*d).
     if constexpr (same_as<T, float>) {
         constexpr T table[] = {
             0x1.555556p-4f, -0x1.111112p-8f, 0x1.5ac056p-13f, -0x1.845c8ap-18f,
@@ -174,7 +174,7 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
             const T slope = math::fma(a, t, h);
             if (math::fabs(d) <= T(2)) {
                 const T z = d * d;
-                const T b = math::fma(-d, exp_coth_series(z), T(0.5) * s.k);
+                const T b = math::fma(-d, math::exp_coth_series(z), T(0.5) * s.k);
                 return math::fma(h, math::fma(g, b * b, -slope * tanh_coth_derivative(z)),
                                  T(2) * a * b);
             }
@@ -208,7 +208,7 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
         T value;
         if (math::fabs(d) <= T(4)) {
             const T v = T(0.5) * d;
-            const T small = exp_coth_series(v * v);
+            const T small = math::exp_coth_series(v * v);
             const T cd = math::fma(T(0.25), small,
                                    math::fast_div(T(0.0625), math::fma(v * v, small, T(1))));
             const T sign_c = math::copysign(T(1), -c);
@@ -312,7 +312,7 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
         // The reflected level either starts the left root pair or splits
         // the right arm. Compute its preimages once before visiting the arms.
         const bool split_right = s.c <= T(0) || low_vertex || !quadratic;
-        const auto reflected_cuts = comp::sharp::preimages(g, a, reflected);
+        const auto reflected_cuts = math::quadratic_preimages(g, a, reflected);
         T left_start = lo;
         T right_end = hi;
         right_start = math::fmax(lo, right_start);
@@ -338,9 +338,9 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
                 const auto [sl, su] =
                     math::bisect<steps>(Separator{s}, T(-2) * s.c - T(5), -s.c, true);
                 const T before = math::clamp(
-                    comp::sharp::preimages(g, a, math::clamp(su - s.c, dv, reflected))[1], l, u);
+                    math::quadratic_preimages(g, a, math::clamp(su - s.c, dv, reflected))[1], l, u);
                 const T after = math::clamp(
-                    comp::sharp::preimages(g, a, math::clamp(sl - s.c, dv, reflected))[1], l, u);
+                    math::quadratic_preimages(g, a, math::clamp(sl - s.c, dv, reflected))[1], l, u);
                 if (before < after) {
                     bound = math::fmax(bound, candidate(residual, before, after, direction));
                 }

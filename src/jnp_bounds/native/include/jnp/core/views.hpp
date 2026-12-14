@@ -4,7 +4,6 @@
 #include "jnp/core/launch.hpp"
 #include "jnp/core/types.hpp"
 #include "jnp/core/enclosure.hpp"
-#include "jnp/codecs/endpoint.hpp"
 
 namespace jnp::views {
 
@@ -150,7 +149,7 @@ template <Scalar T, int Dim, int Deg, class Codec> struct CoeffWriter {
     }
 };
 
-template <Scalar T, int Dim, int Deg, int NumPermAxes> struct PackedEndpointWriter {
+template <Scalar T, int Dim, int Deg, class Codec, int NumPermAxes> struct PackedWriter {
     static_assert(NumPermAxes >= 0);
     T *JNP_RESTRICT real;
     T *JNP_RESTRICT packed;
@@ -166,7 +165,7 @@ template <Scalar T, int Dim, int Deg, int NumPermAxes> struct PackedEndpointWrit
         if constexpr (NumPermAxes > 0) {
             idx = detail::remap_col<NumPermAxes>(tid, perm_strides, perm_sizes);
         }
-        constexpr i64 components = codecs::Endpoint::prepared_components;
+        constexpr i64 components = Codec::prepared_components;
         i64 group;
         i64 feature;
         if (idx <= 0x7fffffffLL && contraction_size <= 0x7fffffffLL) {
@@ -181,7 +180,7 @@ template <Scalar T, int Dim, int Deg, int NumPermAxes> struct PackedEndpointWrit
         }
         const i64 col_base = group * (components * contraction_size) + feature;
         for (int row = 0; row < Enclosure<T, Dim, Deg>::n_top; ++row) {
-            const auto v = codecs::Endpoint::pack_prepared(enc.top[row], padding);
+            const auto v = Codec::pack_prepared(enc.top[row], padding);
             const i64 base = row * (components * batch) + col_base;
             for (int c = 0; c < components; ++c) {
                 packed[base + c * contraction_size] = v[c];
