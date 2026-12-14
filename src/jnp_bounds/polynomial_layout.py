@@ -13,14 +13,10 @@ from typing import Literal
 
 from jnp_bounds.utils.dim_degree_coefficients import (
     dim_coeff_len_to_degree_cache,
-    dim_degree_leq_degree_cache,
     dim_degree_to_coeff_len_cache,
     dim_degree_to_exponents_cache,
 )
-from jnp_bounds.utils.types import (
-    DimDegreeExponentsCacheValueJNP,
-    DimDegreeExponentsCacheValueStatic,
-)
+from jnp_bounds.utils.types import DimDegreeExponentsCacheValueJNP
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -44,15 +40,8 @@ class MonomialLayout:
         return dim_degree_to_coeff_len_cache[(self.dim, self.degree)]
 
     @property
-    def exponents_static(self) -> DimDegreeExponentsCacheValueStatic:
-        return dim_degree_to_exponents_cache.static[(self.dim, self.degree)]
-
-    @property
     def exponents_jnp(self) -> DimDegreeExponentsCacheValueJNP:
         return dim_degree_to_exponents_cache.jnp[(self.dim, self.degree)]
-
-    def num_coeffs_leq(self, leq_degree: int) -> int:
-        return dim_degree_leq_degree_cache[(self.dim, self.degree, leq_degree)]
 
 
 def _validate_basis(basis: str) -> None:

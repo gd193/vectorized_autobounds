@@ -14,7 +14,6 @@ import numpy as np
 
 from .cache import INCLUDE_DIR, cache_dir
 from .compiler import (
-    CompiledArtifact,
     build_ffi_library,
     compile_cpu,
     compile_cuda,
@@ -25,7 +24,7 @@ _TARGET = "jnp_bounds.run"
 _REGISTRATION_LOCK = threading.Lock()
 
 
-def ensure_registered() -> ctypes.CDLL:
+def ensure_registered() -> None:
     with _REGISTRATION_LOCK:
         lib = _register()
         directory = cache_dir()
@@ -34,7 +33,6 @@ def ensure_registered() -> ctypes.CDLL:
             raise RuntimeError(
                 f"Could not configure native artifact directory {directory} ({status})"
             )
-        return lib
 
 
 @cache
@@ -45,13 +43,6 @@ def _register() -> ctypes.CDLL:
     lib = ctypes.CDLL(str(build_ffi_library()))
     lib.jnp_set_cache_dir.argtypes = (ctypes.c_char_p,)
     lib.jnp_set_cache_dir.restype = ctypes.c_int
-    lib.jnp_register_artifact.argtypes = (
-        ctypes.c_char_p,
-        ctypes.c_int,
-        ctypes.c_char_p,
-    )
-    lib.jnp_register_artifact.restype = ctypes.c_int
-
     for backend, platform, init_stage in (
         ("cpu", "cpu", "instantiate"),
         ("cuda", "CUDA", "initialize"),
@@ -81,19 +72,6 @@ def _register() -> ctypes.CDLL:
         )
 
     return lib
-
-
-def register_compiled_artifact(artifact: CompiledArtifact) -> None:
-    lib = ensure_registered()
-    status = lib.jnp_register_artifact(
-        artifact.key.encode(),
-        int(artifact.platform == "cuda"),
-        os.fsencode(artifact.path),
-    )
-    if status:
-        raise RuntimeError(
-            f"Could not register native artifact {artifact.key} at {artifact.path} ({status})"
-        )
 
 
 # The freestanding header is also the source of truth for Python launch planning.
@@ -127,7 +105,7 @@ def invoke_kernel(
     scalars: Sequence[int] = (),
     platform: Literal["cpu", "cuda"] | None = None,
 ) -> tuple[jax.Array, ...]:
-    """Compile and register a kernel during tracing, then bind its typed FFI call."""
+    """Compile a kernel during tracing, then bind its typed FFI call."""
     devices = {
         device
         for array in inputs
@@ -168,13 +146,12 @@ def invoke_kernel(
         )
     else:
         artifact = compile_cpu(spec.source)
-    register_compiled_artifact(artifact)
 
     call = jax.ffi.ffi_call(_TARGET, tuple(result_shape_dtypes), vmap_method="expand_dims")
     return tuple(
         call(
             *inputs,
-            artifact_key=artifact.key,
+            artifact_key=artifact.stem,
             schema_version=np.int32(_launch_constants["LaunchSchemaVersion"]),
             in_ranks=np.asarray(in_ranks, dtype=np.int32),
             out_ranks=np.asarray(out_ranks, dtype=np.int32),
@@ -183,3 +160,17 @@ def invoke_kernel(
             block_size=np.int32(DEFAULT_BLOCK_SIZE),
         )
     )
+
+
+def traced_platform(inputs: list[jax.Array]) -> Literal["cpu", "cuda"] | None:
+    # Concrete inputs let invoke_kernel detect the backend. During tracing,
+    # honor the default-device context before falling back to the global backend.
+    device = jax.config.jax_default_device
+    if device is None or any(not isinstance(x, jax.core.Tracer) for x in inputs):
+        return None
+    platform = device if isinstance(device, str) else device.platform
+    if platform == "cpu":
+        return "cpu"
+    if platform in ("gpu", "cuda"):
+        return "cuda"
+    raise ValueError(f"Native enclosure kernels cannot run on {platform}")

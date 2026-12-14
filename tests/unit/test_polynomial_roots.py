@@ -19,7 +19,7 @@ def root_device(request):
     platform = request.param
     try:
         device = jax.local_devices(backend=platform)[0]
-    except (IndexError, RuntimeError, ValueError):
+    except IndexError, RuntimeError, ValueError:
         if platform == "cpu":
             raise
         pytest.skip("CUDA device required")
@@ -80,9 +80,7 @@ def _normalization_inputs(dtype, exponent):
     # is an ordinary control with roots at ±1.
     large, small = 2.0**exponent, 2.0**-exponent
     partial = np.nextafter(np.finfo(dtype).tiny * large, 0, dtype=np.dtype(dtype))
-    return jnp.asarray(
-        [[small, -small, partial, -1], [0] * 4, [large, large, large, 1]], dtype
-    )
+    return jnp.asarray([[small, -small, partial, -1], [0] * 4, [large, large, large, 1]], dtype)
 
 
 def _assert_normalization_failure(result):
@@ -149,11 +147,20 @@ def test_cubic_deflation_recovers_small_roots(dtype):
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 def test_nonnegative_bound_equation(dtype, root_device):
     k = jnp.array(
-        [[1.0, 2.0, 0.0, 1.0], [1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+        [
+            [1, 2, 0, 1, 1, -1, 1, 1],
+            [1, 0, 3, 0, 2, 1, np.nan, -1],
+            [1, 0, 2, 0, 1, 1, 1, 1],
+            [1, 0, 1, 0, 1, 1, 1, 1],
+        ],
         dtype,
     )
     r = jax.jit(lambda *args: solve_3rd_order_bound(*args, steps=8))(*k)
-    assert np.isfinite(r[0]) and np.isinf(r[1]) and r[2] == 0 and np.isinf(r[3])
+    assert r.dtype == np.dtype(dtype)
+    assert np.isfinite(r[0]) and np.isposinf(r[1]) and r[2] == 0 and np.isposinf(r[3])
+    assert np.all(np.isnan(r[5:]))
+    radius = float(r[4])
+    assert abs(radius * (2 + radius * (1 + radius)) - 1) <= 16 * np.finfo(dtype).eps
     value = r[0] * (k[1, 0] + r[0] * (k[2, 0] + r[0] * k[3, 0]))
     assert abs(float(value) - 1) <= 4 * np.finfo(np.dtype(dtype)).eps
     assert jnp.isnan(solve_3rd_order_bound(jnp.array(-1.0, dtype), *jnp.ones(3, dtype)))
@@ -191,8 +198,9 @@ def test_nonnegative_bound_extreme_exponents(dtype, exponent, root_device):
     expected = np.asarray(
         [2.0 ** (2 * exponent // 3), 2.0 ** (-2 * exponent // 3), large, small, 1], dtype
     )
-    actual = jax.jit(solve_3rd_order_bound)(*coefficients)
-    np.testing.assert_array_max_ulp(np.asarray(actual), expected, maxulp=4)
+    for steps in (6, 8):
+        actual = jax.jit(solve_3rd_order_bound, static_argnames="steps")(*coefficients, steps=steps)
+        np.testing.assert_array_max_ulp(np.asarray(actual), expected, maxulp=4)
 
 
 def _cubic_bound_reference(coefficients):
@@ -336,14 +344,32 @@ def test_quadratic_distance_against_high_precision(dtype, root_device, dim):
     v = rng.uniform(-2, 2, (dim, len(c))).astype(dtype)
     lam = rng.uniform(-4, 4, (dim, len(c))).astype(dtype)
     error = rng.uniform(0, 0.5, len(c)).astype(dtype)
+    # Include the tangent, zero, absent surface and hard-case pole in each
+    # dimension. The gradient at the pole is orthogonal to its eigenspace.
+    c = np.append(c, np.asarray([1, 0, 1, 1], dtype))
+    error = np.pad(error, (0, 4))
+    v = np.pad(v, ((0, 0), (0, 4)))
+    v[0, -4] = 2
+    if dim > 1:
+        v[1, -1] = 1
+    lam = np.pad(lam, ((0, 0), (0, 4)), constant_values=1)
+    lam[0, -1] = -2
     expected = np.asarray(
         [_quadratic_distance_reference(*args) for args in zip(c, v.T, lam.T, error)], dtype=dtype
     )
+    # Invalid lanes must not contaminate the valid batch.
     actual = np.asarray(
         jax.jit(quadratic_distance_root)(
-            jnp.asarray(c), jnp.asarray(v), jnp.asarray(lam), jnp.asarray(error)
+            jnp.asarray(np.append(c, [-1, np.nan, 1, 1]), dtype),
+            jnp.asarray(np.pad(v, ((0, 0), (0, 4)))),
+            jnp.asarray(np.pad(lam, ((0, 0), (0, 4)), constant_values=1)),
+            jnp.asarray(np.append(error, [0, 0, -1, np.nan]), dtype),
         )
     )
+    assert actual.dtype == np.dtype(dtype)
+    assert np.all(np.isnan(actual[-4:]))
+    actual = actual[:-4]
+    assert actual[-4] == 1 and actual[-3] == 0 and np.isposinf(actual[-2])
     np.testing.assert_array_equal(np.isinf(actual), np.isinf(expected))
     finite = np.isfinite(expected)
     np.testing.assert_array_max_ulp(actual[finite], expected[finite], maxulp=4)
@@ -377,9 +403,7 @@ def test_quadratic_distance_shared_inputs_and_scaling(dtype, root_device):
     lam = jnp.asarray([0.5, -1, 3], dtype)
     expected = np.asarray(_quadratic_distance_reference(1, v, lam, 0.25), dtype=dtype)
     actual = jax.jit(
-        lambda s: quadratic_distance_root(
-            s, v[:, None] * s, lam[:, None] * s, s * dtype(0.25)
-        )
+        lambda s: quadratic_distance_root(s, v[:, None] * s, lam[:, None] * s, s * dtype(0.25))
     )(scales)
     np.testing.assert_array_max_ulp(np.asarray(actual), np.full(5, expected, dtype=dtype), maxulp=4)
     shared = jax.jit(lambda l: quadratic_distance_root(1, v, l, 0.25))(

@@ -20,14 +20,6 @@ Axis = int | Sequence[int] | None
 PolynomialBasis = Literal["monomial"]
 
 
-# ─── Structural protocols ─────────────────────────────────────────────
-#
-# Document the bound walk's data contract via mypy-checkable protocols.
-# `Interval` (below) and `MixedIntervalPolynomial` (below) satisfy these
-# structurally without inheritance; future representations slot in by
-# implementing the same shape.
-
-
 @runtime_checkable
 class IntervalRep(Protocol):
     """Storage-independent interval tensor, separately registered as a JAX pytree.

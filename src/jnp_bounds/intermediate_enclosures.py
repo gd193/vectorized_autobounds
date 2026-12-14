@@ -44,7 +44,7 @@ def _broadcast_in_dim_pushforward_fun(
     *,
     outvars=None,
     sharding=None,
-    need_range=True,
+    return_value_range: bool = True,
     **params,
 ) -> tuple[IntermediateEnclosure, ...]:
     """Enclosure-generating function for jax.lax.broadcast_in_dim."""
@@ -59,7 +59,7 @@ def _broadcast_in_dim_pushforward_fun(
         IntermediateEnclosure(
             enclosure_arithmetic.map_over_enclosure(enclosure, broadcast_ndarray),
             None
-            if not need_range or intermediate.value_range is None
+            if not return_value_range or intermediate.value_range is None
             else interval_arithmetic.map_structure(broadcast_ndarray, intermediate.value_range),
         ),
     )
@@ -89,7 +89,7 @@ def _dot_bilinear(assume_product, params):
 
 
 def _dot_general_pushforward_fun(
-    arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic, *, need_range=True
+    arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic, *, return_value_range: bool = True
 ):
     """Dispatch point-operand contractions separately from polynomial products."""
 
@@ -128,11 +128,11 @@ def _dot_general_pushforward_fun(
             )
             value_range = None
             varying = rhs_intermediate if lhs_is_point else lhs_intermediate
-            if need_range and lhs_is_point and rhs.num_coeffs == rhs.num_real_coeffs == 1:
+            if return_value_range and lhs_is_point and rhs.num_coeffs == rhs.num_real_coeffs == 1:
                 value_range = interval_arithmetic.from_point(
                     result.real_coeffs[0], like=result.interval_coeffs
                 )
-            elif need_range and varying.value_range is not None:
+            elif return_value_range and varying.value_range is not None:
                 lhs_range = (
                     lhs.real_coeffs[0]
                     if lhs_is_point
@@ -159,7 +159,7 @@ def _dot_general_pushforward_fun(
                     _value_range(lhs_intermediate, arithmetic),
                     _value_range(rhs_intermediate, arithmetic),
                 )
-                if need_range
+                if return_value_range
                 else None,
             ),
         )
@@ -175,23 +175,23 @@ def _value_range(intermediate, arithmetic):
 
 
 def _elementwise_pushforward_fun(
-    arithmetic, binding: bindings.Binding, *, query_region=None, need_range=True
+    arithmetic, binding: bindings.Binding, *, query_region=None, return_value_range: bool = True
 ):
     f = arithmetic.get_elementwise_fun(
         binding.primitive,
         params=binding.params,
         query_region=query_region,
-        return_intermediate=need_range,
+        return_value_range=return_value_range,
     )
 
     def g(intermediate, **params):
         result = f(intermediate.enclosure, intermediate.value_range)
-        return (result if need_range else IntermediateEnclosure(result),)
+        return (result if return_value_range else IntermediateEnclosure(result),)
 
     return g
 
 
-def _pass_thru_pushforward_fun(primitive, *, need_range=True):
+def _pass_thru_pushforward_fun(primitive, *, return_value_range: bool = True):
     def fun(intermediate, *, outvars: list[jex.core.Var] | None = None, **params):
         array_fun = functools.partial(primitive.bind, **params)
         interval_fun = None
@@ -203,10 +203,11 @@ def _pass_thru_pushforward_fun(primitive, *, need_range=True):
                 fn=array_fun,
                 terms=math.prod(params["window_dimensions"]),
             )
-        value_range = intermediate.value_range if need_range else None
+        value_range = intermediate.value_range if return_value_range else None
         if value_range is not None:
             value_range = (
-                interval_fun(value_range) if interval_fun is not None
+                interval_fun(value_range)
+                if interval_fun is not None
                 else interval_arithmetic.map_structure(array_fun, value_range)
             )
         return (
@@ -229,14 +230,16 @@ _ARITHMETIC_RULES = {
 }
 
 
-def _pushforward_rule(primitive, arithmetic, *, need_range=True):
+def _pushforward_rule(primitive, arithmetic, *, return_value_range: bool = True):
     """Bind only the transfer rule selected by this equation."""
     if primitive in _PASS_THRU_PRIMITIVES:
-        return _pass_thru_pushforward_fun(primitive, need_range=need_range)
+        return _pass_thru_pushforward_fun(primitive, return_value_range=return_value_range)
     if primitive is jax.lax.dot_general_p:
-        return _dot_general_pushforward_fun(arithmetic, need_range=need_range)
+        return _dot_general_pushforward_fun(arithmetic, return_value_range=return_value_range)
     if primitive is jax.lax.broadcast_in_dim_p:
-        return functools.partial(_broadcast_in_dim_pushforward_fun, need_range=need_range)
+        return functools.partial(
+            _broadcast_in_dim_pushforward_fun, return_value_range=return_value_range
+        )
     methods = _ARITHMETIC_RULES.get(primitive)
     if methods is None:
         return None
@@ -246,7 +249,11 @@ def _pushforward_rule(primitive, arithmetic, *, need_range=True):
     def rule(*args, **params):
         poly = polynomial_fun(*(arg.enclosure for arg in args))
         ranges = tuple(arg.value_range for arg in args)
-        image = interval_fun(*ranges) if need_range and all(r is not None for r in ranges) else None
+        image = (
+            interval_fun(*ranges)
+            if return_value_range and all(r is not None for r in ranges)
+            else None
+        )
         return (IntermediateEnclosure(poly, image),)
 
     return rule
@@ -259,7 +266,7 @@ def apply(
     binding: bindings.Binding | None,
     *,
     query_region: IntervalRep | None = None,
-    need_range: bool = True,
+    return_value_range: bool = True,
 ) -> tuple[IntermediateEnclosure, ...]:
     """Apply one uniform rule, keeping operand-specific metadata in the adapter.
 
@@ -270,12 +277,12 @@ def apply(
     inputs = tuple(value.intermediate for value in values)
     if binding is not None:
         return _elementwise_pushforward_fun(
-            arithmetic, binding, query_region=query_region, need_range=need_range
+            arithmetic, binding, query_region=query_region, return_value_range=return_value_range
         )(inputs[0])
     if len(operation.eqns) != 1:
         raise NotImplementedError("An unbound multi-equation operation has no transfer rule")
     eqn = operation.eqns[0]
-    rule = _pushforward_rule(eqn.primitive, arithmetic, need_range=need_range)
+    rule = _pushforward_rule(eqn.primitive, arithmetic, return_value_range=return_value_range)
     if rule is None:
         raise NotImplementedError(f"No enclosure transfer rule for {eqn.primitive}")
     params = eqn.params

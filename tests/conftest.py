@@ -117,7 +117,9 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
     except OSError:
         return None
     for marker in excluded_markers:
-        if re.search(rf"^pytestmark\s*=\s*(?:\[[^\]]*)?pytest\.mark\.{marker}\b", source, re.M):
+        if re.search(
+            rf"^pytestmark\s*=\s*(?:\[[^\]]*)?pytest\.mark\.{marker}\b", source, re.MULTILINE
+        ):
             return True
     return None
 

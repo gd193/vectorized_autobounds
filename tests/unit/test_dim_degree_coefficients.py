@@ -7,8 +7,6 @@ every polynomial in the codebase:
     lexicographic order (so prefix-stable across degrees).
   * ``dim_degree_to_coeff_len_cache`` — number of coefficients for
     ``(dim, degree)``.
-  * ``dim_degree_leq_degree_cache`` — number of exponents in
-    ``(dim, degree)`` whose total degree is ≤ ``leq_degree``.
   * ``dim_coeff_len_to_degree_cache`` — inverse of coeff_len: smallest
     ``degree`` such that the basis ``(dim, degree)`` has at least
     ``coeff_len`` slots.
@@ -33,12 +31,10 @@ from sympy.polys.orderings import monomial_key
 from jnp_bounds.utils.dim_degree_coefficients import (
     dim_coeff_len_to_degree,
     dim_coeff_len_to_degree_cache,
-    dim_degree_leq_degree_cache,
     dim_degree_to_coeff_len,
     dim_degree_to_coeff_len_cache,
     dim_degree_to_exponents,
     dim_degree_to_exponents_cache,
-    number_exponents_with_degree_leq_d,
 )
 
 # ---------------------------------------------------------------------------
@@ -290,70 +286,6 @@ def test_dim_degree_to_exponents_graded_order_explicit():
 
 
 # ---------------------------------------------------------------------------
-# number_exponents_with_degree_leq_d / dim_degree_leq_degree_cache
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "dim,degree,leq_degree",
-    [
-        (1, 3, 0),
-        (1, 3, 1),
-        (1, 3, 2),
-        (1, 3, 3),
-        (2, 3, 0),
-        (2, 3, 1),
-        (2, 3, 2),
-        (2, 3, 3),
-        (3, 3, 0),
-        (3, 3, 1),
-        (3, 3, 2),
-        (3, 3, 3),
-        (4, 2, 0),
-        (4, 2, 1),
-        (4, 2, 2),
-    ],
-)
-def test_number_exponents_leq_matches_binomial_count(dim, degree, leq_degree):
-    """In the basis ``(dim, degree)``, the number of exponent vectors with
-    total degree ≤ ``leq_degree`` is C(dim+leq_degree, dim) (independent of
-    the enclosing ``degree`` as long as ``leq_degree <= degree``)."""
-    got = number_exponents_with_degree_leq_d((dim, degree, leq_degree))
-    expected = comb(dim + leq_degree, dim)
-    assert got == expected
-    assert dim_degree_leq_degree_cache[(dim, degree, leq_degree)] == expected
-
-
-@pytest.mark.parametrize("dim,degree", [(1, 3), (2, 2), (3, 2)])
-def test_number_exponents_leq_full_range_equals_total(dim, degree):
-    """``leq_degree == degree`` returns the full basis size."""
-    full = dim_degree_to_coeff_len((dim, degree))
-    assert number_exponents_with_degree_leq_d((dim, degree, degree)) == full
-
-
-@pytest.mark.parametrize("dim,degree", [(1, 3), (2, 2), (3, 2)])
-def test_number_exponents_leq_zero_is_one(dim, degree):
-    """``leq_degree == 0`` counts only the constant exponent → 1."""
-    assert number_exponents_with_degree_leq_d((dim, degree, 0)) == 1
-
-
-@pytest.mark.parametrize(
-    "dim,degree,leq_degree",
-    [
-        (1, 2, 5),
-        (2, 2, 4),
-        (3, 1, 3),
-    ],
-)
-def test_number_exponents_leq_above_max_equals_total(dim, degree, leq_degree):
-    """If ``leq_degree > degree``, the filter is vacuous and we get the full
-    basis size (not the binomial for ``leq_degree``)."""
-    full = dim_degree_to_coeff_len((dim, degree))
-    got = number_exponents_with_degree_leq_d((dim, degree, leq_degree))
-    assert got == full
-
-
-# ---------------------------------------------------------------------------
 # Round-trip: coeff_len ↔ degree for exact basis sizes
 # ---------------------------------------------------------------------------
 
@@ -381,15 +313,9 @@ def test_coeff_len_to_degree_inverts_dim_degree_to_coeff_len(dim, degree):
     assert dim_coeff_len_to_degree((dim, n)) == degree
 
 
-def test_negative_degree_cutoff_counts_no_monomials():
-    assert number_exponents_with_degree_leq_d((2, 3, -5)) == 0
-
-
 def test_invalid_basis_dimensions_and_degrees():
     for key in [(0, 1), (-1, 0), (1, -2)]:
         with pytest.raises(ValueError):
             dim_degree_to_coeff_len(key)
-        with pytest.raises(ValueError):
-            number_exponents_with_degree_leq_d((*key, 0))
     with pytest.raises(ValueError):
         dim_coeff_len_to_degree((0, 2))

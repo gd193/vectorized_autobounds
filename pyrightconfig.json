@@ -11,12 +11,12 @@
 
     "include": [
         "src/jnp_bounds",
-        "tests"
+        "tests",
+        "diagnostics"
     ],
 
     // files to ignore can be added here if needed
     "exclude": [
-        "diagnostics",
         "**.ipynb"
     ],
 

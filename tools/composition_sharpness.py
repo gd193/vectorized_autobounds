@@ -402,9 +402,7 @@ def _repository_compose(outer, name):
     ref = activation(outer)
 
     def compose(P, X, Y):
-        arithmetic = TaylorEnclosureArithmetic(
-            P.degree, X, composition_algorithm=name
-        )
+        arithmetic = TaylorEnclosureArithmetic(P.degree, X, composition_algorithm=name)
         if outer.startswith("squareplus") or kink(ref):
             # Real-algebraic decomposition into the repo's registered square
             # and square-root providers: alpha*y + beta*sqrt(y^2+tau^2).
@@ -417,7 +415,7 @@ def _repository_compose(outer, name):
 
             def element(spec, poly, hint):
                 return arithmetic.get_elementwise_fun(
-                    spec.primitive, params=spec.params, return_intermediate=True
+                    spec.primitive, params=spec.params, return_value_range=True
                 )(poly, hint)
 
             squared = element(activation("ipow"), P, Y)
@@ -435,7 +433,7 @@ def _repository_compose(outer, name):
                 poly, ia.add(ia.multiply(alpha, arg_range), ia.multiply(beta, root.value_range))
             )
         return arithmetic.get_elementwise_fun(
-            ref.primitive, params=ref.params, return_intermediate=True
+            ref.primitive, params=ref.params, return_value_range=True
         )(P, Y)
 
     return jax.jit(compose)

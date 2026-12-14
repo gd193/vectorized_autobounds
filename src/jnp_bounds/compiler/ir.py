@@ -23,7 +23,7 @@ type ParameterLayout = Literal["direct", "shared", "scalar"]
 class ComposeOp:
     src: int
     target: NativeTarget
-    range_src: int | None
+    supplied_range: bool
 
 
 @dataclass(frozen=True)
@@ -68,7 +68,7 @@ type ClusterOp = ComposeOp | AddOp | SubOp | NegOp | AddConstOp | MulConstOp | M
 class ClusterOutput:
     node_idx: int
     representation: type
-    want_range: bool
+    return_value_range: bool
     contraction_size: int | None = None
     perm_axes: int = 0
 
@@ -88,11 +88,11 @@ class ClusterIR:
     @cached_property
     def required_ranges(self) -> frozenset[int]:
         """Trace range dependencies independently of polynomial dependencies."""
-        needed = {out.node_idx for out in self.outputs if out.want_range}
+        needed = {out.node_idx for out in self.outputs if out.return_value_range}
         for i, op in reversed(tuple(enumerate(self.ops, start=len(self.inputs)))):
             if isinstance(op, ComposeOp):
-                if op.range_src is not None:
-                    needed.add(op.range_src)
+                if op.supplied_range:
+                    needed.add(op.src)
             elif i in needed:
                 if isinstance(op, (AddConstOp, MulConstOp, NegOp)):
                     needed.add(op.src)
@@ -116,7 +116,7 @@ class ClusterIR:
                 (
                     int(output.node_idx),
                     output.representation,
-                    bool(output.want_range),
+                    bool(output.return_value_range),
                     None if output.contraction_size is None else int(output.contraction_size),
                     int(output.perm_axes),
                 )
@@ -133,21 +133,16 @@ def composition_ir(
     degree: int,
     stored: tuple[int, int],
     representation: type,
-    bias: ParameterLayout | None,
-    supplied: bool,
-    image: bool,
-    contraction_size: int | None,
-    perm_axes: int,
+    supplied_range: bool,
+    return_value_range: bool,
 ) -> ClusterIR:
-    """Lower a bound composition. Its supplied range already includes any bias."""
-    src = int(bias is not None)
-    compose = ComposeOp(src, target, 0 if supplied else None)
+    """Lower a standalone composition to one register operation."""
     return ClusterIR(
         dim,
         degree,
         dtype,
-        (ClusterInput(0, stored, supplied),),
-        (bias,) if bias is not None else (),
-        (AddConstOp(0, 0), compose) if bias is not None else (compose,),
-        (ClusterOutput(src + 1, representation, image, contraction_size, perm_axes),),
+        (ClusterInput(0, stored, supplied_range),),
+        (),
+        (ComposeOp(0, target, supplied_range),),
+        (ClusterOutput(1, representation, return_value_range),),
     )

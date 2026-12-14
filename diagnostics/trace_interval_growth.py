@@ -31,7 +31,9 @@ import argparse
 import csv
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext
+from itertools import pairwise
 from typing import Any, NamedTuple
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.3")
@@ -41,24 +43,27 @@ import jax.numpy as jnp
 import numpy as np
 
 from jnp_bounds import autobounds as ab
+from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.interval_arithmetic import Interval
+from jnp_bounds.tracing import Operation
+from jnp_bounds.types import IntermediateEnclosure, Interval, MixedIntervalPolynomial
 
+type Layers = list[tuple[jax.Array, jax.Array]]
 
 # ── softplus MLP ───────────────────────────────────────────────────
 
 
-def init_params(layer_sizes: list[int], key: jax.Array) -> list[tuple]:
+def init_params(layer_sizes: list[int], key: jax.Array) -> Layers:
     """He-initialised (W, b) pairs for the given layer widths."""
     params = []
-    for fan_in, fan_out in zip(layer_sizes[:-1], layer_sizes[1:], strict=True):
+    for fan_in, fan_out in pairwise(layer_sizes):
         key, wk = jax.random.split(key)
         w = jax.random.normal(wk, (fan_in, fan_out), jnp.float32)
         params.append((w * math.sqrt(2.0 / fan_in), jnp.zeros((fan_out,), jnp.float32)))
     return params
 
 
-def mlp(params: list[tuple], x: jnp.ndarray) -> jnp.ndarray:
+def mlp(params: Layers, x: jnp.ndarray) -> jnp.ndarray:
     """Softplus MLP; final layer linear."""
     for w, b in params[:-1]:
         x = jax.nn.softplus(x @ w + b)
@@ -85,7 +90,7 @@ class Record(NamedTuple):
     l2_pred: float
 
 
-def _widths(poly: Any, trust_region: Interval) -> tuple[float, float]:
+def _widths(poly: MixedIntervalPolynomial, trust_region: Interval) -> tuple[float, float]:
     """Returns (total bound width, max interval-coeff width) for one enclosure."""
     val = ipoly.eval(poly, trust_region)
     if isinstance(val, Interval):
@@ -93,7 +98,7 @@ def _widths(poly: Any, trust_region: Interval) -> tuple[float, float]:
     else:
         total = 0.0
     if poly.num_interval_coeffs:
-        rem = float(jnp.max(poly.interval_coeffs.upper - poly.interval_coeffs.lower))
+        rem = float(jnp.max(ia.upper(poly.interval_coeffs) - ia.lower(poly.interval_coeffs)))
     else:
         rem = 0.0
     return total, rem
@@ -107,7 +112,7 @@ def _classify(name: str) -> str:
     return name
 
 
-def _gemm_predictions(invars: list) -> tuple[float, float]:
+def _gemm_predictions(invars: Sequence[IntermediateEnclosure]) -> tuple[float, float]:
     """Compare interval propagation with a root-sum-square scale.
 
     The latter is not a bound for dependent or independent box coordinates.
@@ -122,7 +127,7 @@ def _gemm_predictions(invars: list) -> tuple[float, float]:
         else:
             poly = inter.enclosure
             if poly.num_interval_coeffs:
-                widths = poly.interval_coeffs.upper - poly.interval_coeffs.lower
+                widths = ia.upper(poly.interval_coeffs) - ia.lower(poly.interval_coeffs)
     if w is None or widths is None:
         return (float("nan"), float("nan"))
     l1 = widths @ jnp.abs(w)
@@ -130,17 +135,20 @@ def _gemm_predictions(invars: list) -> tuple[float, float]:
     return float(jnp.max(l1)), float(jnp.max(l2))
 
 
-def make_hook(records: list[Record], meta: dict) -> Callable:
+def make_hook(records: list[Record], meta: dict[str, Any]) -> Callable[..., None]:
     """Returns a trace_hook appending one Record per non-constant eqn."""
     counter = [0]
 
-    def hook(operation, invar_intermediates, outvar_intermediates, trust_region):
+    def hook(
+        operation: Operation,
+        invar_intermediates: Sequence[IntermediateEnclosure],
+        outvar_intermediates: Sequence[IntermediateEnclosure],
+        trust_region: Interval,
+    ) -> None:
         if all(i.is_constant() for i in invar_intermediates):
             return
         in_w = [
-            _widths(i.enclosure, trust_region)
-            for i in invar_intermediates
-            if not i.is_constant()
+            _widths(i.enclosure, trust_region) for i in invar_intermediates if not i.is_constant()
         ]
         out_w = [_widths(o.enclosure, trust_region) for o in outvar_intermediates]
         name = _classify(
@@ -193,9 +201,13 @@ def run_case(
     for s in range(samples):
         key, xk = jax.random.split(key)
         x0 = jax.random.normal(xk, (d_in,), jnp.float32)
-        meta = dict(
-            depth=depth, d_hidden=d_hidden, radius=radius, degree=degree, sample=s
-        )
+        meta = {
+            "depth": depth,
+            "d_hidden": d_hidden,
+            "radius": radius,
+            "degree": degree,
+            "sample": s,
+        }
         bound_fn = ab.taylor_bounds(
             mlp,
             max_degree=degree,
@@ -216,7 +228,7 @@ def _ratio(rec: Record, field: str) -> float:
 
 def _fit_loglog(xs: list[float], ys: list[float]) -> float:
     """Slope of log(y) vs log(x); nan if fewer than two usable points."""
-    pts = [(math.log(x), math.log(y)) for x, y in zip(xs, ys) if x > 0 and y > 0]
+    pts = [(math.log(x), math.log(y)) for x, y in zip(xs, ys, strict=True) if x > 0 and y > 0]
     if len(pts) < 2:
         return float("nan")
     a = np.array(pts)
@@ -231,9 +243,7 @@ def report_p1(recs: list[Record]) -> None:
         f"{'measured':>10} {'L1 pred':>10} {'meas/L1':>8} "
         f"{'L2 scale':>10} {'L1/L2':>7}"
     )
-    keys = sorted(
-        {(r.depth, r.d_hidden, r.degree, r.radius) for r in recs if r.op == "gemm"}
-    )
+    keys = sorted({(r.depth, r.d_hidden, r.degree, r.radius) for r in recs if r.op == "gemm"})
     for depth, dh, deg, rad in keys:
         sel = [
             r
@@ -260,11 +270,7 @@ def report_p2(recs: list[Record]) -> None:
     print("\nP2  softplus remainder exponent in incoming width")
     print(f"{'d_hid':>6} {'deg':>4} {'points':>7} {'exponent':>9}")
     for dh, deg in sorted({(r.d_hidden, r.degree) for r in recs}):
-        sel = [
-            r
-            for r in recs
-            if r.op == "softplus" and (r.d_hidden, r.degree) == (dh, deg)
-        ]
+        sel = [r for r in recs if r.op == "softplus" and (r.d_hidden, r.degree) == (dh, deg)]
         slope = _fit_loglog([r.w_in_total for r in sel], [r.w_out_rem for r in sel])
         print(f"{dh:>6} {deg:>4} {len(sel):>7} {slope:>9.2f}")
 
@@ -300,8 +306,7 @@ def report_chain(recs: list[Record]) -> None:
         [
             r
             for r in recs
-            if (r.depth, r.d_hidden, r.degree, r.radius, r.sample)
-            == (depth, dh, deg, rad, 0)
+            if (r.depth, r.d_hidden, r.degree, r.radius, r.sample) == (depth, dh, deg, rad, 0)
         ],
         key=lambda r: r.order,
     )
@@ -339,27 +344,25 @@ def main() -> None:
 
     # Written incrementally: an eager walk costs tens of seconds, so a run
     # cut short still leaves usable data on disk.
-    sink = None
-    if args.csv:
-        sink = csv.writer(open(args.csv, "w", newline="", buffering=1))
-        sink.writerow(Record._fields)
+    with open(args.csv, "w", newline="", buffering=1) if args.csv else nullcontext() as stream:
+        sink = csv.writer(stream) if stream is not None else None
+        if sink is not None:
+            sink.writerow(Record._fields)
 
-    recs: list[Record] = []
-    for deg in degrees:
-        for dh in hiddens:
-            for depth in depths:
-                for rad in radii:
-                    case = run_case(
-                        depth, dh, rad, deg, args.samples, args.d_in, args.seed
-                    )
-                    recs.extend(case)
-                    if sink is not None:
-                        sink.writerows(case)
-                    print(
-                        f"traced depth={depth} d_hidden={dh} "
-                        f"deg={deg} r={rad} ({len(recs)} eqns)",
-                        flush=True,
-                    )
+        recs: list[Record] = []
+        for deg in degrees:
+            for dh in hiddens:
+                for depth in depths:
+                    for rad in radii:
+                        case = run_case(depth, dh, rad, deg, args.samples, args.d_in, args.seed)
+                        recs.extend(case)
+                        if sink is not None:
+                            sink.writerows(case)
+                        print(
+                            f"traced depth={depth} d_hidden={dh} "
+                            f"deg={deg} r={rad} ({len(recs)} eqns)",
+                            flush=True,
+                        )
 
     report_chain(recs)
     report_p1(recs)

@@ -33,29 +33,4 @@ using usize = unsigned long long;
 static_assert(sizeof(i32) == 4 && sizeof(u32) == 4);
 static_assert(sizeof(i64) == 8 && sizeof(u64) == 8 && sizeof(usize) == sizeof(void *));
 
-enum class Inline { Force, Auto, No };
-
-template <Inline Policy, auto Fn, class Sig = decltype(Fn)> struct Dispatch;
-
-template <auto Fn, class Sig> struct Dispatch<Inline::Force, Fn, Sig> {
-    template <class... Args>
-    JNP_HD JNP_FORCEINLINE static constexpr decltype(auto) call(Args &&...args) {
-        return Fn(static_cast<Args &&>(args)...);
-    }
-};
-
-template <auto Fn, class Sig> struct Dispatch<Inline::Auto, Fn, Sig> {
-    template <class... Args> JNP_HD static constexpr decltype(auto) call(Args &&...args) {
-        return Fn(static_cast<Args &&>(args)...);
-    }
-};
-
-// Preserve the callee's parameter types across the out-of-line ABI boundary.
-template <auto Fn, class Ret, class... Params> struct Dispatch<Inline::No, Fn, Ret (*)(Params...)> {
-    JNP_HD JNP_NOINLINE static constexpr Ret call(Params... args) {
-        return Fn(static_cast<Params &&>(args)...);
-    }
-};
-
-
 } // namespace jnp

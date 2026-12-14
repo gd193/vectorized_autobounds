@@ -19,19 +19,18 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE TanhSeries<T> tanh_series(T t) {
     T p;
     if constexpr (same_as<T, float>) {
         constexpr T table[] = {
-            -0x1.555556p-2f, 0x1.111112p-3f, -0x1.ba1ba2p-5f, 0x1.664f48p-6f,
-            -0x1.226e36p-7f, 0x1.d6d3d0p-9f, -0x1.7da364p-10f, 0x1.355824p-11f,
-            -0x1.f57d78p-13f,
+            -0x1.555556p-2f, 0x1.111112p-3f,   -0x1.ba1ba2p-5f, 0x1.664f48p-6f,   -0x1.226e36p-7f,
+            0x1.d6d3d0p-9f,  -0x1.7da364p-10f, 0x1.355824p-11f, -0x1.f57d78p-13f,
         };
         p = math::horner(z, table);
     } else {
         constexpr T table[] = {
-            -0x1.5555555555555p-2, 0x1.1111111111111p-3, -0x1.ba1ba1ba1ba1cp-5,
-            0x1.664f4882c10fap-6, -0x1.226e355e6c23dp-7, 0x1.d6d3d0e157de0p-9,
-            -0x1.7da36452b75e3p-10, 0x1.3558248036744p-11, -0x1.f57d7734d1664p-13,
-            0x1.967e18afcafadp-14, -0x1.497d8eea25259p-15, 0x1.0b132d39a6050p-16,
-            -0x1.b0f72d3ee24e9p-18, 0x1.5ef2da474e5b7p-19, -0x1.1c77df95c1c0dp-20,
-            0x1.cd299de4ae6bbp-22, -0x1.75cde6563fed9p-23,
+            -0x1.5555555555555p-2,  0x1.1111111111111p-3,   -0x1.ba1ba1ba1ba1cp-5,
+            0x1.664f4882c10fap-6,   -0x1.226e355e6c23dp-7,  0x1.d6d3d0e157de0p-9,
+            -0x1.7da36452b75e3p-10, 0x1.3558248036744p-11,  -0x1.f57d7734d1664p-13,
+            0x1.967e18afcafadp-14,  -0x1.497d8eea25259p-15, 0x1.0b132d39a6050p-16,
+            -0x1.b0f72d3ee24e9p-18, 0x1.5ef2da474e5b7p-19,  -0x1.1c77df95c1c0dp-20,
+            0x1.cd299de4ae6bbp-22,  -0x1.75cde6563fed9p-23,
         };
         p = math::horner(z, table);
     }
@@ -56,8 +55,7 @@ template <Scalar T> struct TanhChange {
     T numerator, weight, denominator;
 };
 
-template <Scalar T>
-JNP_HD JNP_FORCEINLINE TanhChange<T> tanh_change(T c, T x, T t, T q) {
+template <Scalar T> JNP_HD JNP_FORCEINLINE TanhChange<T> tanh_change(T c, T x, T t, T q) {
     const T e = math::exp(T(-2) * math::fabs(x));
     const bool same_tail = (c <= T(0)) == (x <= T(0));
     return {math::copysign(-math::expm1(T(-2) * math::fabs(t)), t),
@@ -68,19 +66,18 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE T tanh_coth_derivative(T z) {
     // Derivative of d*C(d), where C(d) is math::exp_coth_series(d*d).
     if constexpr (same_as<T, float>) {
         constexpr T table[] = {
-            0x1.555556p-4f, -0x1.111112p-8f, 0x1.5ac056p-13f, -0x1.845c8ap-18f,
-            0x1.937e12p-23f, -0x1.8f7080p-28f, 0x1.7e9214p-33f, -0x1.65ca94p-38f,
-            0x1.48adf8p-43f, -0x1.29c292p-48f,
+            0x1.555556p-4f,   -0x1.111112p-8f, 0x1.5ac056p-13f,  -0x1.845c8ap-18f, 0x1.937e12p-23f,
+            -0x1.8f7080p-28f, 0x1.7e9214p-33f, -0x1.65ca94p-38f, 0x1.48adf8p-43f,  -0x1.29c292p-48f,
         };
         return math::horner(z, table);
     } else {
         constexpr T table[] = {
-            0x1.5555555555555p-4, -0x1.1111111111111p-8, 0x1.5ac056b015ac0p-13,
-            -0x1.845c8a0ce5129p-18, 0x1.937e11175f095p-23, -0x1.8f708069db4efp-28,
-            0x1.7e9213ff67620p-33, -0x1.65ca93d81fc07p-38, 0x1.48adf8f3b8187p-43,
-            -0x1.29c29163856afp-48, 0x1.0ac2c45e68461p-53, -0x1.d9a47f4a39e55p-59,
-            0x1.a14df71266e5ap-64, -0x1.6d508e43e3fb3p-69, 0x1.3e0c15d597333p-74,
-            -0x1.1394209a2746fp-79, 0x1.db92ead44ac3dp-85, -0x1.98d933ee6f796p-90,
+            0x1.5555555555555p-4,   -0x1.1111111111111p-8,  0x1.5ac056b015ac0p-13,
+            -0x1.845c8a0ce5129p-18, 0x1.937e11175f095p-23,  -0x1.8f708069db4efp-28,
+            0x1.7e9213ff67620p-33,  -0x1.65ca93d81fc07p-38, 0x1.48adf8f3b8187p-43,
+            -0x1.29c29163856afp-48, 0x1.0ac2c45e68461p-53,  -0x1.d9a47f4a39e55p-59,
+            0x1.a14df71266e5ap-64,  -0x1.6d508e43e3fb3p-69, 0x1.3e0c15d597333p-74,
+            -0x1.1394209a2746fp-79, 0x1.db92ead44ac3dp-85,  -0x1.98d933ee6f796p-90,
             0x1.5e5653d7c8e92p-95,
         };
         return math::horner(z, table);
@@ -102,8 +99,9 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
         if (math::fabs(d) <= T(1)) {
             const T x = delta;
             const auto series = tanh_series(x);
-            return T(4) * s.p * math::fast_div(math::fma(s.k, series.g, series.a),
-                                                math::fma(-s.k, x * series.g, T(1)));
+            return T(4) * s.p *
+                   math::fast_div(math::fma(s.k, series.g, series.a),
+                                  math::fma(-s.k, x * series.g, T(1)));
         }
         const auto [numerator, weight, denominator] = tanh_change(s.c * T(0.5), y, delta, s.e);
         const bool same_tail = (s.c <= T(0)) == (y <= T(0));
@@ -122,8 +120,9 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
             const T factor = math::fma(sign_c * g, t, T(1)) + s.e;
             const T tail = sign_y * math::fast_div(ey, T(1) + ey);
             const T remainder =
-                sign_c == sign_y ? math::fma(-sign_c * s.p, factor, tail)
-                                 : math::fma(-sign_c * s.p, factor, T(0.5) * (sign_c - sign_y)) + tail;
+                sign_c == sign_y
+                    ? math::fma(-sign_c * s.p, factor, tail)
+                    : math::fma(-sign_c * s.p, factor, T(0.5) * (sign_c - sign_y)) + tail;
             return math::fast_div(math::fast_div(remainder, t), t);
         }
         const T x = T(0.5) * d;
@@ -132,7 +131,8 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
         const T half_g = T(0.5) * g;
         T base = math::fma(sign_c * half_g, a * t, math::fma(sign_c * half_g, g, a));
         base = math::fma(math::fabs(s.k), base, a * math::fast_div(T(2) * s.e, T(1) + s.e));
-        const T near = math::fma(series.a, math::fma(s.k * (half_g * h), x, (T(0.5) * h) * h), base);
+        const T near =
+            math::fma(series.a, math::fma(s.k * (half_g * h), x, (T(0.5) * h) * h), base);
         return s.p * math::fast_div(near, den);
     }
 
@@ -209,8 +209,8 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
         if (math::fabs(d) <= T(4)) {
             const T v = T(0.5) * d;
             const T small = math::exp_coth_series(v * v);
-            const T cd = math::fma(T(0.25), small,
-                                   math::fast_div(T(0.0625), math::fma(v * v, small, T(1))));
+            const T cd =
+                math::fma(T(0.25), small, math::fast_div(T(0.0625), math::fma(v * v, small, T(1))));
             const T sign_c = math::copysign(T(1), -c);
             const T half_g = T(0.5) * p.g * sign_c;
             T base = math::fma(half_g, p.a * t, math::fma(half_g, p.g, p.a));
@@ -219,21 +219,23 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
             const T x = sign_c * d;
             const T delta = math::expm1(x);
             const T dy = math::fma(ec, delta, dc);
-            const T secant = math::fast_div(ec * (x == T(0) ? T(1) : math::fast_div(delta, x)), dc * dy);
+            const T secant =
+                math::fast_div(ec * (x == T(0) ? T(1) : math::fast_div(delta, x)), dc * dy);
             value = math::upper_fma(secant, factor, T(0));
         } else {
             const T y = math::fma(t, h, c);
             const T ey = math::exp(-math::fabs(y));
             const T sign = c <= T(0) ? direction : -direction;
-            const T change = sign * ((c <= T(0)) == (y <= T(0)) ? ey - ec
-                                                                : math::fma(-ec, ey, T(1)));
+            const T change =
+                sign * ((c <= T(0)) == (y <= T(0)) ? ey - ec : math::fma(-ec, ey, T(1)));
             const T gt = p.g * t;
-            const T base = math::fma(-direction * ec, gt, change) -
-                           direction * ec * math::fma(p.g, t, -gt);
-            const T numerator = math::upper_fma(ec, change, math::fma(-direction * ey, ec * gt, base));
+            const T base =
+                math::fma(-direction * ec, gt, change) - direction * ec * math::fma(p.g, t, -gt);
+            const T numerator =
+                math::upper_fma(ec, change, math::fma(-direction * ey, ec * gt, base));
             const T abs_t = math::fabs(t);
-            value = math::fast_div(math::fast_div(math::fast_div(numerator, dc * dc * (T(1) + ey)),
-                                                   abs_t), abs_t);
+            value = math::fast_div(
+                math::fast_div(math::fast_div(numerator, dc * dc * (T(1) + ey)), abs_t), abs_t);
         }
         if (l == u) {
             return value;
@@ -250,8 +252,8 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
         const T db = slope * radius;
         const T yl = c + math::disp(p.g, p.a, l);
         const T yu = c + math::disp(p.g, p.a, u);
-        const T distance = math::fmax(math::fmin(c, math::fmin(yl, yu)),
-                                      -math::fmax(c, math::fmax(yl, yu)));
+        const T distance =
+            math::fmax(math::fmin(c, math::fmin(yl, yu)), -math::fmax(c, math::fmax(yl, yu)));
         const T scale = math::fmin(T(0.25), math::exp(-distance));
         T error = T(0.5) * da * da + ((T(2) * da * db + da * dh) * h) * (T(1) / T(6));
         error += (h * db) * (h * db) * (T(1) / T(24));
@@ -259,7 +261,7 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
     }
 
     JNP_HD JNP_FORCEINLINE static T branch(State s, T g, T a, T lo, T hi, T yl, T direction,
-                                            bool clip, const Vec<T, 4> &cuts) {
+                                           bool clip, const Vec<T, 4> &cuts) {
         const Branch residual{s, g, a};
         const bool quadratic = a != T(0);
         const T v = quadratic ? math::fast_div(T(-0.5) * g, a) : -pos_inf<T>();
@@ -362,16 +364,17 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
                     bound = math::fmax(bound, candidate(residual, t, t, direction));
                 } else if (rising || falling) {
                     const auto bracket = math::bisect<steps>(residual, l, u, fl >= T(0));
-                    bound = math::fmax(bound, candidate(residual, bracket.lo, bracket.hi, direction));
+                    bound =
+                        math::fmax(bound, candidate(residual, bracket.lo, bracket.hi, direction));
                 }
             }
         }
         return bound;
     }
 
-    JNP_HD JNP_FORCEINLINE static T directed_branch(const State &state, T g, T a, T lo, T hi,
-                                                     T yl, T yu, T direction, bool clip,
-                                                     const Vec<T, 4> &cuts) {
+    JNP_HD JNP_FORCEINLINE static T directed_branch(const State &state, T g, T a, T lo, T hi, T yl,
+                                                    T yu, T direction, bool clip,
+                                                    const Vec<T, 4> &cuts) {
         const T flip = a < T(0) ? T(-1) : T(1);
         // Preserve the sign bit at zero slope so the same preimage folds onto the positive arm.
         const T offset_sign = math::copysign(T(1), g * flip);
@@ -383,13 +386,14 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
                      : Vec<T, 4>{{offset_sign * cuts[0], offset_sign * cuts[1],
                                   offset_sign * cuts[2], offset_sign * cuts[3]}};
         return branch(normalized, math::fabs(g), math::fabs(a), reverse ? -hi : lo,
-                      reverse ? -lo : hi, a < T(0) ? -yu : yl, direction * flip, clip, normalized_cuts);
+                      reverse ? -lo : hi, a < T(0) ? -yu : yl, direction * flip, clip,
+                      normalized_cuts);
     }
 
     JNP_HD JNP_FORCEINLINE static void stationary(T c, T g, T al, T au, T lo, T hi, T yl, T yu,
                                                   bool clip, const Vec<T, 4> &lower_cuts,
-                                                  const Vec<T, 4> &upper_cuts, T &lower,
-                                                  T &upper, State &state) {
+                                                  const Vec<T, 4> &upper_cuts, T &lower, T &upper,
+                                                  State &state) {
         c *= T(2);
         g *= T(2);
         al *= T(2);
@@ -634,8 +638,7 @@ template <Scalar T> struct Tanh {
         return flip ? Interval<T>{-bounds.hi, -bounds.lo} : bounds;
     }
 
-    template <int Deg>
-    JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {
+    template <int Deg> JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {
         const auto [lo, hi] = dom;
         const auto left = ratio<Deg>(c, lo);
         const auto right = ratio<Deg>(c, hi);
@@ -671,8 +674,8 @@ template <Scalar T> struct Tanh {
             const auto dl = third(lo);
             const auto du = third(hi);
             const T lower = lo <= T(0) && hi >= T(0) ? -T(1) / T(3) : math::fmin(dl[0], du[0]);
-            const bool peak = (lo <= turn.hi && hi >= turn.lo) ||
-                              (lo <= -turn.lo && hi >= -turn.hi);
+            const bool peak =
+                (lo <= turn.hi && hi >= turn.lo) || (lo <= -turn.lo && hi >= -turn.hi);
             const T upper = peak ? T(1) / T(9) : math::fmax(dl[0], du[0]);
             const T magnitude = math::fmax(dl[1], du[1]);
             const T pad = T(32) * machine_eps<T>();

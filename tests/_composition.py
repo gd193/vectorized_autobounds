@@ -3,13 +3,34 @@
 import jax
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.compiler.emit import emit_cluster_kernel
-from jnp_bounds.compiler.ir import composition_ir
+from jnp_bounds.compiler.emit import emit_cluster_kernel, launch_cluster
+from jnp_bounds.compiler.ir import (
+    AddConstOp,
+    ClusterInput,
+    ClusterIR,
+    ClusterOutput,
+    ComposeOp,
+    composition_ir,
+)
 from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
 from jnp_bounds.primitives import dispatch
-from jnp_bounds.primitives.registry import Algorithm, Params
-from jnp_bounds.runtime.compose import Representation
-from jnp_bounds.types import Interval, IntervalRep, MixedIntervalPolynomial
+from jnp_bounds.primitives.composition import Params
+from jnp_bounds.primitives.registry import Algorithm
+from jnp_bounds.runtime.layout import Representation, get_dot_boundary, permutation
+from jnp_bounds.types import IntermediateEnclosure, Interval, IntervalRep, MixedIntervalPolynomial
+
+
+def _biased_cluster(target, dim, degree, dtype, stored, layout, supplied, output):
+    """Match the graph's AddConst -> Compose range dependency."""
+    return ClusterIR(
+        dim,
+        degree,
+        dtype,
+        (ClusterInput(0, stored, supplied),),
+        (layout,),
+        (AddConstOp(0, 0), ComposeOp(1, target, supplied)),
+        (output,),
+    )
 
 
 def compose_enclosure(
@@ -30,10 +51,38 @@ def compose_enclosure(
     """Compose the inner enclosure P over offset box X with supplied value range Y."""
     providers = () if provider is None else ((primitive, provider),)
     selection = dispatch.Selection(degree, P.dim, algorithm, providers)
-    plan = dispatch.plan(
-        primitive, P, selection, params, has_bias=bias is not None, contraction=contraction
+    plan = dispatch.plan(primitive, P, selection, params)
+    if bias is None:
+        assert contraction is None
+        return plan.launch(P, X, Y, batched=batched, return_value_range=return_value_range)
+
+    queries = P.data_shape[:1] if batched else ()
+    axes = 0
+    if contraction is not None and get_dot_boundary(plan.representation).packed:
+        axes = len(permutation(contraction, queries))
+    output = ClusterOutput(
+        2, plan.representation, return_value_range, contraction.size if contraction else None, axes
     )
-    return plan.launch(P, X, Y, batched=batched, bias=bias, return_value_range=return_value_range)
+    ir = _biased_cluster(
+        plan.target,
+        P.dim,
+        degree,
+        plan.dtype,
+        plan.stored,
+        "shared" if batched else "direct",
+        Y is not None,
+        output,
+    )
+    results = launch_cluster(
+        ir,
+        (IntermediateEnclosure(P, Y),),
+        X,
+        mapped=batched,
+        parameters=(bias,),
+        contractions=(contraction,),
+    )
+    assert results is not None
+    return results[0]
 
 
 def composition_witness(
@@ -51,17 +100,20 @@ def composition_witness(
     perm_axes=0,
 ):
     """Build an offline compilation witness without allocating device arrays."""
-    ir = composition_ir(
-        target,
-        dim=dim,
-        degree=degree,
-        dtype=dtype,
-        stored=stored,
-        representation=representation,
-        bias="shared" if has_bias else None,
-        supplied=range_axes is not None,
-        image=return_value_range,
-        contraction_size=contraction_size,
-        perm_axes=perm_axes,
-    )
+    supplied = range_axes is not None
+    if has_bias:
+        output = ClusterOutput(2, representation, return_value_range, contraction_size, perm_axes)
+        ir = _biased_cluster(target, dim, degree, dtype, stored, "shared", supplied, output)
+    else:
+        assert contraction_size is None and not perm_axes
+        ir = composition_ir(
+            target,
+            dim=dim,
+            degree=degree,
+            dtype=dtype,
+            stored=stored,
+            representation=representation,
+            supplied_range=supplied,
+            return_value_range=return_value_range,
+        )
     return emit_cluster_kernel(ir, (range_axes,), False)

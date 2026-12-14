@@ -1,29 +1,18 @@
 #pragma once
 
-#include "jnp/core/enclosure.hpp"
+#include "jnp/composition/quadratic_search.hpp"
 #include "jnp/math/quadratic_preimages.hpp"
 #include "jnp/math/root_finding.hpp"
 
 namespace jnp::comp::gate {
 
-// Extremize (f(q(t)) - f(c) - t*s*f'(c))/t^2 over the admitted box
-// for each quadratic endpoint q(t) = c + t*(s + a*t).
-struct GateQuery {
-    float c, s, al, au, l, u, yl, yu;
-};
-struct GatePolicy {
-    static constexpr Inline root = Inline::Force, eval = Inline::No, partition_end = Inline::No,
-                            level = Inline::No;
-};
 template <class State> JNP_HD JNP_FORCEINLINE float fprime(State p) {
     return p.base + p.tail_slope;
 }
 
-template <class Activation, class Policy = GatePolicy> struct GateSearch : Activation {
+template <class Activation> struct GateSearch : Activation {
     using T = float;
-    using Query = GateQuery;
     using State = typename Activation::State;
-    using Level = Dispatch<Policy::level, Activation::level>;
     using Activation::centered_residual;
     using Activation::constant_coefficient;
     using Activation::near_center;
@@ -31,9 +20,6 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
     using Activation::root_sqrt;
     using Activation::state;
     using Activation::tailgate;
-    using AtNumeratorDerivative = Dispatch<Policy::eval, Activation::at_numerator_derivative>;
-    using AtFirstDerivative = Dispatch<Policy::eval, Activation::at_first_derivative>;
-    using AtCoefficient = Dispatch<Policy::eval, Activation::at_coefficient>;
     enum Residual {
         first_derivative = 1,
         numerator_derivative,
@@ -43,24 +29,23 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
 
     JNP_HD JNP_FORCEINLINE static T residual(int kind, State p, T x) {
         if (kind == curvature_level)
-            return Level::call(p, x);
+            return Activation::level(p, x);
         if (kind == centered_stationary)
             return centered_residual(p, x);
         if (kind == first_derivative)
-            return AtFirstDerivative::call(p, x);
-        return AtNumeratorDerivative::call(p, x);
+            return Activation::at_first_derivative(p, x);
+        return Activation::at_numerator_derivative(p, x);
     }
-    JNP_HD JNP_FORCEINLINE static T root_impl(int kind, State p, T l, T r, T fl, T fr) {
+    JNP_HD JNP_FORCEINLINE static T root(int kind, State p, T l, T r, T fl, T fr) {
         const auto evaluate = [=](T x) { return residual(kind, p, x); };
         return math::illinois_root<40, 16>(evaluate, l, r, fl, fr);
     }
-    using Root = Dispatch<Policy::root, root_impl>;
-    JNP_HD JNP_FORCEINLINE static void include_moving_point(Hull<float> &out, Query q, State p,
-                                                          T t) {
+    JNP_HD JNP_FORCEINLINE static void include_moving_point(Hull<float> &out, QuadraticQuery q,
+                                                            State p, T t) {
         if (t != 0 && q.l <= t && t <= q.u) {
             T d = math::disp(p.s, p.a, t);
             if (q.yl - q.c <= d && d <= q.yu - q.c)
-                out.add(AtCoefficient::call(p, t));
+                out.add(Activation::at_coefficient(p, t));
         }
     }
     JNP_HD JNP_FORCEINLINE static void nextcut(T &u, T l, T cut) {
@@ -69,8 +54,8 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
     }
     // N'' has one sign on [l,u]. Split at the sole possible zero of N',
     // then isolate a zero of N on each monotone piece.
-    JNP_HD JNP_FORCEINLINE static void refine_segment(Query q, State p, Hull<float> &out, T l,
-                                                     T r, T yl, T yr, T gl, T gr) {
+    JNP_HD JNP_FORCEINLINE static void refine_segment(QuadraticQuery q, State p, Hull<float> &out,
+                                                      T l, T r, T yl, T yr, T gl, T gr) {
         T cut = r;
         if (math::crosses(gl, gr)) {
             T target;
@@ -79,11 +64,10 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
                 T mid = yl / 2 + yr / 2;
                 target = mid < -alpha ? -beta : mid > alpha ? beta : T(0);
             } else if (yl < yr)
-                target = Root::call(curvature_level, p, yl, yr, gl, gr);
+                target = root(curvature_level, p, yl, yr, gl, gr);
             else
-                target = Root::call(curvature_level, p, yr, yl, gr, gl);
-            const auto roots =
-                math::quadratic_preimages<Activation>(p.s, p.a, target - p.c);
+                target = root(curvature_level, p, yr, yl, gr, gl);
+            const auto roots = math::quadratic_preimages<Activation>(p.s, p.a, target - p.c);
             nextcut(cut, l, roots[0]);
             nextcut(cut, l, roots[1]);
         }
@@ -92,19 +76,20 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
             math::refine_monotone<true>(
                 left, right, [=](int n, float x) { return residual(n, p, x); },
                 [=](int n, float a, float b, float fa, float fb) {
-                    return Root::call(n, p, a, b, fa, fb);
+                    return root(n, p, a, b, fa, fb);
                 },
                 [&](float x) { include_moving_point(out, q, p, x); });
         }
     }
-    JNP_HD JNP_FORCEINLINE static bool screen_segment(Query q, State p, Hull<float> &out, T l,
-                                                     T r, T mid, T h, T yl, T yr, T gl, T gr) {
+    JNP_HD JNP_FORCEINLINE static bool screen_segment(QuadraticQuery q, State p, Hull<float> &out,
+                                                      T l, T r, T mid, T h, T yl, T yr, T gl,
+                                                      T gr) {
         if (h == 0.0f || gl == 0.0f || gr == 0.0f)
             return false;
         bool bend = math::crosses(gl, gr), center = (l == 0 || r == 0);
         if (!bend && center)
             return true;
-        T vl = AtFirstDerivative::call(p, l), vr = AtFirstDerivative::call(p, r);
+        T vl = Activation::at_first_derivative(p, l), vr = Activation::at_first_derivative(p, r);
         if (vl == 0.0f || vr == 0.0f)
             return false;
         bool crossing = math::crosses(vl, vr);
@@ -116,7 +101,8 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
         if (!unique && !bend && Nleft != Nsecond_left)
             return true;
         if (!unique) {
-            T dl = AtNumeratorDerivative::call(p, l), dr = AtNumeratorDerivative::call(p, r);
+            T dl = Activation::at_numerator_derivative(p, l),
+              dr = Activation::at_numerator_derivative(p, r);
             if (dl == 0.0f || dr == 0.0f)
                 return false;
             const int derivative_crossings =
@@ -137,18 +123,16 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
                                                           : math::fmin(yl, yr) <= minimum);
             T ret = p.a == 0 ? T(0) : math::fast_div(-p.s, p.a);
             if (useful && !(p.a != 0 && l < ret && ret < r && ratio(p, 0) != 0))
-                include_moving_point(out, q, p, Root::call(first_derivative, p, l, r, vl, vr));
+                include_moving_point(out, q, p, root(first_derivative, p, l, r, vl, vr));
         }
         return true;
     }
     // Keep the four preimages local to the partition step on SM90.
-    JNP_HD JNP_FORCEINLINE static T partition_end_impl(State p, T l, T r) {
+    JNP_HD JNP_NOINLINE static T partition_end(State p, T l, T r) {
         constexpr T alpha = T(Activation::inflection);
         T vertex = p.a != 0 ? math::fast_div(-p.s, 2 * p.a) : T(0);
-        const auto left =
-            math::quadratic_preimages<Activation>(p.s, p.a, -alpha - p.c);
-        const auto right =
-            math::quadratic_preimages<Activation>(p.s, p.a, alpha - p.c);
+        const auto left = math::quadratic_preimages<Activation>(p.s, p.a, -alpha - p.c);
+        const auto right = math::quadratic_preimages<Activation>(p.s, p.a, alpha - p.c);
         nextcut(r, l, 0);
         nextcut(r, l, vertex);
         nextcut(r, l, left[0]);
@@ -157,26 +141,26 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
         nextcut(r, l, right[1]);
         return r;
     }
-    using PartitionEnd = Dispatch<Policy::partition_end, partition_end_impl>;
-    JNP_HD JNP_FORCEINLINE static void stationary_points(Query q, State p, Hull<float> &out) {
-        // N'' = t*q'(t)*gate_derivative(q(t))*Level::call(p,q(t)). Split at zero,
+    JNP_HD JNP_FORCEINLINE static void stationary_points(QuadraticQuery q, State p,
+                                                         Hull<float> &out) {
+        // N'' = t*q'(t)*gate_derivative(q(t))*level(p,q(t)). Split at zero,
         // the vertex, and the preimages of the inflections of the activation. On
         // each piece q is monotone and level has at most one sign change.
         T l = q.l;
         while (l < q.u) {
-            T r = PartitionEnd::call(p, l, q.u);
+            T r = partition_end(p, l, q.u);
             T mid = l / 2 + r / 2;
             T h = math::fma(2 * p.a, mid, p.s);
             T yl = math::fma(l, math::fma(l, p.a, p.s), p.c);
             T yr = math::fma(r, math::fma(r, p.a, p.s), p.c);
-            T gl = Level::call(p, yl), gr = Level::call(p, yr);
+            T gl = Activation::level(p, yl), gr = Activation::level(p, yr);
             if (!screen_segment(q, p, out, l, r, mid, h, yl, yr, gl, gr))
                 refine_segment(q, p, out, l, r, yl, yr, gl, gr);
             include_moving_point(out, q, p, r);
             l = r;
         }
     }
-    JNP_HD JNP_FORCEINLINE static void branch(Query q, State p, Hull<float> &out) {
+    JNP_HD JNP_FORCEINLINE static void branch(QuadraticQuery q, State p, Hull<float> &out) {
         include_moving_point(out, q, p, q.l);
         include_moving_point(out, q, p, q.u);
         math::add_center_limit(out, p.s, p.a, q.al, q.au, q.l, q.u, q.yl, q.yu, q.c, [=](T a) {
@@ -197,7 +181,7 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
                                                  math::cbrt(math::fast_div(peak * peak, k))));
                     T fhi = residual(centered_stationary, p, hi);
                     if (fhi >= 0) {
-                        T d = Root::call(centered_stationary, p, T(0), hi, T(-1), fhi);
+                        T d = root(centered_stationary, p, T(0), hi, T(-1), fhi);
                         include_moving_point(
                             out, q, p,
                             math::fast_div(math::copysign(T(1), p.a) * 2 * d,
@@ -212,8 +196,8 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
     }
     // At a fixed argument level the quotient has just one possible
     // interior stationary point. Include it only if the level is reachable.
-    JNP_HD JNP_FORCEINLINE static void include_constant_branch(Query q, State p, Hull<float> &out,
-                                                              T d, T t, T difference) {
+    JNP_HD JNP_FORCEINLINE static void
+    include_constant_branch(QuadraticQuery q, State p, Hull<float> &out, T d, T t, T difference) {
         if (!math::check_constant_level(q.s, q.al, q.au, q.l, q.u, d, t))
             return;
         T h = math::fast_div(d, t), a = math::fast_div(h - q.s, t);
@@ -223,7 +207,7 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
             out.add(math::fast_div(math::fast_div(difference, t) - p.tail_slope * p.s, t) +
                     p.base * a);
     }
-    JNP_HD JNP_FORCEINLINE static Interval<float> compose(GateQuery q) {
+    JNP_HD JNP_FORCEINLINE static Interval<float> compose(QuadraticQuery q) {
         auto out = Hull<float>::empty();
         State p = state(q.c, q.s);
         for (int b = 0; b < 2; b++) {
@@ -247,14 +231,13 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
                     if (b && q.al == q.au)
                         break;
                     p.a = b ? q.au : q.al;
-                    const auto roots =
-                        math::quadratic_preimages<Activation>(p.s, p.a, d);
+                    const auto roots = math::quadratic_preimages<Activation>(p.s, p.a, d);
                     const T x = roots[0], z = roots[1];
                     // At an endpoint preimage the level value equals the moving value.
                     if (q.l <= x && x <= q.u && x != 0)
-                        out.add(AtCoefficient::call(p, x));
+                        out.add(Activation::at_coefficient(p, x));
                     if (q.l <= z && z <= q.u && z != 0)
-                        out.add(AtCoefficient::call(p, z));
+                        out.add(Activation::at_coefficient(p, z));
                 }
             }
             include_constant_branch(q, p, out, d, q.l, difference);
@@ -267,23 +250,6 @@ template <class Activation, class Policy = GatePolicy> struct GateSearch : Activ
             }
         }
         return out.interval();
-    }
-};
-
-template <class Primitive, class Activation> struct SharpGate : Primitive {
-    static constexpr bool sharp_affine_remainder = true;
-
-    JNP_HD JNP_FORCEINLINE static Interval<float> sharp_quadratic(const Prepared<float, 1, 2> &p) {
-        const auto [lo, hi] = p.X[0];
-        const auto [al, au] = p.a[0];
-        const auto [yl, yu] = p.restriction;
-        const float c = p.r[0];
-        const float s = p.r[1];
-        if (!(al <= au && lo <= 0.0f && hi >= 0.0f && yl <= c && c <= yu && math::isfinite(c) &&
-              math::isfinite(s))) {
-            return Interval<float>::nan();
-        }
-        return GateSearch<Activation>::compose({c, s, al, au, lo, hi, yl, yu});
     }
 };
 

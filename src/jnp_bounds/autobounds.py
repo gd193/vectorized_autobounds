@@ -58,9 +58,11 @@ def prepare_parameters(
     parameters: Any, *, interval_representation: Literal["endpoints", "midpoint_radius"]
 ) -> PreparedParameters:
     """Prepare shared point weights outside the query JIT."""
-    backend = interval_arithmetic.get_interval_backend(_interval_type(interval_representation))
+    backend = interval_arithmetic.get_matmul_backend(_interval_type(interval_representation))
     values = jax.tree.map(jnp.asarray, parameters)
-    weights = jax.tree.map(lambda value: backend.prepare_point(value) if value.ndim >= 2 else None, values)
+    weights = jax.tree.map(
+        lambda value: backend.prepare_point(value) if value.ndim >= 2 else None, values
+    )
     return PreparedParameters(values, weights, interval_representation)
 
 
@@ -207,7 +209,10 @@ def taylor_bounds(
         )
         flat_magnitudes = []
         for p in supplied_params:
-            if isinstance(p, PreparedParameters) and p.interval_representation != interval_representation:
+            if (
+                isinstance(p, PreparedParameters)
+                and p.interval_representation != interval_representation
+            ):
                 raise ValueError("Prepared parameters must use the chosen interval representation")
             values = p.values if isinstance(p, PreparedParameters) else p
             leaves, structure = jax.tree.flatten(values)
@@ -310,9 +315,7 @@ def taylor_bounds(
                         identity_enclosure(x0),
                         x_trust_region
                         if x_trust_region is not None
-                        else interval_arithmetic.add(
-                            trust_region, x0
-                        ),
+                        else interval_arithmetic.add(trust_region, x0),
                     ),
                     mapped=batched,
                 ),

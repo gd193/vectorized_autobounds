@@ -34,7 +34,7 @@ template <Scalar T> struct Sigmoid {
     }
 
     template <int Deg> JNP_HD JNP_FORCEINLINE static Interval<T> ratio(T c, T x) {
-        constexpr T scale = T(1) / T(1 << (Deg + 1));
+        constexpr T scale = T(1) / T(1u << (static_cast<u32>(Deg) + 1u));
         const auto r = Tanh<T>::template ratio<Deg>(c * T(0.5), x * T(0.5));
         return {r.lo * scale - tiny_normal<T>(), r.hi * scale + tiny_normal<T>()};
     }
@@ -47,10 +47,10 @@ template <Scalar T> struct Sigmoid {
         return {bounds.lo / T(8), bounds.hi / T(8)};
     }
 
-    template <int Deg>
-    JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {
-        constexpr T scale = T(1) / T(1 << (Deg + 1));
-        const auto r = Tanh<T>::template top_coeff<Deg>(c * T(0.5), {dom.lo * T(0.5), dom.hi * T(0.5)});
+    template <int Deg> JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {
+        constexpr T scale = T(1) / T(1u << (static_cast<u32>(Deg) + 1u));
+        const auto r =
+            Tanh<T>::template top_coeff<Deg>(c * T(0.5), {dom.lo * T(0.5), dom.hi * T(0.5)});
         return {r.lo * scale - tiny_normal<T>(), r.hi * scale + tiny_normal<T>()};
     }
 

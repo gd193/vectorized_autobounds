@@ -89,7 +89,11 @@ class PowPlan:
 
 
 def _series_terms(
-    p: float | Fraction, degree: int, eps: float, tau: float, max_terms: int = _MAX_TERMS,
+    p: float | Fraction,
+    degree: int,
+    eps: float,
+    tau: float,
+    max_terms: int = _MAX_TERMS,
 ) -> tuple[int, float]:
     """Fewest terms J whose tail sum_{j>=J} |b_j| tau**j is below eps/64 of min |B|.
 

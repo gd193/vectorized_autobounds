@@ -32,13 +32,13 @@ routines. Template and policy selection specialize the implementation before exe
 | --- | --- |
 | Public bound API and graph interpretation | `autobounds.py`, `tracing.py`, `_composite_matching.py`, `interpreter.py` |
 | Provider registration, graph bindings, and plan metadata | `primitives/{registry,bindings,dispatch,composition}.py` |
-| Primitive formulas, derivatives, and remainder bounds | `native/include/jnp/primitives/`, power parameters in `primitive_constants/pow.py`, series verification in `tests/unit/test_native_series.py` |
+| Primitive formulas, derivatives, and remainder bounds | `native/include/jnp/primitives/`, power parameters in `primitive_constants/pow.py` and `primitives/power.py`, series verification in `tests/unit/test_native_series.py` |
 | Composition algorithms and admitted-range calculation | `native/include/jnp/composition/` |
 | Native coefficient views, layouts, and launch ABI | `native/include/jnp/core/` |
 | Native storage codecs and interval arithmetic | `native/include/jnp/codecs/` and `native/include/jnp/math/interval.hpp` |
 | Native products, range helpers, degree reduction, and roots | `native/include/jnp/algebra/` and `native/include/jnp/math/` |
-| Register-cluster IR, extraction, dot boundaries, and emission | `compiler/{ir,clusters,emit,dot_boundary}.py` |
-| Kernel emission and JAX-side buffer preparation | `runtime/{compose,stages,roots}.py` |
+| Register-cluster IR, extraction, and emission | `compiler/{ir,clusters,emit}.py` |
+| Scalar, product and root emission, storage and dot boundaries | `runtime/{compose,stages,roots,layout}.py` |
 | Compiler and FFI integration | `runtime/{compiler,cache,ffi}.py` and `native/ffi/jnp_ffi.cpp` |
 | JAX interval operations and shared Python layout utilities | `interval_arithmetic.py`, `polynomial_layout.py`, and `utils/` |
 
@@ -74,7 +74,9 @@ register arguments, range-presence flags, and algorithm-specific fields in gener
   query-side operands as needed. Coefficient padding, slicing, conversion, and promotion belong
   inside the native I/O path.
 - Canonicalize dtype, dimension, degree, stored layout, codec, static parameters, and provider
-  identity before kernel cache lookup. Batch extents travel in launch arguments. Specialize
+  identity before kernel cache lookup. Batch extents travel in launch arguments. Kernel keys distinguish direct, per-query and
+  remapped range layouts, addressing rank and packed versus wide metadata. Reuse kernels
+  across batch sizes within each addressing class. Specialize
   epilogues and active buffer slots in kernel emission while sharing the register algorithms.
   Pass only active buffers across FFI. Fixed-only inputs omit interval buffers, and optional bias,
   supplied range, and image outputs occupy slots only when active.

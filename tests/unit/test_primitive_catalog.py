@@ -98,7 +98,9 @@ def test_parameters_and_provider_selection_reach_native_enclosures(provider_spec
     )
     params = (("exponent", 2),)
     providers = registry.providers({"test_power": provider} if provider else {})
-    plan = dispatch.plan("test_power", inner, dispatch.Selection(2, 1, "generic", providers), params)
+    plan = dispatch.plan(
+        "test_power", inner, dispatch.Selection(2, 1, "generic", providers), params
+    )
     assert plan.target.provider_id == (provider or provider_specs[0].id)
     assert plan.stored == (2, 0)
     composed, image = plan.launch(inner, offset, None)
@@ -109,7 +111,7 @@ def test_parameters_and_provider_selection_reach_native_enclosures(provider_spec
     for result in (composed, standalone):
         np.testing.assert_array_equal(result.real_coeffs, [[0.25], [1]])
         lower, upper = ia.endpoints(result.interval_coeffs)
-        assert np.all(lower <= 1) and np.all(1 <= upper)
+        assert np.all(lower <= 1) and np.all(upper >= 1)
 
 
 @pytest.mark.parametrize("provider", [None, "test/alternate"])
@@ -118,9 +120,11 @@ def test_registered_provider_inherits_nested_call_query_batching(square_primitiv
     forward = jax.jit(jax.jit(square_primitive.bind))
     centers = jnp.asarray([[0.5], [-0.25]], jnp.float32)
     width = jnp.float32(0.5)
-    options = dict(
-        composition_algorithm="generic", providers=providers, interval_representation="endpoints"
-    )
+    options = {
+        "composition_algorithm": "generic",
+        "providers": providers,
+        "interval_representation": "endpoints",
+    }
     batch = jax.jit(taylor_bounds(forward, 2, batched=True, **options))(
         centers, trust_region_size=width
     )
@@ -137,13 +141,15 @@ def test_public_transform_freezes_graph_registrations_before_first_call(monkeypa
     monkeypatch.setattr(bindings, "_primitives", dict(bindings._primitives))
     primitive = jex.core.Primitive("late_test_square")
     primitive.def_abstract_eval(lambda x: x)
-    options = dict(composition_algorithm="generic", interval_representation="endpoints")
+    options = {"composition_algorithm": "generic", "interval_representation": "endpoints"}
     earlier = taylor_bounds(primitive.bind, 2, **options)
     bindings.register_primitive(primitive, bindings.Binding("ipow", (("exponent", 2),)))
     later = taylor_bounds(primitive.bind, 2, **options)
     center = jnp.asarray([0.5], jnp.float32)
     width = jnp.float32(0.5)
-    with pytest.raises(NotImplementedError, match="No enclosure transfer rule for late_test_square"):
+    with pytest.raises(
+        NotImplementedError, match="No enclosure transfer rule for late_test_square"
+    ):
         earlier(center, trust_region_size=width)
     actual = jax.jit(later)(center, trust_region_size=width)
     expected = taylor_bounds(jnp.square, 2, **options)(center, trust_region_size=width)
@@ -304,9 +310,7 @@ def registered_quadratic(monkeypatch, provider_specs):
     monkeypatch.setattr(dispatch, "plan", track)
 
     def register(function):
-        bindings.register_composite(
-            function, bindings.Binding("test_power", (("exponent", 2),))
-        )
+        bindings.register_composite(function, bindings.Binding("test_power", (("exponent", 2),)))
 
     return opaque, register, calls
 
@@ -363,7 +367,10 @@ def test_checkpoint_rejects_opaque_derivatives_without_selecting_provider(regist
         calls.clear()
         with pytest.raises(NotImplementedError, match="custom derivative"):
             build = taylor_bounds(
-                checkpointed, 2, composition_algorithm="generic", interval_representation="endpoints"
+                checkpointed,
+                2,
+                composition_algorithm="generic",
+                interval_representation="endpoints",
             )
             build(center, trust_region_size=jnp.float32(0.25))
         assert not calls
@@ -388,7 +395,9 @@ def test_captured_composite_does_not_match_other_captures_or_runtime_parameters(
         calls.clear()
         with pytest.raises(NotImplementedError, match="custom derivative"):
             build = taylor_bounds(
-                wrapper(forward), 2, composition_algorithm="generic",
+                wrapper(forward),
+                2,
+                composition_algorithm="generic",
                 interval_representation="endpoints",
             )
             build(*args, trust_region_size=jnp.float32(0.25))
@@ -409,7 +418,10 @@ def test_composite_capture_provenance_crosses_nested_call_outputs(registered_qua
         function = network if runtime else lambda x: network(captured, x)
         args = (captured, center) if runtime else (center,)
         build = taylor_bounds(
-            function, 2, composition_algorithm="generic", providers={"test_power": "test/alternate"},
+            function,
+            2,
+            composition_algorithm="generic",
+            providers={"test_power": "test/alternate"},
             interval_representation="endpoints",
         )
         for run in (build, jax.jit(build)):
@@ -431,7 +443,10 @@ def test_registered_literal_prefix_composite_uses_whole_provider(registered_quad
     centers = centers if batched else centers[0]
     for function in (forward, jax.jit(forward)):
         build = taylor_bounds(
-            function, 2, composition_algorithm="generic", batched=batched,
+            function,
+            2,
+            composition_algorithm="generic",
+            batched=batched,
             interval_representation="endpoints",
         )
         for run in (build, jax.jit(build)):

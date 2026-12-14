@@ -1,7 +1,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <dlfcn.h>
 #include <fstream>
 #include <limits>
@@ -43,10 +42,6 @@ struct CudaKernelState {
 ffi::TypeId CpuKernelState::id{};
 ffi::TypeId CudaKernelState::id{};
 
-struct Artifact {
-    std::string path;
-};
-
 struct CpuKernel {
     void *handle;
     CpuFn fn;
@@ -65,8 +60,6 @@ struct CudaDevice {
 struct Registry {
     std::mutex mutex;
     std::string cache_dir;
-    std::unordered_map<std::string, Artifact> cpu_artifacts;
-    std::unordered_map<std::string, Artifact> cuda_artifacts;
     std::unordered_map<std::string, CpuKernel> cpu_kernels;
     std::unordered_map<int32_t, CudaDevice> cuda_devices;
 };
@@ -74,15 +67,6 @@ struct Registry {
 Registry &registry() {
     static Registry instance;
     return instance;
-}
-
-// The caller holds the registry lock for lookup and kernel loading.
-Artifact resolve_artifact(const Registry &reg, const std::string &key, bool is_cuda) {
-    const auto &artifacts = is_cuda ? reg.cuda_artifacts : reg.cpu_artifacts;
-    if (const auto it = artifacts.find(key); it != artifacts.end()) {
-        return it->second;
-    }
-    return {reg.cache_dir + "/" + key + (is_cuda ? ".cubin" : ".so")};
 }
 
 struct CudaDriver {
@@ -152,20 +136,13 @@ void init_cuda_driver() {
     }
 }
 
-ffi::Error validate_schema(int32_t version) {
-    if (version != jnp::kLaunchSchemaVersion) {
-        return ffi::Error::InvalidArgument("Unsupported jnp launch schema version");
-    }
-    return ffi::Error::Success();
-}
-
 ffi::ErrorOr<std::string> instantiate_key(ffi::Dictionary attrs) {
     auto version = attrs.get<int32_t>("schema_version");
     if (!version) {
         return version.error();
     }
-    if (auto error = validate_schema(*version); error.failure()) {
-        return error;
+    if (*version != jnp::kLaunchSchemaVersion) {
+        return ffi::Error::InvalidArgument("Unsupported jnp launch schema version");
     }
     auto key = attrs.get<std::string_view>("artifact_key");
     if (!key) {
@@ -187,16 +164,16 @@ ffi::ErrorOr<std::unique_ptr<CpuKernelState>> cpu_instantiate(ffi::Dictionary at
     const std::lock_guard lock(reg.mutex);
     auto it = reg.cpu_kernels.find(*key);
     if (it == reg.cpu_kernels.end()) {
-        const auto artifact = resolve_artifact(reg, *key, false);
-        void *handle = dlopen(artifact.path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        const auto path = reg.cache_dir + "/" + *key + ".so";
+        void *handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!handle) {
-            return ffi::Error::Internal("Loading " + artifact.path + ": " + loader_error());
+            return ffi::Error::Internal("Loading " + path + ": " + loader_error());
         }
         dlerror();
         const auto fn = reinterpret_cast<CpuFn>(dlsym(handle, "jnp_entry"));
         if (!fn) {
-            auto error = ffi::Error::Internal("Resolving jnp_entry in " +
-                                              artifact.path + ": " + loader_error());
+            auto error =
+                ffi::Error::Internal("Resolving jnp_entry in " + path + ": " + loader_error());
             dlclose(handle);
             return error;
         }
@@ -206,15 +183,15 @@ ffi::ErrorOr<std::unique_ptr<CpuKernelState>> cpu_instantiate(ffi::Dictionary at
 }
 
 ffi::ErrorOr<CudaKernel> load_cuda_kernel(CudaDevice &device, int32_t ordinal,
-                                          const Artifact &artifact) {
-    std::ifstream file(artifact.path, std::ios::binary | std::ios::ate);
+                                          const std::string &path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
     const std::streamsize size = file.tellg();
     if (size <= 0) {
-        return ffi::Error::Internal("Opening CUDA artifact " + artifact.path);
+        return ffi::Error::Internal("Opening CUDA artifact " + path);
     }
     std::vector<char> image(static_cast<size_t>(size));
     if (!file.seekg(0) || !file.read(image.data(), size)) {
-        return ffi::Error::Internal("Reading CUDA artifact " + artifact.path);
+        return ffi::Error::Internal("Reading CUDA artifact " + path);
     }
 
     if (!device.context) {
@@ -271,7 +248,7 @@ ffi::ErrorOr<std::unique_ptr<CudaKernelState>> cuda_initialize(int32_t ordinal,
     auto &device = reg.cuda_devices[ordinal];
     auto it = device.kernels.find(*key);
     if (it == device.kernels.end()) {
-        auto kernel = load_cuda_kernel(device, ordinal, resolve_artifact(reg, *key, true));
+        auto kernel = load_cuda_kernel(device, ordinal, reg.cache_dir + "/" + *key + ".cubin");
         if (!kernel) {
             return kernel.error();
         }
@@ -313,12 +290,8 @@ ffi::Error buffer_strides(ffi::AnyBuffer::Dimensions dims, int32_t rank,
 }
 
 ffi::ErrorOr<i64> build_launch_args(ffi::RemainingArgs args, ffi::RemainingRets rets,
-                                    int32_t schema_version, Ranks in_ranks, Ranks out_ranks,
-                                    i64 batch, Scalars scalars, int32_t block_size,
-                                    jnp::LaunchArgs &launch) {
-    if (auto error = validate_schema(schema_version); error.failure()) {
-        return error;
-    }
+                                    Ranks in_ranks, Ranks out_ranks, i64 batch, Scalars scalars,
+                                    int32_t block_size, jnp::LaunchArgs &launch) {
     if (args.size() != in_ranks.size() || args.size() > jnp::kMaxInputs ||
         rets.size() != out_ranks.size() || rets.size() > jnp::kMaxOutputs || rets.empty() ||
         scalars.size() > jnp::kMaxScalars || batch < 0 || block_size <= 0) {
@@ -389,12 +362,11 @@ ffi::ErrorOr<i64> build_launch_args(ffi::RemainingArgs args, ffi::RemainingRets 
 }
 
 ffi::Error cpu_execute(CpuKernelState *state, ffi::ThreadPool pool, ffi::RemainingArgs args,
-                       ffi::RemainingRets rets, std::string_view, int32_t schema_version,
-                       Ranks in_ranks, Ranks out_ranks, int64_t batch, Scalars scalars,
-                       int32_t block_size) {
+                       ffi::RemainingRets rets, std::string_view, int32_t, Ranks in_ranks,
+                       Ranks out_ranks, int64_t batch, Scalars scalars, int32_t block_size) {
     jnp::LaunchArgs launch{};
-    auto lanes = build_launch_args(args, rets, schema_version, in_ranks, out_ranks, batch, scalars,
-                                   block_size, launch);
+    auto lanes =
+        build_launch_args(args, rets, in_ranks, out_ranks, batch, scalars, block_size, launch);
     if (!lanes) {
         return lanes.error();
     }
@@ -435,12 +407,11 @@ ffi::Error cpu_execute(CpuKernelState *state, ffi::ThreadPool pool, ffi::Remaini
 }
 
 ffi::Error cuda_execute(CudaKernelState *state, CUstream stream, ffi::RemainingArgs args,
-                        ffi::RemainingRets rets, std::string_view, int32_t schema_version,
-                        Ranks in_ranks, Ranks out_ranks, int64_t batch, Scalars scalars,
-                        int32_t block_size) {
+                        ffi::RemainingRets rets, std::string_view, int32_t, Ranks in_ranks,
+                        Ranks out_ranks, int64_t batch, Scalars scalars, int32_t block_size) {
     jnp::LaunchArgs launch{};
-    auto lanes = build_launch_args(args, rets, schema_version, in_ranks, out_ranks, batch, scalars,
-                                   block_size, launch);
+    auto lanes =
+        build_launch_args(args, rets, in_ranks, out_ranks, batch, scalars, block_size, launch);
     if (!lanes) {
         return lanes.error();
     }
@@ -473,22 +444,6 @@ template <class State, ffi::ExecutionStage StateStage, class Context> auto bind_
 }
 
 } // namespace
-
-extern "C" int jnp_register_artifact(const char *artifact_key, int is_cuda,
-                                     const char *artifact_path) {
-    if (!artifact_key || !*artifact_key || !artifact_path || !*artifact_path) {
-        return 1;
-    }
-    try {
-        auto &reg = registry();
-        const std::lock_guard lock(reg.mutex);
-        auto &artifacts = is_cuda ? reg.cuda_artifacts : reg.cpu_artifacts;
-        artifacts.insert_or_assign(artifact_key, Artifact{artifact_path});
-        return 0;
-    } catch (...) {
-        return 1;
-    }
-}
 
 extern "C" int jnp_set_cache_dir(const char *cache_dir) {
     try {
@@ -526,8 +481,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     jnp_cpu_execute, cpu_execute,
     (bind_execute<CpuKernelState, ffi::ExecutionStage::kInstantiate, ffi::ThreadPool>()));
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    jnp_cuda_execute, cuda_execute,
-    (bind_execute<CudaKernelState, ffi::ExecutionStage::kInitialize,
-                  ffi::PlatformStream<CUstream>>()),
-    {ffi::Traits::kCmdBufferCompatible});
+XLA_FFI_DEFINE_HANDLER_SYMBOL(jnp_cuda_execute, cuda_execute,
+                              (bind_execute<CudaKernelState, ffi::ExecutionStage::kInitialize,
+                                            ffi::PlatformStream<CUstream>>()),
+                              {ffi::Traits::kCmdBufferCompatible});

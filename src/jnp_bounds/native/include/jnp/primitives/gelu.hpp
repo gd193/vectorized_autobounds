@@ -37,15 +37,23 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE constexpr GeluTurns<T> gelu_turns() {
         return {
             {0x1.6a09e667f3bcdp+0, 0x1.6a09e667f3bccp+0, 0x1.6a09e667f3bcep+0,
              -0x1.07fee57f1cd5cp-3, 0x1.20ffdcafe39cbp+0},
-            {{-0x1.6a09e667f3bcep+0, -0x1.6a09e667f3bccp+0, -0x1.07fee57f1cd5cp-3, -0x1.07fee57f1cd1ap-3},
-             {0x1.6a09e667f3bccp+0, 0x1.6a09e667f3bcep+0, 0x1.20ffdcafe3983p+0, 0x1.20ffdcafe39cbp+0}},
-            {{-0x1.0000000000001p+1, -0x1.fffffffffffffp+0, -0x1.ba4b436e83b0bp-5, -0x1.ba4b436e83a9dp-5},
+            {{-0x1.6a09e667f3bcep+0, -0x1.6a09e667f3bccp+0, -0x1.07fee57f1cd5cp-3,
+              -0x1.07fee57f1cd1ap-3},
+             {0x1.6a09e667f3bccp+0, 0x1.6a09e667f3bcep+0, 0x1.20ffdcafe3983p+0,
+              0x1.20ffdcafe39cbp+0}},
+            {{-0x1.0000000000001p+1, -0x1.fffffffffffffp+0, -0x1.ba4b436e83b0bp-5,
+              -0x1.ba4b436e83a9dp-5},
              {-0x1p-1074, 0x1p-1074, 0x1.9884533d4361ep-2, 0x1.9884533d43684p-2},
-             {0x1.fffffffffffffp+0, 0x1.0000000000001p+1, -0x1.ba4b436e83b0bp-5, -0x1.ba4b436e83a9dp-5}},
-            {{-0x1.431d80414cac6p+1, -0x1.431d80414cac4p+1, -0x1.0da16c1a8ccc6p-6, -0x1.0da16c1a8cc82p-6},
-             {-0x1.95a6a3fa291bfp-1, -0x1.95a6a3fa291bdp-1, 0x1.09d1edd793866p-3, 0x1.09d1edd7938a8p-3},
-             {0x1.95a6a3fa291bdp-1, 0x1.95a6a3fa291bfp-1, -0x1.09d1edd7938a8p-3, -0x1.09d1edd793866p-3},
-             {0x1.431d80414cac4p+1, 0x1.431d80414cac6p+1, 0x1.0da16c1a8cc82p-6, 0x1.0da16c1a8ccc6p-6}},
+             {0x1.fffffffffffffp+0, 0x1.0000000000001p+1, -0x1.ba4b436e83b0bp-5,
+              -0x1.ba4b436e83a9dp-5}},
+            {{-0x1.431d80414cac6p+1, -0x1.431d80414cac4p+1, -0x1.0da16c1a8ccc6p-6,
+              -0x1.0da16c1a8cc82p-6},
+             {-0x1.95a6a3fa291bfp-1, -0x1.95a6a3fa291bdp-1, 0x1.09d1edd793866p-3,
+              0x1.09d1edd7938a8p-3},
+             {0x1.95a6a3fa291bdp-1, 0x1.95a6a3fa291bfp-1, -0x1.09d1edd7938a8p-3,
+              -0x1.09d1edd793866p-3},
+             {0x1.431d80414cac4p+1, 0x1.431d80414cac6p+1, 0x1.0da16c1a8cc82p-6,
+              0x1.0da16c1a8ccc6p-6}},
             {-0x1.80ead197f00b5p-1, -0x1.80ead197f00b3p-1},
             -0x1.5c19dd4b1a3fcp-3,
         };
@@ -138,8 +146,8 @@ struct GeluGate {
             float dx = (c - minimum) - 1.211444944360096e-08f;
             float mid = math::fma(-.5f, dx, c), delta = dx * .3872983346207417f;
             float l = mid - delta, r = mid + delta;
-            slope = dx * ((5.f / 18.f) *
-                              (density(l) * math::fma(-l, l, 2.f) + density(r) * math::fma(-r, r, 2.f)) +
+            slope = dx * ((5.f / 18.f) * (density(l) * math::fma(-l, l, 2.f) +
+                                          density(r) * math::fma(-r, r, 2.f)) +
                           (4.f / 9.f) * density(mid) * math::fma(-mid, mid, 2.f));
         }
         return {c, s, 0, slope, base, c * z};
@@ -150,11 +158,12 @@ struct GeluGate {
     // Four-point Gauss-Jacobi rule for the weight 1-u on [0,1].
     // The integrand combines f''(c+ud), u*f''' and u^2*f'''' for the
     // second divided difference and its first two argument derivatives.
-    JNP_HD JNP_FORCEINLINE static float integral(State p, float d, float w0, float w1,
-                                                       float w2) {
+    JNP_HD JNP_FORCEINLINE static float integral(State p, float d, float w0, float w1, float w2) {
         float val = 0;
-        static constexpr float nodes[] = {0.05710419611f, 0.2768430136f, 0.5835904324f, 0.8602401357f};
-        static constexpr float weights[] = {0.1355069134f, 0.203464568f, 0.1298475476f, 0.03118097095f};
+        static constexpr float nodes[] = {0.05710419611f, 0.2768430136f, 0.5835904324f,
+                                          0.8602401357f};
+        static constexpr float weights[] = {0.1355069134f, 0.203464568f, 0.1298475476f,
+                                            0.03118097095f};
 #if defined(__CUDA_ARCH__)
 #pragma unroll
 #endif
@@ -175,7 +184,7 @@ struct GeluGate {
         }
         return integral(p, d, 1, 0, 0);
     }
-    JNP_HD JNP_FORCEINLINE static float at_coefficient(State p, float t) {
+    JNP_HD JNP_NOINLINE static float at_coefficient(State p, float t) {
         float h = math::fma(p.a, t, p.s), d = t * h;
         if (p.c == 0 && math::fabs(d) < .5f) {
             // Evaluate a/2+h^2*phi(0)*(1-d^2/6+...) with the affine
@@ -201,17 +210,20 @@ struct GeluGate {
         float change = math::fma(y, tailgate(y, p.base), -p.tail_value);
         return p.base * p.a + math::fast_div(math::fast_div(change, t) - p.tail_slope * p.s, t);
     }
-    JNP_HD JNP_FORCEINLINE static float at_first_derivative(State p, float t) {
-        float h = math::fma(p.a, t, p.s), v = math::fma(p.a, t, h), d = t * h, y = math::fma(t, h, p.c);
+    JNP_HD JNP_NOINLINE static float at_first_derivative(State p, float t) {
+        float h = math::fma(p.a, t, p.s), v = math::fma(p.a, t, h), d = t * h,
+              y = math::fma(t, h, p.c);
         if (near_center(p, d)) {
             return h * integral(p, d, 2 * p.a, h * v, 0);
         }
         float z = tailgate(y, p.base), change = math::fma(y, z, -p.tail_value);
         return math::copysign(1.f, t) *
-               math::fma(t, math::fma(v, math::fma(y, density(y), z), p.tail_slope * p.s), -2 * change);
+               math::fma(t, math::fma(v, math::fma(y, density(y), z), p.tail_slope * p.s),
+                         -2 * change);
     }
-    JNP_HD JNP_FORCEINLINE static float at_numerator_derivative(State p, float t) {
-        float h = math::fma(p.a, t, p.s), v = math::fma(p.a, t, h), d = t * h, y = math::fma(t, h, p.c);
+    JNP_HD JNP_NOINLINE static float at_numerator_derivative(State p, float t) {
+        float h = math::fma(p.a, t, p.s), v = math::fma(p.a, t, h), d = t * h,
+              y = math::fma(t, h, p.c);
         if (near_center(p, d)) {
             return integral(p, d, 2 * p.a * (3 * h + t * p.a),
                             h * (3 * h * v + 2 * t * p.a * (2 * v + h)), t * h * h * v * v);
@@ -221,7 +233,7 @@ struct GeluGate {
     }
     // Removing the positive Gaussian density from F''' leaves a quartic
     // in y apart from the quadratic path velocity.
-    JNP_HD JNP_FORCEINLINE static float level(State p, float y) {
+    JNP_HD JNP_NOINLINE static float level(State p, float y) {
         float yy = y * y;
         return math::fma(math::fma(4 * p.a, y - p.c, p.s * p.s), y * (yy - 4), 6 * p.a * (2 - yy));
     }
@@ -235,7 +247,7 @@ struct GeluGate {
                x * density(x) * root_sqrt(1 + math::fast_div(4 * x * math::fabs(p.a), p.s * p.s));
     }
     JNP_HD JNP_FORCEINLINE static float constant_coefficient(State p, float, float h, float a,
-                                                                   float, float difference) {
+                                                             float, float difference) {
         return math::fma(h * h, difference, a * comp::gate::fprime(p));
     }
 };
@@ -245,7 +257,8 @@ template <Scalar T> struct GeluNativeConstants {
 };
 
 // XLA folds the constants in the first and second erfc JVP chains.
-template <Scalar T> JNP_HD JNP_FORCEINLINE constexpr GeluNativeConstants<T> gelu_native_constants() {
+template <Scalar T>
+JNP_HD JNP_FORCEINLINE constexpr GeluNativeConstants<T> gelu_native_constants() {
     if constexpr (same_as<T, float>) {
         return {0x1.6a09e6p-1f, 0x1.988454p-2f, 0x1.988454p-1f, -0x1.fffffep-1f};
     } else {
@@ -253,6 +266,8 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE constexpr GeluNativeConstants<T> gelu
                 -0x1.0000000000001p+0};
     }
 }
+
+template <Scalar T> inline constexpr int gelu_density_terms = same_as<T, float> ? 14 : 23;
 
 template <Scalar T> struct GeluContact {
     static constexpr T beta = T(2);
@@ -279,12 +294,11 @@ template <Scalar T> struct GeluContact {
         // Clenshaw evaluation of sum b_k t^(k-1)/(k+1) for k >= 1,
         // k b_k = m b_(k-1) - b_(k-2). Fold the powers into the recurrence
         // so neither large Hermite coefficients nor tiny powers are formed.
-        constexpr int terms = same_as<T, float> ? 14 : 23;
         const T m = math::fmin(c, T(64));
         const T t = c - x, span = math::fabs(t);
         const T mt = m * t, tt = t * t;
         T next = T(0), after = T(0);
-        for (int k = terms - 1; k >= 1; --k) {
+        for (int k = gelu_density_terms<T> - 1; k >= 1; --k) {
             const T d = math::fma(mt, next, math::fma(-tt, after, T(1) / T(k + 1))) * (T(1) / T(k));
             after = next;
             next = d;
@@ -407,7 +421,6 @@ template <Scalar T> struct Gelu {
     template <int Deg> JNP_HD JNP_FORCEINLINE static Interval<T> ratio(T x0, T x) {
         static_assert(Deg >= 1 && Deg <= 3);
         constexpr T eps = machine_eps<T>();
-        constexpr int terms = same_as<T, float> ? 14 : 23;
         const bool flip = x0 > T(0);
         const T c = flip ? -x0 : x0;
         const T endpoint = flip ? -x : x;
@@ -440,7 +453,7 @@ template <Scalar T> struct Gelu {
             const T first = b_prev * inv_below;
             const T first_scale = u_prev * inv_below;
             T power = T(1), absolute_power = T(1);
-            for (int k = Deg; k < terms; ++k) {
+            for (int k = Deg; k < detail::gelu_density_terms<T>; ++k) {
                 advance(k);
                 power *= t;
                 absolute_power *= span;
@@ -451,7 +464,8 @@ template <Scalar T> struct Gelu {
             const T error_scale = density_error + (T(8) * eps) * density;
             top = {density * series, error_scale * scale};
             if constexpr (Deg > 1) {
-                below = {density * (first + t * series), error_scale * (first_scale + span * scale)};
+                below = {density * (first + t * series),
+                         error_scale * (first_scale + span * scale)};
             }
         } else {
             const auto [qx, ex] = tail(endpoint);
@@ -464,18 +478,20 @@ template <Scalar T> struct Gelu {
             if constexpr (Deg >= 2) {
                 below = top;
                 top.value = (below.value - density) / t;
-                top.error = (below.error + density_error + eps * (math::fabs(below.value) + density)) /
-                            span + eps * math::fabs(top.value);
+                top.error =
+                    (below.error + density_error + eps * (math::fabs(below.value) + density)) /
+                        span +
+                    eps * math::fabs(top.value);
             }
             if constexpr (Deg == 3) {
                 const T correction = c * density / T(2);
                 const T correction_error = m * density_error / T(2) + eps * math::fabs(correction);
                 below = top;
                 top.value = (below.value + correction) / t;
-                top.error =
-                    (below.error + correction_error +
-                     eps * (math::fabs(below.value) + math::fabs(correction))) / span +
-                    eps * math::fabs(top.value);
+                top.error = (below.error + correction_error +
+                             eps * (math::fabs(below.value) + math::fabs(correction))) /
+                                span +
+                            eps * math::fabs(top.value);
             }
         }
         if (flip) {
@@ -505,14 +521,14 @@ template <Scalar T> struct Gelu {
         return rules::even_quadratic<detail::GeluContact<T>>(c, dom, jet);
     }
 
-    template <int Deg>
-    JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {
+    template <int Deg> JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {
         constexpr auto turns = detail::gelu_turns<T>();
         const auto ratio_fn = [](T center, T x) { return ratio<Deg>(center, x); };
         if constexpr (Deg == 1) {
             return rules::slope_extrema(c, dom.lo, dom.hi, ratio_fn, turns.slope);
         } else if constexpr (Deg == 2) {
-            return rules::turning_point_range_windowed(c, dom.lo, dom.hi, ratio_fn, turns.second, T(2));
+            return rules::turning_point_range_windowed(c, dom.lo, dom.hi, ratio_fn, turns.second,
+                                                       T(2));
         } else {
             return rules::turning_point_range(c, dom.lo, dom.hi, ratio_fn, turns.third);
         }
@@ -537,12 +553,14 @@ template <Scalar T> struct Gelu {
         }
         const auto ratio_fn = [](T c, T x) { return ratio<1>(c, x); };
         const auto derivative = rules::derivative_range(dom.lo, dom.hi, ratio_fn, turns.first);
-        const auto secant = interval::add(
-            Interval<T>{T(0), T(1)}, interval::mul_nonneg(v, Interval<T>{T(0), constants.density_peak}));
+        const auto secant =
+            interval::add(Interval<T>{T(0), T(1)},
+                          interval::mul_nonneg(v, Interval<T>{T(0), constants.density_peak}));
         return interval::intersect(derivative, secant);
     }
 };
 
-using GeluSharp = comp::gate::SharpGate<Gelu<float>, detail::GeluGate>;
+using GeluSharp =
+    comp::SharpQuadraticSearch<Gelu<float>, comp::gate::GateSearch<detail::GeluGate>::compose>;
 
 } // namespace jnp::prim

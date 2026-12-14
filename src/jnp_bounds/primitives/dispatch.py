@@ -4,10 +4,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from jnp_bounds.interval_arithmetic import ContractionSpec
 from jnp_bounds.primitives import registry
 from jnp_bounds.primitives.composition import (
     CompositionPlan,
+    Params,
     supports_coefficient_layout,
     working_coefficient_layout,
 )
@@ -31,10 +31,7 @@ def plan(
     primitive: str,
     inner: MixedIntervalPolynomial,
     selection: Selection,
-    params: registry.Params = (),
-    *,
-    has_bias: bool = False,
-    contraction: ContractionSpec | None = None,
+    params: Params = (),
 ) -> CompositionPlan:
     """Select a native target for primitive(inner); unsupported requests raise."""
     if inner.dim != selection.dim:
@@ -66,8 +63,8 @@ def plan(
         raise NotImplementedError(f"Unsupported coefficient layout {stored} for degree {degree}")
     representation = type(inner.interval_coeffs)
     if representation not in (Interval, MidpointRadius):
-        raise NotImplementedError("Native composition supports endpoint and midpoint-radius storage")
-    if contraction is not None and contraction.size <= 0:
-        raise ValueError("Native affine epilogues require a nonempty contraction")
+        raise NotImplementedError(
+            "Native composition supports endpoint and midpoint-radius storage"
+        )
 
-    return CompositionPlan(target, dim, degree, dtype, stored, representation, has_bias, contraction)
+    return CompositionPlan(target, dim, degree, dtype, stored, representation)

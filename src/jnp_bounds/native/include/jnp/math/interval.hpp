@@ -11,7 +11,7 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE bool has_nan(Interval<T> value) {
     return math::isnan(value.lo) || math::isnan(value.hi);
 }
 
-// Warp's host min/max keep the first argument when endpoints compare equal.
+// Host min/max keep the first argument when endpoints compare equal.
 template <Scalar T> JNP_HD JNP_FORCEINLINE T min(T a, T b) {
 #if defined(__CUDA_ARCH__)
     return math::fmin(a, b);
@@ -90,7 +90,6 @@ template <bool Upper, Scalar T> JNP_HD JNP_FORCEINLINE T mul_raw(T a, T b) {
         return Upper ? __dmul_ru(a, b) : __dmul_rd(a, b);
     }
 #else
-    // Warp shares the host product path between raw and checked callers.
     const T h = detail::zero_inf(a, b) ? T(0) : a * b;
     const bool exact = a == T(0) || b == T(0) || math::fabs(a) == T(1) || math::fabs(b) == T(1) ||
                        !(math::isfinite(a) && math::isfinite(b));

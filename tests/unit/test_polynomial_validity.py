@@ -137,9 +137,7 @@ def _random_mixed_poly(dim, degree, rng, dtype=jnp.float32, scale=1.0, intv_radi
     radii = rng.uniform(0.001, intv_radius, size=(n_intv, 1)).astype(np.float32)
     lo = jnp.asarray(centers - radii, dtype)
     hi = jnp.asarray(centers + radii, dtype)
-    return MixedIntervalPolynomial(
-        real_coeffs=real, interval_coeffs=Interval(lo, hi), dim=dim
-    )
+    return MixedIntervalPolynomial(real_coeffs=real, interval_coeffs=Interval(lo, hi), dim=dim)
 
 
 def _eval_truth_real(p, x):
@@ -701,12 +699,8 @@ def test_multiply_interval_polynomials_routes_coefficients_to_product_slots():
     real_a = jnp.asarray([[1.0], [2.0]], jnp.float32)
     real_b = jnp.asarray([[3.0], [-1.0]], jnp.float32)
     empty = jnp.asarray(np.empty((0, 1)), jnp.float32)
-    pa = MixedIntervalPolynomial(
-        real_coeffs=real_a, interval_coeffs=Interval(empty, empty), dim=1
-    )
-    pb = MixedIntervalPolynomial(
-        real_coeffs=real_b, interval_coeffs=Interval(empty, empty), dim=1
-    )
+    pa = MixedIntervalPolynomial(real_coeffs=real_a, interval_coeffs=Interval(empty, empty), dim=1)
+    pb = MixedIntervalPolynomial(real_coeffs=real_b, interval_coeffs=Interval(empty, empty), dim=1)
 
     product = ipoly.multiply_interval_polynomials(pa, pb)
     assert_close(
@@ -1488,6 +1482,7 @@ def test_value_range_uses_coefficient_representation(representation, batched):
     if not batched:
         lo, hi = lo[0], hi[0]
     region = ia.from_endpoints(lo, hi, like=representation)
+
     def evaluate(box):
         return TaylorEnclosureArithmetic(1, box, composition_algorithm="generic").value_range(poly)
 

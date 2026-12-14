@@ -16,30 +16,11 @@ DimDegreeExponentsCacheValueNP: TypeAlias = tuple[np_NDArray[np.int64]]
 DimDegreeExponentsCacheValueJNP: TypeAlias = tuple[jnp_Int[jnp_NDArray, "n_exponents dim"]]
 DimDegreeExponentsCacheValueStatic: TypeAlias = tuple[tuple[list[int], ...]]
 
-DimDegreeLeqDegreeCacheKey: TypeAlias = tuple[
-    int,  # dim
-    int,  # degree
-    int,  # leq_degree
-]
-
 DimCoeffLenCacheKey: TypeAlias = tuple[
     int,  # dim
     int,  # coeff_len
 ]
 
-
-################### Caches for Integer Power of Polynomials ###################
-PowerHelperCacheKey: TypeAlias = tuple[
-    int,  # dim
-    int,  # degree
-    int,  # power
-]
-PowerHelperCacheValueNP: TypeAlias = tuple[
-    np_NDArray[np.integer],  # k_vecs
-    np_NDArray[np.integer],  # unique_exponents
-    np_NDArray[np.intp],  # inverse_indices
-    np_NDArray[np.float64],  # multi_coeff
-]
 
 ################### Caches for Exponents of Bilinear Forms applied to Polynomials ###################
 BilinearExponentsCacheKey: TypeAlias = tuple[

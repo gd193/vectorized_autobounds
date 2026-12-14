@@ -32,21 +32,25 @@ from jnp_bounds import autobounds as ab
 
 jax.config.update("jax_default_matmul_precision", "highest")
 
+
 def f(params, x):
     return jax.nn.softplus(x @ params["weight"] + params["bias"])
 
-build = jax.jit(ab.taylor_bounds(
-    f, max_degree=2, batched=True,
-    interval_representation="endpoints",
-    composition_algorithm="specialized",
-))
+
+build = jax.jit(
+    ab.taylor_bounds(
+        f,
+        max_degree=2,
+        batched=True,
+        interval_representation="endpoints",
+        composition_algorithm="specialized",
+    )
+)
 # params are shared runtime inputs; centers has shape [B, D].
 bounds = build(params, centers, trust_region_size=jnp.asarray(0.04, centers.dtype))
 values = jax.jit(lambda b, x: b(x))(bounds, points)  # points: [B, D]
 # For samples [B, S, D]:
-sample_values = jax.jit(lambda b, xs: jax.vmap(b, in_axes=1, out_axes=1)(xs))(
-    bounds, samples
-)
+sample_values = jax.jit(lambda b, xs: jax.vmap(b, in_axes=1, out_axes=1)(xs))(bounds, samples)
 ```
 
 | Array | Shape |
@@ -189,17 +193,38 @@ guide below for the lower-level enclosure and composition interfaces.
 These kernels support `batched=True` with the same
 coefficient-major layout. Ordinary outer `vmap` remains supported.
 
+### Kernel reuse
+
+Native cluster kernels specialize on how a range is addressed (directly, once per
+query, or by remapping axes). Sizes and strides are launch data. Remapped layouts
+use a separate metadata buffer if they exceed the available scalar slots or need
+indices beyond 32 bits. Changing the query count within an addressing class reuses
+the native kernel. XLA may still recompile the enclosing JAX function.
+
+## Standalone numerical APIs
+
+- `jnp_bounds.polynomial_roots.real_roots` accepts floating coefficients in ascending
+  order on axis zero through degree three. Inspect the returned status and validity
+  mask before using the three sorted candidate slots.
+- In `jnp_bounds.interval_arithmetic`, `convert` changes the interval representation
+  explicitly, `intersect` returns NaNs for empty intersections, and `reciprocal` returns
+  an unbounded interval when the input contains zero.
+
 ## Interval representation
 
 Select storage at construction/trace time:
 
 ```python
 build = ab.taylor_bounds(
-    f, 2, batched=True, interval_representation="midpoint_radius",
+    f,
+    2,
+    batched=True,
+    interval_representation="midpoint_radius",
     composition_algorithm="specialized",
 )
 # bounds = build(params, centers, trust_region_size=...)
 from jnp_bounds import interval_arithmetic as ia
+
 lo, hi = ia.endpoints(bounds(points))
 ```
 

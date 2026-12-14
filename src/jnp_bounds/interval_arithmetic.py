@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from numbers import Integral
 from operator import index
-from typing import Any, ParamSpec, Protocol, TypeVar, cast, overload
+from typing import Any, ParamSpec, Protocol, TypeVar, cast, overload, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -43,6 +43,24 @@ class IntervalBackend(Protocol):
 
     def map_structure(
         self, fn: Callable[..., jax_NDArray], *intervals: IntervalRep
+    ) -> IntervalRep: ...
+
+
+@runtime_checkable
+class PreparedMatmulBackend(IntervalBackend, Protocol):
+    """Additional operations required by prepared point contractions."""
+
+    def prepare_point(self, point: jax.Array, /) -> Any: ...
+
+    def prepared_matmul(
+        self,
+        operand: Any,
+        point: jax.Array,
+        /,
+        *,
+        prepared_on_left: bool,
+        point_weights: Any = None,
+        **params: Any,
     ) -> IntervalRep: ...
 
 
@@ -87,12 +105,15 @@ def validate(a: IntervalRep) -> IntervalRep:
     return a
 
 
-def get_interval_backend(representation: type[IntervalRep]) -> IntervalBackend:
-    """Resolve a registered storage backend at a Python construction boundary."""
+def get_matmul_backend(representation: type[IntervalRep]) -> PreparedMatmulBackend:
+    """Resolve prepared contraction support at a Python construction boundary."""
     try:
-        return _BACKENDS[representation]
+        backend = _BACKENDS[representation]
     except KeyError:
         raise TypeError(f"No interval backend registered for {representation}") from None
+    if not isinstance(backend, PreparedMatmulBackend):
+        raise NotImplementedError(f"{representation} does not support prepared matmul")
+    return backend
 
 
 def _backend_for(*operands: Any) -> IntervalBackend:
@@ -393,9 +414,21 @@ def subtract(a: IntervalInput, b: IntervalInput) -> IntervalInput:
 
 
 @_dispatch
-def sum_window(a: IntervalRep, fn: Callable, terms: int) -> IntervalRep:
-    """Apply a positive unit-weight window sum to an interval."""
-    return Interval(fn(a.lower), fn(a.upper))
+def sum_window(a: IntervalRep, fn: Callable[[jax.Array], jax.Array], terms: int) -> IntervalRep:
+    """Enclose the exact window sum under finite, normal RN addition."""
+    a = cast(Interval, a)
+    if terms <= 1 or not jnp.issubdtype(a.dtype, jnp.floating):
+        return Interval(fn(a.lower), fn(a.upper))
+    # With n = terms - 1, |fl(sum(x)) - sum(x)| <= gamma_n * sum(abs(x)).
+    # fl(sum(abs(x))) >= (1 - gamma_n) * sum(abs(x)). Bound each side
+    # separately so an identically zero endpoint stays exact.
+    alpha, _ = reduction_factors(terms - 1, a.dtype, operand_roundings=0)
+
+    def endpoint(x: jax.Array, upper: bool) -> jax.Array:
+        error = _multiply_bounds(alpha, fn(jnp.abs(x))).upper
+        return _add_endpoint(fn(x), error if upper else -error, upper)
+
+    return Interval(endpoint(a.lower, False), endpoint(a.upper, True))
 
 
 @_dispatch
@@ -500,7 +533,7 @@ class ContractionSpec:
     def outer_shape(self) -> tuple[int, ...]:
         return tuple(self.data_shape[axis] for axis in self.remaining_axes)
 
-    def match(self, other: "ContractionSpec") -> None:
+    def match(self, other: ContractionSpec) -> None:
         if self.extents != other.extents:
             raise TypeError(
                 "dot_general requires contracting dimensions to have the same shape, "
@@ -607,12 +640,16 @@ def _sign_split_bilinear(a, b, bilinear):
     b_pos_lo, b_pos_hi = jnp.maximum(bl, 0), jnp.maximum(bu, 0)
     b_neg_lo, b_neg_hi = jnp.minimum(bl, 0), jnp.minimum(bu, 0)
     lower_terms = (
-        bilinear(a_pos_lo, b_pos_lo), bilinear(a_pos_hi, b_neg_lo),
-        bilinear(a_neg_lo, b_pos_hi), bilinear(a_neg_hi, b_neg_hi),
+        bilinear(a_pos_lo, b_pos_lo),
+        bilinear(a_pos_hi, b_neg_lo),
+        bilinear(a_neg_lo, b_pos_hi),
+        bilinear(a_neg_hi, b_neg_hi),
     )
     upper_terms = (
-        bilinear(a_pos_hi, b_pos_hi), bilinear(a_neg_hi, b_pos_lo),
-        bilinear(a_pos_lo, b_neg_hi), bilinear(a_neg_lo, b_neg_lo),
+        bilinear(a_pos_hi, b_pos_hi),
+        bilinear(a_neg_hi, b_pos_lo),
+        bilinear(a_pos_lo, b_neg_hi),
+        bilinear(a_neg_lo, b_neg_lo),
     )
     return Interval(jnp.stack(lower_terms).sum(axis=0), jnp.stack(upper_terms).sum(axis=0))
 
@@ -1062,16 +1099,19 @@ class MidpointRadiusMatmulOperand:
     contraction_size: int
 
 
-def midpoint_radius_matmul_factors(n: int, dtype: Any) -> tuple[float, float]:
-    """Python scalars for full-precision RN GEMMs; shared with fused producers."""
+def reduction_factors(n: int, dtype: Any, *, operand_roundings: int) -> tuple[float, float]:
+    """Round gamma_n / D and 1 / D up for a computed nonnegative reduction.
+
+    D = (1 - gamma_n) * (1 - u)**operand_roundings bounds the fraction of
+    the exact magnitude retained under round-to-nearest. Prepared GEMMs have
+    two operand roundings. Window sums correct the result outward directly.
+    """
     u = Fraction(float(np.finfo(dtype).eps)) / 2
     if n < 0 or 2 * n * u >= 1:
-        raise ValueError("Contraction length outside the rounding-error bound")
+        raise ValueError("Reduction length outside the rounding-error bound")
     g, h = n * u / (1 - n * u), 1 - u
-    return (
-        float(_upper_scalar(g / ((1 - g) * h**2), dtype)),
-        float(_upper_scalar(1 / ((1 - g) * h**2), dtype)),
-    )
+    retained = (1 - g) * h**operand_roundings
+    return float(_upper_scalar(g / retained, dtype)), float(_upper_scalar(1 / retained, dtype))
 
 
 def _point_magnitude(point, magnitude):
@@ -1087,7 +1127,7 @@ def _prepared_midrad_matmul(
     a: MidpointRadiusMatmulOperand,
     b: jax_NDArray,
     *,
-    prepared_on_left: bool = True,
+    prepared_on_left: bool,
     point_weights: jax_NDArray | None = None,
     **params: Any,
 ) -> MidpointRadius:
@@ -1111,7 +1151,9 @@ def _prepared_midrad_matmul(
             else jax.lax.dot_general(y, x, **params)
         )
 
-    return MidpointRadius(dot(a.midpoint, b), dot(a.radius_operand, _point_magnitude(b, point_weights)))
+    return MidpointRadius(
+        dot(a.midpoint, b), dot(a.radius_operand, _point_magnitude(b, point_weights))
+    )
 
 
 def _midrad_matmul(a, b, *, point_weights=None, **params):
@@ -1123,11 +1165,13 @@ def _midrad_matmul(a, b, *, point_weights=None, **params):
     axes = params["dimension_numbers"][0][0 if left else 1]
     n = math.prod(a.shape[d] for d in axes)
     prepared = _prepare_midrad(a, n)
-    return _prepared_midrad_matmul(prepared, b, prepared_on_left=left, point_weights=point_weights, **params)
+    return _prepared_midrad_matmul(
+        prepared, b, prepared_on_left=left, point_weights=point_weights, **params
+    )
 
 
 def _prepare_midrad(a: MidpointRadius, n: int) -> MidpointRadiusMatmulOperand:
-    alpha, beta = midpoint_radius_matmul_factors(n, a.dtype)
+    alpha, beta = reduction_factors(n, a.dtype, operand_roundings=2)
     return MidpointRadiusMatmulOperand(a.midpoint, alpha * jnp.abs(a.midpoint) + beta * a.radius, n)
 
 
@@ -1159,7 +1203,7 @@ def _midrad_interval_dot(a, b, **params):
     """
     axes = params["dimension_numbers"][0][0]
     n = math.prod(a.shape[axis] for axis in axes)
-    alpha, beta = midpoint_radius_matmul_factors(n + 1, a.dtype)
+    alpha, beta = reduction_factors(n + 1, a.dtype, operand_roundings=2)
 
     def dot(x, y):
         return jax.lax.dot_general(x, y, **params)
@@ -1309,7 +1353,7 @@ class _MidpointRadiusBackend:
         midpoint = fn(a.midpoint)
         if terms <= 1:
             return MidpointRadius(midpoint, fn(a.radius))
-        alpha, beta = midpoint_radius_matmul_factors(terms - 1, midpoint.dtype)
+        alpha, beta = reduction_factors(terms - 1, midpoint.dtype, operand_roundings=0)
         error = _multiply_bounds(alpha, fn(jnp.abs(a.midpoint))).upper
         radius = _multiply_bounds(beta, fn(a.radius)).upper
         return MidpointRadius(midpoint, _add_endpoint(radius, error, True))

@@ -15,7 +15,6 @@ from jnp_bounds.polynomial_layout import (
 )
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from jnp_bounds.utils.dim_degree_coefficients import (
-    dim_degree_leq_degree_cache,
     dim_degree_to_coeff_len_cache,
     dim_degree_to_exponents_cache,
 )
@@ -56,16 +55,17 @@ def test_polynomial_dimension_must_be_a_positive_python_integer(dim):
         MixedIntervalPolynomial(jnp.ones(1, jnp.float32), Interval(empty, empty), dim=dim)
 
 
-@pytest.mark.parametrize(
-    "representation", [Interval, MidpointRadius, PreparedMatmulPolynomial]
-)
+@pytest.mark.parametrize("representation", [Interval, MidpointRadius, PreparedMatmulPolynomial])
 def test_polynomial_dimension_is_static_pytree_metadata(representation):
     """Same array shapes with different dimensions have distinct static JIT keys."""
     real = jnp.arange(3, dtype=jnp.float32)[:, None]
     empty = jnp.empty((0, 1), jnp.float32)
     if representation is PreparedMatmulPolynomial:
         top = ia.MidpointRadiusMatmulOperand(empty, empty, 1)
-        polys = [PreparedMatmulPolynomial(real, top, dim=dim, representation=MidpointRadius) for dim in (1, 2)]
+        polys = [
+            PreparedMatmulPolynomial(real, top, dim=dim, representation=MidpointRadius)
+            for dim in (1, 2)
+        ]
     else:
         top = ia.from_point(empty, like=representation)
         polys = [MixedIntervalPolynomial(real, top, dim=dim) for dim in (1, 2)]
@@ -113,11 +113,6 @@ def test_monomial_layout_exponent_metadata_matches_coefficient_caches() -> None:
     layout = MonomialLayout(2, 2)
 
     np.testing.assert_array_equal(
-        np.asarray(layout.exponents_static[0]),
-        np.asarray(dim_degree_to_exponents_cache.static[(2, 2)][0]),
-    )
-    np.testing.assert_array_equal(
         np.asarray(layout.exponents_jnp[0]),
         np.asarray(dim_degree_to_exponents_cache.jnp[(2, 2)][0]),
     )
-    assert layout.num_coeffs_leq(1) == dim_degree_leq_degree_cache[(2, 2, 1)]

@@ -13,7 +13,8 @@ template <bool ExplicitFma = false, Scalar T> JNP_HD JNP_FORCEINLINE T exp_coth_
             0x1.d6db2c0000000p-37f,  -0x1.7da4e20000000p-42f, 0x1.3558720000000p-47f,
             -0x1.f57d960000000p-53f,
         };
-        // Keeping this loop local avoids extra live registers on SM86 and SM90.
+        // Swish sharp with bias and range uses 62/63 registers on SM86/SM90 here,
+        // versus 64/64 with horner<true> (FP32 composition PTX audit).
         if constexpr (ExplicitFma) {
             constexpr int last = sizeof(table) / sizeof(T) - 1;
             T value = table[last];

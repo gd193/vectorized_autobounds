@@ -10,13 +10,13 @@ import jax
 import jax.extend as jex
 import numpy as np
 
-from jnp_bounds.primitives import registry
+from jnp_bounds.primitives.composition import Params
 
 
 @dataclass(frozen=True)
 class Binding:
     primitive: str
-    params: registry.Params = ()
+    params: Params = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "params", tuple(sorted(self.params)))

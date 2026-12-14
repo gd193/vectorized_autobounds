@@ -12,20 +12,17 @@ namespace detail {
 // The cubic exponential tail uses 1/k! starting at k=4.
 template <Scalar T> JNP_HD JNP_FORCEINLINE T softplus_q_exp(T t) {
     if constexpr (same_as<T, float>) {
-        constexpr T table[] = {
-            0x1.5555560000000p-3f, 0x1.5555660000000p-5f, 0x1.1110fc0000000p-7f,
-            0x1.6c06880000000p-10f, 0x1.a0200a0000000p-13f, 0x1.a83cb20000000p-16f,
-            0x1.74cd5c0000000p-19f
-        };
+        constexpr T table[] = {0x1.5555560000000p-3f,  0x1.5555660000000p-5f,
+                               0x1.1110fc0000000p-7f,  0x1.6c06880000000p-10f,
+                               0x1.a0200a0000000p-13f, 0x1.a83cb20000000p-16f,
+                               0x1.74cd5c0000000p-19f};
         return math::horner(t, table);
     } else {
-        constexpr T table[] = {
-            0x1.5555555555555p-3, 0x1.5555555555540p-5, 0x1.1111111111168p-7,
-            0x1.6c16c16c1b7e5p-10, 0x1.a01a01a00b550p-13, 0x1.a01a019692736p-16,
-            0x1.71de3a6304fdfp-19, 0x1.27e503ab1ec11p-22, 0x1.ae644cbe3ab49p-26,
-            0x1.1ee6b4a4836e5p-29, 0x1.6125b5ff1199bp-33, 0x1.991409ba78787p-37,
-            0x1.b11017836125dp-41
-        };
+        constexpr T table[] = {0x1.5555555555555p-3,  0x1.5555555555540p-5,  0x1.1111111111168p-7,
+                               0x1.6c16c16c1b7e5p-10, 0x1.a01a01a00b550p-13, 0x1.a01a019692736p-16,
+                               0x1.71de3a6304fdfp-19, 0x1.27e503ab1ec11p-22, 0x1.ae644cbe3ab49p-26,
+                               0x1.1ee6b4a4836e5p-29, 0x1.6125b5ff1199bp-33, 0x1.991409ba78787p-37,
+                               0x1.b11017836125dp-41};
         return math::horner(t, table);
     }
 }
@@ -33,25 +30,22 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE T softplus_q_exp(T t) {
 template <Scalar T> JNP_HD JNP_FORCEINLINE T softplus_q_log(T v) {
     if constexpr (same_as<T, float>) {
         constexpr T table[] = {
-            0x1.5555560000000p-2f, -0x1.fffffa0000000p-3f, 0x1.99998a0000000p-3f,
-            -0x1.5557560000000p-3f, 0x1.2498880000000p-3f, -0x1.ff9e040000000p-4f,
-            0x1.c57c9c0000000p-4f, -0x1.9b8c740000000p-4f, 0x1.86cf8a0000000p-4f,
-            -0x1.6c9ada0000000p-4f, 0x1.137f340000000p-4f, -0x1.09d61c0000000p-5f,
-            0x1.cfec6c0000000p-8f
-        };
+            0x1.5555560000000p-2f,  -0x1.fffffa0000000p-3f, 0x1.99998a0000000p-3f,
+            -0x1.5557560000000p-3f, 0x1.2498880000000p-3f,  -0x1.ff9e040000000p-4f,
+            0x1.c57c9c0000000p-4f,  -0x1.9b8c740000000p-4f, 0x1.86cf8a0000000p-4f,
+            -0x1.6c9ada0000000p-4f, 0x1.137f340000000p-4f,  -0x1.09d61c0000000p-5f,
+            0x1.cfec6c0000000p-8f};
         return math::horner(v, table);
     } else {
-        constexpr T table[] = {
-            0x1.5555555555556p-2, -0x1.fffffffffffc7p-3, 0x1.999999999952fp-3,
-            -0x1.555555555a3a7p-3, 0x1.24924924cf192p-3, -0x1.fffffffc75f19p-4,
-            0x1.c71c719d23d66p-4, -0x1.99999a08e80cfp-4, 0x1.745d1e7889a16p-4,
-            -0x1.555555daae3bap-4, 0x1.3b130b4646a4fp-4, -0x1.24910308ce748p-4,
-            0x1.11183fbef14f5p-4, -0x1.001d5a410e926p-4, 0x1.e1c5e95bca98cp-5,
-            -0x1.c503cf0bbc4b6p-5, 0x1.abbc4a079d37bp-5, -0x1.9e8d6725f49bep-5,
-            0x1.a01d3040ff965p-5, -0x1.96740dfe553b7p-5, 0x1.579c7182aeb1ap-5,
-            -0x1.c103157f5d264p-6, 0x1.99c3b48cf9c0dp-7, -0x1.ca262cfa451ddp-9,
-            0x1.d5b9320467497p-12
-        };
+        constexpr T table[] = {0x1.5555555555556p-2,  -0x1.fffffffffffc7p-3, 0x1.999999999952fp-3,
+                               -0x1.555555555a3a7p-3, 0x1.24924924cf192p-3,  -0x1.fffffffc75f19p-4,
+                               0x1.c71c719d23d66p-4,  -0x1.99999a08e80cfp-4, 0x1.745d1e7889a16p-4,
+                               -0x1.555555daae3bap-4, 0x1.3b130b4646a4fp-4,  -0x1.24910308ce748p-4,
+                               0x1.11183fbef14f5p-4,  -0x1.001d5a410e926p-4, 0x1.e1c5e95bca98cp-5,
+                               -0x1.c503cf0bbc4b6p-5, 0x1.abbc4a079d37bp-5,  -0x1.9e8d6725f49bep-5,
+                               0x1.a01d3040ff965p-5,  -0x1.96740dfe553b7p-5, 0x1.579c7182aeb1ap-5,
+                               -0x1.c103157f5d264p-6, 0x1.99c3b48cf9c0dp-7,  -0x1.ca262cfa451ddp-9,
+                               0x1.d5b9320467497p-12};
         return math::horner(v, table);
     }
 }
@@ -59,19 +53,16 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE T softplus_q_log(T v) {
 template <Scalar T> JNP_HD JNP_FORCEINLINE T softplus_cubic_exp(T t) {
     if constexpr (same_as<T, float>) {
         constexpr T table[] = {
-            0x1.5555560000000p-5f, 0x1.1111120000000p-7f, 0x1.6c16c20000000p-10f,
+            0x1.5555560000000p-5f,  0x1.1111120000000p-7f,  0x1.6c16c20000000p-10f,
             0x1.a01a020000000p-13f, 0x1.a01a020000000p-16f, 0x1.71de3a0000000p-19f,
-            0x1.27e4fc0000000p-22f, 0x1.ae64560000000p-26f, 0x1.1eed8e0000000p-29f
-        };
+            0x1.27e4fc0000000p-22f, 0x1.ae64560000000p-26f, 0x1.1eed8e0000000p-29f};
         return math::horner(t, table);
     } else {
-        constexpr T table[] = {
-            0x1.5555555555555p-5, 0x1.1111111111111p-7, 0x1.6c16c16c16c17p-10,
-            0x1.a01a01a01a01ap-13, 0x1.a01a01a01a01ap-16, 0x1.71de3a556c734p-19,
-            0x1.27e4fb7789f5cp-22, 0x1.ae64567f544e4p-26, 0x1.1eed8eff8d898p-29,
-            0x1.6124613a86d09p-33, 0x1.93974a8c07c9dp-37, 0x1.ae7f3e733b81fp-41,
-            0x1.ae7f3e733b81fp-45, 0x1.952c77030ad4ap-49, 0x1.6827863b97d97p-53
-        };
+        constexpr T table[] = {0x1.5555555555555p-5,  0x1.1111111111111p-7,  0x1.6c16c16c16c17p-10,
+                               0x1.a01a01a01a01ap-13, 0x1.a01a01a01a01ap-16, 0x1.71de3a556c734p-19,
+                               0x1.27e4fb7789f5cp-22, 0x1.ae64567f544e4p-26, 0x1.1eed8eff8d898p-29,
+                               0x1.6124613a86d09p-33, 0x1.93974a8c07c9dp-37, 0x1.ae7f3e733b81fp-41,
+                               0x1.ae7f3e733b81fp-45, 0x1.952c77030ad4ap-49, 0x1.6827863b97d97p-53};
         return math::horner(t, table);
     }
 }
@@ -79,23 +70,20 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE T softplus_cubic_exp(T t) {
 template <Scalar T> JNP_HD JNP_FORCEINLINE T softplus_cubic_log(T v) {
     if constexpr (same_as<T, float>) {
         constexpr T table[] = {
-            -0x1.0000000000000p-2f, 0x1.99999a0000000p-3f, -0x1.5555540000000p-3f,
-            0x1.2492600000000p-3f, -0x1.0000b20000000p-3f, 0x1.c70ece0000000p-4f,
-            -0x1.9933e80000000p-4f, 0x1.7589140000000p-4f, -0x1.61334a0000000p-4f,
-            0x1.3ff2b80000000p-4f, -0x1.67522a0000000p-5f
-        };
+            -0x1.0000000000000p-2f, 0x1.99999a0000000p-3f,  -0x1.5555540000000p-3f,
+            0x1.2492600000000p-3f,  -0x1.0000b20000000p-3f, 0x1.c70ece0000000p-4f,
+            -0x1.9933e80000000p-4f, 0x1.7589140000000p-4f,  -0x1.61334a0000000p-4f,
+            0x1.3ff2b80000000p-4f,  -0x1.67522a0000000p-5f};
         return math::horner(v, table);
     } else {
-        constexpr T table[] = {
-            -0x1.0000000000000p-2, 0x1.999999999999ap-3, -0x1.5555555555555p-3,
-            0x1.2492492492492p-3, -0x1.ffffffffffff1p-4, 0x1.c71c71c71c850p-4,
-            -0x1.999999999aba4p-4, 0x1.745d1745c56d9p-4, -0x1.55555554a2dc3p-4,
-            0x1.3b13b13eab821p-4, -0x1.2492496410735p-4, 0x1.111110a5be6e6p-4,
-            -0x1.ffffe500c06c6p-5, 0x1.e1e1cf7d180d2p-5, -0x1.c71fd1d006da7p-5,
-            0x1.af3112c5ea6dfp-5, -0x1.9960d59a59bd5p-5, 0x1.850c649fa01bap-5,
-            -0x1.75620086e1d3ap-5, 0x1.720da5e2c117dp-5, -0x1.696c7b12fd722p-5,
-            0x1.16ace9fda80bfp-5, -0x1.bc4f2a2b4d59ap-7
-        };
+        constexpr T table[] = {-0x1.0000000000000p-2, 0x1.999999999999ap-3,  -0x1.5555555555555p-3,
+                               0x1.2492492492492p-3,  -0x1.ffffffffffff1p-4, 0x1.c71c71c71c850p-4,
+                               -0x1.999999999aba4p-4, 0x1.745d1745c56d9p-4,  -0x1.55555554a2dc3p-4,
+                               0x1.3b13b13eab821p-4,  -0x1.2492496410735p-4, 0x1.111110a5be6e6p-4,
+                               -0x1.ffffe500c06c6p-5, 0x1.e1e1cf7d180d2p-5,  -0x1.c71fd1d006da7p-5,
+                               0x1.af3112c5ea6dfp-5,  -0x1.9960d59a59bd5p-5, 0x1.850c649fa01bap-5,
+                               -0x1.75620086e1d3ap-5, 0x1.720da5e2c117dp-5,  -0x1.696c7b12fd722p-5,
+                               0x1.16ace9fda80bfp-5,  -0x1.bc4f2a2b4d59ap-7};
         return math::horner(v, table);
     }
 }
@@ -236,8 +224,8 @@ template <Scalar T> struct SoftplusSharpPolicy : comp::sharp::DefaultSharpPolicy
         T t, error;
     };
 
-    JNP_HD JNP_FORCEINLINE static Peak maximum(const Branch &p, T lo, T hi, T yl, T yu,
-                                               bool clip, const Vec<T, 4> &cuts) {
+    JNP_HD JNP_FORCEINLINE static Peak maximum(const Branch &p, T lo, T hi, T yl, T yu, bool clip,
+                                               const Vec<T, 4> &cuts) {
         const T vertex = math::fast_div(-T(0.5) * p.g, p.a);
         if ((p.g > T(0)) == (p.a > T(0))) {
             lo = math::fmax(lo, vertex);
@@ -266,8 +254,8 @@ template <Scalar T> struct SoftplusSharpPolicy : comp::sharp::DefaultSharpPolicy
         const T l = bracket.lo;
         const T u = bracket.hi;
         const T t = T(0.5) * l + T(0.5) * u;
-        const T h = math::fmax(math::fabs(math::fma(p.a, l, p.g)),
-                               math::fabs(math::fma(p.a, u, p.g)));
+        const T h =
+            math::fmax(math::fabs(math::fma(p.a, l, p.g)), math::fabs(math::fma(p.a, u, p.g)));
         const T extent = math::fmax(math::fabs(l), math::fabs(u));
         const T b = h + math::fabs(p.a) * extent;
         const T radius = math::fmax(t - l, u - t);
@@ -291,8 +279,8 @@ template <Scalar T> struct SoftplusSharpPolicy : comp::sharp::DefaultSharpPolicy
 
     JNP_HD JNP_FORCEINLINE static void stationary(T c, T g, T al, T au, T lo, T hi, T yl, T yu,
                                                   bool clip, const Vec<T, 4> &,
-                                                  const Vec<T, 4> &upper_cuts, T &lower,
-                                                  T &upper, State &state) {
+                                                  const Vec<T, 4> &upper_cuts, T &lower, T &upper,
+                                                  State &state) {
         const T e = math::exp(-math::fabs(c));
         Peak peak{pos_inf<T>(), T(0)};
         if (g != T(0)) {
@@ -424,8 +412,7 @@ template <Scalar T> struct Softplus {
         }
     }
 
-    template <int Deg>
-    JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {
+    template <int Deg> JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {
         const auto left = ratio<Deg>(c, dom.lo);
         const auto right = ratio<Deg>(c, dom.hi);
         if constexpr (Deg == 1) {
@@ -461,8 +448,7 @@ template <Scalar T> struct Softplus {
     JNP_HD JNP_FORCEINLINE static Interval<T> path_slope(Interval<T> v, Interval<T> u) {
         const T lo = detail::softplus_secant(v.lo, u.lo);
         const T hi = detail::softplus_secant(v.hi, u.hi);
-        return {lo < T(0) ? T(0) : lo > T(1) ? T(1) : lo,
-                hi < T(0) ? T(0) : hi > T(1) ? T(1) : hi};
+        return {lo < T(0) ? T(0) : lo > T(1) ? T(1) : lo, hi < T(0) ? T(0) : hi > T(1) ? T(1) : hi};
     }
 
     JNP_HD JNP_FORCEINLINE static Interval<T> path_convex_curve(Interval<T> curve) {

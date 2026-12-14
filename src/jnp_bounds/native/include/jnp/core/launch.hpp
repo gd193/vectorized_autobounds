@@ -21,13 +21,13 @@ struct FastDiv32 {
             return {d, 0, 0};
         }
         u32 log2_ceil = 0;
-        for (u32 bits = d - 1; bits != 0; bits >>= 1) {
+        for (u32 bits = d - 1; bits != 0; bits >>= 1u) {
             ++log2_ceil;
         }
         // Subtract 2^32 from the rounded-up multiplier before forming its numerator.
         // This keeps the numerator in 64 bits even when ceil(log2(d)) is 32.
         const u64 gap = (u64{1} << log2_ceil) - d;
-        const u64 mul_low = ((gap << 32) + d - 1) / d;
+        const u64 mul_low = ((gap << 32u) + d - 1) / d;
         return {d, static_cast<u32>(mul_low), log2_ceil - 1};
     }
 
@@ -35,8 +35,8 @@ struct FastDiv32 {
         if (d <= 1) {
             return d == 1 ? n : 0;
         }
-        const u32 high = static_cast<u32>((static_cast<u64>(mul) * n) >> 32);
-        return (high + ((n - high) >> 1)) >> shift;
+        const u32 high = static_cast<u32>((static_cast<u64>(mul) * n) >> 32u);
+        return (high + ((n - high) >> 1u)) >> shift;
     }
 
     JNP_HD JNP_FORCEINLINE constexpr u32 mod(u32 n, u32 q) const { return n - q * d; }
@@ -93,7 +93,7 @@ struct LaunchArgs {
             vmap_linear = lane / batch;
             coords.tid = lane % batch;
         }
-        #pragma unroll
+#pragma unroll
         for (i32 d = kMaxVmapDims - 1; d > 0; --d) {
             if (d < vmap.ndim) {
                 if (vmap_linear <= 0xffffffffLL) {
@@ -116,7 +116,7 @@ struct LaunchArgs {
             return 0;
         }
         i64 offset = 0;
-        #pragma unroll
+#pragma unroll
         for (i32 d = 0; d < kMaxVmapDims; ++d) {
             if (d < vmap.ndim) {
                 offset += static_cast<i64>(lc.vmap_coords[d]) * vmap.in_strides[idx][d];
@@ -130,7 +130,7 @@ struct LaunchArgs {
             return 0;
         }
         i64 offset = 0;
-        #pragma unroll
+#pragma unroll
         for (i32 d = 0; d < kMaxVmapDims; ++d) {
             if (d < vmap.ndim) {
                 offset += static_cast<i64>(lc.vmap_coords[d]) * vmap.out_strides[idx][d];

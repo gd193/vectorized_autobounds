@@ -8,22 +8,21 @@ import jax.numpy as jnp
 import numpy as np
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.compiler.dot_boundary import get_dot_boundary
 from jnp_bounds.primitives.composition import (
     supports_coefficient_layout,
     working_coefficient_layout,
 )
 from jnp_bounds.types import Interval, IntervalRep, MidpointRadius, MixedIntervalPolynomial
 
-from .compose import (
+from .ffi import KernelSpec, invoke_kernel, traced_platform
+from .layout import (
     Representation,
     cpp_type,
+    get_dot_boundary,
     interval_components,
     region_storage,
     storage_representation,
-    traced_platform,
 )
-from .ffi import KernelSpec, invoke_kernel
 
 FLOAT_DTYPES = (np.dtype(np.float32), np.dtype(np.float64))
 

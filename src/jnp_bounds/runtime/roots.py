@@ -8,8 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
-from .compose import traced_platform
-from .ffi import KernelSpec, invoke_kernel
+from .ffi import KernelSpec, invoke_kernel, traced_platform
 from .stages import FLOAT_DTYPES, input_ptr, output_ptr, stage_kernel
 
 _ROOTS_HEADER = "jnp/algebra/roots.hpp"

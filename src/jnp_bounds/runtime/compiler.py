@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from typing import Literal
@@ -18,13 +17,6 @@ import jax
 from jaxlib import __version__ as jaxlib_version
 
 from .cache import FFI_SOURCE, INCLUDE_DIR, artifact_key, atomic_write_bytes, cache_dir
-
-
-@dataclass(frozen=True)
-class CompiledArtifact:
-    key: str
-    platform: Literal["cpu", "cuda"]
-    path: Path
 
 
 @cache
@@ -60,7 +52,7 @@ def _build_host_library(
         raise RuntimeError(f"Compilation of {source.name} failed:\n{result.stderr}")
 
 
-def compile_cpu(source: str, *, extra_flags: tuple[str, ...] = ()) -> CompiledArtifact:
+def compile_cpu(source: str, *, extra_flags: tuple[str, ...] = ()) -> Path:
     if {"-ffast-math", "-ffinite-math-only", "-Ofast"}.intersection(extra_flags):
         raise ValueError("CPU kernel flags must preserve infinities and NaNs")
     compiler = _clang()
@@ -89,7 +81,7 @@ def compile_cpu(source: str, *, extra_flags: tuple[str, ...] = ()) -> CompiledAr
             output = working / path.name
             _build_host_library(cpp, output, compiler, flags)
             os.replace(output, path)
-    return CompiledArtifact(key, "cpu", path)
+    return path
 
 
 def build_ffi_library() -> Path:
@@ -221,7 +213,9 @@ def _driver_sm_arch(ordinal: int) -> str:
     try:
         driver = ctypes.CDLL("libcuda.so.1")
     except OSError as error:
-        raise RuntimeError("CUDA driver unavailable. Pass sm_arch for offline compilation.") from error
+        raise RuntimeError(
+            "CUDA driver unavailable. Pass sm_arch for offline compilation."
+        ) from error
 
     int_p = ctypes.POINTER(ctypes.c_int)
     driver.cuInit.argtypes = (ctypes.c_uint,)
@@ -259,14 +253,12 @@ def cuda_device_arch(device: jax.Device) -> str:
 def _active_sm_arch() -> str:
     try:
         devices = jax.local_devices(backend="cuda")
-    except (RuntimeError, ValueError):
+    except RuntimeError, ValueError:
         devices = []
     return cuda_device_arch(devices[0]) if devices else _driver_sm_arch(0)
 
 
-def _cuda_flags(
-    arch: str, extra_flags: tuple[str, ...]
-) -> tuple[str, ...]:
+def _cuda_flags(arch: str, extra_flags: tuple[str, ...]) -> tuple[str, ...]:
     flags = (
         "--std=c++23",
         f"--gpu-architecture={arch}",
@@ -283,7 +275,7 @@ def compile_cuda(
     *,
     sm_arch: str | None = None,
     extra_flags: tuple[str, ...] = (),
-) -> CompiledArtifact:
+) -> Path:
     arch = _active_sm_arch() if sm_arch is None else sm_arch
     if re.fullmatch(r"sm_[0-9]+[af]?", arch) is None:
         raise ValueError(f"Expected a real CUDA SM architecture, got {arch!r}")
@@ -294,7 +286,7 @@ def compile_cuda(
     path = directory / f"{key}.cubin"
     if not path.is_file():
         atomic_write_bytes(path, _compile_nvrtc(lib, source, flags, output="CUBIN"))
-    return CompiledArtifact(key, "cuda", path)
+    return path
 
 
 def compile_cuda_ptx(

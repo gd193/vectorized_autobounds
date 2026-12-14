@@ -85,7 +85,9 @@ def _emit_plan(members: _Members, degree: int, plan: source.PowPlan | None) -> N
     out.flag("available", plan is not None)
     if plan is not None:
         out.member("jnp::prim::PowKind", "kind", f"jnp::prim::PowKind::{plan.kind.capitalize()}")
-        out.member("jnp::prim::PowDomain", "domain", f"jnp::prim::PowDomain::{_DOMAIN[plan.domain]}")
+        out.member(
+            "jnp::prim::PowDomain", "domain", f"jnp::prim::PowDomain::{_DOMAIN[plan.domain]}"
+        )
         out.flag("increasing", plan.increasing)
         out.flag(
             "flips",
@@ -112,7 +114,9 @@ def _emit_plan(members: _Members, degree: int, plan: source.PowPlan | None) -> N
     members.struct(f"Plan{degree}", out)
 
 
-def _emit_inverse(out: _Members, exponent: float | int, native: str, integer: bool, degree: int) -> None:
+def _emit_inverse(
+    out: _Members, exponent: float | int, native: str, integer: bool, degree: int
+) -> None:
     params = (
         source.inverse_parameters(exponent, native, out.dtype)
         if degree == 2 and exponent > 0 and not integer
@@ -147,7 +151,7 @@ def _emit_sharp(out: _Members, plan: source.PowPlan | None) -> None:
         if not closed and not integer and plan.kind not in ("cbrt", "rsqrt"):
             direct = source.stationary_series(p, out.dtype)
             reverse = None if radical else source.stationary_series(p - 1, out.dtype)
-    except (NotImplementedError, OverflowError):
+    except NotImplementedError, OverflowError:
         out.flag("has_sharp", False)
         return
     if direct is not None:
@@ -178,9 +182,7 @@ def _emit_sharp(out: _Members, plan: source.PowPlan | None) -> None:
 
 
 @cache
-def _emit_config(
-    dtype: np.dtype, degree: int, exponent: float | int, native: str
-) -> str:
+def _emit_config(dtype: np.dtype, degree: int, exponent: float | int, native: str) -> str:
     """Emit a C++ policy after including jnp/primitives/pow.hpp."""
     plan = source.plan(exponent, native, degree, dtype)
     plans = {degree: plan}

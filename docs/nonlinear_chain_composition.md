@@ -1,7 +1,7 @@
 # Degree-two composition in nonlinear chains
 
 `composition_algorithm="specialized"` selects from the shared plan table.
-Unsupported specialized layouts use generic composition where the backend supports it.
+When no specialized rule matches, dispatch selects generic composition.
 The purpose is to reduce avoidable nonlinear coefficient growth. Dependence
 lost through successive matrix layers remains a separate problem.
 
@@ -220,7 +220,7 @@ with coefficient-first endpoint storage in float32 and float64. Each cell
 included 96 seeded mixed quadratics with asymmetric boxes at nominal
 half-extents 0.03, 0.35 and 2.5, plus applicable scalar profiles. Width and
 sampled containment used JAX CPU JIT with native float64 outer references.
-Fused Warp 1.18.0 spot checks ran on an NVIDIA A40.
+The historical GPU spot checks used the retired implementation on an NVIDIA A40.
 
 The ratios below divide the ablated sum of packed coefficient widths by the
 original sum for finite pairs. The median and p90 come from the cell with the
@@ -245,9 +245,8 @@ against the native reference.
 
 For `P(z)=3+5z+8z²` on `[-1,1]` and supplied range `[71/32,16]`,
 intersecting the polynomial range and then taking the hull with the center
-gave about 0.4953× the width of the old JAX hull policy. Both backends now use the
-intersection policy; the duplicate `softplus_cheap` selector was folded into
-`specialized`.
+gave about 0.4953× the width of the old JAX hull policy. The shared native implementation uses the
+intersection policy.
 
 
 ### Candidate selection

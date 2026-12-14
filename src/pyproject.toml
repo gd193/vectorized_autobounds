@@ -18,7 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["ruff", "pyright", "clang-format", "clang-tidy"]
-test = ["pytest>=9", "pytest-xdist", "mpmath", "sympy", "equinox"]
+test = ["pytest>=9", "pytest-xdist", "mpmath", "sympy", "scipy", "equinox"]
 
 [project.urls]
 "Homepage" = "https://github.com/gd193"

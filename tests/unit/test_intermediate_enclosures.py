@@ -334,7 +334,13 @@ def test_public_sum_squares(dtype, batched, compiled, reduction):
     centers = jnp.asarray([[0.25, -0.5], [1.0, 0.5]], dtype)
     if not batched:
         centers = centers[0]
-    build = taylor_bounds(forward, 2, composition_algorithm="generic", batched=batched, interval_representation="endpoints")
+    build = taylor_bounds(
+        forward,
+        2,
+        composition_algorithm="generic",
+        batched=batched,
+        interval_representation="endpoints",
+    )
     bounds = (jax.jit(build) if compiled else build)(
         centers, trust_region_size=jnp.asarray(0.5, dtype)
     )
@@ -432,8 +438,14 @@ def test_pushforward_rule_includes_arithmetic_and_structural_rules():
     )
 
     for primitive in (
-        jax.lax.add_p, jax.lax.div_p, jax.lax.mul_p, jax.lax.neg_p, jax.lax.sub_p,
-        jax.lax.dot_general_p, jax.lax.broadcast_in_dim_p, *ie._PASS_THRU_PRIMITIVES,
+        jax.lax.add_p,
+        jax.lax.div_p,
+        jax.lax.mul_p,
+        jax.lax.neg_p,
+        jax.lax.sub_p,
+        jax.lax.dot_general_p,
+        jax.lax.broadcast_in_dim_p,
+        *ie._PASS_THRU_PRIMITIVES,
     ):
         assert ie._pushforward_rule(primitive, arithmetic) is not None, f"missing {primitive}"
     assert ie._pushforward_rule(jax.lax.convert_element_type_p, arithmetic) is None
@@ -514,7 +526,9 @@ def test_only_exact_gelu_has_semantic_binding(dtype):
 
     center, width = jnp.asarray([0.3, -1.2], dtype), jnp.asarray(1.0, dtype)
     approximate_gelu = lambda v: jax.nn.gelu(v)
-    build = ab.taylor_bounds(approximate_gelu, 2, composition_algorithm="generic", interval_representation="endpoints")
+    build = ab.taylor_bounds(
+        approximate_gelu, 2, composition_algorithm="generic", interval_representation="endpoints"
+    )
     bound = jax.jit(lambda c: build(c, trust_region_size=width))(center)
     check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
     for t in np.linspace(-0.5, 0.5, 11):
@@ -634,9 +648,7 @@ def test_broadcast_in_dim_pushforward_applies_to_each_coeff(dtype):
     # Build a 1-D dim=1 deg=1 enclosure: 2 real coeffs, scalar shape.
     real = jnp.asarray([[1.0], [3.0]], dtype=dtype)  # shape (2, 1)
     empty = jnp.asarray([], dtype=dtype).reshape(0, 1)
-    enc = MixedIntervalPolynomial(
-        real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=1
-    )
+    enc = MixedIntervalPolynomial(real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=1)
     tr = Interval(jnp.asarray([0.0], dtype=dtype), jnp.asarray([1.0], dtype=dtype))
     inter = ie.IntermediateEnclosure(enclosure=enc, value_range=tr)
     # Broadcast (1,) → (1, 4): broadcast_dimensions=(1,)
@@ -691,7 +703,9 @@ def test_pow_binding_rejects_runtime_exponent(dtype):
     from jnp_bounds.autobounds import taylor_bounds
 
     build = taylor_bounds(
-        lambda exponent, x: jax.lax.pow(x, exponent), 2, composition_algorithm="generic",
+        lambda exponent, x: jax.lax.pow(x, exponent),
+        2,
+        composition_algorithm="generic",
         interval_representation="endpoints",
     )
     with pytest.raises(NotImplementedError, match="static exponent"):
@@ -865,7 +879,13 @@ def test_degree_zero_query_value_stays_mapped_through_nested_call(dtype):
     centers = jnp.asarray([[0.1], [0.4]], dtype)
     forward = jax.jit(lambda x: jax.jit(lambda v: (v**0 + x, jnp.asarray(3.0, dtype)))(x))
     bounds, shared = jax.jit(
-        taylor_bounds(forward, 2, composition_algorithm="generic", batched=True, interval_representation="endpoints")
+        taylor_bounds(
+            forward,
+            2,
+            composition_algorithm="generic",
+            batched=True,
+            interval_representation="endpoints",
+        )
     )(centers, trust_region_size=dtype(0.25))
     from jnp_bounds import interval_arithmetic as ia
 
@@ -877,12 +897,11 @@ def test_degree_zero_query_value_stays_mapped_through_nested_call(dtype):
 
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("optimize", [False, True])
-def test_interpreter_observes_actual_fused_operation(dtype, optimize, monkeypatch):
-    """A hook observes one source span when fused, or original steps if disabled."""
+def test_interpreter_traces_each_operation_and_range(dtype, optimize):
+    """Tracing exposes the intermediate result even with optimization enabled."""
     from dataclasses import replace
 
     from jnp_bounds import tracing
-    from jnp_bounds.compiler import clusters
     from jnp_bounds.interpreter import Value, evaluate
 
     point = jnp.asarray([2.0], dtype)
@@ -892,26 +911,19 @@ def test_interpreter_observes_actual_fused_operation(dtype, optimize, monkeypatc
         optimize=optimize,
     )
     graph = tracing.plan(jax.make_jaxpr(lambda x: (x + 1) + 2)(point), context.registry)
-    fused_operation = tracing.Operation(
-        tuple(graph.closed.jaxpr.eqns),
-        tuple(graph.closed.jaxpr.invars),
-        tuple(graph.closed.jaxpr.outvars),
-    )
-    fusion = clusters.Fusion(
-        fused_operation,
-        len(graph.operations),
-        lambda values, need_range: (
-            ie.constant_intermediate_enclosure(values[0].intermediate.constant_value() + 3, dim=1),
-        ),
-    )
-    monkeypatch.setattr(clusters, "candidates", lambda *args: {0: (fusion,)})
     outputs = evaluate(graph, (Value(ie.constant_intermediate_enclosure(point, dim=1)),), context)
     np.testing.assert_array_equal(outputs[0].intermediate.constant_value(), point + 3)
-    assert len(events) == (1 if optimize else 2)
-    assert len(events[0][0].eqns) == (2 if optimize else 1)
-    assert events[0][0].outvars == (
-        fused_operation.outvars if optimize else graph.operations[0].outvars
-    )
+    assert len(events) == 2
+    for operation, event, (before, after) in zip(
+        graph.operations, events, ((0, 1), (1, 3)), strict=True
+    ):
+        observed, inputs, (result,), region = event
+        assert observed is operation and region is context.region
+        np.testing.assert_array_equal(inputs[0].constant_value(), point + before)
+        np.testing.assert_array_equal(result.constant_value(), point + after)
+        assert isinstance(result.value_range, Interval)
+        np.testing.assert_array_equal(result.value_range.lower, point + after)
+        np.testing.assert_array_equal(result.value_range.upper, point + after)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -926,7 +938,9 @@ def test_exp_of_multiterm_dot_contains_native_and_reuses_eager_trace(dtype):
         lhs, rhs = (1 + x) * rows, x * signs
         return jnp.exp(jax.lax.dot_general(lhs, rhs, (((1, 2), (0, 1)), ((), ()))))
 
-    build = taylor_bounds(forward, 1, composition_algorithm="generic", interval_representation="endpoints")
+    build = taylor_bounds(
+        forward, 1, composition_algorithm="generic", interval_representation="endpoints"
+    )
     x0 = jnp.zeros(1, dtype)
     bound = build(x0, trust_region_size=dtype(0.5))
     for point in (jnp.array([0.25], dtype), jnp.array([-0.25], dtype)):
@@ -948,14 +962,12 @@ def test_empty_dot_returns_exact_zero(dtype):
         empty = x[:0]
         return empty @ empty
 
-    bound = taylor_bounds(forward, 2, composition_algorithm="generic", interval_representation="endpoints")(
-        jnp.array([1.0], dtype), trust_region_size=dtype(0.5)
-    )
+    bound = taylor_bounds(
+        forward, 2, composition_algorithm="generic", interval_representation="endpoints"
+    )(jnp.array([1.0], dtype), trust_region_size=dtype(0.5))
     poly = bound.polynomial_enclosure
     assert poly.num_coeffs == poly.num_real_coeffs == 1
     np.testing.assert_array_equal(poly.real_coeffs, [0.0])
-
-
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)

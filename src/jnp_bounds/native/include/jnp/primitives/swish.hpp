@@ -34,15 +34,23 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE constexpr SwishTurns<T> swish_turns()
         return {
             {0x1.331e23ad9de11p+1, 0x1.331e23ad9de10p+1, 0x1.331e23ad9de12p+1,
              -0x1.98f11d6cef0bep-4, 0x1.198f11d6cef2cp+0},
-            {{-0x1.331e23ad9de12p+1, -0x1.331e23ad9de10p+1, -0x1.98f11d6cef0bep-4, -0x1.98f11d6cef058p-4},
-             {0x1.331e23ad9de10p+1, 0x1.331e23ad9de12p+1, 0x1.198f11d6ceee6p+0, 0x1.198f11d6cef2cp+0}},
-            {{-0x1.b7c9a33ebea65p+1, -0x1.b7c9a33ebea63p+1, -0x1.2e670d34ab0f2p-6, -0x1.2e670d34ab0a6p-6},
+            {{-0x1.331e23ad9de12p+1, -0x1.331e23ad9de10p+1, -0x1.98f11d6cef0bep-4,
+              -0x1.98f11d6cef058p-4},
+             {0x1.331e23ad9de10p+1, 0x1.331e23ad9de12p+1, 0x1.198f11d6ceee6p+0,
+              0x1.198f11d6cef2cp+0}},
+            {{-0x1.b7c9a33ebea65p+1, -0x1.b7c9a33ebea63p+1, -0x1.2e670d34ab0f2p-6,
+              -0x1.2e670d34ab0a6p-6},
              {-0x1p-1074, 0x1p-1074, 0x1.fffffffffffc0p-3, 0x1.0000000000020p-2},
-             {0x1.b7c9a33ebea63p+1, 0x1.b7c9a33ebea65p+1, -0x1.2e670d34ab0f2p-6, -0x1.2e670d34ab0a6p-6}},
-            {{-0x1.1b78967fcc118p+2, -0x1.1b78967fcc116p+2, -0x1.2ed3965bf5e86p-9, -0x1.2ed3965bf5e3ap-9},
-             {-0x1.082e6a534935fp+0, -0x1.082e6a534935dp+0, 0x1.a4c53f3dbf400p-5, 0x1.a4c53f3dbf46ap-5},
-             {0x1.082e6a534935dp+0, 0x1.082e6a534935fp+0, -0x1.a4c53f3dbf46ap-5, -0x1.a4c53f3dbf400p-5},
-             {0x1.1b78967fcc116p+2, 0x1.1b78967fcc118p+2, 0x1.2ed3965bf5e3ap-9, 0x1.2ed3965bf5e86p-9}},
+             {0x1.b7c9a33ebea63p+1, 0x1.b7c9a33ebea65p+1, -0x1.2e670d34ab0f2p-6,
+              -0x1.2e670d34ab0a6p-6}},
+            {{-0x1.1b78967fcc118p+2, -0x1.1b78967fcc116p+2, -0x1.2ed3965bf5e86p-9,
+              -0x1.2ed3965bf5e3ap-9},
+             {-0x1.082e6a534935fp+0, -0x1.082e6a534935dp+0, 0x1.a4c53f3dbf400p-5,
+              0x1.a4c53f3dbf46ap-5},
+             {0x1.082e6a534935dp+0, 0x1.082e6a534935fp+0, -0x1.a4c53f3dbf46ap-5,
+              -0x1.a4c53f3dbf400p-5},
+             {0x1.1b78967fcc116p+2, 0x1.1b78967fcc118p+2, 0x1.2ed3965bf5e3ap-9,
+              0x1.2ed3965bf5e86p-9}},
             {-0x1.474973c84120dp+0, -0x1.474973c84120bp+0},
         };
     }
@@ -77,9 +85,7 @@ template <Scalar T> struct SwishContact {
         return {value - pad, value + pad};
     }
 
-    JNP_HD JNP_FORCEINLINE static T centered_gate(T c) {
-        return math::tanh(c / T(2)) / T(2);
-    }
+    JNP_HD JNP_FORCEINLINE static T centered_gate(T c) { return math::tanh(c / T(2)) / T(2); }
 
     JNP_HD JNP_FORCEINLINE static T product(T z) {
         if constexpr (same_as<T, float>) {
@@ -151,9 +157,10 @@ struct SwishGate {
     }
     JNP_HD JNP_FORCEINLINE static float ratio(State p, float d) {
         float A = math::fma(-d, math::exp_coth_series<true>(d * d), 0.5f - p.sigmoid);
-        return math::fast_div(p.sigmoid_derivative * math::fma(p.c, A, float(1)), math::fma(-d, A, float(1)));
+        return math::fast_div(p.sigmoid_derivative * math::fma(p.c, A, float(1)),
+                              math::fma(-d, A, float(1)));
     }
-    JNP_HD JNP_FORCEINLINE static float at_coefficient(State p, float t) {
+    JNP_HD JNP_NOINLINE static float at_coefficient(State p, float t) {
         float h = math::fma(p.a, t, p.s), d = t * h;
         if (near_center(p, d)) {
             return math::fma(h * h, ratio(p, d), p.a * comp::gate::fprime(p));
@@ -161,14 +168,16 @@ struct SwishGate {
         float y = math::fma(t, h, p.c);
         if (p.c > 0 && y < 0) {
             float rem = math::fma(y, gate(y), -p.c * p.sigmoid);
-            return math::fast_div(math::fast_div(math::fma(-t, p.s * comp::gate::fprime(p), rem), t), t);
+            return math::fast_div(
+                math::fast_div(math::fma(-t, p.s * comp::gate::fprime(p), rem), t), t);
         }
         float dy = y * tailgate(y, p.base) - p.tail_value;
         return p.a * p.base + math::fast_div(math::fast_div(dy, t) - p.tail_slope * p.s, t);
     }
     // With F(t)=SiLU(q(t)), N=t*F'-2*(F-F(0))+t*F'(0)=t^3 R'.
-    JNP_HD JNP_FORCEINLINE static float at_first_derivative(State p, float t) {
-        float h = math::fma(p.a, t, p.s), d = t * h, v = math::fma(p.a, t, h), y = math::fma(t, h, p.c);
+    JNP_HD JNP_NOINLINE static float at_first_derivative(State p, float t) {
+        float h = math::fma(p.a, t, p.s), d = t * h, v = math::fma(p.a, t, h),
+              y = math::fma(t, h, p.c);
         if (near_center(p, d)) {
             // R' times K^2 / sigmoid'(c), with j = (d*C)'.
             float C = math::exp_coth_series<true>(d * d), A = math::fma(-d, C, 0.5f - p.sigmoid),
@@ -176,11 +185,13 @@ struct SwishGate {
             float j = math::fma(-d * d, C * C, math::fma(-2.f, C, .25f));
             return h * math::fma(B, math::fma(p.s * h, A, 2 * p.a), -h * v * y * j);
         }
-        float e = math::exp(-math::fabs(y)), gd = math::fast_div(e, (1 + e) * (1 + e)), z = tailgate(y, p.base);
+        float e = math::exp(-math::fabs(y)), gd = math::fast_div(e, (1 + e) * (1 + e)),
+              z = tailgate(y, p.base);
         float dy = y * z - p.tail_value, slope = z + y * gd;
-        return math::copysign(float(1), t) * math::fma(t, math::fma(v, slope, p.tail_slope * p.s), -2 * dy);
+        return math::copysign(float(1), t) *
+               math::fma(t, math::fma(v, slope, p.tail_slope * p.s), -2 * dy);
     }
-    JNP_HD JNP_FORCEINLINE static float at_numerator_derivative(State p, float t) {
+    JNP_HD JNP_NOINLINE static float at_numerator_derivative(State p, float t) {
         float h = math::fma(p.a, t, p.s), d = t * h, y = math::fma(t, h, p.c);
         if (near_center(p, d)) {
             // Reverse the divided difference of SiLU' about y and clear its
@@ -191,15 +202,17 @@ struct SwishGate {
             float M = math::fma(d * d, C, float(1)), w = 1 - 2 * p.sigmoid;
             float W = math::fma(w, M, -d / 2), J = (M + d / 2) * (M - d / 2);
             float Ar = math::fma(d, math::fma(C, M, -.25f), w / 2);
-            float second = math::fma(math::fma(y, W, K), Ar, K * math::fma(-p.c, p.sigmoid_derivative, W));
+            float second =
+                math::fma(math::fma(y, W, K), Ar, K * math::fma(-p.c, p.sigmoid_derivative, W));
             return math::fma(p.s * h * h, second,
-                        p.a * math::fma(4 * p.a, t, 3 * p.s) * math::fma(y, W, 2 * K) * J);
+                             p.a * math::fma(4 * p.a, t, 3 * p.s) * math::fma(y, W, 2 * K) * J);
         }
-        float v = math::fma(p.a, t, h), e = math::exp(-math::fabs(y)), gd = math::fast_div(e, (1 + e) * (1 + e));
+        float v = math::fma(p.a, t, h), e = math::exp(-math::fabs(y)),
+              gd = math::fast_div(e, (1 + e) * (1 + e));
         float slope = tailgate(y, p.base) + y * gd;
         return math::fma(t * v * v, gd * (2 - y * math::tanh(y / 2)), p.s * (p.tail_slope - slope));
     }
-    JNP_HD JNP_FORCEINLINE static float level(State p, float y) {
+    JNP_HD JNP_NOINLINE static float level(State p, float y) {
         const float e = math::exp(-math::fabs(y));
         const float inv = math::fast_div(1.0f, 1 + e);
         const float w = math::copysign((1 - e) * inv, y);
@@ -207,7 +220,8 @@ struct SwishGate {
         // Divide the third derivative and curvature by the strictly positive gate
         // derivative.
         float g = 2 - y * w;
-        return math::fma(math::fma(4 * p.a, y - p.c, p.s * p.s), -w * g - w - 2 * y * d, 6 * p.a * g);
+        return math::fma(math::fma(4 * p.a, y - p.c, p.s * p.s), -w * g - w - 2 * y * d,
+                         6 * p.a * g);
     }
     JNP_HD JNP_FORCEINLINE static float centered_residual(State p, float x) {
         if (x < 0.125f) {
@@ -217,10 +231,11 @@ struct SwishGate {
                    math::fast_div(4 * math::fabs(p.a), p.s * p.s);
         }
         return -math::expm1(-2 * x) -
-               2 * x * math::exp(-x) * math::sqrt(1 + math::fast_div(4 * x * math::fabs(p.a), p.s * p.s));
+               2 * x * math::exp(-x) *
+                   math::sqrt(1 + math::fast_div(4 * x * math::fabs(p.a), p.s * p.s));
     }
     JNP_HD JNP_FORCEINLINE static float constant_coefficient(State p, float t, float h, float,
-                                                              float d, float difference) {
+                                                             float d, float difference) {
         const float slope = comp::gate::fprime(p);
         return math::fast_div(math::fma(h, math::fma(d, difference, slope), -p.s * slope), t);
     }
@@ -289,8 +304,7 @@ template <Scalar T> struct Swish {
         return rules::even_quadratic<detail::SwishContact<T>>(c, dom, jet);
     }
 
-    template <int Deg>
-    JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {
+    template <int Deg> JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {
         constexpr auto turns = detail::swish_turns<T>();
         const auto ratio_fn = [](T center, T x) { return ratio<Deg>(center, x); };
         if constexpr (Deg == 1) {
@@ -329,6 +343,7 @@ template <Scalar T> struct Swish {
     }
 };
 
-using SwishSharp = comp::gate::SharpGate<Swish<float>, detail::SwishGate>;
+using SwishSharp =
+    comp::SharpQuadraticSearch<Swish<float>, comp::gate::GateSearch<detail::SwishGate>::compose>;
 
 } // namespace jnp::prim

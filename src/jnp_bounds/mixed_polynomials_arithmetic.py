@@ -108,9 +108,7 @@ def add_real_coeffs_only(
     else:
         higher, lower = (real_a, real_b) if degree_a > degree_b else (real_b, real_a)
         new_real_coeffs = _add_real_prefix(higher, lower)
-    return MixedIntervalPolynomial(
-        new_real_coeffs, new_intv_coeffs, dim=dim, basis=poly_a.basis
-    )
+    return MixedIntervalPolynomial(new_real_coeffs, new_intv_coeffs, dim=dim, basis=poly_a.basis)
 
 
 @jax.jit
@@ -213,9 +211,7 @@ def add(
                     lower_degree_poly[idx_to_add_at],
                 )
 
-    return MixedIntervalPolynomial(
-        new_real_coeffs, new_intv_coeffs, dim=dim, basis=poly_a.basis
-    )
+    return MixedIntervalPolynomial(new_real_coeffs, new_intv_coeffs, dim=dim, basis=poly_a.basis)
 
 
 def scalar_multiply(
@@ -283,7 +279,7 @@ def matmul_by_point(
     if prepared:
         top = poly.top
         num_top = jax.tree.leaves(top)[0].shape[0]
-        backend = interval_arithmetic.get_interval_backend(poly.representation)
+        backend = interval_arithmetic.get_matmul_backend(poly.representation)
         basis = "monomial"
     else:
         top = poly.interval_coeffs

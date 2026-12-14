@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "src/jnp_bounds/native"
 NATIVE_INCLUDE = NATIVE / "include"
 FFI_SOURCE = NATIVE / "ffi/jnp_ffi.cpp"
-HOST_WARNINGS = "-Wall -Wextra -Werror -Wpedantic -Wshadow".split()
+HOST_WARNINGS = ["-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Wshadow"]
 HEADER_WARNINGS = [
     *HOST_WARNINGS,
     "-Wdouble-promotion",
@@ -29,17 +29,12 @@ static_assert(jnp::FastDiv32::make(8).div(0xffffffffu) == 0xffffffffu / 8);
 static_assert(jnp::FastDiv32::make(7).div(0xffffffffu) == 0xffffffffu / 7);
 static_assert(jnp::FastDiv32::make(0x80000001u).div(0xffffffffu) == 1);
 
-JNP_HD float native_identity(float value) { return value; }
-
 JNP_HD void native_body(const jnp::LaunchArgs& args, jnp::i64 lane) {
     const auto coords = args.decode_lane(lane);
     const auto* in = args.input_ptr<float>(0, args.input_vmap_offset(0, coords));
     auto* out = args.output_ptr<float>(0, args.output_vmap_offset(0, coords));
     const auto bits = jnp::bit_cast<jnp::u32>(in[coords.tid]);
-    const auto value = jnp::bit_cast<float>(bits);
-    const auto forced = jnp::Dispatch<jnp::Inline::Force, native_identity>::call(value);
-    const auto automatic = jnp::Dispatch<jnp::Inline::Auto, native_identity>::call(forced);
-    out[coords.tid] = jnp::Dispatch<jnp::Inline::No, native_identity>::call(automatic);
+    out[coords.tid] = jnp::bit_cast<float>(bits);
 }
 
 JNP_DEFINE_KERNEL(native_body)
@@ -99,10 +94,15 @@ def main() -> None:
         nvcc = shutil.which("nvcc", path=str(Path(sys.executable).parent)) or shutil.which("nvcc")
         if not nvcc:
             parser.error("typecheck requires nvcc in the Python bin directory or on PATH")
-        cuda_flags = (
-            "-x cu -arch=compute_90 -ptx --keep-device-functions "
-            "-Werror=all-warnings -Xcompiler=-Werror"
-        ).split()
+        cuda_flags = [
+            "-x",
+            "cu",
+            "-arch=compute_90",
+            "-ptx",
+            "--keep-device-functions",
+            "-Werror=all-warnings",
+            "-Xcompiler=-Werror",
+        ]
         cuda = [nvcc, "-ccbin", clang, *cuda_flags]
         subprocess.run(
             [*cuda, "-std=c++23", *native_includes, native_source, "-o", os.devnull], check=True

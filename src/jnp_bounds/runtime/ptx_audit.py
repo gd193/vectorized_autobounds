@@ -268,7 +268,11 @@ def _parse_sass(text: str, line_info: str = "") -> SassStats:
 
     if peak_src is None and peak_location is not None:
         peak_src = next(
-            (source for location, source, *_ in _sass_instructions(line_info) if location == peak_location),
+            (
+                source
+                for location, source, *_ in _sass_instructions(line_info)
+                if location == peak_location
+            ),
             None,
         )
     total_bytes = bytes_ld + bytes_st

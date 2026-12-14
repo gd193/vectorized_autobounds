@@ -17,16 +17,16 @@ from jax.core import ShapedArray
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
-from jnp_bounds.primitives import bindings, dispatch
+from jnp_bounds.primitives import bindings, dispatch, registry
 from jnp_bounds.primitives.composition import (
     supports_coefficient_layout,
     working_coefficient_layout,
 )
+from jnp_bounds.runtime.layout import get_dot_boundary, permutation
 from jnp_bounds.tracing import Graph, Operation
 from jnp_bounds.types import IntermediateEnclosure, IntervalRep, MixedIntervalPolynomial
 
-from .dot_boundary import get_dot_boundary
-from .emit import launch_cluster, permutation
+from .emit import launch_cluster
 from .ir import (
     AddConstOp,
     AddOp,
@@ -130,7 +130,7 @@ def _bind_cluster(
     dot_weight: Atom | None,
     context: Context,
     values: tuple[Value, ...],
-    need_ranges: tuple[bool, ...],
+    return_value_ranges: tuple[bool, ...],
 ) -> tuple[IntermediateEnclosure, ...] | None:
     dim, degree = context.arithmetic.dim, context.arithmetic.selection.degree
     aval = cast(ShapedArray, span[0].outvars[0].aval)
@@ -239,7 +239,7 @@ def _bind_cluster(
                 return None
             heavy = target.heavy_registers
             compositions += 1
-            op = ComposeOp(src, target, src if ranges[src] else None)
+            op = ComposeOp(src, target, ranges[src])
             has_range = True
         else:
             structural = _structural(operation)
@@ -292,7 +292,7 @@ def _bind_cluster(
     if dot is not None:
         assert dot_weight is not None
         epilogue = dot_epilogue(dot, outputs[-1], values[ext[id(dot_weight)]], features, dtype)
-        if epilogue is None or (need_ranges[-1] and not ranges[registers[id(outputs[-1])]]):
+        if epilogue is None or (return_value_ranges[-1] and not ranges[registers[id(outputs[-1])]]):
             return None
     epilogues = (None,) * (len(outputs) - 1) + (epilogue,)
     cluster_outputs = tuple(
@@ -305,7 +305,7 @@ def _bind_cluster(
             if item is not None and boundary.packed
             else 0,
         )
-        for var, item, want in zip(outputs, epilogues, need_ranges, strict=True)
+        for var, item, want in zip(outputs, epilogues, return_value_ranges, strict=True)
         for node in (registers[id(var)],)
     )
     ir = ClusterIR(dim, degree, dtype, tuple(inputs), tuple(params), tuple(ops), cluster_outputs)
@@ -342,23 +342,22 @@ def extract_cluster(
     ready: set[jex.core.Var],
     context: Context,
     *,
-    stop_limit: int | None = None,
+    limit: int,
 ) -> Fusion | None:
     """Find the longest structurally eligible span; bind runtime metadata on apply."""
 
-    if not context.optimize or context.trace_hook is not None:
-        return None
-    if not (1 <= context.arithmetic.dim <= 3 and 1 <= context.arithmetic.selection.degree <= 3):
-        return None
     if len(operations[start].outvars) != 1:
         return None
     aval = operations[start].outvars[0].aval
     if not isinstance(aval, ShapedArray):
         return None
     dtype = aval.dtype
-    if dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+    try:
+        registry.validate_signature(
+            context.arithmetic.dim, context.arithmetic.selection.degree, dtype
+        )
+    except TypeError, ValueError, NotImplementedError:
         return None
-    limit = min(len(operations), stop_limit if stop_limit is not None else len(operations))
     external: dict[int, Atom] = {}
     produced: set[jex.core.Var] = set()
     internal_uses: Counter[jex.core.Var] = Counter()
@@ -449,7 +448,7 @@ def candidates(
         options = []
         limit = min(len(operations), start + MAX_CLUSTER_OPS + 1)
         while limit - start >= 2:
-            fusion = extract_cluster(operations, start, uses, ready, context, stop_limit=limit)
+            fusion = extract_cluster(operations, start, uses, ready, context, limit=limit)
             if fusion is None:
                 break
             options.append(fusion)

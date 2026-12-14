@@ -23,7 +23,7 @@ import pytest
 # before any jax computation; conftest GPU pin still applies.
 jax.config.update("jax_enable_x64", True)
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
+from jnp_bounds.types import Interval, MidpointRadius
 from tests._helpers import assert_close, assert_dtype
 
 
@@ -45,6 +45,36 @@ def _exact_interval_endpoints(value):
 # Dtype matrix for parametrize widening. Both fp32 and fp64 must hit the
 # same code paths; fp64 is just a wider dtype, not a different algorithm.
 _DTYPES = [jnp.float32, jnp.float64]
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("terms", [1, 2, 3])
+@pytest.mark.parametrize("backend", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
+def test_sum_window_exact_stored_endpoints(dtype, representation, terms, backend):
+    """Half-ULP ties in both directions and cancellation in overlapping windows."""
+    half = jnp.finfo(dtype).eps / 2
+    try:
+        device = jax.local_devices(backend=backend)[0]
+    except IndexError, RuntimeError, ValueError:
+        if backend == "cpu":
+            raise
+        pytest.skip("CUDA device required")
+    x = jnp.array([1, half, -1, -half, 1, 0.25, 0, 0], dtype, device=device)
+    value = ia.from_endpoints(x, x.at[5:].set(0.5), like=representation)
+
+    def window(v):
+        return jax.lax.reduce_window(v, 0.0, jax.lax.add, (terms,), (1,), "VALID")
+
+    result = jax.jit(lambda v: ia.sum_window(v, window, terms))(value)
+    lo, hi = _exact_interval_endpoints(value)
+    lower, upper = _exact_interval_endpoints(result)
+    for i, (left, right) in enumerate(zip(lower, upper, strict=True)):
+        assert left <= sum(lo[i : i + terms]) <= sum(hi[i : i + terms]) <= right
+    if terms == 2 and representation is Interval:
+        assert lower[-1] == 0
+    if terms == 1:
+        np.testing.assert_array_equal(lower, lo)
+        np.testing.assert_array_equal(upper, hi)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -1034,7 +1064,9 @@ def test_sum_multi_axis_tuple(representation):
 def test_arbitrary_product_bilinear_outer_product(representation):
     """Independent free axes need no broadcasting between operands."""
     a = ia.from_endpoints(jnp.array([-1.0, 2.0]), jnp.array([3.0, 4.0]), like=representation)
-    b = ia.from_endpoints(jnp.array([-2.0, 0.0, 1.0]), jnp.array([-1.0, 3.0, 2.0]), like=representation)
+    b = ia.from_endpoints(
+        jnp.array([-2.0, 0.0, 1.0]), jnp.array([-1.0, 3.0, 2.0]), like=representation
+    )
     result = ia.arbitrary_product_bilinear(a, b, jnp.outer)
     lower, upper = ia.endpoints(result)
     for x in ia.endpoints(a):
@@ -1216,9 +1248,7 @@ def _assert_midrad_product_hull(a, b, result):
     product/shift errors are each at most one ulp of R or |ma mb|, so the
     radius excess is bounded by 10 u (R + |ma mb|).
     """
-    (am, ar), (bm, br) = (
-        (F(float(x.midpoint)), F(float(x.radius))) for x in (a, b)
-    )
+    (am, ar), (bm, br) = ((F(float(x.midpoint)), F(float(x.radius))) for x in (a, b))
     p, q, t = abs(am) * br, abs(bm) * ar, ar * br
     hull_radius = p + q + t - min(p, q, t)
     corners = [(am + i * ar) * (bm + j * br) for i in (-1, 1) for j in (-1, 1)]
@@ -1238,7 +1268,7 @@ def _assert_rump_hull(a, b, result, exact_lower, exact_upper, *, n_ulp):
     count = am.shape[-1] + 1
     gamma = count * u / (1 - count * u)
     correction = am.dtype.type(float(gamma)) * (np.abs(am) @ np.abs(bm))
-    scale = am.dtype.type(float(1 / ((1 - gamma) * (1 - u)**2)))
+    scale = am.dtype.type(float(1 / ((1 - gamma) * (1 - u) ** 2)))
     assert np.all(np.asarray(result.radius) >= rump_radius)
     assert_close(2 * result.radius, 2 * scale * (rump_radius + correction), n_ulp=n_ulp)
     np.testing.assert_array_equal(result.midpoint, am @ bm)

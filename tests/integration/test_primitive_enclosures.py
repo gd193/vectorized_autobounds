@@ -82,7 +82,7 @@ def scalar_executions(cases=GROUPS):
 def _device(backend):
     try:
         devices = jax.local_devices(backend=backend)
-    except (RuntimeError, ValueError):
+    except RuntimeError, ValueError:
         if backend == "cpu":
             raise
         pytest.skip("CUDA device required")
@@ -117,9 +117,7 @@ def scalar_batch(groups):
     region = ia.from_endpoints(
         jnp.asarray(lower), jnp.asarray(upper), like=REPRESENTATIONS[representation]
     )
-    enclosure = jax.jit(partial(_scalar_enclosure, primitive, degree))(
-        jnp.asarray(centers), region
-    )
+    enclosure = jax.jit(partial(_scalar_enclosure, primitive, degree))(jnp.asarray(centers), region)
     top = enclosure.interval_coeffs
     assert type(top) is REPRESENTATIONS[representation]
     fixed = np.asarray(enclosure.real_coeffs).T
@@ -546,11 +544,13 @@ def test_invalid_domain_lanes_are_nan(case, dtype, degree, representation):
             (jnp.float32, 2, MidpointRadius, name, True),
             (jnp.float64, 2, Interval, name, True),
         )
-    ] + [
+    ]
+    + [
         pytest.param(jnp.float64, 1, None, name, True, id=f"{name}-float64-1-clipped")
         for name in _COMPOSITION["sharp_scalar"]
         if name != "softplus"
-    ] + [
+    ]
+    + [
         pytest.param(
             jnp.float32, 1, storage, name, storage is not None, id=f"{name}-float32-1-{label}"
         )
@@ -617,7 +617,9 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, storage, supplied
     actual = None
     if supplied:
         radius = jnp.linspace(*profile.get("clip_radii", (0.2, 0.4)), len(states), dtype=dtype)
-        actual = ia.from_endpoints(data[:, 0] - radius, data[:, 0] + radius, like=storage or Interval)
+        actual = ia.from_endpoints(
+            data[:, 0] - radius, data[:, 0] + radius, like=storage or Interval
+        )
     linear_host = np.asarray(linear)
     al_host, ah_host = map(np.asarray, ia.endpoints(inner.interval_coeffs))
     admitted = (
@@ -691,7 +693,8 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, storage, supplied
                                 # the reference argument outside the domain at sqrt(0).
                                 v = min(yu - c, max(yl - c, v))
                             if (
-                                dim > 1 and admitted is not None
+                                dim > 1
+                                and admitted is not None
                                 and not admitted[0][i] <= c + v <= admitted[1][i]
                             ):
                                 continue
@@ -709,7 +712,9 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, storage, supplied
                                     if z * (g + lo_a * z) <= v <= z * (g + hi_a * z):
                                         lows.append(low)
                                         highs.append(high)
-                                        truths.append((spec.difference(c, c + v) - slope * g * z) / z**2)
+                                        truths.append(
+                                            (spec.difference(c, c + v) - slope * g * z) / z**2
+                                        )
             try:
                 # Check the whole region before raising: one earlier <=4-ULP
                 # miss cannot hide a larger miss later in the batch.
@@ -812,8 +817,12 @@ def test_sharp_quadratic_contacts(backend, provider, clipped):
         inner = MixedIntervalPolynomial(jnp.stack([c, s]), Interval(al[None], au[None]), dim=1)
         radius = jnp.ones(1, jnp.float32)
         out, _ = compose_enclosure(
-            name, inner, Interval(-radius, radius), Interval(yl, yu) if clipped else None,
-            degree=2, provider=provider,
+            name,
+            inner,
+            Interval(-radius, radius),
+            Interval(yl, yu) if clipped else None,
+            degree=2,
+            provider=provider,
         )
         assert isinstance(out, MixedIntervalPolynomial)
         check = ContainmentCheck(dtype=np.float32, ulp_tolerance=4)

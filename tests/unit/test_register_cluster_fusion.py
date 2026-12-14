@@ -4,6 +4,7 @@ import ast
 import re
 import shutil
 import sys
+from functools import partial
 from itertools import product
 from pathlib import Path
 from typing import Literal
@@ -16,13 +17,13 @@ from mpmath import mp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.autobounds import TaylorBounds, taylor_bounds
-from jnp_bounds.compiler.dot_boundary import (
-    DotBoundarySpec,
-    get_dot_boundary,
-)
 from jnp_bounds.polynomial_layout import quadratic_layout
 from jnp_bounds.primitives import registry
 from jnp_bounds.runtime import KernelSpec, assert_fp32_clean, audit_ptx, compile_cuda_ptx, ffi
+from jnp_bounds.runtime.layout import (
+    DotBoundarySpec,
+    get_dot_boundary,
+)
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from tests._containment import ContainmentCheck
 from tests._polynomial_references import exact_range
@@ -45,7 +46,7 @@ _MATRIX_VECTOR_AXES = (((1,), (0,)), ((), ()))
 def _device(backend: Platform) -> jax.Device:
     try:
         return jax.local_devices(backend=backend)[0]
-    except (IndexError, RuntimeError, ValueError):
+    except IndexError, RuntimeError, ValueError:
         if backend == "cpu":
             raise
         pytest.skip("CUDA device required")
@@ -199,9 +200,7 @@ def test_cluster_emits_distinct_power_configurations(cpu_device, monkeypatch) ->
     center = _center(1)
     actual = _builder(_powers)(center)
     (kernel,) = calls
-    configs = re.findall(
-        r"(?:(?:namespace\s+(\w+)\s*\{)\s*)?struct\s+(PowCfg\w*)\b", kernel.source
-    )
+    configs = re.findall(r"(?:(?:namespace\s+(\w+)\s*\{)\s*)?struct\s+(PowCfg\w*)\b", kernel.source)
     assert len(configs) == len(set(configs)) == 2, configs
     _assert_same_polynomial(actual, _builder(_powers, optimize=False)(center))
 
@@ -339,18 +338,16 @@ def test_elementwise_cluster_equivalence_and_containment(
 ) -> None:
     with jax.enable_x64(True), jax.default_device(_device(backend)):
         center = _center(dim, dtype, batch=4 if batched else None)
-        opts = dict(batched=batched, representation=representation)
+        builder = partial(_builder, forward, batched=batched, representation=representation)
         calls = _record_launches(monkeypatch, execute=True)
-        fused = _builder(forward, **opts)(center)
+        fused = builder()(center)
         (kernel,) = calls
         assert kernel.name == "register_cluster"
-        unfused = _builder(forward, optimize=False, **opts)(center)
+        unfused = builder(optimize=False)(center)
         _assert_same_polynomial(fused, unfused)
         check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
         for label, bound in (("unfused", unfused), ("fused", fused)):
-            _check_sampled_containment(
-                forward, bound, check, f"{label} {backend} {representation}"
-            )
+            _check_sampled_containment(forward, bound, check, f"{label} {backend} {representation}")
         check.finish()
 
 
@@ -362,12 +359,12 @@ def test_prepared_residual_mlp_equivalence_and_containment(
     with jax.default_device(_device(backend)), jax.default_matmul_precision("highest"):
         center = _center(3, batch=4)
         forward = _residual_mlp(np.float32)
-        opts = dict(batched=True, representation=representation)
+        builder = partial(_builder, forward, batched=True, representation=representation)
         calls = _record_launches(monkeypatch, execute=True)
-        fused = _builder(forward, **opts)(center)
+        fused = builder()(center)
         (kernel,) = calls
         assert "::store_prepared(" in kernel.source
-        unfused = _builder(forward, optimize=False, **opts)(center)
+        unfused = builder(optimize=False)(center)
         a, b = fused.polynomial_enclosure, unfused.polynomial_enclosure
         assert type(a.interval_coeffs) is type(b.interval_coeffs)
         assert a.degree == b.degree == 2

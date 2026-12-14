@@ -10,17 +10,25 @@ import jax.numpy as jnp
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
 from jnp_bounds.primitives.composition import CompositionPlan, working_coefficient_layout
-from jnp_bounds.runtime.compose import (
-    Addressing,
+from jnp_bounds.runtime.ffi import (
+    MAX_INPUTS,
+    MAX_OUTPUTS,
+    MAX_SCALARS,
+    KernelSpec,
+    invoke_kernel,
+    traced_platform,
+)
+from jnp_bounds.runtime.layout import (
+    ENDPOINT_COMPONENTS,
     Representation,
     cpp_type,
+    get_dot_boundary,
     interval_components,
+    permutation,
     range_addressing,
     region_storage,
     storage_representation,
-    traced_platform,
 )
-from jnp_bounds.runtime.ffi import MAX_INPUTS, MAX_OUTPUTS, MAX_SCALARS, KernelSpec, invoke_kernel
 from jnp_bounds.runtime.stages import (
     coefficient_buffers,
     coefficient_reader,
@@ -30,7 +38,6 @@ from jnp_bounds.runtime.stages import (
 )
 from jnp_bounds.types import IntermediateEnclosure, IntervalRep, MixedIntervalPolynomial
 
-from .dot_boundary import ENDPOINT_COMPONENTS, get_dot_boundary
 from .ir import (
     AddConstOp,
     AddOp,
@@ -39,22 +46,11 @@ from .ir import (
     MulConstOp,
     MulOp,
     NegOp,
-    ParameterLayout,
     SubOp,
     composition_ir,
 )
 
 type RangeLayout = int | Literal["direct", "query"] | None
-
-
-def permutation(contraction: ia.ContractionSpec, queries: tuple[int, ...]) -> Addressing:
-    shape = contraction.data_shape
-    order = contraction.remaining_axes + contraction.axes
-    if order == tuple(range(len(shape))):
-        return ()
-    # Retain the query axis even for one query so changing batch size reuses the kernel.
-    leading = ((prod(shape), prod(queries)),) if queries else ()
-    return leading + tuple((prod(shape[axis + 1 :]), shape[axis]) for axis in order)
 
 
 def emit_cluster_kernel(
@@ -174,11 +170,7 @@ def _emit_cluster_kernel(key: tuple, range_axes: tuple[RangeLayout, ...], wide: 
                         (f"namespace {scope} {{", code, f"using Primitive = {config_prim};", "}")
                     )
                 prim = configs[config]
-            supplied = (
-                read_range[op.range_src]
-                if op.range_src is not None
-                else "Interval<T>::unconstrained()"
-            )
+            supplied = read_range[op.src] if op.supplied_range else "Interval<T>::unconstrained()"
             body.extend(
                 (
                     f"const auto composed_{i} = {target.algo_cpp}::template compose<{prim}>"
@@ -227,7 +219,7 @@ def _emit_cluster_kernel(key: tuple, range_axes: tuple[RangeLayout, ...], wide: 
     # Keep the decoded input coordinates out of the register math's live set.
     body.append("const auto out_lane = args.decode_lane(index);")
     slot = 0
-    for i, (node, representation, want_range, size, axes) in enumerate(outputs):
+    for i, (node, representation, return_value_range, size, axes) in enumerate(outputs):
         boundary = get_dot_boundary(representation)
         alias = f"Writer{i}"
         body.append(
@@ -249,7 +241,7 @@ def _emit_cluster_kernel(key: tuple, range_axes: tuple[RangeLayout, ...], wide: 
                 prepared = f"{{{{{fields}}}, {constants}}}"
                 body.append(f"{alias}::store_prepared({prepared}, out_lane.tid, p{node});")
             slot += 3
-        if want_range:
+        if return_value_range:
             body.extend(
                 (
                     f"const IntervalWriter<T, {boundary.cpp_codec}> image_{i}"
@@ -338,7 +330,7 @@ def launch_cluster(
             layouts.extend(permutation(contraction, queries))
         else:
             output_shapes.extend(((top, batch), (top, batch)))
-        if output.want_range:
+        if output.return_value_range:
             output_shapes.extend(((batch,), (batch,)))
     scalars = [features, box[0].shape[1]]
     # For nonempty tensors every stride, extent and remapped column is bounded
@@ -380,7 +372,7 @@ def launch_cluster(
         buffers = tuple(next(result) for _ in range(count))
         image = (
             output.representation(next(result).reshape(shape), next(result).reshape(shape))
-            if output.want_range
+            if output.return_value_range
             else None
         )
         if contraction is None:
@@ -400,15 +392,12 @@ def launch_composition(
     Y: IntervalRep | None = None,
     *,
     batched: bool = False,
-    bias: jax.Array | None = None,
     return_value_range: bool = False,
-) -> tuple[MixedIntervalPolynomial | PreparedMatmulPolynomial, IntervalRep | None]:
-    """Launch a bound native target using the plan's layout and epilogue."""
-    if (bias is not None) != plan.has_bias:
-        raise ValueError("Bias buffer must match the composition plan")
+) -> tuple[MixedIntervalPolynomial, IntervalRep | None]:
+    """Launch a standalone composition with the validated storage layout."""
     if P.basis != "monomial":
         raise NotImplementedError("Native composition requires monomial coefficients")
-    dim, degree, dtype = plan.dim, plan.degree, plan.dtype
+    dim, dtype = plan.dim, plan.dtype
     stored = P.num_real_coeffs, P.num_interval_coeffs
     representation = storage_representation(P.interval_coeffs)
     if (
@@ -428,39 +417,25 @@ def launch_composition(
         raise TypeError("Coefficients and region must share a dtype")
     if Y is not None and Y.dtype != dtype:
         raise TypeError("Supplied value range must have the coefficient dtype")
-    if bias is not None and bias.dtype != dtype:
-        raise TypeError("Bias must have the coefficient dtype")
-    queries = shape[:1] if batched else ()
-    contraction = plan.contraction
-    axes = 0
-    if contraction is not None:
-        if contraction.data_shape != shape[len(queries) :]:
-            raise ValueError("Prepared contraction must match the polynomial data")
-        if get_dot_boundary(representation).packed:
-            axes = len(permutation(contraction, queries))
-    layout: ParameterLayout | None = None
-    if bias is not None:
-        layout = "scalar" if not bias.ndim else "shared" if batched else "direct"
     ir = composition_ir(
         plan.target,
         dtype=dtype,
         dim=dim,
-        degree=degree,
+        degree=plan.degree,
         stored=stored,
         representation=representation,
-        bias=layout,
-        supplied=Y is not None,
-        image=return_value_range,
-        contraction_size=contraction.size if contraction else None,
-        perm_axes=axes,
+        supplied_range=Y is not None,
+        return_value_range=return_value_range,
     )
     results = launch_cluster(
         ir,
         (IntermediateEnclosure(P, Y),),
         X,
         mapped=batched,
-        parameters=(bias,) if bias is not None else (),
-        contractions=(contraction,),
+        parameters=(),
+        contractions=(None,),
     )
     assert results is not None
-    return results[0]
+    enclosure, image = results[0]
+    assert isinstance(enclosure, MixedIntervalPolynomial)
+    return enclosure, image

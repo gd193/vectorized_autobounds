@@ -12,3 +12,4 @@ __pycache__/
 *.csv
 .pi-lens/
 .pi-subagents/
+/benchmark_results/

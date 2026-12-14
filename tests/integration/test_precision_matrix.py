@@ -125,9 +125,7 @@ def _worker_error(
     return {"ok": False, "err_type": err_type, "err": f"{cell}: {detail}"}
 
 
-def _run_cell(
-    precision_mode: str | None, x64: bool, dtype: str, algorithm: str
-) -> dict[str, Any]:
+def _run_cell(precision_mode: str | None, x64: bool, dtype: str, algorithm: str) -> dict[str, Any]:
     """Spawn one worker subprocess; return its parsed result dictionary."""
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as fp:
         out = Path(fp.name)
@@ -177,7 +175,9 @@ def _run_cell(
             with out.open() as fp:
                 return json.load(fp)
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            return _worker_error("WorkerInvalidOutput", precision_mode, x64, dtype, algorithm, str(exc))
+            return _worker_error(
+                "WorkerInvalidOutput", precision_mode, x64, dtype, algorithm, str(exc)
+            )
     finally:
         out.unlink(missing_ok=True)
 

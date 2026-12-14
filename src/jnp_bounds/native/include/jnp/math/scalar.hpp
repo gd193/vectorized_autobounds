@@ -77,9 +77,9 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE bool isfinite(T x) {
 
 template <Scalar T> JNP_HD JNP_FORCEINLINE bool signbit(T x) {
     if constexpr (same_as<T, float>) {
-        return (bit_cast<u32>(x) >> 31) != 0;
+        return (bit_cast<u32>(x) >> 31u) != 0;
     } else {
-        return (bit_cast<u64>(x) >> 63) != 0;
+        return (bit_cast<u64>(x) >> 63u) != 0;
     }
 }
 
@@ -148,13 +148,14 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE T upper_fma(T a, T b, T c) {
 }
 
 // Coefficients are stored in ascending powers of x.
-template <bool ExplicitFma = false, Scalar T, int N>
+template <bool ExplicitFma = false, int First = 0, int SkipLast = 0, Scalar T, int N>
 JNP_HD JNP_FORCEINLINE T horner(T x, const T (&coeffs)[N]) {
-    T value = coeffs[N - 1];
+    static_assert(First >= 0 && SkipLast >= 0 && First + SkipLast < N);
+    T value = coeffs[N - 1 - SkipLast];
 #if defined(__CUDA_ARCH__)
 #pragma unroll
 #endif
-    for (int i = N - 2; i >= 0; --i) {
+    for (int i = N - 2 - SkipLast; i >= First; --i) {
         if constexpr (ExplicitFma) {
             value = math::fma(x, value, coeffs[i]);
         } else {

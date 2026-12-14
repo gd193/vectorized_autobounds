@@ -1,31 +1,25 @@
-"""Compile and launch native composition and scalar enclosure kernels."""
+"""Emit and launch native scalar enclosures over absolute argument intervals."""
 
 from functools import cache
 from math import prod
-from typing import Literal
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.compiler.dot_boundary import get_dot_boundary
 from jnp_bounds.primitives import registry
-from jnp_bounds.primitives.registry import NativeTarget, Params
-from jnp_bounds.types import Interval, IntervalRep, MidpointRadius, MixedIntervalPolynomial
+from jnp_bounds.primitives.composition import Params
+from jnp_bounds.primitives.registry import NativeTarget
+from jnp_bounds.types import Interval, IntervalRep, MixedIntervalPolynomial
 
-from .ffi import KernelSpec, invoke_kernel
-
-Representation = type[Interval] | type[MidpointRadius]
-Addressing = tuple[tuple[int, int], ...]
-
-
-def cpp_type(dtype: np.dtype) -> str:
-    if dtype == np.dtype(np.float32):
-        return "float"
-    if dtype == np.dtype(np.float64):
-        return "double"
-    raise TypeError("Native composition requires float32 or float64 coefficients")
+from .ffi import KernelSpec, invoke_kernel, traced_platform
+from .layout import (
+    Representation,
+    cpp_type,
+    get_dot_boundary,
+    interval_components,
+    storage_representation,
+)
 
 
 def _header(target: NativeTarget, dtype: np.dtype, representation: Representation) -> str:
@@ -42,88 +36,6 @@ using Prim = {target.prim_cpp};
 using namespace jnp;
 using namespace jnp::views;
 """
-
-
-def interval_components(
-    value: IntervalRep, representation: Representation
-) -> tuple[jax.Array, jax.Array]:
-    ia.validate(value)
-    if type(value) is not representation:
-        raise TypeError(
-            "Region and supplied range must use the coefficient interval representation"
-        )
-    if isinstance(value, Interval):
-        return value.lower, value.upper
-    if isinstance(value, MidpointRadius):
-        return value.midpoint, value.radius
-    raise TypeError("Native composition supports endpoint and midpoint-radius storage")
-
-
-def storage_representation(value: IntervalRep) -> Representation:
-    if type(value) is Interval:
-        return Interval
-    if type(value) is MidpointRadius:
-        return MidpointRadius
-    raise TypeError("Native composition supports endpoint and midpoint-radius storage")
-
-
-def region_storage(
-    values: tuple[jax.Array, jax.Array], shape: tuple[int, ...], dim: int, *, batched: bool
-) -> tuple[int, tuple[jax.Array, jax.Array]]:
-    lo, hi = values
-    if batched:
-        if not shape or lo.shape != (shape[0], dim):
-            raise ValueError("Query regions must be [B,D] for coefficients [C,B,...]")
-        return max(1, prod(shape[1:])), (lo.T, hi.T)
-    if not lo.ndim or lo.shape[0] != dim:
-        raise ValueError("Polynomial and region dimensions must match")
-    if prod(lo.shape[1:]) == 1:
-        return max(1, prod(shape)), (lo.reshape(dim, 1), hi.reshape(dim, 1))
-    if shape and lo.shape[1:] == (*shape[:-1], 1):
-        columns = prod(shape[:-1])
-        return max(1, shape[-1]), (lo.reshape(dim, columns), hi.reshape(dim, columns))
-    if jnp.broadcast_shapes(lo.shape[1:], shape) != shape:
-        raise ValueError("Region trailing dimensions must broadcast to coefficient data")
-    aligned = (dim,) + (1,) * (len(shape) + 1 - lo.ndim) + lo.shape[1:]
-    return 1, (
-        jnp.broadcast_to(lo.reshape(aligned), (dim, *shape)).reshape(dim, prod(shape)),
-        jnp.broadcast_to(hi.reshape(aligned), (dim, *shape)).reshape(dim, prod(shape)),
-    )
-
-
-def range_addressing(
-    shape: tuple[int, ...], target: tuple[int, ...], *, mapped: bool = False
-) -> Addressing:
-    if jnp.broadcast_shapes(shape, target) != target:
-        raise ValueError("Supplied range must broadcast to the polynomial data shape")
-    padded = (1,) * (len(target) - len(shape)) + shape
-    axes: list[tuple[int, int]] = []
-    stride = 1
-    for i in reversed(range(len(target))):
-        size, extent = padded[i], target[i]
-        # An explicit mapped dimension remains part of the layout for batch one.
-        if size > 1 or (mapped and i == 0 and len(shape) == len(target) and size == extent):
-            if axes and prod(axes[-1]) == stride:
-                step, previous = axes.pop()
-                axes.append((step, previous * size))
-            else:
-                axes.append((stride, size))
-        stride *= extent
-    return tuple(reversed(axes))
-
-
-def traced_platform(inputs: list[jax.Array]) -> Literal["cpu", "cuda"] | None:
-    # Concrete inputs let invoke_kernel detect the backend. During tracing,
-    # honor the default-device context before falling back to the global backend.
-    device = jax.config.jax_default_device
-    if device is None or any(not isinstance(x, jax.core.Tracer) for x in inputs):
-        return None
-    platform = device if isinstance(device, str) else device.platform
-    if platform == "cpu":
-        return "cpu"
-    if platform in ("gpu", "cuda"):
-        return "cuda"
-    raise ValueError(f"Native enclosure kernels cannot run on {platform}")
 
 
 def emit_scalar_kernel(

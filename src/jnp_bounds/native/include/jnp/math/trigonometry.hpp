@@ -23,7 +23,7 @@ JNP_HD JNP_FORCEINLINE Vec<float, 2> sincos_f32(float x) {
         int exponent = static_cast<int>((bits >> 23) & 255) - 128;
         int index = 4 - (exponent >> 5);
         constexpr u32 two_over_pi[] = {0x3c439041u, 0xdb629599u, 0xf534ddc0u, 0xfc2757d1u,
-                                      0x4e441529u, 0xa2f9836eu, 0u};
+                                       0x4e441529u, 0xa2f9836eu, 0u};
         u64 carry = 0;
         u32 a = 0, b = 0, c = 0;
 #pragma unroll

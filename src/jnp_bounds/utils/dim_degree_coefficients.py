@@ -10,7 +10,6 @@ from jnp_bounds.utils.types import (
     DimDegreeExponentsCacheValueJNP,
     DimDegreeExponentsCacheValueNP,
     DimDegreeExponentsCacheValueStatic,
-    DimDegreeLeqDegreeCacheKey,
 )
 
 
@@ -46,16 +45,6 @@ def dim_degree_to_coeff_len(key: DimDegreeCacheKey) -> int:
 
 dim_degree_to_coeff_len_cache = LazyCache[DimDegreeCacheKey, int](
     name="dim_degree_to_coeff_len_cache", factory=dim_degree_to_coeff_len
-)
-
-
-def number_exponents_with_degree_leq_d(key: DimDegreeLeqDegreeCacheKey) -> int:
-    dim, degree, leq_degree = key
-    return dim_degree_to_coeff_len((dim, min(degree, max(-1, leq_degree))))
-
-
-dim_degree_leq_degree_cache = LazyCache[DimDegreeLeqDegreeCacheKey, int](
-    name="dim_degree_leq_degree_cache", factory=number_exponents_with_degree_leq_d
 )
 
 

@@ -22,6 +22,7 @@ import jax.numpy as jnp
 from jnp_bounds import interval_arithmetic
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
 from jnp_bounds.primitives import dispatch, registry
+from jnp_bounds.primitives.composition import Params
 from jnp_bounds.runtime import stages
 from jnp_bounds.types import (
     IntermediateEnclosure,
@@ -113,62 +114,11 @@ class TaylorEnclosureArithmetic:
         pairwise_bilinear: Callable[[IntervalInput, IntervalInput], IntervalInput],
         output_data_shape: tuple[int],
     ) -> TaylorEnclosure:
-        """Applies an arbitrary bilinear operation to two TaylorEnclosures.
+        """Apply pairwise_bilinear to coefficient pairs, then reduce to the working degree.
 
-        Args:
-          a: a TaylorEnclosure
-          b: a TaylorEnclosure
-          pairwise_batched_bilinear: a callable that takes parameters (u, v, p, q),
-            and returns the result of applying some underlying operation 'bilinear'
-            to various pairs of arguments, where the first argument is indexed by
-            the last p dimensions of u, and the second argument is indexed by the
-            last q dimensions of v.
-
-            In the special case p=q=1,
-
-                pairwise_batched_bilinear(u, v, 1, 1)[..., i, j]
-
-                    == bilinear(u[..., i], v[..., j])  for all i, j.
-
-            In the general case, for all tuples I = (i_1, i_2, ..., i_p), and
-            J = (j_1, j_2, ..., j_q),
-
-                pairwise_batched_bilinear(u, v, p, q)[(...,) + I + J]
-
-                    == bilinear(u[(...,) + I], v[(...,) + J]) .
-
-        Returns:
-          a TaylorEnclosure c, such that for x-x0 in self.trust_region:
-
-            arg_0 in a(x) and arg_1 in b(x) ==> bilinear(arg0, arg1) in c(x)
-
-          where 'bilinear' is pairwise_batched_bilinear's underlying operation.
+        The callback acts on the data axes of each pair. The polynomial product
+        combines terms with the same summed exponent before degree reduction.
         """
-        # Our goal is to compute a Taylor enclosure for bilinear(a, b), where:
-        #
-        #    a = sum_i <a[i], (x-x0)^i>
-        #    b = sum_j <b[j], (x-x0)^j>
-        #
-        # Here, we use ^ to denote self.set_arithmetic.outer_power, and we use
-        # <u, v> to denote self.set_arithmetic.tensordot(u, v, v.ndim).
-        #
-        # Using bilinearity, we can show:
-        #
-        #    bilinear(a, b)
-        #        == sum_{i, j} bilinear(<a[i], (x-x0)^i>, <b[i], (x-x0)^j>).
-        #
-        # Thus, it suffices to compute a Taylor enclosure for each term, and then
-        # sum those up.
-        #
-        # How do we compute a Taylor enclosure for each term?  It can be shown that:
-        #
-        #     bilinear(<a[i], (x-x0)^i>, <b[j], (x-x0)^j>)
-        #     == bilinear(pairwise_batched_bilinear(a[i], b[j], i*x_ndim, j*x_ndim),
-        #                 (x-x0)^(i+j)) .
-        #
-        # If i + j <= self.max_degree, we use simply use this formula to return
-        # the coefficient for term (i, j).  Otherwise, we make use of the trust
-        # region to enclose the left hand side in terms of (x-x0)^self.max_degree.
         self._validate_taylor_enclosure(a)
         self._validate_taylor_enclosure(b)
         bil_result_polynomial = ipoly.arbitrary_bilinear(
@@ -196,14 +146,14 @@ class TaylorEnclosureArithmetic:
         self,
         primitive: str,
         *,
-        params: registry.Params = (),
+        params: Params = (),
         query_region: IntervalRep | None = None,
-        return_intermediate: bool = False,
+        return_value_range: bool = False,
     ) -> Callable:
         """Elementwise operation on TaylorEnclosures, planned by primitives.dispatch.
 
         params are its static parameters; with query_region, coefficients are
-        [C,B,...] and the region [B,D]. return_intermediate also propagates the
+        [C,B,...] and the region [B,D]. return_value_range also propagates the
         provider's value range from the composition kernel.
         """
 
@@ -235,10 +185,10 @@ class TaylorEnclosureArithmetic:
                 region,
                 supplied_range,
                 batched=query_region is not None,
-                return_value_range=return_intermediate,
+                return_value_range=return_value_range,
             )
             self._validate_taylor_enclosure(enclosure)
-            return IntermediateEnclosure(enclosure, image) if return_intermediate else enclosure
+            return IntermediateEnclosure(enclosure, image) if return_value_range else enclosure
 
         return func
 

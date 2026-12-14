@@ -244,6 +244,8 @@ def test_native_dispatch_under_jit_vmap_and_jvp(monkeypatch):
 
 
 def test_missing_backend_operations_and_mixed_storage_are_explicit_errors():
+    with pytest.raises(NotImplementedError, match="prepared matmul"):
+        ia.get_matmul_backend(_ReflectedInterval)
     x = _ReflectedBackend.from_point(_arr([1]))
     with pytest.raises(NotImplementedError, match="add"):
         ia.add(x, _arr([2]))
@@ -276,7 +278,15 @@ def test_bound_walk_constants_preserve_active_representation(batched, case, repr
     center = jnp.zeros((3, 1) if batched else (1,), dtype=jnp.float32)
     region = ia.from_endpoints(center - 1, center + 1, like=representation)
     run = jax.jit(
-        taylor_bounds(functions[case], 1, composition_algorithm="generic", batched=batched, interval_representation="endpoints" if representation is Interval else "midpoint_radius")
+        taylor_bounds(
+            functions[case],
+            1,
+            composition_algorithm="generic",
+            batched=batched,
+            interval_representation="endpoints"
+            if representation is Interval
+            else "midpoint_radius",
+        )
     )
     result = run(captured, center, x_trust_region=region)
     poly = result.polynomial_enclosure

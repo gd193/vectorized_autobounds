@@ -360,9 +360,7 @@ def test_affine_composition(backend, name, degree, subtests):
     supplied = Interval(fixed[0] - 0.0625, fixed[0] + 0.0625)
 
     def evaluate(inner):
-        return compose_enclosure(
-            name, inner, box, supplied, degree=degree, return_value_range=True
-        )
+        return compose_enclosure(name, inner, box, supplied, degree=degree, return_value_range=True)
 
     actual, image = evaluate(affine)
     with subtests.test(check="explicit zero remainder"):
@@ -415,7 +413,10 @@ def _no_wider(actual, reference, dtype):
 @pytest.mark.parametrize(
     "dim,degree,left,right",
     (
-        *((dim, degree, kind, kind) for dim, degree, kind in product((1, 2), (1, 2, 3), ("top", "fixed"))),
+        *(
+            (dim, degree, kind, kind)
+            for dim, degree, kind in product((1, 2), (1, 2, 3), ("top", "fixed"))
+        ),
         (2, 2, "affine", "top"),
         (3, 2, "top", "affine"),
         (3, 2, "affine", "affine"),
@@ -451,9 +452,11 @@ def test_native_product(backend, dim, degree, codec, left, right):
             promoted = []
             for poly in (a, b):
                 zeros = jnp.zeros_like(exact)
-                promoted.append(MixedIntervalPolynomial(
-                    poly.real_coeffs, ia.from_endpoints(zeros, zeros, like=codec), dim=dim
-                ))
+                promoted.append(
+                    MixedIntervalPolynomial(
+                        poly.real_coeffs, ia.from_endpoints(zeros, zeros, like=codec), dim=dim
+                    )
+                )
             expanded = stages.multiply_enclosures(promoted[0], promoted[1], box, degree=degree)
             ref_lo, ref_hi = ia.endpoints(expanded.interval_coeffs)
             np.testing.assert_array_equal(lo, ref_lo)
@@ -496,11 +499,15 @@ def test_polynomial_value_range(backend, dim, degree, codec, batched):
         box = ia.stack((box, second))
 
     def evaluate(region):
-        return TaylorEnclosureArithmetic(degree, region, composition_algorithm="generic").value_range(poly)
+        return TaylorEnclosureArithmetic(
+            degree, region, composition_algorithm="generic"
+        ).value_range(poly)
 
     actual = jax.vmap(evaluate)(box) if batched else evaluate(box)
     assert type(actual) is codec and actual.shape == ((2, 2) if batched else (2,))
-    reference = jax.vmap(lambda box: ipoly.eval(poly, box))(box) if batched else ipoly.eval(poly, box)
+    reference = (
+        jax.vmap(lambda box: ipoly.eval(poly, box))(box) if batched else ipoly.eval(poly, box)
+    )
     _no_wider(actual, reference, dtype)
 
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
@@ -521,65 +528,6 @@ def test_polynomial_value_range(backend, dim, degree, codec, batched):
                     f"range, dim={dim}, degree={degree}, box={query}, lane={lane}, offset={point}",
                 )
     check.finish()
-
-
-def _distance_close(actual, expected, dtype):
-    actual, expected = np.asarray(actual), np.asarray(expected)
-    assert actual.dtype == np.dtype(dtype)
-    np.testing.assert_allclose(
-        actual,
-        expected,
-        rtol=16 * np.finfo(dtype).eps,
-        atol=0,
-        equal_nan=True,
-    )
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-def test_native_cubic_bound(backend, dtype):
-    exponent = 90 if dtype == np.float32 else 900
-    large, small = 2.0**exponent, 2.0**-exponent
-    coefficients = jnp.asarray(
-        (
-            (1, 0, 1, -1, 1, 1, large, small),
-            (2, 3, 0, 1, np.nan, -1, 0, 0),
-            (1, 2, 0, 1, 1, 1, 0, 0),
-            (1, 1, 0, 1, 1, 1, small, large),
-        ),
-        dtype,
-    )
-    actual = roots.solve_3rd_order_bound(*coefficients, steps=8)
-    assert np.isfinite(actual[0])
-    assert float(actual[1]) == 0 and bool(jnp.isposinf(actual[2]))
-    assert np.all(np.isnan(actual[3:6]))
-    root_exponent = 2 * exponent // 3
-    _distance_close(actual[6:], np.asarray([2.0**root_exponent, 2.0**-root_exponent], dtype), dtype)
-    radius = float(actual[0])
-    residual = radius * (2 + radius * (1 + radius)) - 1
-    assert abs(residual) <= 16 * np.finfo(dtype).eps
-
-
-@pytest.mark.parametrize("dim", (1, 2, 3))
-@pytest.mark.parametrize("dtype", _DTYPES)
-def test_native_quadratic_distance(backend, dim, dtype):
-    c = jnp.asarray([1, 0, 1, 1, -1, np.nan, 1, 1], dtype)
-    gradient = np.zeros((dim, c.size), dtype)
-    gradient[0, 0] = 2
-    eigenvalues = np.ones_like(gradient)
-    eigenvalues[0, 3] = -2  # Hard-case pole: no gradient in the lowest eigenspace.
-    if dim > 1:
-        gradient[1, 3] = 1
-    error = jnp.asarray([0, 0, 0, 0, 0, 0, -1, np.nan], dtype)
-    args = (c, jnp.asarray(gradient), jnp.asarray(eigenvalues), error)
-    actual = roots.quadratic_distance_root(*args, steps=24)
-    assert float(actual[0]) == 1 and float(actual[1]) == 0
-    assert bool(jnp.isposinf(actual[2]))
-    assert 0 < float(actual[3]) < 1
-    assert np.all(np.isnan(actual[4:]))
-    # On a sphere of radius r, the hard-case quadratic minimizes to
-    # 1 - 2*r**2 + min_y(3*y**2 + y), with y=-1/6 when present.
-    expected = dtype(np.sqrt(0.5 if dim == 1 else 11 / 24))
-    _distance_close(actual[3], expected, dtype)
 
 
 def _assert_offline_fp32(spec: KernelSpec):

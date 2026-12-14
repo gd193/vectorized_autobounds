@@ -36,7 +36,7 @@ template <int Exp> struct PowExponent {
 
     JNP_HD static consteval int count_bits() {
         int bits = 0;
-        for (u64 n = magnitude; n != 0; n >>= 1) {
+        for (u64 n = magnitude; n != 0; n >>= 1u) {
             ++bits;
         }
         return bits;
@@ -45,7 +45,7 @@ template <int Exp> struct PowExponent {
     static constexpr int count = count_bits();
 
     JNP_HD JNP_FORCEINLINE static constexpr bool bit(int i) {
-        return ((magnitude >> i) & u64(1)) != 0;
+        return ((magnitude >> static_cast<u32>(i)) & u64(1)) != 0;
     }
 };
 
@@ -144,9 +144,9 @@ JNP_HD JNP_FORCEINLINE Interval<T> pow_derivative_image(Interval<T> region) {
 }
 
 template <class Config, int Deg>
-using PowPlan = conditional_t<Deg == 1, typename Config::Plan1,
-                              conditional_t<Deg == 2, typename Config::Plan2,
-                                            typename Config::Plan3>>;
+using PowPlan =
+    conditional_t<Deg == 1, typename Config::Plan1,
+                  conditional_t<Deg == 2, typename Config::Plan2, typename Config::Plan3>>;
 
 template <class C, int I> JNP_HD JNP_FORCEINLINE consteval auto pow_ipow_exponent() {
     if constexpr (I == 0) {
@@ -286,7 +286,8 @@ template <class P, Scalar T> JNP_HD JNP_FORCEINLINE Interval<T> pow_polynomial_r
     return pow_padded(value, pad + guard_tiny<T>());
 }
 
-template <class C, int Deg, Scalar T> JNP_HD JNP_FORCEINLINE Interval<T> pow_general_ratio(T c, T x) {
+template <class C, int Deg, Scalar T>
+JNP_HD JNP_FORCEINLINE Interval<T> pow_general_ratio(T c, T x) {
     using P = PowPlan<C, Deg>;
     const T t = (x - c) / c;
     const T abs_t = math::fabs(t);
@@ -311,7 +312,8 @@ template <class C, int Deg, Scalar T> JNP_HD JNP_FORCEINLINE Interval<T> pow_gen
                 magnitude += P::lower_weights[i] * math::fabs(term);
             }
         }
-        magnitude += (change + T(1)) * math::fabs(C::exponent) * (T(1) + T(2) * math::fabs(log_ratio));
+        magnitude +=
+            (change + T(1)) * math::fabs(C::exponent) * (T(1) + T(2) * math::fabs(log_ratio));
         pad = (T(2) * machine_eps<T>()) * magnitude;
 #if defined(__CUDA_ARCH__)
 #pragma unroll
@@ -327,8 +329,7 @@ template <class C, int Deg, Scalar T> JNP_HD JNP_FORCEINLINE Interval<T> pow_gen
     return pow_padded(value, pad);
 }
 
-template <class C, int Deg, Scalar T>
-JNP_HD JNP_FORCEINLINE bool pow_valid(T c, T lo, T hi) {
+template <class C, int Deg, Scalar T> JNP_HD JNP_FORCEINLINE bool pow_valid(T c, T lo, T hi) {
     using P = PowPlan<C, Deg>;
     if (!(math::isfinite(c) && math::isfinite(lo) && math::isfinite(hi))) {
         return false;
@@ -348,8 +349,10 @@ JNP_HD JNP_FORCEINLINE bool pow_valid(T c, T lo, T hi) {
 
 template <Scalar T> JNP_HD JNP_FORCEINLINE Interval<T> pow_outward_image(T lo, T hi) {
     constexpr T tolerance = T(8) * machine_eps<T>();
-    return {lo == pos_inf<T>() ? max_finite<T>() : lo - (tolerance * math::fabs(lo) + tiny_normal<T>()),
-            hi == -pos_inf<T>() ? -max_finite<T>() : hi + (tolerance * math::fabs(hi) + tiny_normal<T>())};
+    return {lo == pos_inf<T>() ? max_finite<T>()
+                               : lo - (tolerance * math::fabs(lo) + tiny_normal<T>()),
+            hi == -pos_inf<T>() ? -max_finite<T>()
+                                : hi + (tolerance * math::fabs(hi) + tiny_normal<T>())};
 }
 
 template <Scalar T, class C> struct PowSharpPolicy;
@@ -383,11 +386,10 @@ template <Scalar T, class Config> struct Pow {
     template <int Dim> using Top = Vec<I, MonomialBasis<Dim, 2>::n_top>;
     template <int Dim> using Fixed = Vec<T, MonomialBasis<Dim, 2>::n_fixed>;
 
-    static constexpr bool fractional_centered = !Config::exponent_is_negative &&
-                                                 !Config::exponent_is_zero && !Config::is_integer;
+    static constexpr bool fractional_centered =
+        !Config::exponent_is_negative && !Config::exponent_is_zero && !Config::is_integer;
 
-    template <int Dim>
-    JNP_HD JNP_FORCEINLINE static Top<Dim> invalid_top() {
+    template <int Dim> JNP_HD JNP_FORCEINLINE static Top<Dim> invalid_top() {
         Top<Dim> result{};
         for (int k = 0; k < MonomialBasis<Dim, 2>::n_top; ++k) {
             result[k] = I::nan();
@@ -458,21 +460,24 @@ template <Scalar T, class Config> struct Pow {
                 }
             }
         } else if constexpr (op == PowNative::IPow) {
-            result.coeffs[0] = detail::pow_native_integer<decltype(detail::pow_ipow_exponent<Config, 0>())>(c);
+            result.coeffs[0] =
+                detail::pow_native_integer<decltype(detail::pow_ipow_exponent<Config, 0>())>(c);
             if constexpr (Deg >= 2 && !Config::exponent_is_zero) {
                 if constexpr (Config::exponent_is_one) {
                     result.coeffs[1] = T(1);
                 } else {
-                    const T first = detail::pow_native_integer<decltype(detail::pow_ipow_exponent<Config, 1>())>(c);
+                    const T first = detail::pow_native_integer<
+                        decltype(detail::pow_ipow_exponent<Config, 1>())>(c);
                     result.coeffs[1] = N::mul(Config::power_scale_0, first);
                     if constexpr (Deg >= 3) {
                         if constexpr (Config::exponent_is_two) {
                             result.coeffs[2] = T(1);
                         } else {
-                            const T second = detail::pow_native_integer<decltype(detail::pow_ipow_exponent<Config, 2>())>(c);
-                            result.coeffs[2] = N::mul(
-                                N::mul(Config::power_scale_0, N::mul(Config::power_scale_1, second)),
-                                T(0.5f));
+                            const T second = detail::pow_native_integer<
+                                decltype(detail::pow_ipow_exponent<Config, 2>())>(c);
+                            result.coeffs[2] = N::mul(N::mul(Config::power_scale_0,
+                                                             N::mul(Config::power_scale_1, second)),
+                                                      T(0.5f));
                         }
                     }
                 }
@@ -480,10 +485,12 @@ template <Scalar T, class Config> struct Pow {
         } else {
             result.coeffs[0] = detail::pow_literal<0, T, Config>(c);
             if constexpr (Deg >= 2) {
-                result.coeffs[1] = N::mul(detail::pow_literal<1, T, Config>(c), Config::power_scale_0);
+                result.coeffs[1] =
+                    N::mul(detail::pow_literal<1, T, Config>(c), Config::power_scale_0);
             }
             if constexpr (Deg >= 3) {
-                result.coeffs[2] = N::mul(detail::pow_literal<2, T, Config>(c), Config::power_scale_1);
+                result.coeffs[2] =
+                    N::mul(detail::pow_literal<2, T, Config>(c), Config::power_scale_1);
             }
         }
         return result;
@@ -559,7 +566,8 @@ template <Scalar T, class Config> struct Pow {
                              Config::exponent_is_two) {
             return interval::int_pow<Config::int_exponent>(dom);
         } else {
-            constexpr bool nonnegative = !Config::is_integer && Config::native_op != PowNative::Cbrt;
+            constexpr bool nonnegative =
+                !Config::is_integer && Config::native_op != PowNative::Cbrt;
             if constexpr (nonnegative) {
                 if (dom.lo < T(0)) {
                     return I::nan();
@@ -591,7 +599,7 @@ template <Scalar T, class Config> struct Pow {
 
     template <int Dim>
     JNP_HD JNP_FORCEINLINE static bool reciprocal_valid(const Prepared<T, Dim, 2> &p, T slope,
-                                                         const Fixed<Dim> &out_fixed) {
+                                                        const Fixed<Dim> &out_fixed) {
         using interval::normal::is_normal;
         const T c = p.r[0];
         bool good = is_normal(p.U) && p.U.lo <= c && c <= p.U.hi && is_normal(I::point(c)) &&
@@ -602,8 +610,8 @@ template <Scalar T, class Config> struct Pow {
             constexpr int row = comp::detail::gradient_row<Dim, Axis>();
             const T g = p.r[row];
             const I z = p.X[Axis];
-            good = good && is_normal(z) && z.lo <= T(0) && z.hi >= T(0) &&
-                   is_normal(I::point(g)) && is_normal(I::point(out_fixed[row])) &&
+            good = good && is_normal(z) && z.lo <= T(0) && z.hi >= T(0) && is_normal(I::point(g)) &&
+                   is_normal(I::point(out_fixed[row])) &&
                    interval::normal::normal_product(slope, g) &&
                    (slope == T(0) || g == T(0) || out_fixed[row] != T(0));
         };
@@ -618,7 +626,7 @@ template <Scalar T, class Config> struct Pow {
 
     template <int Dim>
     JNP_HD JNP_FORCEINLINE static bool centered_valid(const Prepared<T, Dim, 2> &p, T slope,
-                                                       const Fixed<Dim> &out_fixed, I curve) {
+                                                      const Fixed<Dim> &out_fixed, I curve) {
         if constexpr (fractional_centered) {
             return p.U.lo <= p.r[0] && p.r[0] <= p.U.hi && !math::isnan(curve.lo);
         } else {
@@ -670,7 +678,8 @@ template <Scalar T, class Config> struct Pow {
                 const auto value = top_coeff<1>(c, dom);
                 if constexpr (Config::exponent_is_odd_pow_ge3) {
                     if (!interval::normal::is_normal(value)) {
-                        return add(top_coeff<1>(c, I::point(c)), mul(curve, add(dom, I::point(-c))));
+                        return add(top_coeff<1>(c, I::point(c)),
+                                   mul(curve, add(dom, I::point(-c))));
                     }
                 }
                 return value;
@@ -719,8 +728,7 @@ template <Scalar T, class Config> struct Pow {
         return nonzero;
     }
 
-    template <bool Weight, bool Upper>
-    JNP_HD JNP_FORCEINLINE static T power_side(I x) {
+    template <bool Weight, bool Upper> JNP_HD JNP_FORCEINLINE static T power_side(I x) {
         constexpr T lo = Weight ? Config::m_lo : Config::n_lo;
         constexpr T hi = Weight ? Config::m_hi : Config::n_hi;
         constexpr bool use_hi = (lo >= T(0)) == Upper;
@@ -782,7 +790,8 @@ template <Scalar T, class Config> struct Pow {
         const auto [va, wa] = spine(c, k, I::point(offset.lo));
         const auto [vb, wb] = spine(c, k, I::point(offset.hi));
         const I one = I::point(T(1));
-        const auto deriv = interval::add(one, interval::mul_point(interval::mul_point(offset, k), T(2)));
+        const auto deriv =
+            interval::add(one, interval::mul_point(interval::mul_point(offset, k), T(2)));
         if (deriv.lo >= T(0) || deriv.hi <= T(0)) {
             v = interval::hull(va, vb);
         }
@@ -791,7 +800,8 @@ template <Scalar T, class Config> struct Pow {
         const auto pm = interval::add(I{Config::p_lo, Config::p_hi}, I::point(T(-0.5f)));
         const auto base = interval::add(interval::mul_point(interval::mul_points(c, k), T(6)),
                                         I::point(T(-1.5f)));
-        const auto sign = interval::mul(deriv, interval::add(interval::mul(pm, interval::square(deriv)), base));
+        const auto sign =
+            interval::mul(deriv, interval::add(interval::mul(pm, interval::square(deriv)), base));
         if (sign.lo >= T(0) || sign.hi <= T(0)) {
             const bool increasing = (sign.lo >= T(0)) == Config::convex_power;
             span = increasing == Upper ? vb : va;
@@ -803,8 +813,8 @@ template <Scalar T, class Config> struct Pow {
   public:
     template <int Dim>
         requires(Plan<2>::available)
-    JNP_HD JNP_FORCEINLINE static Top<Dim> centered_top(const Prepared<T, Dim, 2> &p, I curve, T slope,
-                                                        const Fixed<Dim> &out_fixed) {
+    JNP_HD JNP_FORCEINLINE static Top<Dim> centered_top(const Prepared<T, Dim, 2> &p, I curve,
+                                                        T slope, const Fixed<Dim> &out_fixed) {
         return comp::centered_transfer<CenteredHooks<Dim>>(p, curve, slope, out_fixed);
     }
 
@@ -829,7 +839,8 @@ template <Scalar T, class Config> struct Pow {
             const I inv3 = interval::reciprocal(I::point(T(3)));
             const I center = interval::add(one, interval::mul(interval::add(w, neg), inv3));
             const T endpoint = power_side<true, Config::m_convex>(w);
-            const I chord = interval::add(one, interval::mul(interval::add(I::point(endpoint), neg), inv3));
+            const I chord =
+                interval::add(one, interval::mul(interval::add(I::point(endpoint), neg), inv3));
             if constexpr (Config::m_convex) {
                 weight = {power_side<true, false>(center), chord.hi};
             } else {
@@ -857,7 +868,8 @@ template <Scalar T, class Config> struct Pow {
 
     template <int Dim>
         requires(Config::has_inverse_params)
-    JNP_HD JNP_FORCEINLINE static Top<Dim> endpoint_curvature_candidate(const Prepared<T, Dim, 2> &p) {
+    JNP_HD JNP_FORCEINLINE static Top<Dim>
+    endpoint_curvature_candidate(const Prepared<T, Dim, 2> &p) {
         const T c = p.r[0];
         const I offset = interval::add(p.V, I::point(-c));
         if (!(p.U.lo > T(0))) {
@@ -890,15 +902,19 @@ template <Scalar T, class Config> struct Pow {
         const auto [xu, wu, vu] = endpoint_argument<true>(c, high, offset);
         const I derivative = slope_bound(c, c);
         const T ql = interval::add(interval::mul_point(derivative, low),
-                                   interval::mul_point(wl, ratio<2>(c, xl).lo)).lo;
+                                   interval::mul_point(wl, ratio<2>(c, xl).lo))
+                         .lo;
         const T qu = interval::add(interval::mul_point(derivative, high),
-                                   interval::mul_point(wu, ratio<2>(c, xu).hi)).hi;
+                                   interval::mul_point(wu, ratio<2>(c, xu).hi))
+                         .hi;
         const T sx = Config::convex_power ? math::fmax(vl.hi, vu.hi) : math::fmin(vl.lo, vu.lo);
         const T sy = Config::convex_power ? p.U.hi : p.U.lo;
         const T transport = slope_bound(sx, sy).hi;
-        const I demand = interval::mul_point(interval::sub(I::point(high), I::point(low)), transport);
+        const I demand =
+            interval::mul_point(interval::sub(I::point(high), I::point(low)), transport);
         const I width = interval::sub(I::point(qu), I::point(ql));
-        const T pad = math::fmax(T(0), interval::mul_point(interval::sub(demand, width), T(0.5f)).hi);
+        const T pad =
+            math::fmax(T(0), interval::mul_point(interval::sub(demand, width), T(0.5f)).hi);
         if (!(vl.lo > T(0) && vu.lo > T(0) && offset.lo <= T(0) && offset.hi >= T(0) &&
               math::isfinite(transport) && math::isfinite(demand.hi) && math::isfinite(ql) &&
               math::isfinite(qu) && ql <= qu)) {
@@ -997,8 +1013,8 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
         T fc, fp, fy, fq, fs, fb, fd;
     };
 
-    JNP_HD JNP_FORCEINLINE static DividedDifferences
-    multiply(DividedDifferences f, DividedDifferences g, T delta) {
+    JNP_HD JNP_FORCEINLINE static DividedDifferences multiply(DividedDifferences f,
+                                                              DividedDifferences g, T delta) {
         return {
             f.fc * g.fc,
             math::fma(f.fp, g.fc, f.fc * g.fp),
@@ -1006,13 +1022,13 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
             math::fma(f.fq, g.fy, f.fy * g.fq),
             math::fma(f.fy, g.fs, f.fs * g.fc),
             math::fma(f.fy, g.fb, math::fma(f.fs, g.fp, f.fb * g.fc)),
-            math::fma(f.fq, g.fb,
-                      math::fma(f.fy, g.fd, math::fma(math::fma(delta, f.fd, f.fb), g.fp, f.fd * g.fc))),
+            math::fma(
+                f.fq, g.fb,
+                math::fma(f.fy, g.fd, math::fma(math::fma(delta, f.fd, f.fb), g.fp, f.fd * g.fc))),
         };
     }
 
-    template <class Exp>
-    JNP_HD JNP_FORCEINLINE static Factors integer_factors(T c, T delta, T y) {
+    template <class Exp> JNP_HD JNP_FORCEINLINE static Factors integer_factors(T c, T delta, T y) {
         if constexpr (Exp::count == 0) {
             return {T(0), T(0)};
         } else if constexpr (!Exp::negative && Exp::count == 3) {
@@ -1069,9 +1085,10 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
         const T log_ratio = math::log(r);
         const T diff = math::expm1(p * log_ratio);
         constexpr bool subtract = Backward ? C::sharp_reverse_subtract : C::sharp_subtract;
-        const T slope_diff = subtract && r >= T(0.5f)
-                                 ? math::fast_div(diff - x, r)
-                                 : math::expm1((Backward ? C::sharp_p_minus_two : C::sharp_p_minus_one) * log_ratio);
+        const T slope_diff =
+            subtract && r >= T(0.5f)
+                ? math::fast_div(diff - x, r)
+                : math::expm1((Backward ? C::sharp_p_minus_two : C::sharp_p_minus_one) * log_ratio);
         const T b = math::fast_div(math::fast_div(diff, x) - p, x);
         const T bp = math::fast_div(math::fma(p, math::fast_div(slope_diff, x), T(-2) * b), x);
         return {b, bp};
@@ -1090,7 +1107,8 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
                 using Exp = decltype(pow_sharp_exponent<C, 0>());
                 return integer_factors<Exp>(c, delta, y).value;
             }
-        } else if constexpr (kind == PowKind::Sqrt || kind == PowKind::Rsqrt || kind == PowKind::Cbrt) {
+        } else if constexpr (kind == PowKind::Sqrt || kind == PowKind::Rsqrt ||
+                             kind == PowKind::Cbrt) {
             return pow_root_ratio<2, kind>(c, y);
         } else {
             const T scale = math::fast_div(math::fast_div(state.value, c), c);
@@ -1118,8 +1136,8 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
         return upper ? math::fmax(hull, v) : math::fmin(hull, v);
     }
 
-    JNP_HD JNP_FORCEINLINE static T closed_branch(const State &state, T g, T a, T lo, T hi,
-                                                  T yl, T yu, bool upper) {
+    JNP_HD JNP_FORCEINLINE static T closed_branch(const State &state, T g, T a, T lo, T hi, T yl,
+                                                  T yu, bool upper) {
         const T c = state.c;
         T bound = upper ? -pos_inf<T>() : pos_inf<T>();
         if (a != T(0)) {
@@ -1146,7 +1164,8 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
                 for (int i = 0; i < 2; ++i) {
                     const T t = roots[i];
                     if (t != T(0) && lo <= t && t <= hi) {
-                        bound = extreme(bound, evaluate(state, g, a, math::fma(a, t, g), t, -c, T(0)), upper);
+                        bound = extreme(
+                            bound, evaluate(state, g, a, math::fma(a, t, g), t, -c, T(0)), upper);
                     }
                 }
             }
@@ -1160,8 +1179,9 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
                         const T h = math::fma(a, t, g);
                         const T y = math::fma(t, h, c);
                         if (yl <= y && y <= yu) {
-                            bound = extreme(bound, math::fma(ratio(state, t * h, y) * h, h, linear(state, a)),
-                                            upper);
+                            bound = extreme(
+                                bound, math::fma(ratio(state, t * h, y) * h, h, linear(state, a)),
+                                upper);
                         }
                     }
                 }
@@ -1191,7 +1211,8 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
             return {q * q * (T(1) + k), num};
         } else {
             static constexpr T b[] = {
-                T(35) / T(32), T(-35) / T(32), T(70) / T(32), T(-14) / T(32), T(7) / T(32), T(1) / T(32),
+                T(35) / T(32),  T(-35) / T(32), T(70) / T(32),
+                T(-14) / T(32), T(7) / T(32),   T(1) / T(32),
             };
             static constexpr T d[] = {T(105) / T(64), T(189) / T(64), T(27) / T(64), T(-1) / T(64)};
             const T w = s - q;
@@ -1212,8 +1233,8 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
             return {s * s * (T(1) + s), T(3) * q};
         } else {
             static constexpr T e[] = {
-                T(63) / T(128), T(105) / T(128), T(315) / T(128), T(189) / T(128),
-                T(189) / T(128), T(27) / T(128), T(9) / T(128), T(-1) / T(128),
+                T(63) / T(128),  T(105) / T(128), T(315) / T(128), T(189) / T(128),
+                T(189) / T(128), T(27) / T(128),  T(9) / T(128),   T(-1) / T(128),
             };
             const T s2 = s * s;
             return {-math::horner(s - q, e), T(7) * s * s2 * s2};
@@ -1224,8 +1245,7 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
         State state;
         T g, a;
 
-        template <bool Prime>
-        JNP_HD JNP_FORCEINLINE T sign(T t) const {
+        template <bool Prime> JNP_HD JNP_FORCEINLINE T sign(T t) const {
             const T c = state.c;
             const T h = math::fma(a, t, g);
             const T y = math::fma(t, h, c);
@@ -1236,7 +1256,8 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
                     return math::fma(-g * h, math::fast_div(h, c) * reverse,
                                      T(3) * a * math::fma(T(4) * a, t, T(3) * g));
                 } else {
-                    return h * math::fma(math::fast_div(h, c), math::fma(-g, q + T(2), h), T(3) * a);
+                    return h *
+                           math::fma(math::fast_div(h, c), math::fma(-g, q + T(2), h), T(3) * a);
                 }
             } else if constexpr (C::is_integer) {
                 if constexpr (Prime) {
@@ -1255,7 +1276,8 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
                 const auto [q, s] = radical_weights(state, y);
                 if constexpr (Prime) {
                     const auto [num, den] = reverse_ratio(q, s);
-                    return math::fma(a * math::fma(T(4) * a, t, T(3) * g), c * den, (g * h) * h * num);
+                    return math::fma(a * math::fma(T(4) * a, t, T(3) * g), c * den,
+                                     (g * h) * h * num);
                 } else {
                     const auto [num, den] = log_derivative(q, s);
                     return h * math::fma(h * math::fma(a, t, h), num, T(2) * a * (y * den));
@@ -1302,7 +1324,8 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
         const T dh = h_abs * radius;
         const T db = slope * radius;
         // Bound half |R''| times the squared bracket radius using f'' through f''''.
-        T error = T(0.5f) * m2 * da * da + ((T(2) * da * db + da * dh) * h_abs) * (m3 * (T(1) / T(6)));
+        T error =
+            T(0.5f) * m2 * da * da + ((T(2) * da * db + da * dh) * h_abs) * (m3 * (T(1) / T(6)));
         error += (h_abs * db) * (h_abs * db) * (m4 * (T(1) / T(24)));
         const T h = math::fma(p.a, t, p.g);
         const T r = ratio(p.state, t * h, math::fma(t, h, c));
@@ -1345,7 +1368,7 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
     }
 
     JNP_HD JNP_FORCEINLINE static T offset(const Branch &p, T delta, T dl, T du, T left, T right,
-                                          bool near) {
+                                           bool near) {
         if (delta == dl) {
             return left;
         }
@@ -1356,10 +1379,12 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
         return roots[near ? 0 : 1];
     }
 
-    JNP_HD JNP_FORCEINLINE static T smooth_branch(const Branch &p, T lo, T hi, T yl, T yu, bool upper) {
+    JNP_HD JNP_FORCEINLINE static T smooth_branch(const Branch &p, T lo, T hi, T yl, T yu,
+                                                  bool upper) {
         T hull = upper ? -pos_inf<T>() : pos_inf<T>();
         const T c = p.state.c;
-        const T vertex = p.a == T(0) ? T(0) : math::clamp(math::fast_div(T(-0.5f) * p.g, p.a), lo, hi);
+        const T vertex =
+            p.a == T(0) ? T(0) : math::clamp(math::fast_div(T(-0.5f) * p.g, p.a), lo, hi);
         const T lo_vertex = math::fmin(vertex, T(0));
         const T hi_vertex = math::fmax(vertex, T(0));
         int i = 0;
@@ -1386,8 +1411,9 @@ template <Scalar T, class C> struct PowSharpPolicy : comp::sharp::DefaultSharpPo
             T cut = end;
             if (p.a != T(0)) {
                 constexpr T exp_minus_two = C::sharp_deriv_exponents[0];
-                const T level = math::fast_div(-math::fma(exp_minus_two * p.g, math::fast_div(p.g, p.a),
-                                                          T(6) * c), C::sharp_curvature_scale);
+                const T level = math::fast_div(
+                    -math::fma(exp_minus_two * p.g, math::fast_div(p.g, p.a), T(6) * c),
+                    C::sharp_curvature_scale);
                 if (lower < level && level < end) {
                     cut = level;
                 }

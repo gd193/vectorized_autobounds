@@ -32,7 +32,7 @@ _BACKENDS = ("cpu", pytest.param("cuda", marks=pytest.mark.cuda))
 def _device(backend: Backend) -> jax.Device:
     try:
         devices = jax.local_devices(backend=backend)
-    except (RuntimeError, ValueError):
+    except RuntimeError, ValueError:
         if backend == "cpu":
             raise
         pytest.skip("CUDA device required")
@@ -455,10 +455,7 @@ JNP_DEFINE_KERNEL(body)
 def test_views_fixed_only_padding_and_packed_endpoint_store(
     backend: Backend, contraction_axes: tuple[int, ...]
 ) -> None:
-    from jnp_bounds.compiler.emit import permutation
-    from jnp_bounds.runtime.compose import (
-        range_addressing,
-    )
+    from jnp_bounds.runtime.layout import permutation, range_addressing
 
     device = _device(backend)
     shape = (2, 3, 4)

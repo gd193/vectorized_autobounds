@@ -1,6 +1,7 @@
 #pragma once
 
 #include "jnp/composition/parts.hpp"
+#include "jnp/math/scalar_rules.hpp"
 
 namespace jnp::comp::detail {
 
@@ -128,9 +129,7 @@ struct MonotonePath {
                 p, curve, [](const auto &parts) {
                     const auto left = Prim::template ratio<1>(parts.V.lo, parts.U.lo);
                     const auto right = Prim::template ratio<1>(parts.V.hi, parts.U.hi);
-                    constexpr bool increasing = Prim::secant_is_increasing;
-                    return Interval<T>{increasing ? left.lo : right.lo,
-                                       increasing ? right.hi : left.hi};
+                    return rules::select_endpoints(left, right, Prim::secant_is_increasing);
                 });
         Enclosure<T, Dim, 2> out{comp::assemble_fixed<T, Dim>(p.r, jet), top};
         comp::detail::monotone_finish<Prim, F>(p, jet.coeffs[1], out);

@@ -5,7 +5,6 @@ target-version = "py314"   # matches requires-python in src/pyproject.toml
 line-length = 100
 
 extend-exclude = [
-    "diagnostics",
     "algo_papers",
 ]
 

@@ -9,7 +9,7 @@ from numpy.typing import DTypeLike
 
 from jnp_bounds.primitive_constants.pow import inverse_parameters
 from jnp_bounds.primitives import power
-from jnp_bounds.primitives.composition import Params as Params
+from jnp_bounds.primitives.composition import Params
 
 Providers = tuple[tuple[str, str], ...]
 Algorithm = Literal["generic", "specialized"]
@@ -101,12 +101,25 @@ def validate_degree(degree: int) -> None:
     if degree > 3:
         raise NotImplementedError(f"Degrees above 3 are not supported (got degree={degree})")
     if degree not in (1, 2, 3):
-        raise ValueError(f"Native composition requires degrees one through three (got degree={degree})")
+        raise ValueError(
+            f"Native composition requires degrees one through three (got degree={degree})"
+        )
 
 
 def validate_algorithm(algorithm: Algorithm) -> None:
     if algorithm not in ALGORITHMS:
         raise ValueError(f"Unknown composition algorithm {algorithm!r}")
+
+
+def validate_signature(dim: int, degree: int, dtype: np.dtype) -> None:
+    """Check the register types available to composition and arithmetic clusters."""
+    if dim not in (1, 2, 3):
+        raise ValueError(
+            f"Native composition requires dimensions one through three (got dim={dim})"
+        )
+    validate_degree(degree)
+    if dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+        raise TypeError(f"Native composition requires float32 or float64 coefficients, got {dtype}")
 
 
 def select_target(
@@ -120,13 +133,9 @@ def select_target(
     provider: str | None = None,
 ) -> NativeTarget:
     """Resolve the native primitive and the first applicable specialized rule."""
-    if dim not in (1, 2, 3):
-        raise ValueError(f"Native composition requires dimensions one through three (got dim={dim})")
-    validate_degree(degree)
-    dim, degree = int(dim), int(degree)
     dtype = np.dtype(dtype)
-    if dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
-        raise TypeError(f"Native composition requires float32 or float64 coefficients, got {dtype}")
+    validate_signature(dim, degree, dtype)
+    dim, degree = int(dim), int(degree)
     validate_algorithm(algorithm)
     spec = get(primitive, provider)
     names = frozenset(name for name, _ in params)
@@ -143,6 +152,7 @@ def select_target(
 
     algorithm_name, algo_header, algo_cpp = "Generic", "generic.hpp", "jnp::algo::Generic"
     prim_cpp = spec.prim_cpp
+    allows_cluster = (dim, degree) != (3, 3)  # Generic cubic in 3D uses a large register file.
     heavy_registers = False
     if algorithm == "specialized":
         for rule in spec.rules:
@@ -156,6 +166,7 @@ def select_target(
                     rule.algo_header,
                     rule.algo_cpp,
                 )
+                allows_cluster = True
                 heavy_registers = rule.heavy_registers
                 if rule.use_sharp_prim and spec.sharp_prim_cpp is not None:
                     prim_cpp = spec.sharp_prim_cpp
@@ -171,7 +182,7 @@ def select_target(
         prim_cpp,
         extra_cpp=extra_cpp,
         params=params,
-        allows_cluster=not (dim == degree == 3 and algorithm_name == "Generic"),
+        allows_cluster=allows_cluster,
         heavy_registers=heavy_registers,
     )
 
@@ -187,7 +198,14 @@ def _rule(
     heavy_registers: bool = False,
 ) -> RuleSpec:
     return RuleSpec(
-        degree, name, header, f"jnp::algo::{name}", dimensions, when, use_sharp_prim, heavy_registers
+        degree,
+        name,
+        header,
+        f"jnp::algo::{name}",
+        dimensions,
+        when,
+        use_sharp_prim,
+        heavy_registers,
     )
 
 
@@ -247,7 +265,9 @@ register(
 )
 for _name, _cpp in (("tanh", "Tanh"), ("sigmoid", "Sigmoid")):
     register(
-        ProviderSpec(_name, _name, f"{_name}.hpp", f"jnp::prim::{_cpp}<T>", rules=(_SHARP_SCALAR, _PATH)),
+        ProviderSpec(
+            _name, _name, f"{_name}.hpp", f"jnp::prim::{_cpp}<T>", rules=(_SHARP_SCALAR, _PATH)
+        ),
         default=True,
     )
 for _name, _header, _cpp in (
@@ -272,14 +292,20 @@ for _name, _header, _cpp in (
     )
 register(
     ProviderSpec(
-        "log", "log", "log.hpp", "jnp::prim::Log<T>",
+        "log",
+        "log",
+        "log.hpp",
+        "jnp::prim::Log<T>",
         rules=(_SHARP_SCALAR, _rule(2, "LogPath", "centered.hpp")),
     ),
     default=True,
 )
 register(
     ProviderSpec(
-        "pow", "pow", "pow.hpp", "jnp::prim::Pow<T, PowCfg>",
+        "pow",
+        "pow",
+        "pow.hpp",
+        "jnp::prim::Pow<T, PowCfg>",
         param_names=("exponent", "native"),
         rules=(_SHARP_SCALAR, _RECIPROCAL, _POSITIVE_POWER, _CENTERED),
         specialize=power.specialize,
@@ -288,7 +314,10 @@ register(
 )
 register(
     ProviderSpec(
-        "ipow", "ipow", "pow.hpp", "jnp::prim::Pow<T, PowCfg>",
+        "ipow",
+        "ipow",
+        "pow.hpp",
+        "jnp::prim::Pow<T, PowCfg>",
         param_names=("exponent",),
         rules=(_SHARP_SCALAR, _RECIPROCAL, _CENTERED),
         specialize=power.specialize,

@@ -1,4 +1,4 @@
-"""Phase 1 cache, compilation, and native XLA FFI acceptance tests."""
+"""Cache, compilation, and native XLA FFI acceptance tests."""
 
 import os
 import subprocess
@@ -21,10 +21,10 @@ from jnp_bounds.runtime import (
     compile_cpu,
     compile_cuda,
     compile_cuda_ptx,
-    estimate_occupancy,
     invoke_kernel,
 )
 from jnp_bounds.runtime.cache import artifact_key, atomic_write_bytes, collect_header_closure
+from jnp_bounds.runtime.ptx_audit import estimate_occupancy
 
 _SCALE = KernelSpec(
     "scale",
@@ -157,7 +157,7 @@ def cpu_device() -> jax.Device:
 def cuda_device() -> jax.Device:
     try:
         devices = jax.local_devices(backend="cuda")
-    except (RuntimeError, ValueError):
+    except RuntimeError, ValueError:
         pytest.skip("CUDA device required")
     if not devices:
         pytest.skip("CUDA device required")
@@ -198,7 +198,7 @@ def test_artifact_key_tracks_transitive_headers_and_flags(tmp_path: Path) -> Non
     inner.write_bytes(b"constexpr int inner = 2;\n")
     assert key() != original
     inner.unlink()
-    with pytest.raises(FileNotFoundError, match="inner.hpp"):
+    with pytest.raises(FileNotFoundError, match=r"inner\.hpp"):
         key()
 
 
@@ -212,23 +212,23 @@ def test_atomic_write_and_disk_cache_hit(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert destination.read_bytes() == b"new"
 
     artifact = compile_cpu(_SCALE.source)
-    initial = artifact.path.stat()
-    assert artifact.path.read_bytes().startswith(b"\x7fELF")
+    initial = artifact.stat()
+    assert artifact.read_bytes().startswith(b"\x7fELF")
     assert compile_cpu(_SCALE.source) == artifact
-    cached = artifact.path.stat()
+    cached = artifact.stat()
     assert (cached.st_ino, cached.st_mtime_ns) == (initial.st_ino, initial.st_mtime_ns)
-    assert set(tmp_path.iterdir()) == {destination, artifact.path}
+    assert set(tmp_path.iterdir()) == {destination, artifact}
 
 
 def test_nvrtc_compiles_freestanding_cpp23_cubin_and_ptx() -> None:
     artifact = compile_cuda(_CPP23, sm_arch="sm_90")
-    assert artifact.path.suffix == ".cubin"
-    assert artifact.path.read_bytes().startswith(b"\x7fELF")
+    assert artifact.suffix == ".cubin"
+    assert artifact.read_bytes().startswith(b"\x7fELF")
     ptx = compile_cuda_ptx(_CPP23, compute_arch="compute_90")
     assert ".target sm_90" in ptx
     assert ".entry jnp_entry(" in ptx
     cached = compile_cuda(_CPP23, sm_arch="sm_90")
-    assert cached.path == artifact.path
+    assert cached == artifact
     assert compile_cuda_ptx(_CPP23, compute_arch="compute_90") == ptx
 
 
@@ -397,6 +397,7 @@ import jax
 import numpy as np
 
 from jnp_bounds.runtime import ensure_registered
+from jnp_bounds.runtime.ffi import _launch_constants
 
 ensure_registered()
 values = np.arange(16, dtype=np.float32)
@@ -407,7 +408,7 @@ values = np.arange(16, dtype=np.float32)
 )(
     jax.device_put(values),
     artifact_key=sys.argv[1],
-    schema_version=np.int32(1),
+    schema_version=np.int32(_launch_constants["LaunchSchemaVersion"] + int(sys.argv[2])),
     in_ranks=np.array([1], dtype=np.int32),
     out_ranks=np.array([1], dtype=np.int32),
     batch=np.int64(values.size),
@@ -416,15 +417,22 @@ values = np.arange(16, dtype=np.float32)
 )
 np.testing.assert_array_equal(result, 3 * values)
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script, artifact.key],
-        env={**os.environ, "JAX_PLATFORMS": "cpu"},
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
+
+    def run(version_offset: int) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", script, artifact.stem, str(version_offset)],
+            env={**os.environ, "JAX_PLATFORMS": "cpu"},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+
+    result = run(0)
     assert result.returncode == 0, result.stderr
+    incompatible = run(1)
+    assert incompatible.returncode != 0
+    assert "Unsupported jnp launch schema version" in incompatible.stderr
 
 
 @pytest.mark.cuda

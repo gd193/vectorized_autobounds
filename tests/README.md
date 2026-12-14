@@ -5,6 +5,16 @@ Run `make test-fast` for unit tests and `make test` to include integration.
 `make test-all` enables slow tests including the model tests in `e2e/`. Add
 `PYTEST_ARGS=--runslow` to other targets to include expensive compilations.
 
+## Targeted checks
+
+- `unit/test_native_series.py` checks rational series, turning points and fitted Softplus tails.
+- `unit/test_native_protocols.py` checks dispatch, native contracts, active buffers and PTX.
+- `unit/test_composition_boundaries.py` and `unit/test_register_cluster_fusion.py` exercise
+  broadcast ranges, bias addition, prepared dots and kernel reuse.
+- `unit/test_polynomial_roots.py` checks real roots and native cubic and quadratic-distance
+  solvers against exact or high-precision references on CPU and CUDA.
+- `integration/test_diagnostics.py` exercises the interval-width diagnostic.
+
 ## Adding a primitive
 
 1. Add a named independent reference to `PRIMITIVES` in

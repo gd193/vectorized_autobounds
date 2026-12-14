@@ -17,13 +17,13 @@ import pytest
 
 from jnp_bounds.autobounds import taylor_bounds
 from jnp_bounds.primitives import dispatch, registry
-from jnp_bounds.primitives.composition import working_coefficient_layout
+from jnp_bounds.primitives.composition import Params, working_coefficient_layout
 from jnp_bounds.runtime import compose, roots, stages
 from jnp_bounds.runtime.compiler import compile_cuda_ptx
 from jnp_bounds.runtime.ffi import KernelSpec
 from jnp_bounds.runtime.ptx_audit import audit_ptx
 from jnp_bounds.types import Interval, MixedIntervalPolynomial
-from tests._composition import composition_witness
+from tests._composition import compose_enclosure, composition_witness
 
 _ROOT = Path(__file__).resolve().parents[2]
 _PACKAGE = _ROOT / "src/jnp_bounds"
@@ -154,7 +154,7 @@ def test_uniform_compose_interface_across_algorithms() -> None:
             algorithms.add(name)
             assert len(re.findall(r"\bcompose\s*\(", definition)) == 1, (filename, name)
             assert contract.search(definition), (filename, name)
-    assert _ALGORITHMS <= algorithms
+    assert algorithms >= _ALGORITHMS
 
 
 @pytest.mark.no_required_axes
@@ -166,7 +166,7 @@ def test_uniform_compose_interface_across_algorithms() -> None:
         "compiler/ir.py",
         "compiler/clusters.py",
         "compiler/emit.py",
-        "compiler/dot_boundary.py",
+        "runtime/layout.py",
         "runtime/ffi.py",
         "runtime/compiler.py",
         "runtime/stages.py",
@@ -200,7 +200,7 @@ def test_minimal_algorithm_header_inclusion() -> None:
     algorithms = set()
     # Enumerate registrations, including non-default providers.
     for spec in registry._providers.values():  # pyright: ignore[reportPrivateUsage]
-        witnesses: tuple[registry.Params, ...]
+        witnesses: tuple[Params, ...]
         match spec.param_names:
             case ():
                 witnesses = ((),)
@@ -243,7 +243,7 @@ def test_minimal_algorithm_header_inclusion() -> None:
         assert {"Generic", *(rule.algorithm_name for rule in spec.rules)} <= emitted, spec.id
         algorithms.update(emitted)
 
-    assert _ALGORITHMS <= algorithms
+    assert algorithms >= _ALGORITHMS
 
 
 @pytest.mark.no_required_axes
@@ -326,9 +326,8 @@ def test_fixed_only_and_optional_ffi_active_buffers(
         return tuple(jnp.zeros(result.shape, result.dtype) for result in result_shape_dtypes)
 
     monkeypatch.setattr("jnp_bounds.compiler.emit.invoke_kernel", fake_invoke)
-    plan = dispatch.plan("exp", inner, dispatch.Selection(2, 1, "specialized"), has_bias=has_bias)
-    _, image = plan.launch(
-        inner, region, supplied, bias=bias, return_value_range=return_value_range
+    _, image = compose_enclosure(
+        "exp", inner, region, supplied, degree=2, bias=bias, return_value_range=return_value_range
     )
     (kernel,) = calls
     assert ("Interval<T>::unconstrained()" in kernel.source) is (not has_range)
@@ -345,7 +344,9 @@ def test_selection_and_plan_retire_degree_above_three(cpu_device: None) -> None:
     with pytest.raises(NotImplementedError):
         dispatch.plan("exp", inner, selection)
     with pytest.raises(NotImplementedError):
-        taylor_bounds(jnp.exp, 4, composition_algorithm="generic", interval_representation="endpoints")
+        taylor_bounds(
+            jnp.exp, 4, composition_algorithm="generic", interval_representation="endpoints"
+        )
 
 
 @pytest.mark.no_required_axes
@@ -364,13 +365,33 @@ def test_power_specialization_needs_only_the_requested_degree(degree: int) -> No
     assert "jnp_entry" in ptx
 
 
+@pytest.mark.no_required_axes
+@pytest.mark.parametrize("algorithm", ["generic", "specialized"])
+def test_negative_power_without_primitive_image(cpu_device, algorithm):
+    """Negative fractional powers need the composed polynomial's range."""
+    real = jnp.array([2.0, 0.5], dtype=jnp.float32)
+    empty = jnp.empty((0,), real.dtype)
+    inner = MixedIntervalPolynomial(real, Interval(empty, empty), dim=1)
+    box = Interval(jnp.array([-0.5], real.dtype), jnp.array([0.5], real.dtype))
+    _, image = compose_enclosure(
+        "pow",
+        inner,
+        box,
+        degree=2,
+        algorithm=algorithm,
+        params=(("exponent", -2.5), ("native", "pow")),
+        return_value_range=True,
+    )
+    assert isinstance(image, Interval)
+    assert np.isfinite([image.lower, image.upper]).all()
+    assert float(image.lower) <= 2.25**-2.5 < 1.75**-2.5 <= float(image.upper)
+
+
 def _fp32_kernel(name: str) -> KernelSpec:
     if name.startswith(("quadratic/", "affine/")):
         form, primitive = name.split("/")
         affine = form == "affine"
-        target = registry.select_target(
-            primitive, "specialized", (), dtype=_FP32, dim=1, degree=2
-        )
+        target = registry.select_target(primitive, "specialized", (), dtype=_FP32, dim=1, degree=2)
         return composition_witness(
             target,
             dtype=_FP32,
@@ -501,7 +522,9 @@ def test_fp32_ptx_clean_and_zero_spills_contract(name: str) -> None:
             # range and its outward-rounded reciprocal must disappear.
             assert not re.search(r"\b(?:div|rcp)\.r[mp](?:\.ftz)?\.f32\b", ptx)
         if arch == 86 and name in register_limits:
-            assert report.registers is not None and report.registers <= register_limits[name], report
+            assert report.registers is not None and report.registers <= register_limits[name], (
+                report
+            )
             assert report.stack_frame_bytes == 0 and not report.local_memory_ops, report
         if arch == 86 and name.startswith("scalar/"):
             # At 128 threads per block the RTX 3090 loses two blocks above 40 registers.
@@ -568,7 +591,9 @@ auto affine_probe(A a, Box<float, 2> x, Interval<float> y) {
 """
     subprocess.run(
         ["clang++", "-std=c++23", "-nostdinc++", "-fsyntax-only", "-I", _INCLUDE, "-x", "c++", "-"],
-        input=source, text=True, check=True,
+        input=source,
+        text=True,
+        check=True,
     )
 
 

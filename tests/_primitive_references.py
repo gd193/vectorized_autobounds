@@ -263,9 +263,7 @@ POWERS = [
 
 
 INTEGER_POWERS = [
-    pow_reference(
-        f"ipow_{name}", exponent, "ipow", lambda x, n=exponent: jax.lax.integer_pow(x, n)
-    )
+    pow_reference(f"ipow_{name}", exponent, "ipow", lambda x, n=exponent: jax.lax.integer_pow(x, n))
     for name, exponent in (("0", 0), ("1", 1), ("2", 2), ("4", 4), ("7", 7), ("m2", -2), ("m3", -3))
 ]
 
@@ -388,7 +386,9 @@ PRIMITIVES = {
 _MAX_TURNS = 8
 
 
-def turning_points(spec: PrimitiveReference, degree: int, lower, upper, *, exhaustive=False) -> list:
+def turning_points(
+    spec: PrimitiveReference, degree: int, lower, upper, *, exhaustive=False
+) -> list:
     """Zeros of f^(degree+1). Only derivative-range rules may cap periodic turns."""
     a, b = mp.mpf(lower), mp.mpf(upper)
     if spec.period is None:

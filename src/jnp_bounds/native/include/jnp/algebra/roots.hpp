@@ -6,9 +6,7 @@ namespace jnp::roots {
 
 namespace detail {
 
-template <Scalar T> JNP_HD JNP_FORCEINLINE T divide(T a, T b) {
-    return a / (b == T(0) ? T(1) : b);
-}
+template <Scalar T> JNP_HD JNP_FORCEINLINE T divide(T a, T b) { return a / (b == T(0) ? T(1) : b); }
 
 template <int Divisor> JNP_HD JNP_FORCEINLINE int floor_div(int a) {
     return a / Divisor - static_cast<int>(a % Divisor < 0);
@@ -19,8 +17,8 @@ template <Scalar T> struct DistanceEvaluation {
 };
 
 template <Scalar T, int Dim>
-JNP_HD JNP_FORCEINLINE DistanceEvaluation<T>
-evaluate_distance(T delta, T c, const Vec<T, Dim> &v, const Vec<T, Dim> &z, T mu0) {
+JNP_HD JNP_FORCEINLINE DistanceEvaluation<T> evaluate_distance(T delta, T c, const Vec<T, Dim> &v,
+                                                               const Vec<T, Dim> &z, T mu0) {
     T value = c;
     T derivative = T(0);
     T numerator = c;
@@ -40,8 +38,7 @@ evaluate_distance(T delta, T c, const Vec<T, Dim> &v, const Vec<T, Dim> &z, T mu
 
 } // namespace detail
 
-template <Scalar T, int Steps>
-JNP_HD JNP_FORCEINLINE T cubic_bound(T k0, T k1, T k2, T k3) {
+template <Scalar T, int Steps> JNP_HD JNP_FORCEINLINE T cubic_bound(T k0, T k1, T k2, T k3) {
     static_assert(Steps >= 0);
     if (!(math::isfinite(k0) && math::isfinite(k1) && math::isfinite(k2) && math::isfinite(k3) &&
           k0 >= T(0) && k1 >= T(0) && k2 >= T(0) && k3 >= T(0))) {
@@ -85,7 +82,7 @@ JNP_HD JNP_FORCEINLINE T cubic_bound(T k0, T k1, T k2, T k3) {
 
 template <Scalar T, int Dim, int Steps>
 JNP_HD JNP_FORCEINLINE T quadratic_distance(T c, const Vec<T, Dim> &v, const Vec<T, Dim> &lam,
-                                              T error) {
+                                            T error) {
     static_assert(Dim >= 1 && Steps >= 0);
     bool valid = math::isfinite(c) && c >= T(0) && math::isfinite(error) && error >= T(0);
     Vec<T, Dim> a{};

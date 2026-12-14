@@ -302,6 +302,7 @@ def test_planning_static_inputs_exclude_tracers_and_unmarked_runtime_values():
     registry = bindings.Registry({}, ((function, bindings.Binding("test")),))
     closed = capture(lambda scale, x: scale * x, X, X)
     assert tracing.plan(closed, registry).operations[0].binding is None
+
     def nested_binding(scale):
         # Rematerialization lifts the captured scale into a nested graph input.
         outer = capture(jax.checkpoint(lambda x: scale * x))

@@ -10,10 +10,12 @@ the selected native kernel with Clang or NVRTC and binds it through XLA FFI.
 - `bindings.py` maps JAX primitives and registered composite functions to a
   primitive name and static parameters.
 - `composition.py` owns the shared coefficient layout rules and
-  `CompositionPlan`, which launches native composition and its optional
-  epilogues.
+  `CompositionPlan`, which launches a standalone composition. The cluster IR
+  owns bias addition and prepared-dot outputs.
 - `dispatch.py` validates the bound walk's `Selection` and builds the plan from
-  the binding, dtype, dimension, degree, layout, and epilogue metadata.
+  the binding, dtype, dimension, degree, and coefficient layout.
+- `power.py` specializes power parameters into C++ configuration types. Negative
+  exponents other than −1 use the output polynomial for their range.
 
 `taylor_bounds(..., providers={"softplus": "<id>"})` overrides the default
 provider for one primitive. `composition_algorithm="generic"` chooses the

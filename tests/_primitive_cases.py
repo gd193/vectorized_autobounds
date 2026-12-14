@@ -119,8 +119,7 @@ def scalar_groups() -> list[ScalarGroup]:
 def _profile_groups(profile: dict) -> list[ScalarGroup]:
     groups = []
     axes = [
-        profile[key]
-        for key in ("dtypes", "degrees", "midpoints", "widths", "center_fractions")
+        profile[key] for key in ("dtypes", "degrees", "midpoints", "widths", "center_fractions")
     ]
     if any(not isinstance(axis, list) or not axis for axis in axes):
         raise ValueError("Every scalar axis must be an explicit nonempty list")

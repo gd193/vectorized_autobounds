@@ -7,37 +7,22 @@
 namespace jnp::prim {
 namespace detail {
 
-// The exponential tail uses 1/k!.
-template <int Deg, Scalar T, int N>
-JNP_HD JNP_FORCEINLINE T exp_horner(T x, const T (&reciprocal_factorials)[N]) {
-    // The full table covers all three degree offsets, so each uses N-2 terms.
-    constexpr int first = Deg - 1;
-    constexpr int last = first + N - 3;
-    T value = reciprocal_factorials[last];
-#if defined(__CUDA_ARCH__)
-#pragma unroll
-#endif
-    for (int i = last - 1; i >= first; --i) {
-        value = value * x + reciprocal_factorials[i];
-    }
-    return value;
-}
-
+// The exponential tail uses 1/k!. Select N-2 terms starting at 1/Deg!.
 template <int Deg, Scalar T> JNP_HD JNP_FORCEINLINE T exp_series(T x) {
     static_assert(Deg >= 1 && Deg <= 3);
     if constexpr (same_as<T, float>) {
         constexpr T table[] = {
-            0x1.0000000000000p+0f, 0x1.0000000000000p-1f, 0x1.5555560000000p-3f,
-            0x1.5555560000000p-5f, 0x1.1111120000000p-7f, 0x1.6c16c20000000p-10f,
+            0x1.0000000000000p+0f,  0x1.0000000000000p-1f,  0x1.5555560000000p-3f,
+            0x1.5555560000000p-5f,  0x1.1111120000000p-7f,  0x1.6c16c20000000p-10f,
             0x1.a01a020000000p-13f, 0x1.a01a020000000p-16f, 0x1.71de3a0000000p-19f,
             0x1.27e4fc0000000p-22f, 0x1.ae64560000000p-26f, 0x1.1eed8e0000000p-29f,
             0x1.6124620000000p-33f, 0x1.93974a0000000p-37f, 0x1.ae7f3e0000000p-41f,
         };
-        return exp_horner<Deg>(x, table);
+        return math::horner<false, Deg - 1, 3 - Deg>(x, table);
     } else {
         constexpr T table[] = {
-            0x1.0000000000000p+0, 0x1.0000000000000p-1, 0x1.5555555555555p-3,
-            0x1.5555555555555p-5, 0x1.1111111111111p-7, 0x1.6c16c16c16c17p-10,
+            0x1.0000000000000p+0,  0x1.0000000000000p-1,  0x1.5555555555555p-3,
+            0x1.5555555555555p-5,  0x1.1111111111111p-7,  0x1.6c16c16c16c17p-10,
             0x1.a01a01a01a01ap-13, 0x1.a01a01a01a01ap-16, 0x1.71de3a556c734p-19,
             0x1.27e4fb7789f5cp-22, 0x1.ae64567f544e4p-26, 0x1.1eed8eff8d898p-29,
             0x1.6124613a86d09p-33, 0x1.93974a8c07c9dp-37, 0x1.ae7f3e733b81fp-41,
@@ -45,7 +30,7 @@ template <int Deg, Scalar T> JNP_HD JNP_FORCEINLINE T exp_series(T x) {
             0x1.2f49b46814157p-57, 0x1.e542ba4020225p-62, 0x1.71b8ef6dcf572p-66,
             0x1.0ce396db7f853p-70,
         };
-        return exp_horner<Deg>(x, table);
+        return math::horner<false, Deg - 1, 3 - Deg>(x, table);
     }
 }
 
@@ -90,8 +75,8 @@ template <Scalar T> struct ExpSharpPolicy : comp::sharp::DefaultSharpPolicy<T> {
 
     JNP_HD JNP_FORCEINLINE static void stationary(T c, T g, T al, T au, T lo, T hi, T yl, T yu,
                                                   bool clip, const Vec<T, 4> &,
-                                                  const Vec<T, 4> &upper_cuts, T &lower,
-                                                  T &upper, State &state) {
+                                                  const Vec<T, 4> &upper_cuts, T &lower, T &upper,
+                                                  State &state) {
         state = c;
         lower = pos_inf<T>();
         upper = -pos_inf<T>();
@@ -232,8 +217,7 @@ template <Scalar T> struct Exp {
         return {math::fmax(value - pad, T(0)), value + pad};
     }
 
-    template <int Deg>
-    JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {
+    template <int Deg> JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {
         return {ratio<Deg>(c, dom.lo).lo, ratio<Deg>(c, dom.hi).hi};
     }
 

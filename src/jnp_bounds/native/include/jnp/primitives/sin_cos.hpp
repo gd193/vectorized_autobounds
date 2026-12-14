@@ -1,7 +1,7 @@
 #pragma once
 
 #include "jnp/math/quadratic_preimages.hpp"
-#include "jnp/core/enclosure.hpp"
+#include "jnp/composition/quadratic_search.hpp"
 #include "jnp/math/interval.hpp"
 #include "jnp/math/quadratic_extrema.hpp"
 #include "jnp/math/root_finding.hpp"
@@ -136,15 +136,13 @@ template <int Deg, Scalar T> JNP_HD JNP_FORCEINLINE TrigRatio<T> trig_near(T s, 
     return {a + b, math::fabs(a) + math::fabs(b)};
 }
 
-template <int Deg, Scalar T>
-JNP_HD JNP_FORCEINLINE Interval<T> trig_padded(TrigRatio<T> result) {
+template <int Deg, Scalar T> JNP_HD JNP_FORCEINLINE Interval<T> trig_padded(TrigRatio<T> result) {
     constexpr T budget = Deg == 3 ? T(6) : T(4);
     const T pad = (budget * machine_eps<T>()) * result.scale + guard_tiny<T>();
     return {result.value - pad, result.value + pad};
 }
 
-template <int Deg, Scalar T>
-JNP_HD JNP_FORCEINLINE Interval<T> trig_endpoint(T s, T k, T t, T fx) {
+template <int Deg, Scalar T> JNP_HD JNP_FORCEINLINE Interval<T> trig_endpoint(T s, T k, T t, T fx) {
     if (math::fabs(t) <= T(1)) {
         return trig_padded<Deg>(trig_near<Deg>(s, k, t));
     }
@@ -173,19 +171,17 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE Interval<T> trig_quadratic_offset(T s
     return trig_padded<2>(TrigRatio<T>{a + b, math::fabs(a) + math::fabs(b)});
 }
 
-struct PeriodicPolicy {
-    static constexpr Inline root = Inline::Auto, eval = Inline::No, band = Inline::No,
-                            trig = Inline::No;
-};
-template <class Policy = PeriodicPolicy> struct PeriodicSearch {
+struct PeriodicSearch {
     static constexpr float pi = 3.14159265358979323846f;
+    // Keep full argument reduction out of the small-displacement search loop.
+    JNP_HD JNP_NOINLINE static Vec<float, 2> full_sincos(float d) { return math::sincos_f32(d); }
     JNP_HD JNP_FORCEINLINE static void sc(float f, float k, float d, float &y, float &dy) {
         float sn, cs;
 #ifdef __CUDA_ARCH__
         if (math::fabs(d) < 4.f) {
             __sincosf(d, &sn, &cs);
         } else {
-            auto v = Dispatch<Policy::trig, math::sincos_f32>::call(d);
+            auto v = full_sincos(d);
             sn = v[0];
             cs = v[1];
         }
@@ -208,8 +204,7 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
             return math::fma(k * d, trig_series<5, 2, 4>(z), f * trig_series<4, 2, 5>(z));
         }
     }
-    JNP_HD JNP_FORCEINLINE static float eval_impl(float f, float k, float s, int n, float a,
-                                                        float t) {
+    JNP_HD JNP_NOINLINE static float eval(float f, float k, float s, int n, float a, float t) {
         float h = math::fma(a, t, s), v = math::fma(2 * a, t, s), d = t * h;
         if (n == 3) {
             float y, dy;
@@ -238,21 +233,19 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
         }
         return math::fma(-t * v * v, y, s * (k - dy));
     }
-    using Eval = Dispatch<Policy::eval, eval_impl>;
-    JNP_HD JNP_FORCEINLINE static float root_impl(float f, float k, float s, int n, float a,
-                                                        float x, float z, float fx, float fz) {
-        return math::illinois_root<32, 14>([=](float t) { return Eval::call(f, k, s, n, a, t); }, x, z,
-                                     fx, fz);
+    JNP_HD static float root(float f, float k, float s, int n, float a, float x, float z, float fx,
+                             float fz) {
+        return math::illinois_root<32, 14>([=](float t) { return eval(f, k, s, n, a, t); }, x, z,
+                                           fx, fz);
     }
-    using Root = Dispatch<Policy::root, root_impl>;
     JNP_HD JNP_FORCEINLINE static void segment(float f, float k, float s, Hull<float> &o, float a,
-                                                     float x, float z) {
-        float gl = Eval::call(f, k, s, 3, a, x), gr = Eval::call(f, k, s, 3, a, z);
+                                               float x, float z) {
+        float gl = eval(f, k, s, 3, a, x), gr = eval(f, k, s, 3, a, z);
         bool bend = math::crosses(gl, gr);
         if (!bend && (x == 0 || z == 0)) {
             return;
         }
-        float vl = Eval::call(f, k, s, 1, a, x), vr = Eval::call(f, k, s, 1, a, z);
+        float vl = eval(f, k, s, 1, a, x), vr = eval(f, k, s, 1, a, z);
         if (vl != 0 && vr != 0 && gl != 0 && gr != 0) {
             bool cross = math::crosses(vl, vr), neg = x < 0, nl = neg ^ (vl < 0);
             bool second = (neg != (math::fma(2 * a, (x + z) * .5f, s) < 0)) != (gl < 0);
@@ -262,29 +255,29 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
             }
             if (unique) {
                 if (cross) {
-                    o.add(Eval::call(f, k, s, 0, a, Root::call(f, k, s, 1, a, x, z, vl, vr)));
+                    o.add(eval(f, k, s, 0, a, root(f, k, s, 1, a, x, z, vl, vr)));
                 }
                 return;
             }
         }
-        float cut = bend ? Root::call(f, k, s, 3, a, x, z, gl, gr) : z;
+        float cut = bend ? root(f, k, s, 3, a, x, z, gl, gr) : z;
         for (int i = 0; i < 2; ++i) {
             float b = i ? cut : x, e = i ? z : cut;
             math::refine_monotone<false>(
-                b, e, [=](int n, float t) { return Eval::call(f, k, s, n, a, t); },
+                b, e, [=](int n, float t) { return eval(f, k, s, n, a, t); },
                 [=](int n, float l, float r, float fl, float fr) {
-                    return Root::call(f, k, s, n, a, l, r, fl, fr);
+                    return root(f, k, s, n, a, l, r, fl, fr);
                 },
-                [&](float t) { o.add(Eval::call(f, k, s, 0, a, t)); });
+                [&](float t) { o.add(eval(f, k, s, 0, a, t)); });
             if (cut < z) {
-                o.add(Eval::call(f, k, s, 0, a, cut));
+                o.add(eval(f, k, s, 0, a, cut));
             }
         }
     }
     // Stable inverse on the selected side of the vertex.
     // The displacement is monotone between x and z.
     JNP_HD JNP_FORCEINLINE static Vec<float, 2> clip_face(float s, float a, float x, float z,
-                                                            float yl, float yu) {
+                                                          float yl, float yu) {
         float dx = math::disp(s, a, x), dz = math::disp(s, a, z);
         bool up = dx < dz;
         float low = math::fmin(dx, dz), high = math::fmax(dx, dz);
@@ -312,9 +305,8 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
     // Return the first active interval after the cursor on this monotone piece.
     // Search one complete period on each side of the two envelope turning points
     // and at each boundary. An intervening period attains both envelope levels.
-    JNP_HD JNP_FORCEINLINE static Vec<float, 2> band_impl(float f, float k, float s, float a,
-                                                            float x, float z, float yl, float yu,
-                                                            float cursor) {
+    JNP_HD JNP_NOINLINE static Vec<float, 2> band(float f, float k, float s, float a, float x,
+                                                  float z, float yl, float yu, float cursor) {
         auto clipped = clip_face(s, a, x, z, yl, yu);
         x = clipped[0];
         z = clipped[1];
@@ -350,9 +342,7 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
         }
         return {{b, e}};
     }
-    using Band = Dispatch<Policy::band, band_impl>;
-    JNP_HD JNP_FORCEINLINE static bool has(float f, float k, float low, float high,
-                                                 float sign) {
+    JNP_HD JNP_FORCEINLINE static bool has(float f, float k, float low, float high, float sign) {
         if (low > high) {
             return false;
         }
@@ -365,7 +355,7 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
         return dist <= high - low;
     }
     JNP_HD JNP_FORCEINLINE static bool reaches(float maximum, float f, float k, float low,
-                                                     float high, float sign) {
+                                               float high, float sign) {
         if (low > high) {
             return false;
         }
@@ -395,10 +385,11 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
         float y, dy;
         sc(f, k, d, y, dy);
         float value = math::fast_div(math::fast_div(y - f, t) - k * s, t);
-        return {{value, math::fast_div(math::fast_div(math::fma(v, dy, -k * s), t) - 2 * value, t)}};
+        return {
+            {value, math::fast_div(math::fast_div(math::fma(v, dy, -k * s), t) - 2 * value, t)}};
     }
-    JNP_HD JNP_FORCEINLINE static void cubic(float f, float k, float s, float a, float x,
-                                                   float z, Hull<float> &o) {
+    JNP_HD JNP_FORCEINLINE static void cubic(float f, float k, float s, float a, float x, float z,
+                                             Hull<float> &o) {
         if (x == z) {
             if (x != 0) {
                 o.add(jet(f, k, s, a, x)[0]);
@@ -420,13 +411,15 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
             auto right = jet(f, k, s, a, t);
             float h = t - t0, h2 = h * h, margin = h2 * third * .125f;
             o.add(right[0]);
-            if (math::fmin(left[1], right[1]) <= margin && math::fmax(left[1], right[1]) >= -margin) {
+            if (math::fmin(left[1], right[1]) <= margin &&
+                math::fmax(left[1], right[1]) >= -margin) {
                 float err = sixth * h2 * h2 * (1.f / 11520.f);
                 // Keep the Hermite derivative in displacement units until evaluation.
                 float d0 = left[1] * h, d2 = right[1] * h, span = right[0] - left[0];
                 float d1 = 3 * span - (d0 + d2), B = d1 - d0, C = d0 - 2 * d1 + d2;
                 float low = math::fmin(left[0], right[0]), high = math::fmax(left[0], right[0]);
-                if (math::fmin(math::fmin(d0, d2), d1) < 0 && math::fmax(math::fmax(d0, d2), d1) > 0) {
+                if (math::fmin(math::fmin(d0, d2), d1) < 0 &&
+                    math::fmax(math::fmax(d0, d2), d1) > 0) {
                     float disc = math::fma(-C, d0, B * B);
                     if (disc >= 0) {
                         float q = -B - math::copysign(math::sqrt(disc), B);
@@ -460,8 +453,8 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
             float a = b ? au : al;
             math::add_center_limit(o, s, a, al, au, l, r, yl, yu, 0.f,
                                    [=](float ac) { return math::fma(-.5f * f, s * s, ac * k); });
-            const float vmax = math::fmax(math::fabs(math::fma(2 * a, l, s)),
-                                          math::fabs(math::fma(2 * a, r, s)));
+            const float vmax =
+                math::fmax(math::fabs(math::fma(2 * a, l, s)), math::fabs(math::fma(2 * a, r, s)));
             if ((r - l) * vmax < 12 && (r - l) * (r - l) * math::fabs(a) < 12) {
                 float v = a != 0 ? math::clamp(math::fast_div(-s, 2 * a), l, r) : r;
                 for (int i = 0; i < 2; ++i) {
@@ -486,11 +479,11 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
                 }
                 float cursor = x;
                 while (cursor < z) {
-                    auto active = Band::call(f, k, s, a, x, z, yl, yu, cursor);
+                    auto active = band(f, k, s, a, x, z, yl, yu, cursor);
                     float t = active[0], end = active[1];
                     if (!(t < end)) {
                         if (t == end && t != 0) {
-                            o.add(Eval::call(f, k, s, 0, a, t));
+                            o.add(eval(f, k, s, 0, a, t));
                         }
                         break;
                     }
@@ -501,7 +494,7 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
                     bool one = math::fabs(de - db) < pi && !math::crosses(y, ye);
                     float ph = one ? 0 : math::atan2(y, dy), step = up ? pi : -pi;
                     float d = up ? (ph < 0 ? -ph : pi - ph) : (ph > 0 ? -ph : -pi - ph);
-                    o.add(Eval::call(f, k, s, 0, a, t));
+                    o.add(eval(f, k, s, 0, a, t));
                     for (int i = 0; i < 9; ++i) {
                         float delta = math::fma(static_cast<float>(i), step, d), next = end;
                         if (!one && (up ? delta < de - db : delta > de - db)) {
@@ -512,14 +505,15 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
                             }
                         }
                         segment(f, k, s, o, a, t, next);
-                        o.add(Eval::call(f, k, s, 0, a, next));
+                        o.add(eval(f, k, s, 0, a, next));
                         if (next == end) {
                             break;
                         }
                         t = next;
                     }
                     cursor = end;
-                    if (cursor < z && math::fabs(math::disp(s, a, z) - math::disp(s, a, x)) <= 6 * pi) {
+                    if (cursor < z &&
+                        math::fabs(math::disp(s, a, z) - math::disp(s, a, x)) <= 6 * pi) {
                         break;
                     }
                 }
@@ -579,13 +573,12 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
         return o.interval();
     }
 };
-template <int Order, class Policy = PeriodicPolicy>
-JNP_HD JNP_FORCEINLINE Interval<float> periodic(float c, float s, float al, float au, float l,
-                                                float r, float yl, float yu) {
-    auto sc = math::sincos(c);
-    return PeriodicSearch<Policy>::run((Order == 0 ? 1.5707963267948966f : 0.f) - c, sc[Order],
-                                       Order == 0 ? sc[1] : -sc[0], s, al, au, l, r, yl - c,
-                                       yu - c);
+
+template <bool IsCos> JNP_HD JNP_FORCEINLINE Interval<float> periodic(comp::QuadraticQuery q) {
+    const auto sc = math::sincos(q.c);
+    return PeriodicSearch::run((IsCos ? 0.f : PeriodicSearch::pi / 2) - q.c, sc[IsCos ? 1 : 0],
+                               IsCos ? -sc[0] : sc[1], q.s, q.al, q.au, q.l, q.u, q.yl - q.c,
+                               q.yu - q.c);
 }
 
 } // namespace detail
@@ -699,7 +692,8 @@ template <Scalar T, bool IsCos> struct Trig {
         const auto right = detail::trig_endpoint<Deg>(s, k, tb, detail::trig_derivative<order>(b));
         Interval<T> bounds{math::fmin(left.lo, right.lo), math::fmax(left.hi, right.hi)};
         if constexpr (Deg == 2) {
-            const auto peak = detail::trig_quadratic_offset(s, k, math::clamp(T(2) * turning, ta, tb));
+            const auto peak =
+                detail::trig_quadratic_offset(s, k, math::clamp(T(2) * turning, ta, tb));
             bounds = {math::fmin(bounds.lo, peak.lo), math::fmax(bounds.hi, peak.hi)};
         }
         return bounds;
@@ -718,24 +712,7 @@ template <Scalar T, bool IsCos> struct Trig {
 template <Scalar T> using Sin = Trig<T, false>;
 template <Scalar T> using Cos = Trig<T, true>;
 
-template <bool IsCos> struct TrigSharp : Trig<float, IsCos> {
-    static constexpr bool sharp_affine_remainder = true;
-
-    JNP_HD JNP_FORCEINLINE static Interval<float> sharp_quadratic(const Prepared<float, 1, 2> &p) {
-        const auto [lo, hi] = p.X[0];
-        const auto [al, au] = p.a[0];
-        const auto [yl, yu] = p.restriction;
-        const float c = p.r[0];
-        const float g = p.r[1];
-        if (!(al <= au && lo <= 0.f && 0.f <= hi && yl <= c && c <= yu && math::isfinite(c) &&
-              math::isfinite(g))) {
-            return Interval<float>::nan();
-        }
-        return detail::periodic<IsCos ? 1 : 0>(c, g, al, au, lo, hi, yl, yu);
-    }
-};
-
-using SinSharp = TrigSharp<false>;
-using CosSharp = TrigSharp<true>;
+using SinSharp = comp::SharpQuadraticSearch<Trig<float, false>, detail::periodic<false>>;
+using CosSharp = comp::SharpQuadraticSearch<Trig<float, true>, detail::periodic<true>>;
 
 } // namespace jnp::prim

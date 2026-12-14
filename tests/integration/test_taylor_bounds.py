@@ -29,7 +29,9 @@ def test_public_reciprocal_spellings_and_native_coefficients(spelling):
         "float_pow": lambda x: x**-1.0,
     }
     forward = functions[spelling]
-    bound_fn = ab.taylor_bounds(forward, degree, composition_algorithm="specialized", interval_representation="endpoints")
+    bound_fn = ab.taylor_bounds(
+        forward, degree, composition_algorithm="specialized", interval_representation="endpoints"
+    )
     build = lambda center: bound_fn(center, trust_region_size=dtype(0.5))
     build = jax.jit(build)
     reference = jax.jit(forward)
@@ -146,7 +148,13 @@ def test_scalar_vector_addition_preserves_coefficients(
 
     centers = jnp.asarray([[0.25], [1.25]] if batched else [0.25], dtype)
     region = ia.from_endpoints(centers - dtype(0.25), centers + dtype(0.25), like=representation)
-    build = ab.taylor_bounds(forward, 2, composition_algorithm="generic", batched=batched, interval_representation="endpoints" if representation is Interval else "midpoint_radius")
+    build = ab.taylor_bounds(
+        forward,
+        2,
+        composition_algorithm="generic",
+        batched=batched,
+        interval_representation="endpoints" if representation is Interval else "midpoint_radius",
+    )
     native = jax.vmap(forward) if batched else forward
     if compiled:
         build, native = jax.jit(build), jax.jit(native)
@@ -189,7 +197,9 @@ def test_scalar_nonlinearity_after_reduction(degree, dtype, representation):
             degree,
             composition_algorithm="generic",
             batched=True,
-            interval_representation="endpoints" if representation is Interval else "midpoint_radius",
+            interval_representation="endpoints"
+            if representation is Interval
+            else "midpoint_radius",
         )
     )
     bounds = build(centers, x_trust_region=region)
@@ -326,15 +336,22 @@ def test_pow_rejects_traced_exponents(compiled):
     """Runtime-parameter and input-dependent exponents are rejected; literals and
     closed-over constants bind."""
     x0, size = jnp.asarray([2.0]), jnp.asarray(0.5)
-    by_argument = ab.taylor_bounds(lambda y, x: x**y, 2, composition_algorithm="generic", interval_representation="endpoints")
-    by_input = ab.taylor_bounds(lambda x: x**x, 2, composition_algorithm="generic", interval_representation="endpoints")
-    expected = ab.taylor_bounds(lambda x: x**2.5, 2, composition_algorithm="generic", interval_representation="endpoints")(
-        x0, trust_region_size=size
+    by_argument = ab.taylor_bounds(
+        lambda y, x: x**y, 2, composition_algorithm="generic", interval_representation="endpoints"
     )
+    by_input = ab.taylor_bounds(
+        lambda x: x**x, 2, composition_algorithm="generic", interval_representation="endpoints"
+    )
+    expected = ab.taylor_bounds(
+        lambda x: x**2.5, 2, composition_algorithm="generic", interval_representation="endpoints"
+    )(x0, trust_region_size=size)
     constant = jnp.full(1, 2.5)
-    closed = ab.taylor_bounds(lambda x: x**constant, 2, composition_algorithm="generic", interval_representation="endpoints")(
-        x0, trust_region_size=size
-    )
+    closed = ab.taylor_bounds(
+        lambda x: x**constant,
+        2,
+        composition_algorithm="generic",
+        interval_representation="endpoints",
+    )(x0, trust_region_size=size)
     jax.tree.map(
         np.testing.assert_array_equal, closed.polynomial_enclosure, expected.polynomial_enclosure
     )
@@ -355,9 +372,9 @@ def test_pow_negative_region_contains_native(native, center, degree, dtype):
 
     x0 = jnp.asarray([center], dtype)
     bound = jax.jit(
-        lambda x: ab.taylor_bounds(native, degree, composition_algorithm="generic", interval_representation="endpoints")(
-            x, trust_region_size=dtype(1)
-        )
+        lambda x: ab.taylor_bounds(
+            native, degree, composition_algorithm="generic", interval_representation="endpoints"
+        )(x, trust_region_size=dtype(1))
     )(x0)
     check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
     for t in np.linspace(-0.5, 0.5, 11):
@@ -638,8 +655,7 @@ def test_public_sin_affine_cos_against_exact_stored_weights(dtype, degree, dim):
                         np.asarray(result.lower).astype(object),
                         np.asarray(result.upper).astype(object),
                         truth,
-                        msg=f"degree={degree} dim={dim} center={center} "
-                        f"radius={radius}",
+                        msg=f"degree={degree} dim={dim} center={center} radius={radius}",
                     )
                 except AssertionError as exc:
                     failures.append(str(exc))
@@ -666,7 +682,11 @@ def test_coefficient_major_batched_affine_matches_forward_ad(dtype, dim, width):
                 assert output.enclosure.real_coeffs.shape[1] == centers.shape[0]
 
     build = ab.taylor_bounds(
-        forward, 2, composition_algorithm="generic", batched=True, trace_hook=trace,
+        forward,
+        2,
+        composition_algorithm="generic",
+        batched=True,
+        trace_hook=trace,
         interval_representation="endpoints",
     )
     bounds = jax.jit(build)(weights, bias, centers, trust_region_size=jnp.asarray(0.125, dtype))

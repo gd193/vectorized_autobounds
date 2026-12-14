@@ -228,12 +228,13 @@ template <Scalar T> struct LogSharpPolicy : comp::sharp::DefaultSharpPolicy<T> {
     JNP_HD JNP_FORCEINLINE static T candidate(Branch p, T lo, T hi, bool upper, T hull) {
         const T t = lo / T(2) + hi / T(2);
         const T radius = math::fmax(t - lo, hi - t);
-        const T h = math::fmax(math::fabs(math::fma(p.a, lo, p.g)), math::fabs(math::fma(p.a, hi, p.g)));
+        const T h =
+            math::fmax(math::fabs(math::fma(p.a, lo, p.g)), math::fabs(math::fma(p.a, hi, p.g)));
         const T twice_a = T(2) * p.a;
         const T slope = math::fmax(math::fabs(math::fma(twice_a, lo, p.g)),
                                    math::fabs(math::fma(twice_a, hi, p.g)));
-        const T minimum = math::fmin(p.c, math::fmin(p.c + math::disp(p.g, p.a, lo),
-                                                    p.c + math::disp(p.g, p.a, hi)));
+        const T minimum = math::fmin(
+            p.c, math::fmin(p.c + math::disp(p.g, p.a, lo), p.c + math::disp(p.g, p.a, hi)));
         const T inverse = math::fast_div(T(1), minimum);
         const T m2 = inverse * inverse;
         const T m3 = T(2) * m2 * inverse;
@@ -242,7 +243,8 @@ template <Scalar T> struct LogSharpPolicy : comp::sharp::DefaultSharpPolicy<T> {
         const T dh = h * radius;
         const T db = slope * radius;
         // A bound on half |R''| times the squared bracket radius covers its stationary value.
-        T error = (T(1) / T(2)) * m2 * da * da + ((T(2) * da * db + da * dh) * h) * (m3 * (T(1) / T(6)));
+        T error =
+            (T(1) / T(2)) * m2 * da * da + ((T(2) * da * db + da * dh) * h) * (m3 * (T(1) / T(6)));
         error += (h * db) * (h * db) * (m4 * (T(1) / T(24)));
         const T ht = math::fma(p.a, t, p.g);
         const T r = ratio(p.c, t * ht, math::fma(t, ht, p.c));
@@ -305,10 +307,11 @@ template <Scalar T> struct LogSharpPolicy : comp::sharp::DefaultSharpPolicy<T> {
         const float low = -math::upper_fma(-g, g, math::upper_fma(3.f, ac_hi, 0.f));
         const float high = math::upper_fma(g, g, math::upper_fma(-3.f, ac_lo, 0.f));
         const float constant = -math::upper_fma(-math::fabs(g), math::fmax(low, -high), 0.f);
-        const float linear_term = math::fmax(math::upper_fma(g, g, -2.f * ac_lo),
-                                             math::upper_fma(-g, g, 2.f * ac_hi));
+        const float linear_term =
+            math::fmax(math::upper_fma(g, g, -2.f * ac_lo), math::upper_fma(-g, g, 2.f * ac_hi));
         if (connected &&
-            constant > math::upper_fma(at, math::upper_fma(math::fabs(g), at, 2.f * linear_term), 0.f)) {
+            constant >
+                math::upper_fma(at, math::upper_fma(math::fabs(g), at, 2.f * linear_term), 0.f)) {
             return hull;
         }
         const auto cuts = LogFloatCuts::cuts(c, g, a);
@@ -332,7 +335,8 @@ template <Scalar T> struct LogSharpPolicy : comp::sharp::DefaultSharpPolicy<T> {
                 const float du = math::disp(g, a, u);
                 const float lower = yl - c;
                 const float higher = yu - c;
-                if (math::fmax(math::fmin(dl, du), lower) >= math::fmin(math::fmax(dl, du), higher)) {
+                if (math::fmax(math::fmin(dl, du), lower) >=
+                    math::fmin(math::fmax(dl, du), higher)) {
                     u = l;
                 } else {
                     const bool near = (dl <= du) == (g > 0.f);
@@ -371,8 +375,7 @@ template <Scalar T> struct LogSharpPolicy : comp::sharp::DefaultSharpPolicy<T> {
         return solve(p, cut.hi, hi, upper, hull);
     }
 
-    JNP_HD JNP_FORCEINLINE static T curvature_branch(Branch p, T lo, T hi, T yl, T yu,
-                                                      bool upper) {
+    JNP_HD JNP_FORCEINLINE static T curvature_branch(Branch p, T lo, T hi, T yl, T yu, bool upper) {
         T hull = upper ? -pos_inf<T>() : pos_inf<T>();
         const T vertex = p.a != T(0) ? math::clamp(math::fast_div(-p.g / T(2), p.a), lo, hi) : T(0);
         const T lower_vertex = math::fmin(vertex, T(0));
@@ -408,8 +411,8 @@ template <Scalar T> struct LogSharpPolicy : comp::sharp::DefaultSharpPolicy<T> {
     }
 
     JNP_HD JNP_FORCEINLINE static void stationary(T c, T g, T al, T au, T lo, T hi, T yl, T yu,
-                                                  bool clip, const Vec<T, 4> &,
-                                                  const Vec<T, 4> &, T &lower, T &upper, State &state) {
+                                                  bool clip, const Vec<T, 4> &, const Vec<T, 4> &,
+                                                  T &lower, T &upper, State &state) {
         state = c;
         if constexpr (same_as<T, float>) {
             lower = analytic_branch({c, g, al}, lo, hi, yl, yu, clip, false);
@@ -448,7 +451,8 @@ template <Scalar T> struct Log {
     template <int Deg> JNP_HD JNP_FORCEINLINE static Interval<T> ratio(T c, T x) {
         static_assert(Deg >= 1 && Deg <= 3);
         constexpr T inf = pos_inf<T>();
-        constexpr Interval<T> sign_only = Deg == 2 ? Interval<T>{-inf, T(0)} : Interval<T>{T(0), inf};
+        constexpr Interval<T> sign_only =
+            Deg == 2 ? Interval<T>{-inf, T(0)} : Interval<T>{T(0), inf};
         const auto center_kind = detail::log_input_kind(c);
         const auto x_kind = detail::log_input_kind(x);
         if (center_kind == detail::LogInput::Invalid || x_kind == detail::LogInput::Invalid) {
@@ -548,9 +552,9 @@ template <Scalar T> struct Log {
         }
 
         template <int Dim>
-        JNP_HD JNP_FORCEINLINE static bool valid(const Prepared<T, Dim, 2> &p, T slope,
-                                                const Vec<T, MonomialBasis<Dim, 2>::n_fixed> &out_fixed,
-                                                Interval<T>) {
+        JNP_HD JNP_FORCEINLINE static bool
+        valid(const Prepared<T, Dim, 2> &p, T slope,
+              const Vec<T, MonomialBasis<Dim, 2>::n_fixed> &out_fixed, Interval<T>) {
             const T c = p.r[0];
             return comp::monotone_fixed_valid(p, slope, out_fixed) && c > T(0) && T(0) < p.U.lo &&
                    p.U.lo <= c && c <= p.U.hi;

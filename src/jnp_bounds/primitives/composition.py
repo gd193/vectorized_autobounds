@@ -9,7 +9,6 @@ import numpy as np
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
 if TYPE_CHECKING:
-    from jnp_bounds.interval_arithmetic import ContractionSpec
     from jnp_bounds.primitives.registry import NativeTarget
 
 
@@ -32,18 +31,16 @@ def supports_coefficient_layout(stored: tuple[int, int], target: tuple[int, int]
 class CompositionPlan:
     """Canonical, array-free key for a bound native composition and its launch."""
 
-    target: "NativeTarget"
+    target: NativeTarget
     dim: int
     degree: int
     dtype: np.dtype
     stored: tuple[int, int]
     representation: type
-    has_bias: bool
-    contraction: "ContractionSpec | None"
 
-    def launch(self, P, X, Y, *, batched=False, bias=None, return_value_range=False):
+    def launch(self, P, X, Y, *, batched: bool = False, return_value_range: bool = False):
         from jnp_bounds.compiler.emit import launch_composition
 
         return launch_composition(
-            self, P, X, Y, batched=batched, bias=bias, return_value_range=return_value_range
+            self, P, X, Y, batched=batched, return_value_range=return_value_range
         )

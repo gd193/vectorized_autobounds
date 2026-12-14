@@ -9,10 +9,12 @@ concept DotBoundary = Scalar<T> && requires(T sample, Interval<T> value) {
     { Codec::pack(value) } -> same_as<Vec<T, 2>>;
     { Codec::unpack(sample, sample) } -> same_as<Interval<T>>;
 } && ((Codec::packed_prepared && requires(T sample, Interval<T> value) {
-          { Codec::pack_prepared(value, sample) } -> same_as<Vec<T, Codec::prepared_components>>;
-      }) || (!Codec::packed_prepared && requires(T sample, Interval<T> value) {
-          { Codec::pack_prepared(value, sample, sample) } -> same_as<Vec<T, 2>>;
-      }));
+                          {
+                              Codec::pack_prepared(value, sample)
+                          } -> same_as<Vec<T, Codec::prepared_components>>;
+                      }) || (!Codec::packed_prepared && requires(T sample, Interval<T> value) {
+                          { Codec::pack_prepared(value, sample, sample) } -> same_as<Vec<T, 2>>;
+                      }));
 
 namespace detail {
 
@@ -43,8 +45,8 @@ template <Scalar T, int Dim, int Deg, class Codec, int PermAxes = 0>
     requires DotBoundary<Codec, T>
 struct BoundaryWriter {
     using Coefficients = views::CoeffWriter<T, Dim, Deg, Codec>;
-    using Prepared = typename detail::PreparedBoundary<
-        T, Dim, Deg, Codec, PermAxes, Codec::packed_prepared>::Writer;
+    using Prepared = typename detail::PreparedBoundary<T, Dim, Deg, Codec, PermAxes,
+                                                       Codec::packed_prepared>::Writer;
 
     JNP_HD JNP_FORCEINLINE static Interval<T> reload(Interval<T> value) {
         const auto stored = Codec::pack(value);

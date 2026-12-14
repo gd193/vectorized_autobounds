@@ -21,9 +21,7 @@ from jnp_bounds.runtime import (
     compile_cuda_ptx,
     invoke_kernel,
 )
-from jnp_bounds.runtime.compose import (
-    Representation,
-)
+from jnp_bounds.runtime.layout import Representation
 from jnp_bounds.types import Interval, IntervalRep, MidpointRadius, MixedIntervalPolynomial
 from tests._composition import compose_enclosure, composition_witness
 from tests._containment import ContainmentCheck
@@ -35,13 +33,16 @@ Platform = Literal["cpu", "cuda"]
 _BACKENDS = ("cpu", pytest.param("cuda", marks=pytest.mark.cuda))
 _DTYPES = (np.float32, np.float64)
 _REFERENCES = (pytest.param(EXP, id="exp"), pytest.param(SOFTPLUS, id="softplus"))
-_CODECS = (pytest.param(Interval, id="endpoints"), pytest.param(MidpointRadius, id="midpoint_radius"))
+_CODECS = (
+    pytest.param(Interval, id="endpoints"),
+    pytest.param(MidpointRadius, id="midpoint_radius"),
+)
 
 
 def _device(backend: Platform) -> jax.Device:
     try:
         return jax.local_devices(backend=backend)[0]
-    except (IndexError, RuntimeError, ValueError):
+    except IndexError, RuntimeError, ValueError:
         if backend == "cpu":
             raise
         pytest.skip("CUDA device required")
@@ -106,33 +107,45 @@ def _pointwise_reference(
     shape = original.data_shape
     batch = prod(shape)
     rlo, rhi = (np.asarray(x) for x in ia.endpoints(region))
-    bounds = None if supplied is None else tuple(
-        np.broadcast_to(np.asarray(x), shape).reshape(batch) for x in ia.endpoints(supplied)
+    bounds = (
+        None
+        if supplied is None
+        else tuple(
+            np.broadcast_to(np.asarray(x), shape).reshape(batch) for x in ia.endpoints(supplied)
+        )
     )
-    image_bounds = None if image is None else tuple(
-        np.asarray(x).reshape(batch) for x in ia.endpoints(image)
+    image_bounds = (
+        None if image is None else tuple(np.asarray(x).reshape(batch) for x in ia.endpoints(image))
     )
     polynomials = [
         (
             np.asarray(poly.real_coeffs).reshape(poly.num_real_coeffs, batch),
-            *(np.asarray(x).reshape(poly.num_interval_coeffs, batch) for x in ia.endpoints(poly.interval_coeffs)),
+            *(
+                np.asarray(x).reshape(poly.num_interval_coeffs, batch)
+                for x in ia.endpoints(poly.interval_coeffs)
+            ),
             np.asarray(poly.exponents),
         )
         for poly in (original, actual)
     ]
     check = ContainmentCheck(dtype=actual.dtype, ulp_tolerance=4)
     rng = np.random.default_rng(791)
-    points = np.vstack((
-        np.zeros((1, original.dim)),
-        np.asarray(list(product(*zip(rlo, rhi, strict=True)))),
-        rng.uniform(rlo, rhi, (8, original.dim)),
-    ))
+    points = np.vstack(
+        (
+            np.zeros((1, original.dim)),
+            np.asarray(list(product(*zip(rlo, rhi, strict=True)))),
+            rng.uniform(rlo, rhi, (8, original.dim)),
+        )
+    )
     with mp.workdps(80):
         for lane in range(batch):
             for point in points:
                 arg_lo, arg_hi = exact_evaluate(
-                    polynomials[0][0][:, lane], polynomials[0][1][:, lane],
-                    polynomials[0][2][:, lane], polynomials[0][3], point
+                    polynomials[0][0][:, lane],
+                    polynomials[0][1][:, lane],
+                    polynomials[0][2][:, lane],
+                    polynomials[0][3],
+                    point,
                 )
                 if bounds is not None:
                     arg_lo = max(arg_lo, mp.mpf(float(bounds[0][lane])))
@@ -141,8 +154,11 @@ def _pointwise_reference(
                     continue
                 truth = np.array([reference.math(arg_lo), reference.math(arg_hi)], dtype=object)
                 lo, hi = exact_evaluate(
-                    polynomials[1][0][:, lane], polynomials[1][1][:, lane],
-                    polynomials[1][2][:, lane], polynomials[1][3], point
+                    polynomials[1][0][:, lane],
+                    polynomials[1][1][:, lane],
+                    polynomials[1][2][:, lane],
+                    polynomials[1][3],
+                    point,
                 )
                 msg = f"{reference.name}, dim={actual.dim}, degree={actual.degree}, lane={lane}, offset={point}"
                 check.observe(np.repeat(lo, 2), np.repeat(hi, 2), truth, msg=msg)
@@ -202,13 +218,23 @@ def test_compose_exp_and_softplus_containment(
         region = ia.from_endpoints(-half, half, like=codec)
         bias = jnp.asarray([0.03125, -0.046875], dtype) if has_bias else None
         supplied = (
-            ia.from_endpoints(jnp.asarray([[-0.25], [-0.125]], dtype),
-                              jnp.asarray([[0.1875], [0.25]], dtype), like=codec)
-            if has_range else None
+            ia.from_endpoints(
+                jnp.asarray([[-0.25], [-0.125]], dtype),
+                jnp.asarray([[0.1875], [0.25]], dtype),
+                like=codec,
+            )
+            if has_range
+            else None
         )
         actual, image = compose_enclosure(
-            reference.name, inner, region, supplied, degree=degree,
-            algorithm=algorithm, bias=bias, return_value_range=requested,
+            reference.name,
+            inner,
+            region,
+            supplied,
+            degree=degree,
+            algorithm=algorithm,
+            bias=bias,
+            return_value_range=requested,
         )
         assert isinstance(actual, MixedIntervalPolynomial)
         assert type(actual.interval_coeffs) is codec
@@ -223,6 +249,10 @@ def test_compose_exp_and_softplus_containment(
                 inner.interval_coeffs,
                 dim=dim,
             )
+            if supplied is not None:
+                # The cluster receives the pre-add range. These dyadic shifts are exact.
+                lo, hi = ia.endpoints(supplied)
+                supplied = ia.from_endpoints(lo + bias, hi + bias, like=codec)
         _pointwise_reference(reference, biased, actual, region, supplied, image)
 
 
@@ -243,9 +273,7 @@ def test_sharp_scalar_interior_stationary_witness(
         sharp, image = compose_enclosure(
             reference.name, inner, region, degree=2, return_value_range=True
         )
-        generic, _ = compose_enclosure(
-            reference.name, inner, region, degree=2, algorithm="generic"
-        )
+        generic, _ = compose_enclosure(reference.name, inner, region, degree=2, algorithm="generic")
         assert isinstance(sharp, MixedIntervalPolynomial)
         assert isinstance(generic, MixedIntervalPolynomial)
         sl, su = (float(x[0]) for x in ia.endpoints(sharp.interval_coeffs))
@@ -288,13 +316,26 @@ def test_prepared_dot_epilogue_trailing_and_nontrailing_axes(
         y = jnp.arange(6, dtype=dtype).reshape(2, 1, 3, 1) / dtype(128)
         supplied = ia.from_endpoints(y - dtype(0.21875), y + dtype(0.15625), like=codec)
         prepared, image = compose_enclosure(
-            reference.name, inner, region, supplied, degree=2, batched=True,
-            contraction=contraction, bias=bias, return_value_range=True,
+            reference.name,
+            inner,
+            region,
+            supplied,
+            degree=2,
+            batched=True,
+            contraction=contraction,
+            bias=bias,
+            return_value_range=True,
         )
         assert isinstance(prepared, PreparedMatmulPolynomial) and image is not None
         assert prepared.representation is codec
         regular, direct_image = compose_enclosure(
-            reference.name, inner, region, supplied, degree=2, batched=True, bias=bias,
+            reference.name,
+            inner,
+            region,
+            supplied,
+            degree=2,
+            batched=True,
+            bias=bias,
             return_value_range=True,
         )
         assert isinstance(regular, MixedIntervalPolynomial) and direct_image is not None
@@ -302,16 +343,21 @@ def test_prepared_dot_epilogue_trailing_and_nontrailing_axes(
             np.testing.assert_array_equal(a, b)
 
         weight_shape = (*contraction.extents, 5)
-        weights = jnp.reshape(jnp.linspace(-0.75, 0.5, prod(weight_shape), dtype=dtype), weight_shape)
+        weights = jnp.reshape(
+            jnp.linspace(-0.75, 0.5, prod(weight_shape), dtype=dtype), weight_shape
+        )
         dims = ((axes, tuple(range(len(axes)))), ((), ()))
 
         def contract_one(
             poly: MixedIntervalPolynomial | PreparedMatmulPolynomial,
         ) -> MixedIntervalPolynomial:
             return matmul_by_point(
-                poly, weights, polynomial_on_left=True,
+                poly,
+                weights,
+                polynomial_on_left=True,
                 output_shape=(*contraction.outer_shape, 5),
-                output_dtype=dtype, dimension_numbers=dims,
+                output_dtype=dtype,
+                dimension_numbers=dims,
             )
 
         def contract(
@@ -327,7 +373,10 @@ def test_prepared_dot_epilogue_trailing_and_nontrailing_axes(
 @pytest.mark.parametrize("codec", _CODECS)
 @pytest.mark.parametrize("per_query", [True, False])
 def test_prepared_broadcast_layout_reuses_kernel_across_batches(
-    backend: Platform, codec: Representation, per_query: bool, monkeypatch: pytest.MonkeyPatch,
+    backend: Platform,
+    codec: Representation,
+    per_query: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from jnp_bounds.compiler import emit
 
@@ -350,11 +399,20 @@ def test_prepared_broadcast_layout_reuses_kernel_across_batches(
             layout = (batch, 1, 1, 1, 1, 1) if per_query else (batch, 1, 2, 1, 2, 1)
             y = jnp.arange(prod(layout), dtype=jnp.float32).reshape(layout) / 128
             bias = jnp.array([0.03125, -0.03125], dtype=jnp.float32)
+
             def run(offset):
                 return compose_enclosure(
-                    "exp", poly, box, ia.from_endpoints(offset - 0.125, offset + 0.125, like=codec),
-                    degree=2, batched=True, contraction=contraction, bias=bias, return_value_range=True,
+                    "exp",
+                    poly,
+                    box,
+                    ia.from_endpoints(offset - 0.125, offset + 0.125, like=codec),
+                    degree=2,
+                    batched=True,
+                    contraction=contraction,
+                    bias=bias,
+                    return_value_range=True,
                 )
+
             # A permuted endpoint store plus three broadcast axes needs wide metadata.
             actual = run(y)
             expected = run(jnp.broadcast_to(y, shape))
@@ -401,18 +459,17 @@ def test_caller_owned_cpp_kernel_embeds_compose_directly(backend: Platform) -> N
             KernelSpec("caller_owned_compose", _EMBEDDED),
             (p.real_coeffs, lower, upper),
             tuple(jax.ShapeDtypeStruct((count, n), np.float32) for count in (2, 1, 1)),
-            batch=n, in_ranks=(2, 2, 2), out_ranks=(2, 2, 2), platform=backend,
+            batch=n,
+            in_ranks=(2, 2, 2),
+            out_ranks=(2, 2, 2),
+            platform=backend,
         )
         actual = MixedIntervalPolynomial(real, Interval(lo, hi), dim=1)
         region = Interval(jnp.asarray([-0.5], np.float32), jnp.asarray([0.5], np.float32))
         y = Interval(jnp.asarray(-0.25, np.float32), jnp.asarray(0.75, np.float32))
-        exp, image = compose_enclosure(
-            "exp", p, region, y, degree=2, return_value_range=True
-        )
+        exp, image = compose_enclosure("exp", p, region, y, degree=2, return_value_range=True)
         assert isinstance(exp, MixedIntervalPolynomial) and image is not None
-        expected, _ = compose_enclosure(
-            "softplus", exp, region, image, degree=2
-        )
+        expected, _ = compose_enclosure("softplus", exp, region, image, degree=2)
         assert isinstance(expected, MixedIntervalPolynomial)
         _poly_close(actual, expected)
 
@@ -432,7 +489,12 @@ def test_caller_owned_cpp_kernel_embeds_compose_directly(backend: Platform) -> N
     ),
 )
 def test_composition_boundary_fp32_ptx_clean_and_register_budget(
-    primitive: str, dim: int, degree: int, algorithm: Algorithm, codec: Representation, prepared: bool
+    primitive: str,
+    dim: int,
+    degree: int,
+    algorithm: Algorithm,
+    codec: Representation,
+    prepared: bool,
 ) -> None:
     dtype = np.dtype(np.float32)
     target = select_target(primitive, algorithm, (), dim=dim, degree=degree, dtype=dtype)
@@ -451,7 +513,9 @@ def test_composition_boundary_fp32_ptx_clean_and_register_budget(
     )
     ptx = compile_cuda_ptx(spec.source, compute_arch="compute_90")
     report = audit_ptx(ptx, arch="sm_90")
-    assert report.registers is not None, "ptxas register statistics required for the composition gate"
+    assert report.registers is not None, (
+        "ptxas register statistics required for the composition gate"
+    )
     assert report.spill_stores_bytes == report.spill_loads_bytes == 0
     # 3D cubic generic (30 scalars/enclosure) uses an out-of-line reduced_product call frame
     # with zero register spills and zero FP64 instructions.
@@ -481,5 +545,7 @@ def test_runtime_batch_no_recompile(backend: Platform) -> None:
             keys.add(attrs["artifact_key"])
             actual, image = apply(inner)
             assert isinstance(actual, MixedIntervalPolynomial) and image is None
-            np.testing.assert_allclose(actual.real_coeffs[0], jnp.exp(inner.real_coeffs[0]), rtol=4e-7)
+            np.testing.assert_allclose(
+                actual.real_coeffs[0], jnp.exp(inner.real_coeffs[0]), rtol=4e-7
+            )
         assert len(keys) == 1

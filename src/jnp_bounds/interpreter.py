@@ -177,17 +177,18 @@ def _evaluate(
     def needs_range(var):
         return context.trace_hook is not None or var in ranges[graph.path]
 
-    fusions = clusters.candidates(graph, context) if context.optimize else {}
+    fuse = context.optimize and context.trace_hook is None
+    fusions = clusters.candidates(graph, context) if fuse else {}
     index = 0
     while index < len(graph.operations):
         operation = graph.operations[index]
         fused = False
         for fusion in fusions.get(index, ()):
             external = tuple(read(var) for var in fusion.operation.invars)
-            after = after_ranges[graph.path][fusion.stop] if context.trace_hook is None else None
-            need_ranges = tuple(after is None or var in after for var in fusion.operation.outvars)
+            after = after_ranges[graph.path][fusion.stop]
+            return_value_ranges = tuple(var in after for var in fusion.operation.outvars)
             try:
-                results = fusion.apply(external, need_ranges)
+                results = fusion.apply(external, return_value_ranges)
                 if results is None:
                     continue
                 mapped = any(value.mapped for value in external)
@@ -198,13 +199,6 @@ def _evaluate(
                 ) from error
             outputs = tuple(Value(result, mapped=mapped) for result in results)
             store(fusion.operation, outputs)
-            if context.trace_hook is not None:
-                context.trace_hook(
-                    fusion.operation,
-                    tuple(value.intermediate for value in external),
-                    results,
-                    context.region,
-                )
             index = fusion.stop
             fused = True
             break
@@ -228,7 +222,7 @@ def _evaluate(
                     for value, result in zip(outputs, results, strict=True)
                 )
             else:
-                need_range = any(map(needs_range, operation.outvars))
+                return_value_range = any(map(needs_range, operation.outvars))
                 binding = operation.binding
                 if (
                     binding is None
@@ -246,7 +240,7 @@ def _evaluate(
                     mapped=mapped,
                     values=values,
                     binding=binding,
-                    need_range=need_range,
+                    return_value_range: bool = return_value_range,
                 ):
                     if all(_point(value) for value in intermediates):
                         native = tracing.eval_operation(
@@ -264,7 +258,11 @@ def _evaluate(
                         for value, intermediate in zip(values, intermediates, strict=True)
                     )
                     return rules.apply(
-                        operation, local_values, arithmetic, binding, need_range=need_range
+                        operation,
+                        local_values,
+                        arithmetic,
+                        binding,
+                        return_value_range=return_value_range,
                     )
 
                 intermediates = tuple(value.intermediate for value in values)
@@ -279,7 +277,7 @@ def _evaluate(
                         context.arithmetic,
                         binding,
                         query_region=context.region,
-                        need_range=need_range,
+                        return_value_range=return_value_range,
                     )
                 elif mapped:
                     results = jax.vmap(
