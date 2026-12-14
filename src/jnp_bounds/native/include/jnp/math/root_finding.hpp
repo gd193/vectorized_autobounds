@@ -106,9 +106,12 @@ JNP_HD JNP_FORCEINLINE void refine_monotone(T l, T r, Eval eval, Root root, Incl
     }
 }
 
-template <Scalar T, class Limit>
-JNP_HD JNP_FORCEINLINE void add_center_limit(Hull<T> &out, T s, T a, T al, T au, T l, T r, T yl,
-                                             T yu, T c, Limit limit) {
+// Closure of the feasible a-slices at zero. A flat path can approach
+// a clipping boundary only with the corresponding sign of a. A nonzero
+// slope admits the entire slice if either side of the box approaches c.
+// For a point box the library keeps the unrestricted local Taylor jet.
+template <Scalar T>
+JNP_HD JNP_FORCEINLINE bool center_limit(T s, T &a, T al, T au, T l, T r, T yl, T yu, T c) {
     const bool flat = s == T(0);
     const bool left = s < T(0);
     const bool feasible =
@@ -118,6 +121,15 @@ JNP_HD JNP_FORCEINLINE void add_center_limit(Hull<T> &out, T s, T a, T al, T au,
         if (flat && l != r && ((a < T(0) && yl == c) || (a > T(0) && yu == c))) {
             a = T(0);
         }
+        return true;
+    }
+    return false;
+}
+
+template <Scalar T, class Limit>
+JNP_HD JNP_FORCEINLINE void add_center_limit(Hull<T> &out, T s, T a, T al, T au, T l, T r, T yl,
+                                             T yu, T c, Limit limit) {
+    if (center_limit(s, a, al, au, l, r, yl, yu, c)) {
         out.add(limit(a));
     }
 }

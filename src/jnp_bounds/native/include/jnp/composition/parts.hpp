@@ -3,6 +3,7 @@
 #include "jnp/composition/concepts.hpp"
 #include "jnp/composition/ranges.hpp"
 #include "jnp/math/native_jax.hpp"
+#include "jnp/math/scalar_rules.hpp"
 
 namespace jnp::comp {
 
@@ -152,6 +153,24 @@ JNP_HD JNP_FORCEINLINE Interval<T> output_range(const Enclosure<T, Dim, Deg> &ou
     } else {
         return enclosure_range(out, X);
     }
+}
+
+// For q=c+s*z the admitted arguments fill U, and the quadratic quotient
+// is s² times the standalone remainder. Keep the native jet at c even if
+// the supplied range or the primitive domain makes the top invalid.
+template <class Prim, Scalar T>
+JNP_HD JNP_FORCEINLINE ComposeResult<T, 1, 2> affine_quadratic(const Prepared<T, 1, 2> &p) {
+    const T c = p.r[0], s = p.r[1];
+    const auto jet = Prim::template native_jet<2>(c);
+    const auto [l, r] = p.X[0];
+    const auto [lo, hi] = p.U;
+    Interval<T> top = Interval<T>::nan();
+    if (l <= T(0) && T(0) <= r && lo <= c && c <= hi && (lo < hi || s == T(0) || l == r)) {
+        const auto curve = rules::scalar_top<Prim>(c, p.U, jet);
+        top = interval::mul_point(interval::mul_point(curve, s), s);
+    }
+    const Enclosure<T, 1, 2> out{assemble_fixed<T, 1>(p.r, jet), {{top}}};
+    return {out, output_range<Prim>(out, p.X, p.U)};
 }
 
 } // namespace jnp::comp

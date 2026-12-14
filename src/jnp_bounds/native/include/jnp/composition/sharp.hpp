@@ -33,11 +33,13 @@ template <Scalar T> struct DefaultSharpPolicy {
     static constexpr int bands = 1;
     static constexpr bool increasing = true;
 
-    JNP_HD JNP_FORCEINLINE static bool check_domain(T, T, T) { return true; }
     JNP_HD JNP_FORCEINLINE static T cap_upper(T, T, T upper) { return upper; }
 };
 
 namespace detail {
+
+template <class Policy, class T>
+concept DomainRestricted = requires(T x) { Policy::check_domain(x, x, x); };
 
 template <Scalar T> struct Band {
     T lo;
@@ -108,20 +110,9 @@ JNP_HD JNP_FORCEINLINE SharpResult<T> candidate_hull(T c, T g, T al, T au, T lo,
         bool constant = slot == 7;
         bool active = !constant || g != T(0);
         if constexpr (slot == 0) {
-            // The center limit must be approached through feasible offsets.
-            if (clip && lo != hi) {
-                if (g == T(0)) {
-                    active = (yl < c || au >= T(0)) && (yu > c || al <= T(0));
-                    if (upper_argument ? yu == c && a > T(0) : yl == c && a < T(0)) {
-                        a = T(0);
-                    }
-                } else {
-                    const bool left_rises = g < T(0);
-                    active = (lo < T(0) && (left_rises ? c < yu : c > yl)) ||
-                             (hi > T(0) && (left_rises ? c > yl : c < yu));
-                }
-            }
-            active = active && yl <= c && c <= yu;
+            // At a domain boundary keep the one-sided test even without a level cut.
+            active = (!DomainRestricted<Policy, T> && !clip) ||
+                     math::center_limit(g, a, al, au, lo, hi, yl, yu, c);
         } else if constexpr (slot < 3) {
             t = slot == 1 ? lo : hi;
             active = t != T(0);
@@ -191,7 +182,12 @@ JNP_HD JNP_FORCEINLINE Interval<T> transfer(const Prepared<T, 1, 2> &p) {
     const auto [al, au] = p.a[0];
     const auto [yl, yu] = p.U;
     const T c = p.r[0];
-    if (!(al <= au && lo <= T(0) && T(0) <= hi && yl <= c && c <= yu)) {
+    // q(0) = c for every a. Only an effective restriction can exclude c.
+    // Avoid depending on the natural range when neither the policy nor
+    // the caller needs it (e.g. exp with no clipping or image output).
+    constexpr bool full_line = !detail::DomainRestricted<Policy, T> && Policy::bands == 1;
+    const auto limits = full_line ? p.restriction : p.U;
+    if (!(al <= au && lo <= T(0) && T(0) <= hi && limits.lo <= c && c <= limits.hi)) {
         return Interval<T>::nan();
     }
     const bool clip = !p.restriction.is_unconstrained();
@@ -202,15 +198,19 @@ JNP_HD JNP_FORCEINLINE Interval<T> transfer(const Prepared<T, 1, 2> &p) {
     const T upper = yu * scale;
     const T a_lower = al * scale;
     const T a_upper = au * scale;
-    if (!Policy::check_domain(center, lower, upper)) {
-        return Interval<T>::nan();
+    if constexpr (detail::DomainRestricted<Policy, T>) {
+        if (!Policy::check_domain(center, lower, upper)) {
+            return Interval<T>::nan();
+        }
     }
 
     SharpResult<T> result{pos_inf<T>(), -pos_inf<T>()};
     const auto accumulate = [&]<usize Index>() {
         const auto [bl, bu, rises] = detail::band_limits<Policy, Index>(center, lower, upper);
-        if (bl <= bu) {
-            const bool restricted = clip || bl > lower || bu < upper;
+        // A single band covers the entire admitted interval. Only a
+        // partition can create empty bands or additional level cuts.
+        if (full_line || bl <= bu) {
+            const bool restricted = clip || (!full_line && (bl > lower || bu < upper));
             const auto band = detail::candidate_hull<Policy>(center, g, a_lower, a_upper, lo, hi,
                                                              bl, bu, restricted, rises);
             result.lo = math::fmin(result.lo, band.lo);
@@ -234,10 +234,16 @@ struct SharpScalar {
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, 1, 2>
     compose(const Enclosure<T, 1, 2, F> &P, const Box<T, 1> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);
-        const auto jet = Prim::template native_jet<2>(p.r[0]);
-        const Enclosure<T, 1, 2> out{comp::assemble_fixed<T, 1>(p.r, jet),
-                                     {{Prim::sharp_quadratic(p)}}};
-        return {out, comp::output_range<Prim>(out, X, p.U)};
+        constexpr bool derivative_image =
+            requires { requires Prim::template uses_derivative_image<2>; };
+        if constexpr (F == Form::Affine && !derivative_image) {
+            return comp::affine_quadratic<Prim>(p);
+        } else {
+            const auto jet = Prim::template native_jet<2>(p.r[0]);
+            const Enclosure<T, 1, 2> out{comp::assemble_fixed<T, 1>(p.r, jet),
+                                         {{Prim::sharp_quadratic(p)}}};
+            return {out, comp::output_range<Prim>(out, X, p.U)};
+        }
     }
 };
 

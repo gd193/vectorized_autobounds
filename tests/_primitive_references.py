@@ -219,13 +219,18 @@ def _pow_reference(name, exponent, native, native_function):
         native_function,
         coefficients,
         difference,
-        # f^(d+1) = prod (p - j) * x**(p - d - 1) has no zero on x > 0.
-        extrema={1: (), 2: (), 3: ()},
+        # Only nonnegative integer powers are smooth across zero. Their
+        # derivative of order d+1 changes sign there for odd n-d-1 > 0.
+        extrema={
+            d: (mp.mpf(0),) if n is not None and n > d + 1 and (n - d) % 2 == 0 else ()
+            for d in (0, 1, 2, 3)
+        },
+        increasing=n is None or n == 0 or n % 2 != 0,
         primitive="ipow" if native == "ipow" else "pow",
         params=(("exponent", exponent),)
         if native == "ipow"
         else (("exponent", exponent), ("native", native)),
-        domain=(float("-inf") if native == "ipow" else 0.0, float("inf")),
+        domain=(float("-inf") if native == "ipow" and n is not None else 0.0, float("inf")),
         origin=5.0,
     )
 
@@ -383,7 +388,7 @@ PRIMITIVES = {
 _MAX_TURNS = 8
 
 
-def turning_points(spec: PrimitiveReference, degree: int, lower, upper) -> list:
+def turning_points(spec: PrimitiveReference, degree: int, lower, upper, *, exhaustive=False) -> list:
     """Zeros of f^(degree+1). Only derivative-range rules may cap periodic turns."""
     a, b = mp.mpf(lower), mp.mpf(upper)
     if spec.period is None:
@@ -393,7 +398,7 @@ def turning_points(spec: PrimitiveReference, degree: int, lower, upper) -> list:
         first = int(mp.floor((a - base) / spec.period)) + 1
         last = int(mp.ceil((b - base) / spec.period)) - 1
         ks = range(first, last + 1)
-        if degree != 2 and len(ks) > _MAX_TURNS:
+        if not exhaustive and degree != 2 and len(ks) > _MAX_TURNS:
             ks = [*ks[: _MAX_TURNS // 2], *ks[-_MAX_TURNS // 2 :]]
         points += [base + k * spec.period for k in ks]
     return sorted(p for p in points if a < p < b)
@@ -491,3 +496,121 @@ def top_coefficient_reference(spec: PrimitiveReference, degree: int, center, low
         return min(ends), max(ends), "monotone endpoint ratios"
     values = [spec.coefficients(p)[degree] for p in (a, b, *inside)]
     return min(values), max(values), f"f^({degree})/{degree}! range"
+
+
+def _quadratic_preimages(s, a, delta):
+    """Solve s*z + a*z² = delta, retaining a double contact once."""
+    if not a:
+        return [delta / s] if s else []
+    disc = s**2 + 4 * a * delta
+    if disc < 0:
+        return []
+    if not disc:
+        return [-s / (2 * a)]
+    q = -(s + (mp.sqrt(disc) if s >= 0 else -mp.sqrt(disc))) / 2
+    return [q / a, -delta / q]
+
+
+def _moving_contacts(spec, c, s, a, left, right):
+    """Isolate stationary quotients on a monotone, feasible quadratic arc.
+
+    For the smooth activations, f'''/f'' decreases on each curvature
+    interval. Hence L*f''' + 6*a*f'' has at most one crossing there,
+    L=(s+2*a*z)². Split N' at those roots and N at the roots of N'.
+    """
+    p = spec.coefficients(c)[1]
+
+    def q(z):
+        return c + z * (s + a * z)
+
+    def curvature(z):
+        _, _, half, sixth = spec.coefficients(q(z))
+        speed = s + 2 * a * z
+        if not speed and not half:
+            # At a vertex on a simple inflection, divide out (z-zv)²
+            # in the endpoint sign. Otherwise the knot zero can mask a
+            # second root strictly inside this same curvature interval.
+            return 10 * a**2 * sixth
+        return speed**2 * sixth + 2 * a * half
+
+    def derivative(z):
+        _, slope, half, _ = spec.coefficients(q(z))
+        return 2 * z * (s + 2 * a * z) ** 2 * half + s * (p - slope)
+
+    def numerator(z):
+        y = q(z)
+        return z * ((s + 2 * a * z) * spec.coefficients(y)[1] + s * p) - 2 * spec.difference(c, y)
+
+    lo, hi = sorted((q(left), q(right)))
+    knots = {left, right}
+    for y in turning_points(spec, 1, lo, hi, exhaustive=True):
+        knots.update(z for z in _quadratic_preimages(s, a, y - c) if left < z < right)
+    knots.update(_monotone_roots(curvature, sorted(knots)))
+    knots.update(_monotone_roots(derivative, sorted(knots)))
+    return _monotone_roots(numerator, sorted(knots))
+
+
+def quadratic_composition_reference(spec: PrimitiveReference, center, slope, top, box, clip=None):
+    """Local sharp quotient hull for smooth activations on stored 1D inputs.
+
+    Work at the caller's mpmath precision. Keep clipping contacts even if both
+    neighboring slices are empty. Only nonempty open arcs supply center limits.
+    """
+    c, s = mp.mpf(center), mp.mpf(slope)
+    al, au = map(mp.mpf, top)
+    l, r = map(mp.mpf, box)
+    yl, yu = map(mp.mpf, clip) if clip is not None else (-mp.inf, mp.inf)
+    if not (al <= au and l <= 0 <= r and yl <= c <= yu):
+        raise ValueError("Invalid quadratic composition domain")
+    _, p, half, _ = spec.coefficients(c)
+    values = []
+    levels = {y for y in (yl, yu) if mp.isfinite(y)}
+
+    def q(z, a):
+        return c + z * (s + a * z)
+
+    def quotient(z, y):
+        return (spec.difference(c, y) - p * s * z) / z**2
+
+    if not spec.increasing:
+        args = [q(z, a) for z in (l, r, 0) for a in (al, au)]
+        for a in (al, au):
+            if a and l < -s / (2 * a) < r:
+                args.append(c - s**2 / (4 * a))
+        levels.update(
+            turning_points(spec, 0, max(yl, min(args)), min(yu, max(args)), exhaustive=True)
+        )
+
+    for a in {al, au}:
+        cuts = {l, mp.mpf(0), r}
+        if a:
+            cuts.update(z for z in (-s / (2 * a), -s / a) if l < z < r)
+        for z in cuts:
+            if z and yl <= q(z, a) <= yu:
+                values.append(quotient(z, q(z, a)))
+        for y in levels:
+            for z in _quadratic_preimages(s, a, y - c):
+                if z and l <= z <= r:
+                    values.append(quotient(z, y))
+                    cuts.add(z)
+        for left, right in pairwise(sorted(cuts)):
+            if yl <= q((left + right) / 2, a) <= yu:
+                if not left or not right:
+                    values.append(a * p + s**2 * half)
+                if s or a:
+                    for z in _moving_contacts(spec, c, s, a, left, right):
+                        if z and left < z < right:
+                            values.append(quotient(z, q(z, a)))
+
+    # At a fixed argument, extrema occur at box ends, intersections with
+    # either endpoint parabola, or the single critical offset 2*df/(p*s).
+    for y in levels:
+        offsets = [l, r]
+        if p * s:
+            offsets.append(2 * spec.difference(c, y) / (p * s))
+        for z in offsets:
+            if z and l <= z <= r and q(z, al) <= y <= q(z, au):
+                values.append(quotient(z, y))
+    if not values:
+        raise ValueError("No feasible nonzero offset")
+    return min(values), max(values)

@@ -796,7 +796,7 @@ offsets = [-1000.0, -10.0, -2.0, -1.0000001, -1.0, -0.9999999, -0.5000001, -0.5,
 backends = { sqrt = ["jax", "warp"], rsqrt = ["jax", "warp"], cbrt = ["jax", "warp"], pow_half = ["jax", "warp"], pow_5_2 = ["jax", "warp"], pow_m1 = ["jax", "warp"], reciprocal = ["jax", "warp"], pow_m5_2 = ["jax", "warp"], pow_2 = ["jax", "warp"], pow_3 = ["jax", "warp"], pow_third = ["jax", "warp"] }
 dtypes = ["float32", "float64"]
 degrees = { sqrt = [1, 2, 3], rsqrt = [1, 2, 3], cbrt = [1, 2, 3], pow_half = [1, 2, 3], pow_5_2 = [1, 2, 3], pow_m1 = [1, 2, 3], reciprocal = [1, 2, 3], pow_m5_2 = [1, 2, 3], pow_2 = [1, 2, 3], pow_3 = [1, 2, 3], pow_third = [1, 2, 3] }
-negative = ["cbrt", "pow_m1", "reciprocal", "pow_2", "pow_3"]
+negative = ["cbrt", "pow_m1", "reciprocal", "pow_2", "pow_3", "ipow_m2", "ipow_m3"]
 centers = [0.001, 0.01, 0.37, 1.0, 3.0, 1000.0, 100000.0]
 offsets = [-0.999999, -0.9, -0.5, -0.2500001, -0.25, -0.2499999, -0.1, -0.000001, -0.000000000001, 0.0, 0.000000000001, 0.000001, 0.1, 0.2499999, 0.25, 0.2500001, 1.0, 10.0, 1000.0]
 
@@ -821,3 +821,32 @@ pairs = [[1e-40, 1e38], [1e-310, 1e308]]
 degrees = { softplus = [1, 2, 3], tanh = [1, 2, 3], sigmoid = [1, 2, 3], exp = [1, 2, 3], sin = [1, 2, 3], cos = [1, 2, 3], swish = [1, 2, 3], sqrt = [1, 2, 3], rsqrt = [1, 2, 3], cbrt = [1, 2, 3], pow_half = [1, 2, 3], pow_5_2 = [1, 2, 3], pow_m1 = [1, 2, 3], reciprocal = [1, 2, 3], pow_m5_2 = [1, 2, 3], pow_2 = [1, 2, 3], pow_3 = [1, 2, 3], pow_third = [1, 2, 3], log = [1, 2, 3], gelu = [1, 2, 3] }
 output_ulps = 4
 width_fraction = 0.001
+
+[quadratic_composition.affine]
+# Exponents for an even reflection and an odd power beyond the scalar series.
+integer_exponents = [4, 17]
+# Each row gives c, s and the supplied argument endpoints for z in [-2, 1].
+# Include long asymmetric arcs, negative slopes, a one-sided clip and a constant.
+activations = ["sin", "cos", "gelu", "swish", "tanh", "sigmoid", "softplus", "exp"]
+rows = [
+    [1.0, -4.0, -3.0, 8.0],
+    [-0.5, 2.0, -1.0, 0.25],
+    [0.25, -1.5, 0.25, 1.0],
+    [1.0, 0.0, 1.0, 1.0],
+]
+positive = ["log", "reciprocal", "sqrt", "pow_5_2", "ipow_7"]
+positive_rows = [
+    [2.0, -2.0, 0.5, 3.0],
+    [1.0, 1.5, 0.75, 1.0],
+    [1.0, 0.0, 1.0, 1.0],
+]
+
+[quadratic_composition.contacts]
+# c, s, a_min, a_max, y_min, y_max on [-1, 1].
+# Include flat one-sided clipping, a return to c and disjoint feasible arcs.
+providers = ["softplus", "exp", "tanh", "sigmoid", "gelu/sharp"]
+rows = [
+    [1.0, 0.0, -1.0, 1.0, 0.0, 1.0],
+    [0.5, 0.5, -1.0, 0.25, -0.5, 1.0],
+    [0.0, 1.0, -2.0, -1.5, -0.125, 0.0625],
+]

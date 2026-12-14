@@ -291,7 +291,7 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
             zero_vertex = b == T(0);
             pair = b > T(0);
         }
-        if (zero_vertex && lo <= v && v <= hi && yl <= m) {
+        if (zero_vertex && lo <= v && v <= hi && (!clip || yl <= m)) {
             bound = math::fmax(bound, candidate(residual, v, v, direction));
         }
 
@@ -309,26 +309,30 @@ template <Scalar T> struct TanhSharpPolicy : comp::sharp::DefaultSharpPolicy<T> 
             }
         }
 
+        // The reflected level either starts the left root pair or splits
+        // the right arm. Compute its preimages once before visiting the arms.
+        const bool split_right = s.c <= T(0) || low_vertex || !quadratic;
+        const auto reflected_cuts = comp::sharp::preimages(g, a, reflected);
+        T left_start = lo;
+        T right_end = hi;
+        right_start = math::fmax(lo, right_start);
+        if (pair) {
+            left_start = math::fmax(lo, reflected_cuts[1]);
+        } else if (split_right) {
+            if (direction > T(0)) {
+                right_end = math::fmin(hi, reflected_cuts[0]);
+            } else {
+                right_start = math::fmax(right_start, reflected_cuts[0]);
+            }
+        }
         for (int arm = 0; arm < 2; ++arm) {
             const bool left = arm == 0;
-            T l = left ? lo : math::fmax(lo, right_start);
-            T u = left ? math::fmin(hi, left_end) : hi;
-            if (left && pair) {
-                l = math::fmax(l, comp::sharp::preimages(g, a, reflected)[1]);
-            }
+            T l = left ? left_start : right_start;
+            T u = left ? math::fmin(hi, left_end) : right_end;
             if (!(l < u && (!left || s.c < T(0) || low_vertex || pair))) {
                 continue;
             }
 
-            // The reflected argument splits the right arm into single-root pieces.
-            if (!left && (s.c <= T(0) || low_vertex || !quadratic)) {
-                const T cut = comp::sharp::preimages(g, a, reflected)[0];
-                if (direction > T(0)) {
-                    u = math::fmin(u, cut);
-                } else {
-                    l = math::fmax(l, cut);
-                }
-            }
             if (left && pair) {
                 // A separator between the reflected argument and the vertex splits a root pair.
                 const auto [sl, su] =

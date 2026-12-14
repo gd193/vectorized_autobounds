@@ -523,7 +523,14 @@ template <Scalar T, class Config> struct Pow {
             if constexpr (Config::native_op == PowNative::IPow &&
                           P::domain == PowDomain::NonnegativeOrNonpositive) {
                 if (dom.lo < T(0) && dom.hi > T(0)) {
-                    return {T(0), math::fmax(left.hi, right.hi)};
+                    if constexpr (Deg == 2) {
+                        // For positive even powers the fourth derivative is nonnegative,
+                        // so the remainder is convex in x and minimized at x = -c.
+                        const auto minimum = ratio<2>(c, math::clamp(-c, dom.lo, dom.hi));
+                        return {math::fmax(T(0), minimum.lo), math::fmax(left.hi, right.hi)};
+                    } else {
+                        return {T(0), math::fmax(left.hi, right.hi)};
+                    }
                 }
             }
             bool increasing = P::increasing;
@@ -907,6 +914,11 @@ template <Scalar T, class Config> struct Pow {
         }(make_index_sequence<MonomialBasis<Dim, 2>::n_top>{});
         return result;
     }
+
+    // Large integer powers use a derivative image in the standalone
+    // rule. Their composition policy has the sharper divided differences.
+    template <int Deg>
+    static constexpr bool uses_derivative_image = Plan<Deg>::kind == PowKind::Derivative;
 
     JNP_HD JNP_FORCEINLINE static I sharp_quadratic(const Prepared<T, 1, 2> &p)
         requires(Config::has_sharp)

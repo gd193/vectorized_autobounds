@@ -86,27 +86,31 @@ struct Path {
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
     compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);
-        const auto curvature = [&] {
-            return Prim::template top_coeff<2>(p.r[0], comp::include_center(p.r[0], p.V));
-        };
-        const auto top = [&](Interval<T> q) {
-            return comp::detail::path_coefficients<F, interval::mul_point<T>, interval::mul<T>,
-                                                   interval::add<T>>(
-                p, q, [](const auto &parts) { return Prim::path_slope(parts.V, parts.U); });
-        };
-        // Keep the fixed rows out of the Taylor secant's live set. For the
-        // shorter affine path, finish them before evaluating curvature.
-        Enclosure<T, Dim, 2> out{};
-        if constexpr (F == Form::Affine) {
-            out.fixed = comp::assemble_fixed<T, Dim>(p.r, Prim::template native_jet<2>(p.r[0]));
-            out.top = top(curvature());
+        if constexpr (F == Form::Affine && Dim == 1) {
+            return comp::affine_quadratic<Prim>(p);
         } else {
-            const auto q = curvature();
-            const auto jet = Prim::template native_jet<2>(p.r[0]);
-            out.top = top(q);
-            out.fixed = comp::assemble_fixed<T, Dim>(p.r, jet);
+            const auto curvature = [&] {
+                return Prim::template top_coeff<2>(p.r[0], comp::include_center(p.r[0], p.V));
+            };
+            const auto top = [&](Interval<T> q) {
+                return comp::detail::path_coefficients<F, interval::mul_point<T>, interval::mul<T>,
+                                                       interval::add<T>>(
+                    p, q, [](const auto &parts) { return Prim::path_slope(parts.V, parts.U); });
+            };
+            // Keep the fixed rows out of the Taylor secant's live set. For the
+            // shorter affine path, finish them before evaluating curvature.
+            Enclosure<T, Dim, 2> out{};
+            if constexpr (F == Form::Affine) {
+                out.fixed = comp::assemble_fixed<T, Dim>(p.r, Prim::template native_jet<2>(p.r[0]));
+                out.top = top(curvature());
+            } else {
+                const auto q = curvature();
+                const auto jet = Prim::template native_jet<2>(p.r[0]);
+                out.top = top(q);
+                out.fixed = comp::assemble_fixed<T, Dim>(p.r, jet);
+            }
+            return {out, comp::output_range<Prim>(out, X, p.U)};
         }
-        return {out, comp::output_range<Prim>(out, X, p.U)};
     }
 };
 

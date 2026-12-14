@@ -52,61 +52,50 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE constexpr GeluTurns<T> gelu_turns() {
     }
 }
 
-// JAX 0.12+ float32 erfc agrees with standard libdevice/libm erfcf within 2 ULPs.
-JNP_HD JNP_FORCEINLINE float gelu_native_erfc(float y) { return math::erfc(y); }
+// Match JAX 0.12.1 erfc lowering. On CUDA factor the Gaussian
+// from a polynomial in 1/(2+|y|).
+JNP_HD JNP_FORCEINLINE float gelu_native_erfc(float y) {
+#if defined(__CUDA_ARCH__)
+    using N = math::NativeJax<float>;
+    constexpr float coeffs[] = {
+        0.564175904f, 1.12936091f,  1.94741154f, 3.21784306f,  -0.709048152f,
+        17.3069077f,  -61.3700523f, 71.7574615f, -29.7377338f,
+    };
+    const float a = math::fmin(math::fabs(y), 10.5f);
+    const float u = math::fast_reciprocal(2.f + a);
+    const float v = u * math::horner(u, coeffs);
+    const float hi = (a + 196608.f) - 196608.f;
+    const float d = N::add(-0.003600928f * (hi * hi), -(a - hi) * (a + hi));
+    constexpr float expm1[] = {0.999998927f, 0.4999668f, 0.166369274f, 0.0405363962f,
+                               0.00636581238f};
+    const float e = math::exp2(-1.4375f * (hi * hi));
+    const float tail = e * N::add(v, N::mul(v, d * math::horner(d, expm1)));
+    return y < 0.f ? 2.f - tail : tail;
+#else
+    return math::erfc(y);
+#endif
+}
 
 JNP_HD JNP_FORCEINLINE double gelu_native_erfc(double y) {
-    using Native = math::NativeJax<double>;
-    double a = math::fabs(y);
-    double x2 = Native::mul(y, y);
-    double p = Native::add(Native::mul(x2, 9.6049737398705162), 90.026019720384269);
-    p = Native::add(Native::mul(p, x2), 2232.0053459468431);
-    p = Native::add(Native::mul(p, x2), 7003.3251411280507);
-    p = Native::add(Native::mul(p, x2), 55592.301301039493);
-    double d = Native::mul(Native::add(x2, 33.561714164750313), x2);
-    d = Native::mul(Native::add(d, 521.35794978015269), x2);
-    d = Native::mul(Native::add(d, 4594.3238297098014), x2);
-    d = Native::mul(Native::add(d, 22629.000061389095), x2);
-    d = Native::add(d, 49267.394260863592);
-    double small = Native::add(1.0, -(Native::mul(y, p) / d));
-    double n = -x2;
-    double e = math::exp(n);
-    double r;
-    if (a < 8.0) {
-        double u = Native::add(Native::mul(a, 2.4619698147353052e-10), 0.56418956483106886);
-        u = Native::add(Native::mul(u, a), 7.4632105644226989);
-        u = Native::add(Native::mul(u, a), 48.637197098568137);
-        u = Native::add(Native::mul(u, a), 196.5208329560771);
-        u = Native::add(Native::mul(u, a), 526.44519499547732);
-        u = Native::add(Native::mul(u, a), 934.52852717195765);
-        u = Native::add(Native::mul(u, a), 1027.5518868951572);
-        u = Native::add(Native::mul(u, a), 557.53533536939938);
-        double v = Native::mul(Native::add(a, 13.228195115474499), a);
-        v = Native::mul(Native::add(v, 86.707214088598974), a);
-        v = Native::mul(Native::add(v, 354.93777888781989), a);
-        v = Native::mul(Native::add(v, 975.70850174320549), a);
-        v = Native::mul(Native::add(v, 1823.9091668790973), a);
-        v = Native::mul(Native::add(v, 2246.3376081871097), a);
-        v = Native::mul(Native::add(v, 1656.6630919416134), a);
-        v = Native::add(v, 557.53534081772773);
-        r = Native::mul(e, u) / v;
-    } else {
-        double u = Native::add(Native::mul(a, 0.56418958354775506), 1.275366707599781);
-        u = Native::add(Native::mul(u, a), 5.0190504225118051);
-        u = Native::add(Native::mul(u, a), 6.160210979930536);
-        u = Native::add(Native::mul(u, a), 7.4097426995044895);
-        u = Native::add(Native::mul(u, a), 2.9788666537210022);
-        double v = Native::mul(Native::add(a, 2.2605286322011726), a);
-        v = Native::mul(Native::add(v, 9.3960352493800148), a);
-        v = Native::mul(Native::add(v, 12.048953980809666), a);
-        v = Native::mul(Native::add(v, 17.081445074756591), a);
-        v = Native::mul(Native::add(v, 9.6089680906328585), a);
-        v = Native::add(v, 3.3690764510008151);
-        r = Native::mul(e, u) / v;
-    }
-    r = n < -709.782712893384 ? 0.0 : r;
-    r = y < 0.0 ? Native::add(2.0, -r) : r;
-    return a < 1.0 ? small : r;
+    // JAX 0.12.1 FP64 HLO evaluates erfcx as u*P(u-9/64), u=1/(4+|y|).
+    // Splitting the exponent keeps the low part of y² in the tail. A few
+    // ulps in erfc are magnified by the cancellation in the GELU tangent.
+    constexpr double coeffs[] = {
+        1.2312883822661311,  9.584122681402345,   64.687497604633549,  377.184422311244,
+        1881.7766344126214,  7884.73724944896,    26777.907602907952,  68197.900381503146,
+        101528.07682640621,  -58763.335742080686, -741302.13178706367, -1344487.5543793645,
+        2203823.5566122746,  13126642.36599588,   2754780.2173677855,  -96562370.036583349,
+        -113571582.60808662, 665991060.07917035,  1262398429.547416,   -3489516529.4090862,
+        -8326578548.8538713,
+    };
+    const double a = math::fmin(math::fabs(y), 27.5);
+    const double hi = (a + 0x1.8p31) - 0x1.8p31;
+    const double d = -(a - hi) * (a + hi);
+    const double u = 1.0 / (4.0 + a);
+    const double v = u * math::horner(u - 0.140625, coeffs);
+    const double correction = d * math::fma(d, math::fma(d, 1.0 / 6.0, 0.5), 1.0);
+    const double tail = math::exp(-hi * hi) * math::fma(v, correction, v);
+    return y < 0.0 ? 2.0 - tail : tail;
 }
 
 struct GeluGate {
@@ -395,8 +384,16 @@ template <Scalar T> struct Gelu {
         result.coeffs[0] = Native::mul(h, value);
         if constexpr (Deg >= 2) {
             const T e = math::exp(-Native::mul(y, y));
-            result.coeffs[1] = Native::add(Native::mul(value, T(0.5)),
-                                          Native::mul(h, Native::mul(e, constants.k1)));
+            const T derivative = [](T gaussian) {
+#if defined(__CUDA_ARCH__)
+                if constexpr (same_as<T, float>) {
+                    // XLA emits the two products separately on the CUDA f32 path.
+                    return Native::mul(Native::mul(gaussian, constants.half_sqrt), 1.12837923f);
+                }
+#endif
+                return Native::mul(gaussian, constants.k1);
+            }(e);
+            result.coeffs[1] = Native::add(Native::mul(value, T(0.5)), Native::mul(h, derivative));
             if constexpr (Deg >= 3) {
                 const T g = Native::mul(e, constants.density_peak);
                 const T argument = -Native::mul(-c, constants.k3);

@@ -5,6 +5,15 @@
 
 namespace jnp::rules {
 
+template <class Prim, Scalar T, int Deg>
+JNP_HD JNP_FORCEINLINE Interval<T> scalar_top(T c, Interval<T> dom, const Jet<T, Deg> &jet) {
+    if constexpr (Deg == 2 && requires { Prim::scalar_quadratic(c, dom, jet); }) {
+        return Prim::scalar_quadratic(c, dom, jet);
+    } else {
+        return Prim::template top_coeff<Deg>(c, dom);
+    }
+}
+
 // A standalone interval is an absolute domain. Its center and remainder
 // hooks are properties of the primitive, independent of coefficient storage.
 template <class Prim, int Deg, Scalar T>
@@ -13,13 +22,7 @@ JNP_HD JNP_FORCEINLINE Enclosure<T, 1, Deg> scalar_enclosure(T c, Interval<T> do
         c = Prim::domain_center(c, dom);
     }
     const auto jet = Prim::template native_jet<Deg>(c);
-    Enclosure<T, 1, Deg> result{jet.coeffs, {}};
-    if constexpr (Deg == 2 && requires { Prim::scalar_quadratic(c, dom, jet); }) {
-        result.top[0] = Prim::scalar_quadratic(c, dom, jet);
-    } else {
-        result.top[0] = Prim::template top_coeff<Deg>(c, dom);
-    }
-    return result;
+    return {jet.coeffs, {{scalar_top<Prim>(c, dom, jet)}}};
 }
 
 template <Scalar T> struct TurningPoint {
@@ -52,7 +55,7 @@ JNP_HD JNP_FORCEINLINE Interval<T> endpoint_image(NativeFn native_fn, Interval<T
 
 template <Scalar T, usize N, class RatioFn>
 JNP_HD JNP_FORCEINLINE ExtremaResult<T> derivative_extrema(T lo, T hi, RatioFn ratio,
-                                                          const TurningPoint<T> (&turns)[N]) {
+                                                           const TurningPoint<T> (&turns)[N]) {
     const auto left = ratio(lo, lo);
     const auto right = ratio(hi, hi);
     Interval<T> range{math::fmin(left.lo, right.lo), math::fmax(left.hi, right.hi)};
@@ -72,10 +75,9 @@ JNP_HD JNP_FORCEINLINE ExtremaResult<T> derivative_extrema(T lo, T hi, RatioFn r
 }
 
 template <Scalar T, usize N, class RatioFn>
-JNP_HD JNP_FORCEINLINE Interval<T> derivative_range(T lo, T hi, RatioFn ratio,
-                                                     const TurningPoint<T> (&turns)[N],
-                                                     T minimum = -pos_inf<T>(),
-                                                     T maximum = pos_inf<T>()) {
+JNP_HD JNP_FORCEINLINE Interval<T>
+derivative_range(T lo, T hi, RatioFn ratio, const TurningPoint<T> (&turns)[N],
+                 T minimum = -pos_inf<T>(), T maximum = pos_inf<T>()) {
     const auto range = derivative_extrema(lo, hi, ratio, turns).range;
     return {math::fmax(range.lo, minimum), math::fmin(range.hi, maximum)};
 }
@@ -84,8 +86,8 @@ namespace detail {
 
 template <Scalar T, usize N, class RatioFn>
 JNP_HD JNP_FORCEINLINE Interval<T> outside_window(T lo, T hi, RatioFn ratio,
-                                                   const TurningPoint<T> (&turns)[N],
-                                                   Interval<T> left, Interval<T> right) {
+                                                  const TurningPoint<T> (&turns)[N],
+                                                  Interval<T> left, Interval<T> right) {
     const auto extrema = derivative_extrema(lo, hi, ratio, turns);
     return extrema.has_turning
                ? extrema.range
@@ -107,7 +109,7 @@ JNP_HD JNP_FORCEINLINE T split_slope(T c, T s, T far, T extreme, RatioFn ratio) 
 
 template <Scalar T, usize N, class RatioFn>
 JNP_HD JNP_FORCEINLINE Interval<T> turning_point_range(T c, T lo, T hi, RatioFn ratio,
-                                                        const TurningPoint<T> (&turns)[N]) {
+                                                       const TurningPoint<T> (&turns)[N]) {
     const auto left = ratio(c, lo);
     const auto right = ratio(c, hi);
     return detail::outside_window(lo, hi, ratio, turns, left, right);
@@ -115,8 +117,8 @@ JNP_HD JNP_FORCEINLINE Interval<T> turning_point_range(T c, T lo, T hi, RatioFn 
 
 template <Scalar T, usize N, class RatioFn>
 JNP_HD JNP_FORCEINLINE Interval<T> turning_point_range_windowed(T c, T lo, T hi, RatioFn ratio,
-                                                                 const TurningPoint<T> (&turns)[N],
-                                                                 T inner_window) {
+                                                                const TurningPoint<T> (&turns)[N],
+                                                                T inner_window) {
     const auto left = ratio(c, lo);
     const auto right = ratio(c, hi);
     if (lo >= -inner_window && hi <= inner_window) {

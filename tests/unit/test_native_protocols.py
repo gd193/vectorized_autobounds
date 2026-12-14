@@ -359,6 +359,22 @@ def test_selection_and_plan_retire_degree_above_three(cpu_device: None) -> None:
 
 
 def _fp32_kernel(name: str) -> KernelSpec:
+    if name.startswith(("quadratic/", "affine/")):
+        form, primitive = name.split("/")
+        affine = form == "affine"
+        target = registry.select_target(
+            primitive, "specialized", (), dtype=_FP32, dim=1, degree=2
+        )
+        return compose.emit_compose_kernel(
+            target,
+            dtype=_FP32,
+            dim=1,
+            degree=2,
+            stored=(2, 0) if affine else working_coefficient_layout(1, 2),
+            has_bias=affine,
+            range_axes=1 if affine else None,
+            return_value_range=affine,
+        )
     if name.startswith("convex/"):
         target = registry.select_target("softplus", "specialized", (), dtype=_FP32, dim=3, degree=2)
         return compose.emit_compose_kernel(
@@ -431,6 +447,14 @@ def _fp32_kernel(name: str) -> KernelSpec:
     (
         "exp",
         "softplus",
+        "affine/sin",
+        "affine/gelu",
+        "affine/sigmoid",
+        "affine/softplus",
+        "quadratic/exp",
+        "quadratic/softplus",
+        "quadratic/tanh",
+        "quadratic/sigmoid",
         "convex/affine",
         "convex/quadratic",
         "swish/sharp",
@@ -456,6 +480,14 @@ def test_fp32_ptx_clean_and_zero_spills_contract(name: str) -> None:
         pytest.skip("Offline spill audit requires ptxas")
     kernel = _fp32_kernel(name)
     register_limits = {
+        "affine/sin": 40,
+        "affine/gelu": 40,
+        "affine/sigmoid": 40,
+        "affine/softplus": 40,
+        "quadratic/exp": 32,
+        "quadratic/softplus": 40,
+        "quadratic/tanh": 56,
+        "quadratic/sigmoid": 64,
         "convex/affine": 48,
         "convex/quadratic": 56,
         "product/affine": 40,
@@ -477,6 +509,10 @@ def test_fp32_ptx_clean_and_zero_spills_contract(name: str) -> None:
         report = audit_ptx(ptx, arch=f"sm_{arch}", block_size=kernel.block_size)
         assert not report.f64_instructions, report.f64_instructions
         assert report.spill_stores_bytes == report.spill_loads_bytes == 0, report
+        if name.startswith("quadratic/"):
+            # With no level cuts or image output, the quadratic vertex
+            # range and its outward-rounded reciprocal must disappear.
+            assert not re.search(r"\b(?:div|rcp)\.r[mp](?:\.ftz)?\.f32\b", ptx)
         if arch == 86 and name in register_limits:
             assert report.registers is not None and report.registers <= register_limits[name], report
             assert report.stack_frame_bytes == 0 and not report.local_memory_ops, report
@@ -496,6 +532,7 @@ def test_input_forms_specialize_before_codegen() -> None:
 #include "jnp/core/views.hpp"
 #include "jnp/algebra/arithmetic.hpp"
 #include "jnp/composition/path.hpp"
+#include "jnp/composition/sharp.hpp"
 #include "jnp/math/scalar_rules.hpp"
 
 using namespace jnp;
@@ -521,6 +558,10 @@ struct Probe {
     using Scalar = float;
     template<int D> static Jet<float, D> native_jet(float) { return {}; }
     template<int D> static Interval<float> top_coeff(float, Interval<float>) { return {}; }
+    template<class T> static Interval<T> sharp_quadratic(const Prepared<T, 1, 2>&) {
+        static_assert(!same_as<T, float>);
+        return {};
+    }
     template<class T> static Interval<T> path_slope(Interval<T>, Interval<T>) {
         static_assert(!same_as<T, float>);
         return {};
@@ -528,6 +569,9 @@ struct Probe {
 };
 auto interval_probe(float c, Interval<float> absolute) {
     return rules::scalar_enclosure<Probe, 2>(c, absolute);
+}
+auto sharp_probe(Enclosure<float, 1, 2, Form::Affine> a, Box<float, 1> x, Interval<float> y) {
+    return algo::SharpScalar::compose<Probe>(a, x, y);
 }
 auto affine_probe(A a, Box<float, 2> x, Interval<float> y) {
     return algo::Path::compose<Probe>(a, x, y);

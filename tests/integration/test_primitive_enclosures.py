@@ -21,6 +21,7 @@ from tests._primitive_cases import ScalarGroup, scalar_groups, settings
 from tests._primitive_references import (
     PRIMITIVES,
     critical_points,
+    quadratic_composition_reference,
     remainder_ratio,
     top_coefficient_reference,
 )
@@ -77,9 +78,7 @@ def scalar_executions(cases=GROUPS):
         )
 
 
-@pytest.fixture
-def scalar_device(groups):
-    backend = groups[0].backend
+def _device(backend):
     try:
         devices = jax.local_devices(backend=backend)
     except (RuntimeError, ValueError):
@@ -88,7 +87,12 @@ def scalar_device(groups):
         pytest.skip("CUDA device required")
     if not devices:
         pytest.skip(f"{backend} device required")
-    with jax.default_device(devices[0]):
+    return devices[0]
+
+
+@pytest.fixture
+def scalar_device(groups):
+    with jax.default_device(_device(groups[0].backend)):
         yield
 
 
@@ -720,3 +724,145 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, storage, supplied
     assert not failures, "\n".join(failures)
     check.finish()
 
+
+def test_sharp_quadratic_reference():
+    """Analytic contacts including disconnected and isolated feasible sets."""
+    with mp.workdps(90):
+        ref = quadratic_composition_reference
+        # Flat gradient and one-sided clipping force a <= 0 at every nonzero z.
+        lo, hi = ref(PRIMITIVES["gelu"], 1, 0, (-1, 1), (-1, 1), (0, 1))
+        assert lo == -(mp.ncdf(1) + mp.npdf(1)) and hi == 0
+        # The only nonzero witness for q=z-z²=0 is z=1. The center
+        # limit -1/2 is infeasible and would widen the upper endpoint.
+        assert ref(PRIMITIVES["exp"], 0, 1, (-1, -1), (0, 2), (0, 0)) == (-1, -1)
+        with pytest.raises(ValueError, match="No feasible"):
+            ref(PRIMITIVES["exp"], 0, 1, (0, 0), (0, 1), (-1, 0))
+        # The lower endpoint is twice the slope of a tangent through
+        # (1, cos(1)). The upper endpoint is the limit on the other arc.
+        lo, hi = ref(PRIMITIVES["cos"], 1, 0, (-2, 2), (0, 1))
+        y = mp.findroot(lambda x: mp.cos(x) - mp.cos(1) + (x - 1) * mp.sin(x), 2)
+        assert mp.almosteq(lo, -2 * mp.sin(y), abs_eps=mp.mpf("1e-50"))
+        assert mp.almosteq(hi, 2 * mp.sin(1))
+
+
+_AFFINE = _COMPOSITION["affine"]
+
+
+@pytest.mark.parametrize("backend", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("name", _AFFINE["activations"] + _AFFINE["positive"])
+def test_sharp_affine_composition(backend, dtype, name):
+    """Fixed-only inputs must realize s² times the admitted scalar quotient hull."""
+    spec = PRIMITIVES[name]
+    rows = _AFFINE["positive_rows" if name in _AFFINE["positive"] else "rows"]
+    with jax.default_device(_device(backend)), mp.workdps(90):
+        c, s, yl, yu = jnp.asarray(rows, dtype).T
+        empty = jnp.empty((0, len(rows)), dtype)
+        inner = MixedIntervalPolynomial(jnp.stack([c, s]), Interval(empty, empty), dim=1)
+        box = Interval(jnp.array([-2.0], dtype), jnp.array([1.0], dtype))
+        assert spec.primitive is not None
+        out, image = compose_enclosure(
+            spec.primitive,
+            inner,
+            box,
+            Interval(yl, yu),
+            degree=2,
+            params=spec.params,
+            return_value_range=True,
+        )
+        check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+        assert isinstance(out, MixedIntervalPolynomial) and image is not None
+        native = native_coefficients(name, 2)(c).T
+        fixed = jnp.stack([native[0], native[1] * s])
+        check.observe(out.real_coeffs, out.real_coeffs, fixed, msg=f"{name} native JVP")
+        config = settings()["sharpness"]
+        for row, (low, high), (im_lo, im_hi) in zip(
+            rows, exact_endpoints(out.interval_coeffs), exact_endpoints(image), strict=True
+        ):
+            center, slope, lower, upper = map(mp.mpf, row)
+            left, right = sorted((center - 2 * slope, center + slope))
+            left, right = max(left, lower), min(right, upper)
+            a, b, _ = top_coefficient_reference(spec, 2, center, left, right)
+            a, b = slope**2 * a, slope**2 * b
+            label = f"{name} {dtype} {row}"
+            check.observe([low, low], [high, high], [a, b], msg=label)
+            images = [spec.math(x) for x in (left, center, right)]
+            check.observe([im_lo] * 3, [im_hi] * 3, images, msg=f"{label} image")
+            ulp = float(np.spacing(dtype(max(map(abs, images)))))
+            # The far endpoint z=-2 multiplies the coefficient by four.
+            excess = max(a - low, high - b, 0)
+            budget = config["output_ulps"] * ulp / 4 + config["width_fraction"] * (b - a)
+            assert excess <= budget, f"{label} computed [{low}, {high}], sharp [{a}, {b}]"
+            if not slope:
+                assert low == high == 0
+        check.finish()
+
+
+@pytest.mark.parametrize("backend", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
+@pytest.mark.parametrize("provider", _COMPOSITION["contacts"]["providers"])
+@pytest.mark.parametrize("clipped", [False, True])
+def test_sharp_quadratic_contacts(backend, provider, clipped):
+    """Check moving and fixed contacts independently of the grid-based sweep."""
+    name = provider.partition("/")[0]
+    spec = PRIMITIVES[name]
+    rows = _COMPOSITION["contacts"]["rows"]
+    with jax.default_device(_device(backend)), mp.workdps(90):
+        c, s, al, au, yl, yu = jnp.asarray(rows, jnp.float32).T
+        inner = MixedIntervalPolynomial(jnp.stack([c, s]), Interval(al[None], au[None]), dim=1)
+        radius = jnp.ones(1, jnp.float32)
+        out, _ = compose_enclosure(
+            name, inner, Interval(-radius, radius), Interval(yl, yu) if clipped else None,
+            degree=2, provider=provider,
+        )
+        assert isinstance(out, MixedIntervalPolynomial)
+        check = ContainmentCheck(dtype=np.float32, ulp_tolerance=4)
+        for row, (low, high) in zip(rows, exact_endpoints(out.interval_coeffs), strict=True):
+            a, b = quadratic_composition_reference(
+                spec, row[0], row[1], row[2:4], (-1, 1), row[4:] if clipped else None
+            )
+            check.observe([low, low], [high, high], [a, b], msg=f"{provider} {row}")
+            assert max(a - low, high - b) <= settings()["sharpness"]["width_fraction"] * (b - a)
+        check.finish()
+
+
+@pytest.mark.parametrize("backend", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
+@pytest.mark.parametrize("name", ["exp", "cos"])
+def test_affine_center_only(backend, name):
+    """Distinguish a point box from a nontrivial box with no admissible offsets."""
+    with jax.default_device(_device(backend)):
+        fixed = jnp.array([[0.0, 0.0], [1.0, 0.0]], jnp.float32)
+        inner = MixedIntervalPolynomial(fixed, Interval(fixed[:0], fixed[:0]), dim=1)
+        point = Interval(fixed[0], fixed[0])
+        zero = jnp.zeros(1, jnp.float32)
+        for end in (zero, zero + 1):
+            out, _ = compose_enclosure(name, inner, Interval(zero, end), point, degree=2)
+            assert isinstance(out, MixedIntervalPolynomial)
+            (lo, hi), constant = exact_endpoints(out.interval_coeffs)
+            assert constant == (0, 0)
+            if float(end[0]):
+                assert mp.isnan(lo) and mp.isnan(hi)
+            else:
+                assert lo <= PRIMITIVES[name].coefficients(mp.mpf(0))[2] <= hi
+
+
+@pytest.mark.parametrize("backend", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
+@pytest.mark.parametrize("exponent", _AFFINE["integer_exponents"])
+def test_affine_integer_power(backend, exponent):
+    """The quotient of (1+z)^n is minimal at z=-2 and maximal at z=1.
+
+    For even n the convex quotient has a stationary point at the reflection.
+    For odd n the third derivative is nonnegative, so the quotient increases.
+    """
+    with jax.default_device(_device(backend)):
+        fixed = jnp.ones((2, 1), jnp.float32)
+        inner = MixedIntervalPolynomial(fixed, Interval(fixed[:0], fixed[:0]), dim=1)
+        box = Interval(-2 * fixed[0], fixed[0])
+        out, _ = compose_enclosure("ipow", inner, box, degree=2, params=(("exponent", exponent),))
+        assert isinstance(out, MixedIntervalPolynomial)
+        ((lo, hi),) = exact_endpoints(out.interval_coeffs)
+        lower = ((-1) ** exponent - 1 + 2 * exponent) / 4
+        upper = 2**exponent - 1 - exponent
+        assert lo <= lower <= upper <= hi
+        assert max(lower - lo, hi - upper) <= settings()["sharpness"]["width_fraction"] * (
+            upper - lower
+        )

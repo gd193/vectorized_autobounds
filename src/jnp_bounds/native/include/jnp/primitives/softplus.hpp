@@ -175,6 +175,13 @@ template <Scalar T> struct SoftplusSharpPolicy : comp::sharp::DefaultSharpPolicy
         return softplus_q<true>(s.tail, s.normalizer, d * s.reflect, y * s.reflect).value;
     }
 
+    JNP_HD JNP_FORCEINLINE static T evaluate(const State &s, T, T a, T h, T t, T d, T y) {
+        // The center slot has t = 0 by construction. Its divided difference
+        // is S''(c)/2, invariant under reflection of the sigmoid tail.
+        const T b = t == T(0) ? (s.tail * (T(1) - s.tail)) * T(0.5) : ratio(s, d, y);
+        return math::fma(b * h, h, linear(s, a));
+    }
+
     struct Branch {
         T c, g, a, e;
 
@@ -260,14 +267,24 @@ template <Scalar T> struct SoftplusSharpPolicy : comp::sharp::DefaultSharpPolicy
         const T t = T(0.5) * l + T(0.5) * u;
         const T h = math::fmax(math::fabs(math::fma(p.a, l, p.g)),
                                math::fabs(math::fma(p.a, u, p.g)));
-        const T b = h + math::fabs(p.a) * math::fmax(math::fabs(l), math::fabs(u));
+        const T extent = math::fmax(math::fabs(l), math::fabs(u));
+        const T b = h + math::fabs(p.a) * extent;
         const T radius = math::fmax(t - l, u - t);
         const T da = math::fabs(p.a) * radius;
         const T dh = h * radius;
         const T db = b * radius;
         const T error = T(0.125) * da * da + ((T(2) * da * db + da * dh) * h) * T(0.042) +
                         (h * db) * (h * db) * T(0.011);
-        const T distance = math::fmax(yl, -yu);
+        // Only the segment from c to q(z) for z in this bracket enters
+        // the derivative bound. Without clipping, bound |q(z)-c| by
+        // R (|g| + |a| R) locally instead of forming the full box image.
+        T distance = math::fmax(yl, -yu);
+        if (!clip) {
+            const T speed = interval::add_endpoint<true>(
+                math::fabs(p.g), interval::mul_raw<true>(math::fabs(p.a), extent));
+            distance = interval::add_endpoint<false>(math::fabs(p.c),
+                                                     -interval::mul_raw<true>(extent, speed));
+        }
         return {t, error * math::fmin(T(1), T(4) * math::exp(-distance))};
     }
 
@@ -280,7 +297,7 @@ template <Scalar T> struct SoftplusSharpPolicy : comp::sharp::DefaultSharpPolicy
         if (g != T(0)) {
             if (au != T(0)) {
                 peak = maximum({c, g, au, e}, lo, hi, yl, yu, clip, upper_cuts);
-            } else if (yl <= -c && -c <= yu) {
+            } else if (!clip || (yl <= -c && -c <= yu)) {
                 peak.t = math::fast_div(-T(2) * c, g);
             }
         }

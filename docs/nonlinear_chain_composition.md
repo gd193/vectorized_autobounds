@@ -1,8 +1,7 @@
 # Degree-two composition in nonlinear chains
 
 `composition_algorithm="specialized"` selects from the shared plan table.
-Unsupported specialized layouts plan generic where the backend supports it. Select `composition_implementation`
-as `"jax"` or `"warp"`.
+Unsupported specialized layouts use generic composition where the backend supports it.
 The purpose is to reduce avoidable nonlinear coefficient growth. Dependence
 lost through successive matrix layers remains a separate problem.
 
@@ -14,7 +13,7 @@ Here `d` is polynomial degree and `D` is input dimension. The table describes de
 | --- | --- | --- |
 | exp, sigmoid, tanh | Sharp scalar | Path |
 | Softplus | Sharp scalar | Path with the convex rule in D=2–3 |
-| sin, cos, exact GELU, swish | Path by default. Warp f32 also supports `sin/sharp`, `cos/sharp`, `gelu/sharp`, and `swish/sharp` for their respective primitives. | Path |
+| sin, cos, exact GELU, swish | Path by default for Taylor inputs. Native f32 also supports `sin/sharp`, `cos/sharp`, `gelu/sharp`, and `swish/sharp` for their respective primitives. | Path |
 | log | Sharp scalar | Path with the centered candidate |
 | Reciprocal (native pow, reciprocal and integer power) | Sharp scalar | Rational |
 | Other supported powers | Sharp scalar | Centered with inverse map and endpoint curvature when available |
@@ -50,9 +49,24 @@ Bias preserves the form. Above degree one, scaling and sums or differences
 of affine inputs stay affine. At degree one the slopes themselves require
 outward interval arithmetic. Products and nonlinear compositions return the
 working Taylor layout. No lane inspects coefficient values to choose a form.
-For affine inputs, the linear range is the natural range. Path algorithms
-omit the inherited quadratic term and its secant at compile time. The
-supplied range still restricts the admitted image.
+For a one-dimensional affine input `c+s*z`, the specialized degree-two
+kernel uses the standalone quadratic remainder on the admitted interval
+`U = (c+s*X) intersect Y`. It scales the coefficient interval by `s` twice
+with outward rounding. This follows by substituting `t=s*z` into the
+normalized remainder. The native jet supplies the fixed rows and the same
+`U` determines the image. For large integer powers whose standalone rule bounds the derivative
+image, the specialized kernel keeps the sharper divided-difference search.
+Other affine inputs instantiate no quadratic search.
+
+A constant input gives a zero top coefficient on a valid domain. A point
+offset box retains the local Taylor limit. For a nonconstant affine input
+on a nontrivial box, a restriction admitting only the center leaves no
+nonzero witness and the top is NaN. For general quadratic inputs the
+center limit contributes only from feasible sides. With zero slope, a
+clip at the center can restrict the sign of the quadratic coefficient.
+
+Multivariate affine paths omit the inherited quadratic term and its
+secant at compile time.
 
 The product plan uses the sum of the operand degrees as its maximum source
 degree. For example, at order two an affine times an affine has no terms to
