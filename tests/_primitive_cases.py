@@ -83,7 +83,6 @@ def scalar_groups() -> list[ScalarGroup]:
     for profile in config["scalar"]:
         entry = config["scalar_defaults"] | profile
         # The profile file supplies geometry. Native execution is uniform across profiles.
-        entry.pop("backends", None)
         # One primitive, or the same geometry for several: "name[primitive]" each.
         keys = set(entry) - axes_keys
         if keys not in ({"name", "primitive"}, {"name", "primitives"}) or (

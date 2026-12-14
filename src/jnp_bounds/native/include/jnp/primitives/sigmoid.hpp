@@ -39,6 +39,14 @@ template <Scalar T> struct Sigmoid {
         return {r.lo * scale - tiny_normal<T>(), r.hi * scale + tiny_normal<T>()};
     }
 
+    JNP_HD JNP_FORCEINLINE static Interval<T> scalar_quadratic(T c, Interval<T> dom,
+                                                               const Jet<T, 2> &jet) {
+        const Jet<T, 2> scaled{{{T(2) * jet.coeffs[0] - T(1), T(4) * jet.coeffs[1]}}};
+        const auto bounds =
+            Tanh<T>::scalar_quadratic(c / T(2), {dom.lo / T(2), dom.hi / T(2)}, scaled);
+        return {bounds.lo / T(8), bounds.hi / T(8)};
+    }
+
     template <int Deg>
     JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {
         constexpr T scale = T(1) / T(1 << (Deg + 1));

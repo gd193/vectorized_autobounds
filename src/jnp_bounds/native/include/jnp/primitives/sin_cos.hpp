@@ -2,6 +2,7 @@
 
 #include "jnp/core/enclosure.hpp"
 #include "jnp/math/interval.hpp"
+#include "jnp/math/quadratic_extrema.hpp"
 #include "jnp/math/root_finding.hpp"
 #include "jnp/math/trigonometry.hpp"
 
@@ -698,6 +699,55 @@ template <Scalar T, bool IsCos> struct Trig {
         const auto jet = native_jet<2>(c);
         const T fx = detail::trig_derivative<order>(math::sincos(x));
         return detail::trig_endpoint<Deg>(jet.coeffs[0], jet.coeffs[1], x - c, fx);
+    }
+
+  private:
+    JNP_HD JNP_FORCEINLINE static Interval<T> reflection(T k, T t) {
+        const T value = math::fast_div(-k, t);
+        return detail::trig_padded<2>(detail::TrigRatio<T>{value, math::fabs(value)});
+    }
+
+    JNP_HD JNP_FORCEINLINE static Interval<T> side(T s, T k, T reach, T first, T x, bool clipped) {
+        if (clipped && math::fabs(reach) >= math::fabs(first)) {
+            return reflection(k, first);
+        }
+        Interval<T> bounds;
+        if (math::fabs(reach) <= T(1)) {
+            bounds = detail::trig_padded<2>(detail::trig_near<2>(s, k, reach));
+        } else {
+            const T fx = detail::trig_derivative<order>(math::sincos(x));
+            bounds = rules::far_quadratic(fx - s, k, reach, math::fabs(fx) + math::fabs(s), T(4));
+        }
+        if (math::fabs(reach) >= math::fabs(first)) {
+            bounds = interval::hull(bounds, reflection(k, first));
+            const T period = math::copysign(T(2) * detail::trig_pi<T>(), first);
+            const T turns = math::floor(math::fast_div(reach - first, period));
+            if (turns >= T(1)) {
+                bounds = interval::hull(bounds, reflection(k, math::fma(turns, period, first)));
+            }
+        }
+        return bounds;
+    }
+
+  public:
+    JNP_HD JNP_FORCEINLINE static Interval<T> scalar_quadratic(T c, Interval<T> dom,
+                                                               const Jet<T, 2> &jet) {
+        const T s = jet.coeffs[0], k = jet.coeffs[1];
+        const T l = dom.lo - c, r = dom.hi - c;
+        constexpr T period = T(2) * detail::trig_pi<T>();
+        // For u=t/2 the derivative numerator factors into
+        // 4(u cos u - sin u)(k cos u - s sin u). At tan u=u, t²R''=2(R-R(0)),
+        // so that family cannot improve the hull containing R(0). At every
+        // reflection (second factor zero), R=-k/t, monotone on each half-line.
+        const T principal = T(2) * detail::trig_phase(math::fast_div(k, s));
+        const T left = principal < T(0) ? principal : principal - period;
+        const T right = principal > T(0) ? principal : principal + period;
+        // Two clipped reflections suffice for symmetric boxes or once both
+        // contacts are present. For k=0 the center is itself a reflection.
+        const bool clipped = -l == r || (l <= left && r >= right);
+        const auto a = side(s, k, l, left, dom.lo, clipped);
+        const auto b = side(s, k, r, right, dom.hi, clipped);
+        return interval::hull(Interval<T>::point(-s / T(2)), interval::hull(a, b));
     }
 
     template <int Deg> JNP_HD JNP_FORCEINLINE static Interval<T> top_coeff(T c, Interval<T> dom) {

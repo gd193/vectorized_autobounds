@@ -359,6 +359,11 @@ def test_selection_and_plan_retire_degree_above_three(cpu_device: None) -> None:
 
 
 def _fp32_kernel(name: str) -> KernelSpec:
+    if name.startswith("scalar/"):
+        target = registry.select_target(
+            name.removeprefix("scalar/"), "generic", (), dtype=_FP32, dim=1, degree=2
+        )
+        return compose.emit_scalar_kernel(target, dtype=_FP32, degree=2)
     if name in {"multiply_enclosures", "polynomial_range", "ray_envelope_roots"}:
         dim = 2 if name == "multiply_enclosures" else 3
         stored = working_coefficient_layout(dim, 3)
@@ -414,6 +419,12 @@ def _fp32_kernel(name: str) -> KernelSpec:
         "softplus",
         "swish/sharp",
         "sin/sharp",
+        "scalar/sin",
+        "scalar/cos",
+        "scalar/swish",
+        "scalar/gelu",
+        "scalar/tanh",
+        "scalar/sigmoid",
         "log",
         "pow",
         "multiply_enclosures",
@@ -426,20 +437,28 @@ def test_fp32_ptx_clean_and_zero_spills_contract(name: str) -> None:
     if not local_ptxas.is_file() and shutil.which("ptxas") is None:
         pytest.skip("Offline spill audit requires ptxas")
     kernel = _fp32_kernel(name)
-    try:
-        ptx = compile_cuda_ptx(
-            kernel.source,
-            compute_arch="compute_90",
-            fast_math=kernel.fast_math,
-            maxrregcount=kernel.maxrregcount,
-        )
-    except RuntimeError as error:
-        if str(error).startswith("Could not load CUDA NVRTC"):
-            pytest.skip(str(error))
-        raise
-    report = audit_ptx(ptx, arch="sm_90")
-    assert not report.f64_instructions, report.f64_instructions
-    assert report.spill_stores_bytes == report.spill_loads_bytes == 0, report
+    architectures = (86, 90) if name.startswith("scalar/") else (90,)
+    for arch in architectures:
+        try:
+            ptx = compile_cuda_ptx(
+                kernel.source,
+                compute_arch=f"compute_{arch}",
+                fast_math=kernel.fast_math,
+                maxrregcount=kernel.maxrregcount,
+            )
+        except RuntimeError as error:
+            if str(error).startswith("Could not load CUDA NVRTC"):
+                pytest.skip(str(error))
+            raise
+        report = audit_ptx(ptx, arch=f"sm_{arch}", block_size=kernel.block_size)
+        assert not report.f64_instructions, report.f64_instructions
+        assert report.spill_stores_bytes == report.spill_loads_bytes == 0, report
+        if arch == 86 and name.startswith("scalar/"):
+            # At 128 threads per block the RTX 3090 loses two blocks above 40 registers.
+            assert report.occupancy and report.occupancy.occupancy == 1, report
+            assert report.stack_frame_bytes == 0 and not report.local_memory_ops, report
+            assert re.search(r"\b(?:div|rcp)\.approx(?:\.ftz)?\.f32\b", ptx)
+            assert not re.search(r"\b(?:div|rcp)\.(?:rn|full)(?:\.ftz)?\.f32\b", ptx)
 
 
 @pytest.mark.no_required_axes

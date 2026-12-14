@@ -104,6 +104,76 @@ step. `operation.eqns` identifies the original equations, including fused spans;
 unavailable fused intermediates are not reconstructed. Hook values under JIT
 are tracers and must not be retained outside the trace.
 
+## Standalone scalar quadratics
+
+`jnp_bounds.runtime.compose.scalar_enclosure` takes an absolute interval containing
+the expansion center. At degree two its top coefficient targets the full range of
+`(f(x) - f(c) - f′(c)(x-c)) / (x-c)²`, including `f″(c)/2` at the center.
+The following rules apply to both FP32 and FP64 on CPU and CUDA.
+
+- Sine and cosine use periodic reflections with constant work, including on
+  asymmetric and one-sided intervals.
+- SiLU (`swish`) and exact Gaussian GELU use a reflected maximum and at most
+  one positive stationary contact after orienting the center.
+- Tanh and sigmoid fold the center by odd symmetry and use at most two
+  contacts. The positive contact at center zero is precomputed.
+
+The formulas target sharpness in real arithmetic. The kernels approximate
+contact locations, clip them to the interval and evaluate the original
+quotient with rounding allowances. At a stationary point the error in
+the quotient is second order in the location error. Substituting a slope
+difference at an approximate contact would lose this property.
+Sampled containment checks do not certify every floating-point output.
+These rules apply only to standalone enclosures. Graph composition retains its
+own transfer rules.
+
+Away from the center, the kernels reuse one reciprocal of the offset for
+the secant, the quadratic quotient and its rounding allowance. For gates
+`f(x) = x G(x)`, with `t = x - c`, they evaluate
+`((x/t) (G(x)-G(c)) - c G′(c))/t` using differences of tail probabilities.
+Near the center they use series to avoid cancellation. Quadratic GELU uses
+a backward Clenshaw recurrence for the integrated Gaussian density series.
+With `m = |c|`, `h = |t|` and `z = m h + h²/2 ≤ 5/8`, the absolute series
+is bounded by `(exp(z) - 1)/(2h) ≤ 0.7 (m + h/2)` (by continuity at zero).
+This bound replaces a second recurrence for the rounding allowance.
+
+CUDA uses `__fdividef` for these FP32 divisions. For FP64 denominators
+with a normal, finite reciprocal, the fast path refines a hardware
+`rcp.approx.ftz.f64` estimate with two Newton steps using fused multiply-adds.
+Ratios that need ordinary FP64 division semantics, such as the phase at a
+zero crossing, retain them. CPU uses ordinary division. This choice is
+local to the scalar formulas and leaves compiler flags unchanged.
+
+### Contact approximations
+
+Write `T(c)` for the minimum location. At a noncentral contact `x`,
+`(x-c)(f'(x)+f'(c)) = 2(f(x)-f(c))`. The fitted quantities below depend
+only on the center. The native headers evaluate each rational function
+using two Horner chains with coefficients in ascending order.
+
+| Family | Fitted quantity | Coordinate | Degree of both polynomials, FP32 / FP64 |
+| --- | --- | --- | --- |
+| SiLU and GELU | `u (T(c)-d)`, where `f'(d)=1` and `u=c-d>0` | `(u-s)/(u+s)` with `s=2` and `1` respectively | 8 / 18 |
+| Tanh minimum | `T(c)` on `[0,32]` | `4 log(1+c)/7 - 1` | 5 / 10 |
+| Tanh maximum | `1+exp(2c)-c-T(-c)` on `[0,1.4]` | `10c/7 - 1` | 4 / 9 |
+
+For the gates, the product removes the pole at `d` and stays finite at
+infinity because `T(T(c))=c`. For larger tanh centers the minimum uses
+the saturated equation `x + log(c-x-1)/2 = 0` and the maximum drops the
+exponentially small correction. Sigmoid uses half the tanh argument.
+
+The fits use 6,000 centers per row, uniformly spaced in the tanh coordinates
+and logarithmically spaced in `u` from `1e-5` to `1e4` for the gates.
+Solve the stationary equation on the branch opposite the positive zero
+of the third derivative, using higher precision near that zero. Fit
+`P-yQ` in a Chebyshev basis with the constant coefficient of `Q` fixed
+to one. Start with unit weights and repeat weighted least squares for
+ten fits in total. After each fit weight rows by `1/(|Q|+1e-14)`, multiplying
+by `sqrt(0.01+|e|/max|e|)` for the last five fits with `e=P/Q-y`.
+Convert to powers and normalize by `Q(0)` before rounding. Check the
+denominator over the entire transformed interval and verify the resulting
+enclosures against the independent stationary-point reference in the scalar suite.
+
 ## Composition backends
 
 `composition_implementation` selects `"jax"` (default) or `"warp"`.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "jnp/composition/gate_search.hpp"
+#include "jnp/math/quadratic_extrema.hpp"
 #include "jnp/primitives/sigmoid.hpp"
 
 namespace jnp::prim {
@@ -45,6 +46,77 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE constexpr SwishTurns<T> swish_turns()
         };
     }
 }
+
+template <Scalar T>
+inline constexpr T swish_beta = same_as<T, float> ? T(0x1.b7c9a4p+1f) : T(0x1.b7c9a33ebea64p+1);
+
+template <Scalar T> struct SwishContact {
+    static constexpr T beta = swish_beta<T>;
+    // Split the pole downwards so c > threshold tests the real branch.
+    static constexpr T threshold = same_as<T, float> ? T(1.2784644f) : T(1.2784645427610737);
+    static constexpr T threshold_low =
+        same_as<T, float> ? T(1.06230004e-07f) : T(1.0946994183093437e-16);
+    static constexpr T contact_scale = T(2);
+    JNP_HD JNP_FORCEINLINE static rules::GateTail<T> tail_density(T x) {
+        const T e = math::exp(-x);
+        const T inv = math::fast_reciprocal(T(1) + e);
+        return {e * inv, e * inv * inv};
+    }
+
+    JNP_HD JNP_FORCEINLINE static T tail_scale(T, T value) { return T(12) * value; }
+
+    JNP_HD JNP_FORCEINLINE static bool near(T, T t) { return math::fabs(t) <= T(1); }
+
+    JNP_HD JNP_FORCEINLINE static Interval<T> near_ratio(T c, T x, rules::GateTail<T> tail) {
+        // R = sigma[x,c] + c sigma[x,c,c] with one shared denominator.
+        const auto d = tanh_differences(T(1) - T(2) * tail.q, tail.p, (x - c) / T(2));
+        const T value = d.factor * math::fma(c / T(2), d.second, d.first);
+        const T scale = d.factor * (d.first + (c / T(2)) * d.scale);
+        const T pad = (T(12) * machine_eps<T>()) * scale + guard_tiny<T>();
+        return {value - pad, value + pad};
+    }
+
+    JNP_HD JNP_FORCEINLINE static T centered_gate(T c) {
+        return math::tanh(c / T(2)) / T(2);
+    }
+
+    JNP_HD JNP_FORCEINLINE static T product(T z) {
+        if constexpr (same_as<T, float>) {
+            constexpr T p[] = {4.6492248f, -1.3399191f, -11.259549f, 4.726599f, 14.426108f,
+                               -4.024082f, -5.815332f,  2.682269f,   3.8311424f};
+            constexpr T q[] = {1.0f,        -0.34487137f, -1.6759057f, 1.2076902f, 1.794709f,
+                               -0.9082425f, -0.06763856f, 0.8451161f,  1.2295055f};
+            return rules::contact_ratio(z, p, q);
+        } else {
+            constexpr T p[] = {
+                4.649254142000757,  -1.0362122116713541, -35.300726621951334, 9.6161030694504,
+                123.62790286839777, -36.14407738335482,  -259.4355573131678,  75.69548483172765,
+                357.94574102793734, -98.03647301369037,  -335.5402070554107,  81.08988157248606,
+                213.20091935334133, -41.927586760609294, -88.21284780202558,  12.404196455884602,
+                21.45206306031348,  -1.4774163278625676, -2.173651743429806};
+            constexpr T q[] = {1.0,
+                               -0.27941504308437404,
+                               -6.8498141293926516,
+                               2.5942312066901256,
+                               21.44785296549816,
+                               -9.625876006061091,
+                               -39.64611483561467,
+                               19.85161015210096,
+                               47.25071630584215,
+                               -25.312681770138592,
+                               -37.21820914492353,
+                               20.649625472872014,
+                               19.065152065415713,
+                               -10.548609550038783,
+                               -5.866857166879717,
+                               3.077942234616052,
+                               0.842011413199188,
+                               -0.33490439238890324,
+                               0.05852252702319936};
+            return rules::contact_ratio(z, p, q);
+        }
+    }
+};
 
 struct SwishGate {
     static constexpr float inflection = 0x1.331e24p+1f;
@@ -223,6 +295,11 @@ template <Scalar T> struct Swish {
                         math::fmax(math::fabs(below.lo), math::fabs(below.hi));
         const T pad = (T(4) * machine_eps<T>()) * scale + guard_tiny<T>();
         return {math::fmin(p, q) + below.lo - pad, math::fmax(p, q) + below.hi + pad};
+    }
+
+    JNP_HD JNP_FORCEINLINE static Interval<T> scalar_quadratic(T c, Interval<T> dom,
+                                                               const Jet<T, 2> &jet) {
+        return rules::even_quadratic<detail::SwishContact<T>>(c, dom, jet);
     }
 
     template <int Deg>

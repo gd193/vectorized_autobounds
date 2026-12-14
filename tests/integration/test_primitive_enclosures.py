@@ -184,8 +184,14 @@ def test_scalar_enclosure(groups, subtests):
                 check.observe(fixed[i], fixed[i], native[i], msg="native forward/JVP")
                 check.finish()
             if degree in settings()["sharpness"]["degrees"].get(group.primitive, ()):
+                reference = top_coefficient_reference(spec, degree, c, lo, hi)
                 with subtests.test(check="width", **case):
-                    check_width(group, c, lo, hi, a, b)
+                    check_width(group, c, lo, hi, a, b, reference)
+                if degree == 2:
+                    with subtests.test(check="coefficient containment", **case):
+                        check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
+                        check.observe([a, a], [b, b], reference[:2], msg="mathematical quotient")
+                        check.finish()
 
 
 @pytest.mark.usefixtures("scalar_device")
@@ -248,12 +254,10 @@ def test_actual_value_image_contains_native(groups, subtests):
             check.finish()
 
 
-def check_width(group, c, lo, hi, a, b):
+def check_width(group, c, lo, hi, a, b, reference):
     """Maximum permitted top-coefficient excess at the far endpoint."""
     config = settings()["sharpness"]
-    inner_lo, inner_hi, rule = top_coefficient_reference(
-        PRIMITIVES[group.primitive], group.degree, c, lo, hi
-    )
+    inner_lo, inner_hi, rule = reference
     reach = max(abs(lo - c), abs(hi - c)) ** group.degree
     excess = max(inner_lo - a, b - inner_hi, 0)
     magnitude = max(abs(math_value(group.primitive, x)) for x in (lo, hi, c))

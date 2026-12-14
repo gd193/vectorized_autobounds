@@ -2,6 +2,7 @@
 
 #include "jnp/composition/sharp.hpp"
 #include "jnp/math/native_jax.hpp"
+#include "jnp/math/quadratic_extrema.hpp"
 #include "jnp/math/scalar_rules.hpp"
 #include "jnp/primitives/exp.hpp"
 
@@ -36,6 +37,19 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE TanhSeries<T> tanh_series(T t) {
     }
     const T a = t * p;
     return {p, a, T(1) + t * a};
+}
+
+// Factored first and second divided differences for the nonnegative
+// center orientation. SiLU uses the same addition formula at half scale.
+template <Scalar T> struct TanhDifferences {
+    T factor, first, second, scale;
+};
+
+template <Scalar T> JNP_HD JNP_FORCEINLINE TanhDifferences<T> tanh_differences(T v, T slope, T t) {
+    const auto series = tanh_series(t);
+    const T g = series.g;
+    const T factor = slope * math::fast_reciprocal(math::fma(v, t * g, T(1)));
+    return {factor, g, math::fma(-v, g, series.a), math::fabs(series.a) + v * g};
 }
 
 template <Scalar T> struct TanhChange {
@@ -397,9 +411,13 @@ template <Scalar T> struct Tanh {
         T value, slope, q;
     };
 
-    JNP_HD JNP_FORCEINLINE static Center center(T c) {
+    template <bool Fast = false> JNP_HD JNP_FORCEINLINE static Center center(T c) {
         const T q = math::exp(T(2) * c);
         const T den = T(1) + q;
+        if constexpr (Fast) {
+            const T inv = math::fast_reciprocal(den);
+            return {math::expm1(T(2) * c) * inv, T(4) * q * inv * inv, q};
+        }
         return {math::expm1(T(2) * c) / den, T(4) * q / (den * den), q};
     }
 
@@ -428,6 +446,90 @@ template <Scalar T> struct Tanh {
         } else {
             return {0x1.256e66a48a3b5p+0, 0x1.256e66a48a3b7p+0};
         }
+    }
+
+    // For c >= 0 approximate T(c) in log(1+c), and the exponentially
+    // small correction to 1+exp(2c)-c for the opposite contact T(-c).
+    JNP_HD JNP_FORCEINLINE static T positive_contact(T z) {
+        if constexpr (same_as<T, float>) {
+            constexpr T p[] = {-0.7532745f, -2.3828099f, -3.650053f,
+                               -5.088429f,  -1.7347709f, -1.2349159f};
+            constexpr T q[] = {1.0f, 1.5057478f, 3.1527343f, 1.8439608f, 0.89729255f, 0.101403f};
+            return rules::contact_ratio(z, p, q);
+        } else {
+            constexpr T p[] = {-0.7532733072416863, -3.0569138830596296, -7.897730400282797,
+                               -17.628783121914793, -25.8104523900762,   -33.33030961575899,
+                               -29.9459922663098,   -18.838413702896695, -8.149786527291788,
+                               -1.9976833583958984, -0.12602229381016894};
+            constexpr T q[] = {1.0,
+                               2.40071401854298,
+                               7.308190215631093,
+                               12.319895115243286,
+                               18.02999591189807,
+                               19.45077227061986,
+                               14.543346931539952,
+                               7.1977628790122425,
+                               2.052998556307996,
+                               0.20151325971676828,
+                               -0.013506201717351307};
+            return rules::contact_ratio(z, p, q);
+        }
+    }
+
+    JNP_HD JNP_FORCEINLINE static T negative_correction(T z) {
+        if constexpr (same_as<T, float>) {
+            constexpr T p[] = {0.0063943546f, -0.044113092f, 0.11297218f, -0.12500395f,
+                               0.05002048f};
+            constexpr T q[] = {1.0f, 1.3328022f, 2.1003213f, 1.274012f, 0.3660222f};
+            return rules::contact_ratio(z, p, q);
+        } else {
+            constexpr T p[] = {0.006362844830117453, -0.06260615929646783, 0.2766209048134105,
+                               -0.7202339548015655,  1.2174748370474322,   -1.3850834039973754,
+                               1.0600259497206193,   -0.5259472742203375,  0.1534172455431051,
+                               -0.02003098987324003};
+            constexpr T q[] = {1.0,
+                               -1.5760544723121828,
+                               3.4364868234510713,
+                               -2.835624063168921,
+                               2.92631880215712,
+                               -1.1311939581572699,
+                               0.7673652830401869,
+                               -0.05361050237478784,
+                               0.05766106030472356,
+                               0.004131205650359669};
+            return rules::contact_ratio(z, p, q);
+        }
+    }
+
+    JNP_HD JNP_FORCEINLINE static Interval<T> scalar_ratio(T c, T x, Center s) {
+        const T t = x - c;
+        if (math::fabs(t) <= T(0.5)) {
+            const auto d = detail::tanh_differences(-s.value, s.slope, t);
+            const T value = d.factor * d.second;
+            const T scale = d.factor * d.scale;
+            const T pad = (T(8) * machine_eps<T>()) * scale + guard_tiny<T>();
+            return {value - pad, value + pad};
+        }
+        // Outside the series window, same-side exponentials differ by
+        // at least a factor e. Across zero use their product instead.
+        const T e = math::exp(T(-2) * math::fabs(x));
+        const T numerator = x < T(0) ? math::fma(s.q, e, T(-1)) : s.q - e;
+        const T change = T(2) * numerator * math::fast_reciprocal((T(1) + s.q) * (T(1) + e));
+        return rules::far_quadratic(change, s.slope, t, math::fabs(change), T(8));
+    }
+
+    JNP_HD JNP_FORCEINLINE static T minimum(T c) {
+        const T h = math::log(T(1) + c);
+        if (c <= T(32)) {
+            return positive_contact(h * T(4.0 / 7.0) - T(1));
+        }
+        // In the saturated tail tanh(c)=1 and sech²(c)=0 to working
+        // precision. Solve x + log(c-x-1)/2 = 0 from x=-log(1+c)/2.
+        const T x = -h / T(2);
+        const T d = (c - T(1)) - x;
+        const T inv = T(0.5) * math::fast_reciprocal(d);
+        const T step = (h - math::log(d)) * T(0.5) * math::fast_reciprocal(T(1) - inv);
+        return (x + step) + (step * inv) * (step * inv);
     }
 
   public:
@@ -495,6 +597,37 @@ template <Scalar T> struct Tanh {
         } else {
             return {value - pad, value + pad};
         }
+    }
+
+    JNP_HD JNP_FORCEINLINE static Interval<T> scalar_quadratic(T c, Interval<T> dom,
+                                                               const Jet<T, 2> &jet) {
+        // Fold by odd symmetry. In this orientation the minimum is
+        // to the right of -c, the maximum to its left.
+        const bool flip = c < T(0);
+        const T l = flip ? -dom.hi : dom.lo;
+        const T r = flip ? -dom.lo : dom.hi;
+        c = math::fabs(c);
+        const auto s = center<true>(-c);
+        constexpr T tau = T(1.6061152988027673640881414510424961);
+        const T a = math::clamp(c == T(0) ? tau : minimum(c), l, r);
+        T b = l;
+        if (l < -c) {
+            const T correction = c < T(1.4) ? negative_correction(c * T(10.0 / 7.0) - T(1)) : T(0);
+            b = math::fmax(l,
+                           c == T(0) ? -tau : (c - T(1)) - math::fast_div(T(1), s.q) + correction);
+        }
+        const rules::JetDifference<T> delta{-s.value - (flip ? -jet.coeffs[0] : jet.coeffs[0]),
+                                            s.slope - jet.coeffs[1]};
+        const auto at = [&](T x) { return delta.include(scalar_ratio(c, x, s), x - c); };
+        // Left of the maximum R increases from zero, while R(c) <= 0.
+        // Thus a is the clipped minimum and b suffices on the left.
+        // Only a clipped maximum can lose to the right endpoint.
+        // If both contacts clip to l, evaluate r in the second slot.
+        auto bounds = interval::hull(at(a), at(a == b ? r : b));
+        if (a != b && a < r && b == l) {
+            bounds = interval::hull(bounds, at(r));
+        }
+        return flip ? Interval<T>{-bounds.hi, -bounds.lo} : bounds;
     }
 
     template <int Deg>

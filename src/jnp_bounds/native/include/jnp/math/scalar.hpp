@@ -47,6 +47,7 @@ JNP_DEFINE_SCALAR_BINARY(atan2)
 JNP_DEFINE_SCALAR_UNARY(tanh)
 JNP_DEFINE_SCALAR_UNARY(cbrt)
 JNP_DEFINE_SCALAR_UNARY(round)
+JNP_DEFINE_SCALAR_UNARY(floor)
 JNP_DEFINE_SCALAR_UNARY(erf)
 JNP_DEFINE_SCALAR_UNARY(erfc)
 
@@ -89,6 +90,20 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE T fast_div(T a, T b) {
     }
 #endif
     return a / b;
+}
+
+// For finite normal denominators with a normal reciprocal. Each
+// residual correction squares the relative error of the hardware seed.
+template <Scalar T> JNP_HD JNP_FORCEINLINE T fast_reciprocal(T x) {
+#if defined(__CUDA_ARCH__)
+    if constexpr (same_as<T, double>) {
+        double r;
+        asm("rcp.approx.ftz.f64 %0, %1;" : "=d"(r) : "d"(x));
+        r = fma(r, fma(-x, r, 1.0), r);
+        return fma(r, fma(-x, r, 1.0), r);
+    }
+#endif
+    return fast_div(T(1), x);
 }
 
 template <bool Upper, Scalar T> JNP_HD JNP_FORCEINLINE T nextafter_outward(T x) {

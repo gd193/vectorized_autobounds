@@ -10,6 +10,7 @@ only these fields; no primitive is special-cased by name.
 import functools
 from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
+from itertools import pairwise
 
 import jax
 import jax.numpy as jnp
@@ -27,6 +28,8 @@ class PrimitiveReference:
     # only for primitives that are not monotone.
     extrema: Mapping[int, tuple]
     period: mp.mpf | None = None  # extrema repeat with this period
+    # Used by affine composition references. Scalar quadratics independently
+    # isolate the contacts, even inside such a window.
     # (a, b) -> extremum p of f'' with f''(p + u) even and monotone in |u| on a
     # window containing [a, b], else None: Theorem 2 at degree 2.
     hessian_peak: Callable | None = None
@@ -381,7 +384,7 @@ _MAX_TURNS = 8
 
 
 def turning_points(spec: PrimitiveReference, degree: int, lower, upper) -> list:
-    """Zeros of f^(degree+1) strictly inside (lower, upper), periodic ones capped."""
+    """Zeros of f^(degree+1). Only derivative-range rules may cap periodic turns."""
     a, b = mp.mpf(lower), mp.mpf(upper)
     if spec.period is None:
         return [p for p in spec.extrema[degree] if a < p < b]
@@ -390,7 +393,7 @@ def turning_points(spec: PrimitiveReference, degree: int, lower, upper) -> list:
         first = int(mp.floor((a - base) / spec.period)) + 1
         last = int(mp.ceil((b - base) / spec.period)) - 1
         ks = range(first, last + 1)
-        if len(ks) > _MAX_TURNS:
+        if degree != 2 and len(ks) > _MAX_TURNS:
             ks = [*ks[: _MAX_TURNS // 2], *ks[-_MAX_TURNS // 2 :]]
         points += [base + k * spec.period for k in ks]
     return sorted(p for p in points if a < p < b)
@@ -415,42 +418,76 @@ def remainder_ratio(spec: PrimitiveReference, center, endpoint, degree: int):
     return +value
 
 
-def _theorem2_peak(spec: PrimitiveReference, degree: int, lower, upper):
-    if degree != 2 or spec.hessian_peak is None:
-        return None
-    return spec.hessian_peak(lower, upper)
+def _monotone_roots(fun, knots):
+    """Isolate a root on each monotone piece, including stationary knot zeros."""
+    values = [fun(x) for x in knots]
+    roots = [x for x, y in zip(knots, values, strict=True) if y == 0]
+    for i, (l, r) in enumerate(pairwise(knots)):
+        if values[i] * values[i + 1] >= 0:
+            continue
+        # Keep the same precision as the cached center derivative throughout.
+        # At a saturated tail a precision change can turn an endpoint zero
+        # into a sign change. 96 halvings resolve the stored FP64 witnesses.
+        for _ in range(96):
+            mid = (l + r) / 2
+            y = fun(mid)
+            if y == 0:
+                l = r = mid
+                break
+            if (y < 0) == (values[i] < 0):
+                l = mid
+            else:
+                r = mid
+        roots.append((l + r) / 2)
+    return sorted(roots)
+
+
+@functools.cache
+def _quadratic_contacts(spec: PrimitiveReference, c, a, b, dps: int):
+    """Independently isolate stationary quotients via N''=(x-c)f'''(x).
+
+    Use every third-derivative zero to partition N', then every zero of N'
+    to partition N. The center is a known root of both, including for a
+    one-sided interval. It is harmless to sample the continuous limit there.
+    """
+    turns = turning_points(spec, 2, a, b)
+    if not turns:
+        return ()
+    if spec.reflect is not None and c > 0:
+        return tuple(-x for x in _quadratic_contacts(spec, -c, -b, -a, dps))
+    with mp.workdps(dps):
+        slope = spec.coefficients(c)[1]
+
+        def derivative(x):
+            _, dx, half_second, _ = spec.coefficients(x)
+            return 2 * (x - c) * half_second - dx + slope
+
+        def numerator(x):
+            return (x - c) * (spec.coefficients(x)[1] + slope) - 2 * spec.difference(c, x)
+
+        knots = sorted({a, b, c, *turns})
+        extrema = _monotone_roots(derivative, knots)
+        roots = _monotone_roots(numerator, sorted({a, b, c, *extrema}))
+        return tuple(x for x in roots if a < x < b and x != c)
 
 
 def critical_points(spec: PrimitiveReference, degree: int, center, lower, upper):
-    """Interior points where the remainder ratio is extremal or changes regime.
-
-    Theorem 2: the extremum at the center reflected about the Hessian peak p,
-    clip(2p - center). Otherwise the turning points of f^(degree) inside the region.
-    """
+    """Interior contacts for quadratics, derivative turns for other degrees."""
     c, a, b = mp.mpf(center), mp.mpf(lower), mp.mpf(upper)
-    if (p := _theorem2_peak(spec, degree, a, b)) is not None:
-        return [min(max(2 * p - c, a), b)]
+    if degree == 2:
+        return list(_quadratic_contacts(spec, c, a, b, mp.dps))
     return turning_points(spec, degree, a, b)
 
 
 def top_coefficient_reference(spec: PrimitiveReference, degree: int, center, lower, upper):
-    """Reference interval for the top coefficient and the rule that produced it.
-
-    Theorem 2 of Streeter & Dillon at degree 2 where the Hessian is even and
-    monotone about a peak on a window containing the region (softplus: every
-    region; sin/cos: within pi of an extremum of f''), sharp there. Otherwise their Corollary 1: where f^(degree) has no
-    turning point in the region it is monotone and the endpoint ratios are the
-    sharp interval; else (1/degree!) times the exact range of f^(degree), which
-    is a valid but not sharp interval. Assumes lower <= center <= upper.
-    """
+    """Sharp quadratic quotient hull, or the prescribed rule for degrees one and three."""
     c, a, b = mp.mpf(center), mp.mpf(lower), mp.mpf(upper)
-    ratio = lambda x: remainder_ratio(spec, c, x, degree)
-    if (p := _theorem2_peak(spec, degree, a, b)) is not None:
-        values = [ratio(x) for x in (a, b, min(max(2 * p - c, a), b))]
-        return min(values), max(values), "Theorem 2"
     inside = critical_points(spec, degree, c, a, b)
+    if degree == 2:
+        values = [remainder_ratio(spec, c, x, degree) for x in (a, b, c, *inside)]
+        return min(values), max(values), "stationary quotient hull"
     if not inside:
-        ends = (ratio(a), ratio(b))
+        ends = [remainder_ratio(spec, c, x, degree) for x in (a, b)]
         return min(ends), max(ends), "monotone endpoint ratios"
     values = [spec.coefficients(p)[degree] for p in (a, b, *inside)]
     return min(values), max(values), f"f^({degree})/{degree}! range"

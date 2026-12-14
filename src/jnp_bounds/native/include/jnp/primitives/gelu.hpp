@@ -1,7 +1,9 @@
 #pragma once
 
 #include "jnp/composition/gate_search.hpp"
+#include "jnp/core/enclosure.hpp"
 #include "jnp/math/native_jax.hpp"
+#include "jnp/math/quadratic_extrema.hpp"
 #include "jnp/math/scalar_rules.hpp"
 
 namespace jnp::prim {
@@ -263,6 +265,93 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE constexpr GeluNativeConstants<T> gelu
     }
 }
 
+template <Scalar T> struct GeluContact {
+    static constexpr T beta = T(2);
+    // Split the pole downwards so c > threshold tests the real branch.
+    static constexpr T threshold = same_as<T, float> ? T(0.7517915f) : T(0.7517915246935644);
+    static constexpr T threshold_low =
+        same_as<T, float> ? T(4.7490197e-08f) : T(9.606554328550577e-17);
+    static constexpr T contact_scale = T(1);
+    JNP_HD JNP_FORCEINLINE static rules::GateTail<T> tail_density(T x) {
+        constexpr auto k = gelu_native_constants<T>();
+        return {math::erfc(k.half_sqrt * x) / T(2), k.density_peak * math::exp(-x * x / T(2))};
+    }
+
+    JNP_HD JNP_FORCEINLINE static T tail_scale(T x, T value) {
+        const T m = math::fmin(math::fabs(x), T(64));
+        return (T(20) + T(2) * m * m) * value;
+    }
+
+    JNP_HD JNP_FORCEINLINE static bool near(T c, T t) {
+        return math::fabs(t) * math::fmax(math::fmin(c, T(64)), T(1)) <= T(0.5);
+    }
+
+    JNP_HD JNP_FORCEINLINE static Interval<T> near_ratio(T c, T x, rules::GateTail<T> tail) {
+        // Clenshaw evaluation of sum b_k t^(k-1)/(k+1) for k >= 1,
+        // k b_k = m b_(k-1) - b_(k-2). Fold the powers into the recurrence
+        // so neither large Hermite coefficients nor tiny powers are formed.
+        constexpr int terms = same_as<T, float> ? 14 : 23;
+        const T m = math::fmin(c, T(64));
+        const T t = c - x, span = math::fabs(t);
+        const T mt = m * t, tt = t * t;
+        T next = T(0), after = T(0);
+        for (int k = terms - 1; k >= 1; --k) {
+            const T d = math::fma(mt, next, math::fma(-tt, after, T(1) / T(k + 1))) * (T(1) / T(k));
+            after = next;
+            next = d;
+        }
+        const T sum = math::fma(m, next, -t * after);
+        const T value = tail.p * math::fma(-x, sum, T(1));
+        // With h=|t|, z=m h+h²/2 <= 5/8. The integrated absolute series
+        // is bounded by (exp(z)-1)/(2h) <= 0.7 (m+h/2), also at h=0.
+        const T majorant = T(0.7) * (m + span / T(2));
+        const T scale = (T(16) + m * m) * tail.p * (T(1) + math::fabs(x) * majorant);
+        const T pad = machine_eps<T>() * scale + guard_tiny<T>();
+        return {value - pad, value + pad};
+    }
+
+    JNP_HD JNP_FORCEINLINE static T centered_gate(T c) {
+        return math::erf(c * gelu_native_constants<T>().half_sqrt) / T(2);
+    }
+
+    JNP_HD JNP_FORCEINLINE static T product(T z) {
+        if constexpr (same_as<T, float>) {
+            constexpr T p[] = {1.5319067f,  -3.2416365f, 0.013625071f, 4.6858053f, 4.1759753f,
+                               -16.034613f, 17.63668f,   -9.249419f,   17.966654f};
+            constexpr T q[] = {1.0f,     -2.4063594f, 1.7835926f,  1.2800683f, 1.7959476f,
+                               -8.7607f, 16.581806f,  -20.374462f, 31.293524f};
+            return rules::contact_ratio(z, p, q);
+        } else {
+            constexpr T p[] = {
+                1.5319094871059755, -4.084666071166547,  -6.265288458228591, 25.53370267838977,
+                9.185821519715406,  -79.61907955765898,  11.965056415945995, 141.76150918336188,
+                -59.06527461251705, -158.71904767002832, 106.19431870017198, 89.56619748720554,
+                -85.86993672170303, -11.39473354796012,  41.24898617204627,  -31.15566635842057,
+                21.339503230951404, -49.577266831776726, 74.50006457203155};
+            constexpr T q[] = {1.0,
+                               -2.957083926600985,
+                               -2.1535969484282105,
+                               15.468897790429935,
+                               -4.122151946256327,
+                               -39.5545703053884,
+                               33.302794308807194,
+                               49.48011895293111,
+                               -69.0076606173641,
+                               -28.074653705068776,
+                               83.14198691157104,
+                               -20.68159825193877,
+                               -37.198037028184125,
+                               23.10413766909752,
+                               11.532476796559477,
+                               2.1998029834430866,
+                               2.3686130698085224,
+                               -97.59692494379986,
+                               126.80870985607855};
+            return rules::contact_ratio(z, p, q);
+        }
+    }
+};
+
 } // namespace detail
 
 template <Scalar T> struct Gelu {
@@ -412,6 +501,11 @@ template <Scalar T> struct Gelu {
                       (T(4) * eps) * (math::fabs(scaled_top) + math::fabs(below.value)) +
                       guard_tiny<T>();
         return {value - pad, value + pad};
+    }
+
+    JNP_HD JNP_FORCEINLINE static Interval<T> scalar_quadratic(T c, Interval<T> dom,
+                                                               const Jet<T, 2> &jet) {
+        return rules::even_quadratic<detail::GeluContact<T>>(c, dom, jet);
     }
 
     template <int Deg>

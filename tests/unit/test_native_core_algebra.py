@@ -300,6 +300,39 @@ def test_interval_arithmetic_outward_and_midrad_roundtrip(
     assert np.isnan(actual[-1, :, -1]).all()
 
 
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.parametrize("dtype", (np.float32, np.float64))
+def test_fast_reciprocal_normal_range(backend: Backend, dtype: FloatType) -> None:
+    device = _device(backend)
+    cpp_type = "float" if dtype is np.float32 else "double"
+    source = f"""
+#include "jnp/core/launch.hpp"
+#include "jnp/math/scalar.hpp"
+using T = {cpp_type};
+JNP_HD void body(const jnp::LaunchArgs& args, jnp::i64 tid) {{
+    const T x = args.input_ptr<T>(0)[tid];
+    args.output_ptr<T>(0)[tid] = jnp::math::fast_reciprocal(x);
+}}
+JNP_DEFINE_KERNEL(body)
+"""
+    # Keep both the argument and reciprocal normal, including near powers of two.
+    exponent = np.finfo(dtype).maxexp - 3
+    mantissas = np.linspace(1, 2, 4097, dtype=dtype)
+    positive = np.ldexp(mantissas, np.array([-exponent, 0, exponent])[:, None]).ravel()
+    values = np.concatenate((positive, -positive))
+    with jax.enable_x64(True):
+        (actual,) = invoke_kernel(
+            KernelSpec("fast_reciprocal", source),
+            (jax.device_put(values, device),),
+            (jax.ShapeDtypeStruct(values.shape, dtype),),
+            batch=values.size,
+            in_ranks=(1,),
+            out_ranks=(1,),
+            platform=backend,
+        )
+    np.testing.assert_array_max_ulp(np.asarray(actual), np.reciprocal(values), maxulp=1)
+
+
 @pytest.mark.cuda
 @pytest.mark.parametrize("dtype", (np.float32, np.float64))
 def test_native_jax_matches_xla_gpu(dtype: FloatType) -> None:

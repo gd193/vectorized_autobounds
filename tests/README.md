@@ -1,7 +1,7 @@
 # Tests
 
 Run `make test-fast` for unit tests and `make test` to include integration.
-`make test-jax`, `make test-warp`, and `make test-mlp` select execution paths.
+`make test-cpu`, `make test-cuda`, and `make test-mlp` select execution paths.
 `make test-all` includes the model tests in `e2e/`. Add
 `PYTEST_ARGS=--runslow` to any target to include expensive compilations.
 
@@ -13,13 +13,17 @@ Run `make test-fast` for unit tests and `make test` to include integration.
    Parameterized spellings can share a reference implementation.
 2. Add the name to a matching scalar profile in `data/primitive_cases.toml`, or
    add a profile with midpoints and full widths for its domain. Scalar profiles
-   inherit execution modes, dtypes, degrees, and center fractions from
-   `[scalar_defaults]`. Override an axis for a precision or boundary witness.
+   inherit dtypes, degrees, and center fractions from `[scalar_defaults]`.
+   Each profile runs on CPU and CUDA with endpoint and midpoint-radius storage.
+   Override an input axis for a precision or boundary witness.
    Include direct ratio, invalid-domain, or sharpness cases when applicable.
 
 The shared scalar suite checks sampled containment against native JAX,
 fixed coefficients against native forward-mode AD, and top-coefficient width
-against the configured mathematical reference. One pytest item evaluates all
+against the configured mathematical reference. For degree two the reference
+isolates stationary quotients independently. It uses every third-derivative
+zero to partition the derivative of the contact numerator, then isolates the
+numerator zeros on the resulting monotone pieces. One pytest item evaluates all
 profiles with the same primitive, dtype, degree, backend, and storage. Failure
 messages identify the profile and the individual input. The image tests use
 the same groups and check each backend's registered range implementation.
@@ -28,10 +32,10 @@ Collection checks catalog and reference coverage and the positive scalar degrees
 suite traces each native spelling through graph dispatch without compiling an executable.
 Representative public graph tests compile and execute the result.
 
-For example, run the compiled float32 cubic scalar checks for exp with
+For example, run the compiled float32 quadratic scalar checks for sine with
 
 ```bash
-PYTHONPATH=src python -m pytest 'tests/integration/test_primitive_enclosures.py::test_scalar_enclosure[exp-d3-float32-jax_jit-endpoints]'
+PYTHONPATH=src python -m pytest 'tests/integration/test_primitive_enclosures.py::test_scalar_enclosure[sin-d2-float32-cpu-endpoints]'
 ```
 
 ## Where a new test belongs
@@ -40,9 +44,9 @@ PYTHONPATH=src python -m pytest 'tests/integration/test_primitive_enclosures.py:
 |---|---|
 | Scalar domain, center, remainder ratios, width | Shared scalar profiles and primitive enclosure integration tests |
 | Composition coefficients, signed mixed terms, candidate validity | Composition quotient profiles in the primitive enclosure integration tests |
-| Uniform composition signature, cache keys, range demand, active FFI buffers | Warp protocol unit tests |
+| Uniform composition signature, cache keys, range demand, active FFI buffers | Native protocol unit tests |
 | Public spellings, batching, nested calls, and numerical graph regressions | Public Taylor bounds integration tests |
-| Warp launch, embedding, graph fusion, and candidate selection on device | Warp enclosure integration tests |
+| CPU and CUDA scalar kernels and their numerical behavior | Primitive enclosure integration tests |
 | Whole saved models | End-to-end tests |
 
 A specialized formula gets a case that exercises its mathematical behavior.
