@@ -1,4 +1,4 @@
-"""CPU, CUDA and offline PTX gates for the native composition composition boundary."""
+"""CPU, CUDA and offline PTX gates for the native composition boundary."""
 
 from itertools import product
 from math import prod
@@ -23,10 +23,9 @@ from jnp_bounds.runtime import (
 )
 from jnp_bounds.runtime.compose import (
     Representation,
-    emit_compose_kernel,
 )
 from jnp_bounds.types import Interval, IntervalRep, MidpointRadius, MixedIntervalPolynomial
-from tests._composition import compose_enclosure
+from tests._composition import compose_enclosure, composition_witness
 from tests._containment import ContainmentCheck
 from tests._polynomial_references import exact_evaluate
 from tests._primitive_references import EXP, SOFTPLUS, PrimitiveReference
@@ -132,7 +131,8 @@ def _pointwise_reference(
         for lane in range(batch):
             for point in points:
                 arg_lo, arg_hi = exact_evaluate(
-                    *(array[:, lane] for array in polynomials[0][:3]), polynomials[0][3], point
+                    polynomials[0][0][:, lane], polynomials[0][1][:, lane],
+                    polynomials[0][2][:, lane], polynomials[0][3], point
                 )
                 if bounds is not None:
                     arg_lo = max(arg_lo, mp.mpf(float(bounds[0][lane])))
@@ -141,7 +141,8 @@ def _pointwise_reference(
                     continue
                 truth = np.array([reference.math(arg_lo), reference.math(arg_hi)], dtype=object)
                 lo, hi = exact_evaluate(
-                    *(array[:, lane] for array in polynomials[1][:3]), polynomials[1][3], point
+                    polynomials[1][0][:, lane], polynomials[1][1][:, lane],
+                    polynomials[1][2][:, lane], polynomials[1][3], point
                 )
                 msg = f"{reference.name}, dim={actual.dim}, degree={actual.degree}, lane={lane}, offset={point}"
                 check.observe(np.repeat(lo, 2), np.repeat(hi, 2), truth, msg=msg)
@@ -205,11 +206,10 @@ def test_compose_exp_and_softplus_containment(
                               jnp.asarray([[0.1875], [0.25]], dtype), like=codec)
             if has_range else None
         )
-        kwargs = dict(
-            degree=degree, algorithm=algorithm, bias=bias,
-            return_value_range=requested,
+        actual, image = compose_enclosure(
+            reference.name, inner, region, supplied, degree=degree,
+            algorithm=algorithm, bias=bias, return_value_range=requested,
         )
-        actual, image = compose_enclosure(reference.name, inner, region, supplied, **kwargs)
         assert isinstance(actual, MixedIntervalPolynomial)
         assert type(actual.interval_coeffs) is codec
         assert (image is not None) == requested
@@ -323,6 +323,46 @@ def test_prepared_dot_epilogue_trailing_and_nontrailing_axes(
         _poly_close(actual, contract(regular))
 
 
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.parametrize("codec", _CODECS)
+@pytest.mark.parametrize("per_query", [True, False])
+def test_prepared_broadcast_layout_reuses_kernel_across_batches(
+    backend: Platform, codec: Representation, per_query: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jnp_bounds.compiler import emit
+
+    sources = []
+    invoke = emit.invoke_kernel
+
+    def capture(spec, *args, **kwargs):
+        sources.append(spec.source)
+        return invoke(spec, *args, **kwargs)
+
+    monkeypatch.setattr(emit, "invoke_kernel", capture)
+    features = (2, 2, 2, 2, 2)
+    contraction = ia.ContractionSpec(features, (0,))
+    with jax.default_device(_device(backend)):
+        for batch in (1, 3):
+            shape = (batch, *features)
+            poly = _case(1, 2, np.float32, codec, shape)
+            radius = jnp.full((batch, 1), 0.25, dtype=jnp.float32)
+            box = ia.from_endpoints(-radius, radius, like=codec)
+            layout = (batch, 1, 1, 1, 1, 1) if per_query else (batch, 1, 2, 1, 2, 1)
+            y = jnp.arange(prod(layout), dtype=jnp.float32).reshape(layout) / 128
+            bias = jnp.array([0.03125, -0.03125], dtype=jnp.float32)
+            def run(offset):
+                return compose_enclosure(
+                    "exp", poly, box, ia.from_endpoints(offset - 0.125, offset + 0.125, like=codec),
+                    degree=2, batched=True, contraction=contraction, bias=bias, return_value_range=True,
+                )
+            # A permuted endpoint store plus three broadcast axes needs wide metadata.
+            actual = run(y)
+            expected = run(jnp.broadcast_to(y, shape))
+            for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+                np.testing.assert_array_equal(a, b)
+    assert len(sources) == 4 and sources[:2] == sources[2:]
+
+
 _EMBEDDED = """\
 #include "jnp/core/launch.hpp"
 #include "jnp/core/views.hpp"
@@ -395,7 +435,7 @@ def test_composition_boundary_fp32_ptx_clean_and_register_budget(
 ) -> None:
     dtype = np.dtype(np.float32)
     target = select_target(primitive, algorithm, (), dim=dim, degree=degree, dtype=dtype)
-    spec = emit_compose_kernel(
+    spec = composition_witness(
         target,
         dtype=dtype,
         dim=dim,

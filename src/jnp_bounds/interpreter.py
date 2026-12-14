@@ -7,8 +7,9 @@ from typing import Any, cast
 import jax
 import jax.extend as jex
 
-from jnp_bounds import graph_optimizations, tracing
 from jnp_bounds import intermediate_enclosures as rules
+from jnp_bounds import tracing
+from jnp_bounds.compiler import clusters
 from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
 from jnp_bounds.primitives import bindings
 from jnp_bounds.types import (
@@ -176,7 +177,7 @@ def _evaluate(
     def needs_range(var):
         return context.trace_hook is not None or var in ranges[graph.path]
 
-    fusions = graph_optimizations.candidates(graph, context) if context.optimize else {}
+    fusions = clusters.candidates(graph, context) if context.optimize else {}
     index = 0
     while index < len(graph.operations):
         operation = graph.operations[index]

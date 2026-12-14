@@ -881,7 +881,8 @@ def test_interpreter_observes_actual_fused_operation(dtype, optimize, monkeypatc
     """A hook observes one source span when fused, or original steps if disabled."""
     from dataclasses import replace
 
-    from jnp_bounds import graph_optimizations, tracing
+    from jnp_bounds import tracing
+    from jnp_bounds.compiler import clusters
     from jnp_bounds.interpreter import Value, evaluate
 
     point = jnp.asarray([2.0], dtype)
@@ -896,14 +897,14 @@ def test_interpreter_observes_actual_fused_operation(dtype, optimize, monkeypatc
         tuple(graph.closed.jaxpr.invars),
         tuple(graph.closed.jaxpr.outvars),
     )
-    fusion = graph_optimizations.Fusion(
+    fusion = clusters.Fusion(
         fused_operation,
         len(graph.operations),
         lambda values, need_range: (
             ie.constant_intermediate_enclosure(values[0].intermediate.constant_value() + 3, dim=1),
         ),
     )
-    monkeypatch.setattr(graph_optimizations, "candidates", lambda *args: {0: (fusion,)})
+    monkeypatch.setattr(clusters, "candidates", lambda *args: {0: (fusion,)})
     outputs = evaluate(graph, (Value(ie.constant_intermediate_enclosure(point, dim=1)),), context)
     np.testing.assert_array_equal(outputs[0].intermediate.constant_value(), point + 3)
     assert len(events) == (1 if optimize else 2)

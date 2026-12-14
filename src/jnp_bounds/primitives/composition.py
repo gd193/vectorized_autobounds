@@ -42,8 +42,8 @@ class CompositionPlan:
     contraction: "ContractionSpec | None"
 
     def launch(self, P, X, Y, *, batched=False, bias=None, return_value_range=False):
-        from jnp_bounds.runtime.compose import compose_plan
+        from jnp_bounds.compiler.emit import launch_composition
 
-        return compose_plan(
+        return launch_composition(
             self, P, X, Y, batched=batched, bias=bias, return_value_range=return_value_range
         )

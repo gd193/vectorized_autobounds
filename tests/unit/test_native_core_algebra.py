@@ -415,7 +415,6 @@ JNP_HD void body(const jnp::LaunchArgs& args, i64 tid) {
     const RangeReader<float, Endpoint, 2> range{a, b, @RANGE_STRIDES@, @RANGE_SIZES@};
     const RangeReader<float, Endpoint, 0> scalar{a, b, {}, {}};
     const DirectRangeReader<float, Endpoint> direct{real + batch, real + 2 * batch};
-    const BiasReader<float> bias{a, args.scalars[1]};
     const RegionReader<float, 2, Endpoint> region{a, b, args.scalars[1] / 2};
     const auto features = batch / region.columns;
     const auto query = shared_col(tid, features);
@@ -442,10 +441,9 @@ JNP_HD void body(const jnp::LaunchArgs& args, i64 tid) {
     auto* aux = args.output_ptr<float>(7) + tid;
     aux[0] = scalar.load(tid).lo;
     aux[batch] = jnp::Interval<float>::unconstrained().hi;
-    aux[2 * batch] = bias.load(tid);
-    aux[3 * batch] = feature_bias.load_for_query(tid, query);
-    aux[4 * batch] = box[0].lo;
-    aux[5 * batch] = box[1].hi;
+    aux[2 * batch] = feature_bias.load_for_query(tid, query);
+    aux[3 * batch] = box[0].lo;
+    aux[4 * batch] = box[1].hi;
 }
 JNP_DEFINE_KERNEL(body)
 """
@@ -456,18 +454,18 @@ JNP_DEFINE_KERNEL(body)
 def test_views_fixed_only_padding_and_packed_endpoint_store(
     backend: Backend, contraction_axes: tuple[int, ...]
 ) -> None:
+    from jnp_bounds.compiler.emit import permutation
     from jnp_bounds.runtime.compose import (
-        _permuted_addressing,  # pyright: ignore[reportPrivateUsage]
-        _range_addressing,  # pyright: ignore[reportPrivateUsage]
+        range_addressing,
     )
 
     device = _device(backend)
     shape = (2, 3, 4)
     batch = prod(shape)
     range_shape = (2, 1, 4)
-    range_layout = _range_addressing(range_shape, shape)
+    range_layout = range_addressing(range_shape, shape)
     contraction = ia.ContractionSpec(shape, contraction_axes)
-    addressing = _permuted_addressing(contraction, queries=1)
+    addressing = permutation(contraction, queries=())
     padding = ia.endpoint_matmul_padding(contraction.size, np.float32)
 
     def coordinates(axes: tuple[tuple[int, int], ...], component: int) -> str:
@@ -492,7 +490,7 @@ def test_views_fixed_only_padding_and_packed_endpoint_store(
         (3, batch),
         (batch,),
         (batch,),
-        (6, batch),
+        (5, batch),
     )
     with jax.default_device(device):
         fixed, packed, prefix, prefix_lo, prefix_hi, direct_lo, direct_hi, aux = invoke_kernel(
@@ -532,7 +530,6 @@ def test_views_fixed_only_padding_and_packed_endpoint_store(
             (
                 np.full(batch, a[0]),
                 np.full(batch, np.inf),
-                np.resize(a, batch),
                 np.tile(a[: batch // 4], 4),
                 np.repeat(a[:4], batch // 4),
                 np.repeat(b[4:], batch // 4),

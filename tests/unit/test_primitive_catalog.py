@@ -483,5 +483,5 @@ def test_static_plan_canonicalizes_parameters_and_layout():
     params = (("native", "pow"), ("exponent", 0.5))
     a = dispatch.plan("pow", inner, selection, params)
     b = dispatch.plan("pow", inner, selection, params[::-1])
-    assert a == b and a.target.cache_key == b.target.cache_key
+    assert a == b and hash(a.target) == hash(b.target)
     assert a.stored == (2, 1)

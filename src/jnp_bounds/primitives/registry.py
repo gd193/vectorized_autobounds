@@ -1,6 +1,6 @@
 """Permanent provider registrations and bind-time rules for native composition."""
 
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -26,7 +26,7 @@ class NativeTarget:
     prim_header: str
     prim_cpp: str
     extra_cpp: str = ""
-    cache_key: tuple[Hashable, ...] = ()
+    params: Params = ()
     heavy_registers: bool = False
     allows_cluster: bool = True
 
@@ -170,7 +170,7 @@ def select_target(
         spec.prim_header,
         prim_cpp,
         extra_cpp=extra_cpp,
-        cache_key=(primitive, spec.id, algorithm_name, dtype, dim, degree, params),
+        params=params,
         allows_cluster=not (dim == degree == 3 and algorithm_name == "Generic"),
         heavy_registers=heavy_registers,
     )

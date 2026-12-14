@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import re
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ from typing import Literal
 import jax
 import numpy as np
 
-from .cache import cache_dir
+from .cache import INCLUDE_DIR, cache_dir
 from .compiler import (
     CompiledArtifact,
     build_ffi_library,
@@ -95,6 +96,17 @@ def register_compiled_artifact(artifact: CompiledArtifact) -> None:
         )
 
 
+# The freestanding header is also the source of truth for Python launch planning.
+_launch_constants = {
+    name: int(value)
+    for name, value in re.findall(
+        r"inline constexpr int k(\w+) = (\d+);",
+        (INCLUDE_DIR / "jnp/core/launch.hpp").read_text(),
+    )
+}
+MAX_INPUTS = _launch_constants["MaxInputs"]
+MAX_OUTPUTS = _launch_constants["MaxOutputs"]
+MAX_SCALARS = _launch_constants["MaxScalars"]
 DEFAULT_BLOCK_SIZE = 128
 
 
@@ -138,8 +150,10 @@ def invoke_kernel(
 
     if len(in_ranks) != len(inputs) or len(out_ranks) != len(result_shape_dtypes):
         raise ValueError("An intrinsic rank is required for every input and output")
-    if batch < 0 or len(scalars) > 8:
-        raise ValueError("Expected batch >= 0 and at most eight scalars")
+    if len(inputs) > MAX_INPUTS or len(result_shape_dtypes) > MAX_OUTPUTS:
+        raise ValueError("Kernel buffer count exceeds LaunchArgs capacity")
+    if batch < 0 or len(scalars) > MAX_SCALARS:
+        raise ValueError(f"Expected batch >= 0 and at most {MAX_SCALARS} scalars")
 
     ensure_registered()
     if platform == "cuda":
@@ -161,7 +175,7 @@ def invoke_kernel(
         call(
             *inputs,
             artifact_key=artifact.key,
-            schema_version=np.int32(1),
+            schema_version=np.int32(_launch_constants["LaunchSchemaVersion"]),
             in_ranks=np.asarray(in_ranks, dtype=np.int32),
             out_ranks=np.asarray(out_ranks, dtype=np.int32),
             batch=np.int64(batch),

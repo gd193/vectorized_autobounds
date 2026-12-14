@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from jnp_bounds import interval_arithmetic as ia
+from jnp_bounds.compiler.dot_boundary import get_dot_boundary
 from jnp_bounds.primitives.composition import (
     supports_coefficient_layout,
     working_coefficient_layout,
@@ -15,17 +16,16 @@ from jnp_bounds.primitives.composition import (
 from jnp_bounds.types import Interval, IntervalRep, MidpointRadius, MixedIntervalPolynomial
 
 from .compose import (
-    _CODECS,
     Representation,
-    _components,
-    _cpp_type,
-    _region_storage,
-    _representation,
-    _traced_platform,
+    cpp_type,
+    interval_components,
+    region_storage,
+    storage_representation,
+    traced_platform,
 )
 from .ffi import KernelSpec, invoke_kernel
 
-_FLOAT_DTYPES = (np.dtype(np.float32), np.dtype(np.float64))
+FLOAT_DTYPES = (np.dtype(np.float32), np.dtype(np.float64))
 
 
 def _stored_layout(poly: MixedIntervalPolynomial) -> tuple[int, int]:
@@ -40,7 +40,7 @@ def _canonical_layout(stored: tuple[int, int]) -> tuple[int, int]:
 def _readable(poly: MixedIntervalPolynomial, degree: int) -> bool:
     return (
         poly.basis == "monomial"
-        and poly.dtype in _FLOAT_DTYPES
+        and poly.dtype in FLOAT_DTYPES
         and type(poly.interval_coeffs) in (Interval, MidpointRadius)
         and supports_coefficient_layout(
             _stored_layout(poly), working_coefficient_layout(poly.dim, degree)
@@ -62,27 +62,27 @@ def supported_product(a: MixedIntervalPolynomial, b: MixedIntervalPolynomial, de
     )
 
 
-def _input(slot: int, scalar: str = "T", *, lane: str = "lane") -> str:
+def input_ptr(slot: int, scalar: str = "T", *, lane: str = "lane") -> str:
     return f"args.input_ptr<{scalar}>({slot}, args.input_vmap_offset({slot}, {lane}))"
 
 
-def _output(slot: int, *, lane: str = "out_lane") -> str:
+def output_ptr(slot: int, *, lane: str = "out_lane") -> str:
     return f"args.output_ptr<T>({slot}, args.output_vmap_offset({slot}, {lane}))"
 
 
-def _kernel(
+def stage_kernel(
     name: str, dtype: np.dtype, header: str, body: str, representation: Representation | None = None
 ) -> KernelSpec:
     includes = '#include "jnp/core/launch.hpp"\n'
     if representation is not None:
-        filename, codec = _CODECS[representation]
-        includes += f'#include "jnp/core/views.hpp"\n#include "jnp/codecs/{filename}.hpp"\n'
-        codec_alias = f"using Codec = jnp::codecs::{codec};\nusing namespace jnp::views;\n"
+        boundary = get_dot_boundary(representation)
+        includes += f'#include "jnp/core/views.hpp"\n#include "{boundary.header}"\n'
+        codec_alias = f"using Codec = {boundary.cpp_codec};\nusing namespace jnp::views;\n"
     else:
         codec_alias = ""
     source = f"""{includes}#include "{header}"
 
-using T = {_cpp_type(dtype)};
+using T = {cpp_type(dtype)};
 using namespace jnp;
 {codec_alias}
 JNP_HD JNP_FORCEINLINE void body(const LaunchArgs& args, i64 index) {{
@@ -95,22 +95,19 @@ JNP_DEFINE_KERNEL(body)
     return KernelSpec(name, source)
 
 
-def _coefficient_reader(
-    name: str, dim: int, degree: int, stored: tuple[int, int], slot: int
-) -> str:
+def coefficient_reader(name: str, dim: int, degree: int, stored: tuple[int, int], slot: int) -> str:
     fixed, top = stored
-    lower, upper = (_input(slot + 1), _input(slot + 2)) if top else ("nullptr", "nullptr")
+    lower, upper = (input_ptr(slot + 1), input_ptr(slot + 2)) if top else ("nullptr", "nullptr")
     return (
         f"    const CoeffReader<T, {dim}, {degree}, {fixed}, {top}, Codec> {name}"
-        f"{{{_input(slot)}, {lower}, {upper}, args.batch}};"
+        f"{{{input_ptr(slot)}, {lower}, {upper}, args.batch}};"
     )
 
 
-def _region_reader(dim: int, *, columns: str = "args.batch / features") -> str:
+def region_reader(dim: int, *, columns: str = "args.batch / features") -> str:
     return f"""    const i64 features = args.scalars[0];
-    const RegionReader<T, {dim}, Codec> region{{{_input(0)}, {_input(1)}, {columns}}};
-    const i64 query = shared_col(tid, features);
-    const auto X = region.load(query);"""
+    const RegionReader<T, {dim}, Codec> region{{{input_ptr(0)}, {input_ptr(1)}, {columns}}};
+    const i64 query = shared_col(tid, features);"""
 
 
 def emit_product_kernel(
@@ -141,9 +138,10 @@ def _emit_product_kernel(
     stored_b: tuple[int, int],
     representation: Representation,
 ) -> KernelSpec:
-    a = _coefficient_reader("a", dim, degree, stored_a, 2)
-    b = _coefficient_reader("b", dim, degree, stored_b, 5 if stored_a[1] else 3)
-    body = f"""{_region_reader(dim)}
+    a = coefficient_reader("a", dim, degree, stored_a, 2)
+    b = coefficient_reader("b", dim, degree, stored_b, 5 if stored_a[1] else 3)
+    body = f"""{region_reader(dim)}
+    const auto X = region.load(query);
 {a}
 {b}
     const auto pa = a.load(tid);
@@ -151,33 +149,24 @@ def _emit_product_kernel(
     const auto product = jnp::algebra::reduced_product(pa, pb, X);
     const auto out_lane = args.decode_lane(index);
     const CoeffWriter<T, {dim}, {degree}, Codec> output{{
-        {_output(0)}, {_output(1)}, {_output(2)}, args.batch}};
+        {output_ptr(0)}, {output_ptr(1)}, {output_ptr(2)}, args.batch}};
     output.store(out_lane.tid, product);"""
-    return _kernel("multiply_enclosures", dtype, "jnp/algebra/arithmetic.hpp", body, representation)
+    return stage_kernel(
+        "multiply_enclosures", dtype, "jnp/algebra/arithmetic.hpp", body, representation
+    )
 
 
-def _operand(
+def coefficient_buffers(
     poly: MixedIntervalPolynomial, representation: Representation, batch: int
 ) -> tuple[jax.Array, ...]:
     fixed, top = _stored_layout(poly)
     real = poly.real_coeffs.reshape(fixed, batch)
     if not top:
         return (real,)
-    components = _components(poly.interval_coeffs, representation)
+    components = interval_components(poly.interval_coeffs, representation)
     if poly.interval_coeffs.dtype != poly.dtype:
         raise TypeError("Fixed and interval coefficients must share a dtype")
     return (real, *(component.reshape(top, batch) for component in components))
-
-
-def _box_storage(
-    region: IntervalRep,
-    representation: Representation,
-    shape: tuple[int, ...],
-    dim: int,
-) -> tuple[int, tuple[jax.Array, jax.Array]]:
-    if type(region) is not representation:
-        raise TypeError("Region must use the coefficient interval representation")
-    return _region_storage(_components(region, representation), shape, dim, batched=False)
 
 
 def multiply_enclosures(
@@ -196,15 +185,21 @@ def multiply_enclosures(
 
     shape = a.data_shape
     batch = prod(shape)
-    representation = _representation(a.interval_coeffs)
-    features, box = _box_storage(region, representation, shape, dim)
+    representation = storage_representation(a.interval_coeffs)
+    features, box = region_storage(
+        interval_components(region, representation), shape, dim, batched=False
+    )
     fixed, top = working_coefficient_layout(dim, degree)
     if not batch:
         real = jnp.empty((fixed, *shape), dtype)
         empty = jnp.empty((top, *shape), dtype)
         return MixedIntervalPolynomial(real, representation(empty, empty), dim=dim)
 
-    inputs = [*box, *_operand(a, representation, batch), *_operand(b, representation, batch)]
+    inputs = [
+        *box,
+        *coefficient_buffers(a, representation, batch),
+        *coefficient_buffers(b, representation, batch),
+    ]
     spec = emit_product_kernel(
         dtype=dtype,
         dim=dim,
@@ -221,7 +216,7 @@ def multiply_enclosures(
         in_ranks=(2,) * len(inputs),
         out_ranks=(2, 2, 2),
         scalars=(features,),
-        platform=_traced_platform(inputs),
+        platform=traced_platform(inputs),
     )
     intervals = representation(lower.reshape(top, *shape), upper.reshape(top, *shape))
     return MixedIntervalPolynomial(real.reshape(fixed, *shape), intervals, dim=dim)

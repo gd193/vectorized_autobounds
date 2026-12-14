@@ -8,9 +8,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
-from .compose import _traced_platform
+from .compose import traced_platform
 from .ffi import KernelSpec, invoke_kernel
-from .stages import _FLOAT_DTYPES, _input, _kernel, _output
+from .stages import FLOAT_DTYPES, input_ptr, output_ptr, stage_kernel
 
 _ROOTS_HEADER = "jnp/algebra/roots.hpp"
 
@@ -28,9 +28,11 @@ def emit_cubic_bound_kernel(*, dtype: np.dtype, steps: int) -> KernelSpec:
 
 @cache
 def _emit_cubic_bound_kernel(dtype: np.dtype, steps: int) -> KernelSpec:
-    operands = ", ".join(f"{_input(slot)}[tid]" for slot in range(4))
-    body = f"    {_output(0, lane='lane')}[tid] = jnp::roots::cubic_bound<T, {steps}>({operands});"
-    return _kernel("solve_3rd_order_bound", dtype, _ROOTS_HEADER, body)
+    operands = ", ".join(f"{input_ptr(slot)}[tid]" for slot in range(4))
+    body = (
+        f"    {output_ptr(0, lane='lane')}[tid] = jnp::roots::cubic_bound<T, {steps}>({operands});"
+    )
+    return stage_kernel("solve_3rd_order_bound", dtype, _ROOTS_HEADER, body)
 
 
 def solve_3rd_order_bound(
@@ -41,7 +43,7 @@ def solve_3rd_order_bound(
         raise ValueError("steps must be nonnegative")
     coefficients = jnp.broadcast_arrays(K0, K1, K2, K3)
     dtype = jnp.result_type(*coefficients)
-    if dtype not in _FLOAT_DTYPES:
+    if dtype not in FLOAT_DTYPES:
         raise TypeError("Native cubic bound solving supports float32 and float64")
     shape = coefficients[0].shape
     batch = prod(shape)
@@ -56,7 +58,7 @@ def solve_3rd_order_bound(
         batch=batch,
         in_ranks=(1, 1, 1, 1),
         out_ranks=(1,),
-        platform=_traced_platform(inputs),
+        platform=traced_platform(inputs),
     )
     return radius.reshape(shape)
 
@@ -67,17 +69,17 @@ def emit_quadratic_distance_kernel(*, dtype: np.dtype, dim: int, steps: int) -> 
 
 @cache
 def _emit_quadratic_distance_kernel(dtype: np.dtype, dim: int, steps: int) -> KernelSpec:
-    body = f"""    const auto* gradient = {_input(1)};
-    const auto* eigenvalues = {_input(2)};
+    body = f"""    const auto* gradient = {input_ptr(1)};
+    const auto* eigenvalues = {input_ptr(2)};
     Vec<T, {dim}> v{{}}, lam{{}};
     for (int axis = 0; axis < {dim}; ++axis) {{
         const i64 column = axis * args.batch + tid;
         v[axis] = gradient[column];
         lam[axis] = eigenvalues[column];
     }}
-    {_output(0, lane="lane")}[tid] = jnp::roots::quadratic_distance<T, {dim}, {steps}>(
-        {_input(0)}[tid], v, lam, {_input(3)}[tid]);"""
-    return _kernel("quadratic_distance_root", dtype, _ROOTS_HEADER, body)
+    {output_ptr(0, lane="lane")}[tid] = jnp::roots::quadratic_distance<T, {dim}, {steps}>(
+        {input_ptr(0)}[tid], v, lam, {input_ptr(3)}[tid]);"""
+    return stage_kernel("quadratic_distance_root", dtype, _ROOTS_HEADER, body)
 
 
 def quadratic_distance_root(
@@ -95,7 +97,7 @@ def quadratic_distance_root(
     if v.ndim < 1 or lam.ndim < 1 or v.shape[0] != lam.shape[0] or not v.shape[0]:
         raise ValueError("Gradient and eigenvalues require the same nonempty dimension axis")
     dtype = np.dtype(v.dtype)
-    if dtype not in _FLOAT_DTYPES or lam.dtype != dtype:
+    if dtype not in FLOAT_DTYPES or lam.dtype != dtype:
         raise TypeError("Gradient and eigenvalues must share a float32/float64 dtype")
     dim = v.shape[0]
     c, error = (jnp.asarray(x, dtype) for x in (constant, error_radius))
@@ -119,6 +121,6 @@ def quadratic_distance_root(
         batch=batch,
         in_ranks=(1, 2, 2, 1),
         out_ranks=(1,),
-        platform=_traced_platform(inputs),
+        platform=traced_platform(inputs),
     )
     return radius.reshape(shape)

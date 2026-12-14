@@ -9,8 +9,8 @@ CUDA and binds the resulting kernels directly through typed XLA FFI.
 
 1. Python traces and plans the JAX graph. `primitives/bindings.py` resolves primitive and composite
    bindings. `primitives/dispatch.py` selects a provider and algorithm through
-   `primitives/registry.py` and creates a `CompositionPlan`. `graph_optimizations.py` and
-   `compiler/` plan bounded register-cluster fusion and single-composition groupings over
+   `primitives/registry.py` and creates a `CompositionPlan`. `compiler/clusters.py` plans bounded
+   register clusters including single compositions over
    structural arithmetic, compositions, and trailing dot equations.
 2. The runtime emits a C++23 kernel with the selected algorithm, primitive, dtype, dimension,
    degree, storage layout, codec, and active buffers. `runtime/compiler.py` compiles host shared
@@ -30,7 +30,7 @@ routines. Template and policy selection specialize the implementation before exe
 
 | Change | Owner |
 | --- | --- |
-| Public bound API and graph interpretation | `autobounds.py`, `tracing.py`, `_composite_matching.py`, `interpreter.py`, `graph_optimizations.py` |
+| Public bound API and graph interpretation | `autobounds.py`, `tracing.py`, `_composite_matching.py`, `interpreter.py` |
 | Provider registration, graph bindings, and plan metadata | `primitives/{registry,bindings,dispatch,composition}.py` |
 | Primitive formulas, derivatives, and remainder bounds | `native/include/jnp/primitives/`, power parameters in `primitive_constants/pow.py`, series verification in `tests/unit/test_native_series.py` |
 | Composition algorithms and admitted-range calculation | `native/include/jnp/composition/` |

@@ -409,7 +409,7 @@ def test_register_cluster_compiler_remains_primitive_blind() -> None:
     primitive = re.compile(rf"(?<![a-z0-9])(?:{names})(?![a-z0-9])", re.IGNORECASE)
     files = sorted((_PACKAGE / "compiler").rglob("*.py"))
     assert files
-    for path in (*files, _PACKAGE / "graph_optimizations.py"):
+    for path in files:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):

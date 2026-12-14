@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
@@ -15,13 +16,17 @@ from jax.core import ShapedArray
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
 from jnp_bounds.primitives import bindings, dispatch
-from jnp_bounds.primitives.composition import supports_coefficient_layout, working_coefficient_layout
+from jnp_bounds.primitives.composition import (
+    supports_coefficient_layout,
+    working_coefficient_layout,
+)
 from jnp_bounds.tracing import Graph, Operation
-from jnp_bounds.types import IntermediateEnclosure, IntervalRep
+from jnp_bounds.types import IntermediateEnclosure, IntervalRep, MixedIntervalPolynomial
 
 from .dot_boundary import get_dot_boundary
-from .emit import DotEpilogue, fits_launch, launch_cluster, permutation
+from .emit import launch_cluster, permutation
 from .ir import (
     AddConstOp,
     AddOp,
@@ -33,12 +38,11 @@ from .ir import (
     MulConstOp,
     MulOp,
     NegOp,
-    ScalarParamInput,
+    ParameterLayout,
     SubOp,
 )
 
 if TYPE_CHECKING:
-    from jnp_bounds.graph_optimizations import Fusion
     from jnp_bounds.interpreter import Context, Value
 
 type Atom = jex.core.Var | jex.core.Literal
@@ -50,6 +54,22 @@ _ARITHMETIC = {
     jax.lax.mul_p: MulOp,
     jax.lax.neg_p: NegOp,
 }
+
+
+@dataclass(frozen=True)
+class Fusion:
+    operation: Operation
+    stop: int
+    apply: Callable[[tuple[Value, ...], tuple[bool, ...]], tuple[IntermediateEnclosure, ...] | None]
+
+
+@dataclass(frozen=True)
+class DotEpilogue:
+    contraction: ia.ContractionSpec
+    contract: Callable[
+        [MixedIntervalPolynomial | PreparedMatmulPolynomial], MixedIntervalPolynomial
+    ]
+    contract_image: Callable[[IntervalRep], IntervalRep]
 
 
 def _structural(operation: Operation) -> jex.core.Primitive | None:
@@ -95,7 +115,8 @@ def dot_epilogue(
     def contract_image(image: IntervalRep) -> IntervalRep:
         lhs, rhs = (image, point) if on_left else (point, image)
         return cast(
-            IntervalRep, ia.matrix_multiplication(lhs, rhs, point_weights=weight.point_weights, **params)
+            IntervalRep,
+            ia.matrix_multiplication(lhs, rhs, point_weights=weight.point_weights, **params),
         )
 
     return DotEpilogue(contraction, contract, contract_image)
@@ -133,7 +154,8 @@ def _bind_cluster(
     representation = type(first_poly.interval_coeffs)
     expected_shape = (context.region.shape[0], *features) if mapped else features
     if (
-        shape != expected_shape or dtype != context.region.dtype
+        shape != expected_shape
+        or dtype != context.region.dtype
         or representation is not type(context.region)
         or any(value.mapped and not mapped for value in values)
         or not all(shape)
@@ -142,7 +164,7 @@ def _bind_cluster(
     try:
         boundary = get_dot_boundary(representation)
         context.arithmetic.validate_storage_dtype(dtype)
-    except (KeyError, ValueError):
+    except KeyError, ValueError:
         return None
 
     inputs = []
@@ -152,10 +174,14 @@ def _bind_cluster(
         image = value.intermediate.value_range
         stored = poly.num_real_coeffs, poly.num_interval_coeffs
         if (
-            value.mapped != mapped or poly.data_shape != shape or poly.dtype != dtype
-            or poly.dim != dim or poly.basis != "monomial"
+            value.mapped != mapped
+            or poly.data_shape != shape
+            or poly.dtype != dtype
+            or poly.dim != dim
+            or poly.basis != "monomial"
             or type(poly.interval_coeffs) is not representation
-            or poly.interval_coeffs.shape[1:] != shape or poly.interval_coeffs.dtype != dtype
+            or poly.interval_coeffs.shape[1:] != shape
+            or poly.interval_coeffs.dtype != dtype
             or not supports_coefficient_layout(stored, layout)
         ):
             return None
@@ -171,7 +197,7 @@ def _bind_cluster(
 
     registers = {id(external[inp.index]): i for i, inp in enumerate(inputs)}
     ranges = [inp.has_range for inp in inputs]
-    params: list[ScalarParamInput] = []
+    params: list[ParameterLayout] = []
     param_ids: dict[int, int] = {}
     ops: list[ClusterOp] = []
     compositions = products = 0
@@ -194,18 +220,26 @@ def _bind_cluster(
                 if binding is None:
                     return None
                 target = dispatch.plan(
-                    binding.primitive, first_poly, context.arithmetic.selection, binding.params,
+                    binding.primitive,
+                    first_poly,
+                    context.arithmetic.selection,
+                    binding.params,
                 ).target
-            except (NotImplementedError, ValueError, TypeError):
+            except NotImplementedError, ValueError, TypeError:
                 return None
             if (
-                not target.allows_cluster
-                or heavy or (target.heavy_registers and (compositions or products))
+                (
+                    not target.allows_cluster
+                    and len(span) > 1
+                    and not (len(span) == 2 and len(ops) == 1 and isinstance(ops[0], AddConstOp))
+                )
+                or heavy
+                or (target.heavy_registers and (compositions or products))
             ):
                 return None
             heavy = target.heavy_registers
             compositions += 1
-            op = ComposeOp(src, target, ranges[src], True)
+            op = ComposeOp(src, target, src if ranges[src] else None)
             has_range = True
         else:
             structural = _structural(operation)
@@ -226,7 +260,10 @@ def _bind_cluster(
                         products += 1
                     op = kind(lhs, rhs)
                     has_range = ranges[lhs] and ranges[rhs]
-                elif (src := lhs if lhs is not None else rhs) is not None and kind in (AddOp, MulOp):
+                elif (src := lhs if lhs is not None else rhs) is not None and kind in (
+                    AddOp,
+                    MulOp,
+                ):
                     index = ext[id(operation.invars[0 if lhs is None else 1])]
                     point = values[index]
                     poly = point.intermediate.enclosure
@@ -239,7 +276,9 @@ def _bind_cluster(
                         return None
                     if index not in param_ids:
                         param_ids[index] = len(params)
-                        params.append(ScalarParamInput(index, mapped))
+                        params.append(
+                            "scalar" if not poly.data_shape else "shared" if mapped else "direct"
+                        )
                     cls = AddConstOp if kind is AddOp else MulConstOp
                     op = cls(src, param_ids[index])
                     has_range = ranges[src]
@@ -248,11 +287,6 @@ def _bind_cluster(
         ops.append(op)
         ranges.append(has_range)
         registers[id(operation.outvars[0])] = register
-
-    if len(ops) == 2 and isinstance(ops[0], AddConstOp) and isinstance(ops[1], ComposeOp):
-        if len(outputs) == 1 and ops[1].src == len(inputs):
-            # The existing single-composition fusion folds the bias into its reader.
-            return None
 
     epilogue = None
     if dot is not None:
@@ -263,36 +297,42 @@ def _bind_cluster(
     epilogues = (None,) * (len(outputs) - 1) + (epilogue,)
     cluster_outputs = tuple(
         ClusterOutput(
-            node, representation, want and ranges[node],
+            node,
+            representation,
+            want and ranges[node],
             item.contraction.size if item is not None else None,
             len(permutation(item.contraction, shape[:1] if mapped else ()))
-            if item is not None and boundary.packed else 0,
+            if item is not None and boundary.packed
+            else 0,
         )
         for var, item, want in zip(outputs, epilogues, need_ranges, strict=True)
         for node in (registers[id(var)],)
     )
-    needed = {out.node_idx for out in cluster_outputs if out.want_range}
-    for i, op in reversed(tuple(enumerate(ops, start=len(inputs)))):
-        if isinstance(op, ComposeOp):
-            if op.has_range_in:
-                needed.add(op.src)
-            ops[i - len(inputs)] = replace(op, want_range_out=i in needed)
-        elif i in needed:
-            if isinstance(op, (AddConstOp, MulConstOp, NegOp)):
-                needed.add(op.src)
-            else:
-                needed.update((op.lhs, op.rhs))
-    # Range availability for arithmetic is inferred by the emitter from its inputs.
-    cluster_inputs = tuple(
-        replace(inp, has_range=inp.has_range and i in needed) for i, inp in enumerate(inputs)
+    ir = ClusterIR(dim, degree, dtype, tuple(inputs), tuple(params), tuple(ops), cluster_outputs)
+    results = launch_cluster(
+        ir,
+        tuple(value.intermediate for value in values),
+        context.region,
+        mapped=mapped,
+        parameters=tuple(
+            values[index].intermediate.enclosure.real_coeffs[0] for index in param_ids
+        ),
+        contractions=tuple(item.contraction if item else None for item in epilogues),
     )
-    ir = ClusterIR(dim, degree, dtype, cluster_inputs, tuple(params), tuple(ops), cluster_outputs)
-    if not fits_launch(ir):
+    if results is None:
         return None
-    return launch_cluster(
-        ir, tuple(value.intermediate for value in values), context.region,
-        mapped=mapped, epilogues=epilogues,
-    )
+    intermediates = []
+    for (enclosure, image), item in zip(results, epilogues, strict=True):
+        if item is not None:
+            contract = jax.vmap(item.contract, in_axes=1, out_axes=1) if mapped else item.contract
+            enclosure = contract(enclosure)
+            if image is not None:
+                image = (
+                    jax.vmap(item.contract_image)(image) if mapped else item.contract_image(image)
+                )
+        assert isinstance(enclosure, MixedIntervalPolynomial)
+        intermediates.append(IntermediateEnclosure(enclosure, image))
+    return tuple(intermediates)
 
 
 def extract_cluster(
@@ -305,7 +345,6 @@ def extract_cluster(
     stop_limit: int | None = None,
 ) -> Fusion | None:
     """Find the longest structurally eligible span; bind runtime metadata on apply."""
-    from jnp_bounds.graph_optimizations import Fusion
 
     if not context.optimize or context.trace_hook is not None:
         return None
@@ -324,7 +363,7 @@ def extract_cluster(
     produced: set[jex.core.Var] = set()
     internal_uses: Counter[jex.core.Var] = Counter()
     end = start
-    for operation in operations[start:min(start + MAX_CLUSTER_OPS, limit)]:
+    for operation in operations[start : min(start + MAX_CLUSTER_OPS, limit)]:
         structural = _structural(operation)
         if (
             not (operation.is_elementwise(context.registry) or structural in _ARITHMETIC)
@@ -351,14 +390,16 @@ def extract_cluster(
                 internal_uses[var] += 1
         produced.add(out)
         end += 1
-    if end - start < 2:
+    if end == start:
         return None
 
     span = operations[start:end]
     last = span[-1].outvars[0]
     assert isinstance(last, jex.core.Var)
     live = tuple(
-        out for operation in span for out in operation.outvars
+        out
+        for operation in span
+        for out in operation.outvars
         if isinstance(out, jex.core.Var) and uses[out] > internal_uses[out]
     )
     if not live:
@@ -371,7 +412,8 @@ def extract_cluster(
         trailing = operations[end]
         if (
             _structural(trailing) is jax.lax.dot_general_p
-            and len(trailing.invars) == 2 and len(trailing.outvars) == 1
+            and len(trailing.invars) == 2
+            and len(trailing.outvars) == 1
             and isinstance(trailing.outvars[0], jex.core.Var)
             and not isinstance(trailing.outvars[0], jex.core.DropVar)
             and trailing.invars.count(last) == 1
@@ -381,6 +423,8 @@ def extract_cluster(
                 dot, weight = trailing, point
                 external[id(point)] = point
                 fused_outputs = (*live[:-1], dot.outvars[0])
+    if end == start + 1 and (dot is None or not span[0].is_elementwise(context.registry)):
+        return None
     stop = end + (dot is not None)
     operands = tuple(external.values())
     fused = Operation(
@@ -389,20 +433,16 @@ def extract_cluster(
     return Fusion(fused, stop, partial(_bind_cluster, span, operands, live, dot, weight, context))
 
 
-def cluster_candidates(
+def candidates(
     graph: Graph,
     context: Context,
-    *,
-    uses: Counter[jex.core.Var] | None = None,
 ) -> dict[int, tuple[Fusion, ...]]:
-    if not context.optimize or context.trace_hook is not None:
-        return {}
     operations = graph.operations
-    if uses is None:
-        uses = Counter(
-            v for v in (*graph.closed.jaxpr.outvars, *(v for op in operations for v in op.invars))
-            if isinstance(v, jex.core.Var)
-        )
+    uses = Counter(
+        v
+        for v in (*graph.closed.jaxpr.outvars, *(v for op in operations for v in op.invars))
+        if isinstance(v, jex.core.Var)
+    )
     ready = {*graph.closed.jaxpr.constvars, *graph.closed.jaxpr.invars}
     result = {}
     for start, operation in enumerate(operations):

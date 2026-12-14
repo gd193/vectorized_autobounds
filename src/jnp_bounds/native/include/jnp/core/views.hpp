@@ -10,11 +10,13 @@ namespace jnp::views {
 
 namespace detail {
 
-template <int NumAxes>
-JNP_HD JNP_FORCEINLINE i64 remap_col(i64 tid, const i64 *strides, const i64 *sizes) {
-    i64 col = 0;
+template <int NumAxes, class Index>
+JNP_HD JNP_FORCEINLINE Index remap_col(Index tid, const i64 *strides, const i64 *sizes) {
+    Index col = 0;
     for (int axis = 0; axis < NumAxes; ++axis) {
-        col = col * sizes[axis] + (tid / strides[axis]) % sizes[axis];
+        const auto size = static_cast<Index>(sizes[axis]);
+        const auto stride = static_cast<Index>(strides[axis]);
+        col = col * size + (tid / stride) % size;
     }
     return col;
 }
@@ -94,13 +96,6 @@ template <Scalar T> struct BiasReader {
     const T *JNP_RESTRICT bias;
     i64 bias_size;
 
-    JNP_HD JNP_FORCEINLINE T load(i64 tid) const {
-        if (tid <= 0x7fffffffLL && bias_size <= 0x7fffffffLL) {
-            return bias[static_cast<u32>(tid) % static_cast<u32>(bias_size)];
-        }
-        return bias[tid % bias_size];
-    }
-
     // Reuse the region quotient when each query has exactly bias_size features.
     JNP_HD JNP_FORCEINLINE T load_for_query(i64 tid, i64 query) const {
         return bias[tid - query * bias_size];
@@ -114,7 +109,7 @@ template <Scalar T, class Codec, int NumAxes> struct RangeReader {
     i64 strides[NumAxes > 0 ? NumAxes : 1];
     i64 sizes[NumAxes > 0 ? NumAxes : 1];
 
-    JNP_HD JNP_FORCEINLINE Interval<T> load(i64 tid) const {
+    template <class Index> JNP_HD JNP_FORCEINLINE Interval<T> load(Index tid) const {
         const i64 col = detail::remap_col<NumAxes>(tid, strides, sizes);
         return Codec::unpack(a[col], b[col]);
     }

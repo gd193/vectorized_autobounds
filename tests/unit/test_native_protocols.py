@@ -23,6 +23,7 @@ from jnp_bounds.runtime.compiler import compile_cuda_ptx
 from jnp_bounds.runtime.ffi import KernelSpec
 from jnp_bounds.runtime.ptx_audit import audit_ptx
 from jnp_bounds.types import Interval, MixedIntervalPolynomial
+from tests._composition import composition_witness
 
 _ROOT = Path(__file__).resolve().parents[2]
 _PACKAGE = _ROOT / "src/jnp_bounds"
@@ -158,7 +159,7 @@ def test_uniform_compose_interface_across_algorithms() -> None:
 @pytest.mark.parametrize(
     "module",
     (
-        "graph_optimizations.py",
+        "runtime/compose.py",
         "interpreter.py",
         "compiler/ir.py",
         "compiler/clusters.py",
@@ -228,7 +229,7 @@ def test_minimal_algorithm_header_inclusion() -> None:
             if target.algorithm_name in emitted:
                 continue
             emitted.add(target.algorithm_name)
-            kernel = compose.emit_compose_kernel(
+            kernel = composition_witness(
                 target,
                 dtype=_FP32,
                 dim=dim,
@@ -248,7 +249,7 @@ def test_minimal_algorithm_header_inclusion() -> None:
     "emit, kwargs",
     (
         (compose.emit_scalar_kernel, {"degree": 2}),
-        (compose.emit_compose_kernel, {"dim": 1, "degree": 2, "stored": (2, 1)}),
+        (composition_witness, {"dim": 1, "degree": 2, "stored": (2, 1)}),
         (
             stages.emit_product_kernel,
             {"dim": 1, "degree": 2, "stored_a": (2, 1), "stored_b": (2, 1)},
@@ -262,7 +263,7 @@ def test_kernel_cache_keys_are_canonical_and_batch_independent(emit, kwargs) -> 
     assert all("batch" not in name for name in parameters)
     kwargs = dict(kwargs)
     args = equivalent_args = ()
-    if emit in (compose.emit_compose_kernel, compose.emit_scalar_kernel):
+    if emit in (composition_witness, compose.emit_scalar_kernel):
         args = (registry.select_target("exp", "generic", (), dtype=np.float32, dim=1, degree=2),)
         equivalent_args = (
             registry.select_target("exp", "generic", (), dtype=jnp.float32, dim=1, degree=2),
@@ -307,10 +308,10 @@ def test_fixed_only_and_optional_ffi_active_buffers(
     expected = [region.lower.reshape(1, 1), region.upper.reshape(1, 1), real]
     if interval_count:
         expected.extend((top, top))
-    if bias is not None:
-        expected.append(bias)
     if supplied is not None:
         expected.extend((supplied.lower, supplied.upper))
+    if bias is not None:
+        expected.append(bias)
 
     calls: list[KernelSpec] = []
 
@@ -322,7 +323,7 @@ def test_fixed_only_and_optional_ffi_active_buffers(
         assert len(result_shape_dtypes) == (5 if return_value_range else 3)
         return tuple(jnp.zeros(result.shape, result.dtype) for result in result_shape_dtypes)
 
-    monkeypatch.setattr(compose, "invoke_kernel", fake_invoke)
+    monkeypatch.setattr("jnp_bounds.compiler.emit.invoke_kernel", fake_invoke)
     plan = dispatch.plan("exp", inner, dispatch.Selection(2, 1, "specialized"), has_bias=has_bias)
     _, image = plan.launch(
         inner, region, supplied, bias=bias, return_value_range=return_value_range
@@ -352,7 +353,7 @@ def _fp32_kernel(name: str) -> KernelSpec:
         target = registry.select_target(
             primitive, "specialized", (), dtype=_FP32, dim=1, degree=2
         )
-        return compose.emit_compose_kernel(
+        return composition_witness(
             target,
             dtype=_FP32,
             dim=1,
@@ -364,14 +365,14 @@ def _fp32_kernel(name: str) -> KernelSpec:
         )
     if name.startswith("convex/"):
         target = registry.select_target("softplus", "specialized", (), dtype=_FP32, dim=3, degree=2)
-        return compose.emit_compose_kernel(
+        return composition_witness(
             target,
             dtype=_FP32,
             dim=3,
             degree=2,
             stored=(4, 0) if name == "convex/affine" else working_coefficient_layout(3, 2),
             has_bias=True,
-            range_axes=-1,
+            range_axes="direct",
             return_value_range=True,
         )
     if name.startswith("scalar/"):
@@ -401,7 +402,7 @@ def _fp32_kernel(name: str) -> KernelSpec:
         degree=2,
         provider=name,
     )
-    return compose.emit_compose_kernel(
+    return composition_witness(
         target,
         dtype=_FP32,
         dim=dim,
