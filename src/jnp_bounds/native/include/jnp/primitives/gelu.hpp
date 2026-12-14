@@ -16,7 +16,7 @@ template <Scalar T> struct GeluTurns {
     T minimum_value;
 };
 
-// Stored arguments and padded derivative values from primitive_constants/gelu.py.
+// Stationary arguments of the Gaussian derivative polynomials and padded derivative values.
 template <Scalar T> JNP_HD JNP_FORCEINLINE constexpr GeluTurns<T> gelu_turns() {
     if constexpr (same_as<T, float>) {
         return {

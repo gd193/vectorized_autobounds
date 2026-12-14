@@ -32,7 +32,7 @@ routines. Template and policy selection specialize the implementation before exe
 | --- | --- |
 | Public bound API and graph interpretation | `autobounds.py`, `tracing.py`, `_composite_matching.py`, `interpreter.py`, `graph_optimizations.py` |
 | Provider registration, graph bindings, and plan metadata | `primitives/{registry,bindings,dispatch,composition}.py` |
-| Primitive formulas, derivatives, and remainder bounds | `native/include/jnp/primitives/`, shared constants in `primitive_constants/` |
+| Primitive formulas, derivatives, and remainder bounds | `native/include/jnp/primitives/`, power parameters in `primitive_constants/pow.py`, series verification in `tests/unit/test_native_series.py` |
 | Composition algorithms and admitted-range calculation | `native/include/jnp/composition/` |
 | Native coefficient views, layouts, and launch ABI | `native/include/jnp/core/` |
 | Native storage codecs and interval arithmetic | `native/include/jnp/codecs/` and `native/include/jnp/math/interval.hpp` |

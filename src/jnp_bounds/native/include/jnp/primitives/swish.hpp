@@ -13,7 +13,7 @@ template <Scalar T> struct SwishTurns {
     Interval<T> minimum;
 };
 
-// Stored arguments and padded derivative values from primitive_constants/swish.py.
+// Stationary arguments from high-precision roots of successive derivatives of x*sigmoid(x).
 template <Scalar T> JNP_HD JNP_FORCEINLINE constexpr SwishTurns<T> swish_turns() {
     if constexpr (same_as<T, float>) {
         return {

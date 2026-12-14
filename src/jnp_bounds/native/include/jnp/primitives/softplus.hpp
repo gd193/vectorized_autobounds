@@ -8,7 +8,8 @@
 namespace jnp::prim {
 namespace detail {
 
-// Fitted tails and budgets from primitive_constants/softplus.py.
+// Offline minimax fits for the quadratic tails and cubic logarithmic tail.
+// The cubic exponential tail uses 1/k! starting at k=4.
 template <Scalar T> JNP_HD JNP_FORCEINLINE T softplus_q_exp(T t) {
     if constexpr (same_as<T, float>) {
         constexpr T table[] = {

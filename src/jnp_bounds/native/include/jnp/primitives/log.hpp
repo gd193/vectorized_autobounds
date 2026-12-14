@@ -14,7 +14,7 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE constexpr bool log_in_series(T t) {
     return -T(2) / T(3) <= t && t <= T(2);
 }
 
-// The two atanh series from primitive_constants/log.py, for |t/(2+t)| <= 1/2.
+// The atanh tails use 1/(2k + Offset) on |t/(2+t)| <= 1/2.
 template <int Offset, Scalar T> JNP_HD JNP_FORCEINLINE T log_atanh_horner(T w) {
     static_assert(Offset == 1 || Offset == 3);
     if constexpr (Offset == 1) {

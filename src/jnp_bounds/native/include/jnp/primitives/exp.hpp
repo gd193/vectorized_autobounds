@@ -6,7 +6,7 @@
 namespace jnp::prim {
 namespace detail {
 
-// Coefficients from primitive_constants/exp.py and _exact.py, rounded to the working dtype.
+// The exponential tail uses 1/k!. The even coth tail uses B_2k/(2k)!.
 template <int Deg, Scalar T, int N>
 JNP_HD JNP_FORCEINLINE T exp_horner(T x, const T (&reciprocal_factorials)[N]) {
     // The full table covers all three degree offsets, so each uses N-2 terms.

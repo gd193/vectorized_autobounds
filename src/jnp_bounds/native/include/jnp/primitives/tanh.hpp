@@ -14,7 +14,7 @@ template <Scalar T> struct TanhSeries {
 };
 
 template <Scalar T> JNP_HD JNP_FORCEINLINE TanhSeries<T> tanh_series(T t) {
-    // (tanh(t) - t) / t³ from primitive_constants/tanh.py.
+    // (tanh(t) - t) / t³ has coefficients 4^k (4^k - 1) B_2k / (2k)! for k >= 2.
     const T z = t * t;
     T p;
     if constexpr (same_as<T, float>) {

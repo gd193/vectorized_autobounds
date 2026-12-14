@@ -9,7 +9,7 @@
 namespace jnp::prim {
 namespace detail {
 
-// The three series from primitive_constants/sincos.py, in ascending powers of t².
+// Alternating reciprocal factorials for cosine and sine tails in ascending powers of t².
 template <int First, Scalar T> JNP_HD JNP_FORCEINLINE T trig_series(T u) {
     static_assert(First >= 2 && First <= 4);
     if constexpr (First == 2) {
