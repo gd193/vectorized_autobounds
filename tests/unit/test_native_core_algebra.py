@@ -417,7 +417,10 @@ JNP_HD void body(const jnp::LaunchArgs& args, i64 tid) {
     const DirectRangeReader<float, Endpoint> direct{real + batch, real + 2 * batch};
     const BiasReader<float> bias{a, args.scalars[1]};
     const RegionReader<float, 2, Endpoint> region{a, b, args.scalars[1] / 2};
-    const auto box = region.load(shared_col(tid, batch / region.columns));
+    const auto features = batch / region.columns;
+    const auto query = shared_col(tid, features);
+    const auto box = region.load(query);
+    const BiasReader<float> feature_bias{a, features};
 
     auto enc = promoted.load(tid);
     const auto supplied = load_range<float>(range, tid);
@@ -440,8 +443,8 @@ JNP_HD void body(const jnp::LaunchArgs& args, i64 tid) {
     auto* aux = args.output_ptr<float>(7) + tid;
     aux[0] = scalar.load(tid).lo;
     aux[batch] = load_range<float>(jnp::Absent{}, tid).hi;
-    aux[2 * batch] = load_bias(bias, tid);
-    aux[3 * batch] = load_bias<float>(jnp::Absent{}, tid);
+    aux[2 * batch] = bias.load(tid);
+    aux[3 * batch] = feature_bias.load_for_query(tid, query);
     aux[4 * batch] = box[0].lo;
     aux[5 * batch] = box[1].hi;
 }
@@ -531,7 +534,7 @@ def test_views_fixed_only_padding_and_packed_endpoint_store(
                 np.full(batch, a[0]),
                 np.full(batch, np.inf),
                 np.resize(a, batch),
-                np.zeros(batch),
+                np.tile(a[: batch // 4], 4),
                 np.repeat(a[:4], batch // 4),
                 np.repeat(b[4:], batch // 4),
             )

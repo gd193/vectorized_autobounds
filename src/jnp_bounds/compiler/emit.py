@@ -97,8 +97,9 @@ def _emit_cluster_kernel(key: tuple) -> KernelSpec:
             slot += 2
     for i, broadcast in enumerate(params):
         if broadcast:
-            # The box and broadcast parameters share the same feature grouping.
-            body.append(f"const T b{i} = {_input(slot)}[tid - query * features];")
+            body.append(
+                f"const T b{i} = BiasReader<T>{{{_input(slot)}, features}}.load_for_query(tid, query);"
+            )
         else:
             body.append(f"const T b{i} = {_input(slot)}[tid];")
         slot += 1

@@ -100,13 +100,12 @@ template <Scalar T> struct BiasReader {
         }
         return bias[tid % bias_size];
     }
+
+    // Reuse the region quotient when each query has exactly bias_size features.
+    JNP_HD JNP_FORCEINLINE T load_for_query(i64 tid, i64 query) const {
+        return bias[tid - query * bias_size];
+    }
 };
-
-template <Scalar T> JNP_HD JNP_FORCEINLINE T load_bias(const BiasReader<T> &reader, i64 tid) {
-    return reader.load(tid);
-}
-
-template <Scalar T> JNP_HD JNP_FORCEINLINE T load_bias(Absent, i64) { return T(0); }
 
 template <Scalar T, class Codec, int NumAxes> struct RangeReader {
     static_assert(NumAxes >= 0);
