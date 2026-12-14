@@ -5,18 +5,16 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import suppress
 from fractions import Fraction
+from functools import cache
 from math import prod
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
-from numpy.typing import DTypeLike
 
 from jnp_bounds.primitive_constants import pow as source
-
-from .constants import FloatValue, stored_neighbors_hex
-from .constants import hexfloat as cpp_literal
-
-__all__ = ["emit_pow_config", "pow_config_key"]
+from jnp_bounds.primitives.composition import Params
+from jnp_bounds.runtime.constants import FloatValue, stored_neighbors_hex
+from jnp_bounds.runtime.constants import hexfloat as cpp_literal
 
 _NATIVE = {
     "pow": "Pow",
@@ -35,18 +33,16 @@ _DOMAIN = {
 }
 
 
-def pow_config_key(
-    dtype: DTypeLike, degree: int, exponent: float | int, native: str
-) -> tuple[np.dtype[Any], int, float | int, str]:
-    """Canonicalize the dtype and exponent before a kernel-cache lookup."""
-    if degree not in (1, 2, 3):
-        raise ValueError(f"pow supports degrees 1-3, got {degree}")
-    dtype = np.dtype(dtype)
-    exponent = source.validate(exponent, native, dtype)
+def specialize(dtype: np.dtype, degree: int, params: Params) -> tuple[Params, str]:
+    """Normalize stored parameters before generating or looking up the policy."""
+    values = dict(params)
+    native = cast(str, values.get("native", "ipow"))
+    exponent = source.validate(cast("float | int", values["exponent"]), native, dtype)
     # The setup formulas and native special cases treat both zeros identically.
     if native != "ipow" and exponent == 0:
         exponent = 0.0
-    return dtype, int(degree), exponent, native
+    values["exponent"] = exponent
+    return tuple(sorted(values.items())), _emit_config(dtype, degree, exponent, native)
 
 
 class _Members:
@@ -111,8 +107,8 @@ def _emit_plan(members: _Members, degree: int, plan: source.PowPlan | None) -> N
             out.array(name, values)
         if degree >= 2:
             weights = tuple((2 + 2 * degree + i) * abs(c) for i, c in enumerate(plan.lower))
-            out.array("lower", (plan.lower + (0.0,))[:2])
-            out.array("lower_weights", (weights + (0.0,))[:2])
+            out.array("lower", (*plan.lower, 0.0)[:2])
+            out.array("lower_weights", (*weights, 0.0)[:2])
     members.struct(f"Plan{degree}", out)
 
 
@@ -137,6 +133,7 @@ def _emit_inverse(out: _Members, exponent: float | int, native: str, integer: bo
 
 
 def _emit_sharp(out: _Members, plan: source.PowPlan | None) -> None:
+    out.flag("sharp_affine_remainder", plan is not None and plan.kind != "derivative")
     if plan is None:
         out.flag("has_sharp", False)
         return
@@ -180,11 +177,11 @@ def _emit_sharp(out: _Members, plan: source.PowPlan | None) -> None:
     out.scalar("sharp_second_scale", float(p * (p - 1)))
 
 
-def emit_pow_config(
-    dtype: DTypeLike, degree: int, exponent: float | int, native: str
+@cache
+def _emit_config(
+    dtype: np.dtype, degree: int, exponent: float | int, native: str
 ) -> str:
     """Emit a C++ policy after including jnp/primitives/pow.hpp."""
-    dtype, degree, exponent, native = pow_config_key(dtype, degree, exponent, native)
     plan = source.plan(exponent, native, degree, dtype)
     plans = {degree: plan}
     if degree != 1:

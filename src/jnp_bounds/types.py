@@ -144,8 +144,8 @@ class MidpointRadius:
     def ndim(self):
         return self.midpoint.ndim
 
-    def __getitem__(self, index):
-        return type(self)(self.midpoint[index], self.radius[index])
+    def __getitem__(self, idx: Any) -> MidpointRadius:
+        return type(self)(self.midpoint[idx], self.radius[idx])
 
 
 @register_pytree_node_class
@@ -257,17 +257,17 @@ TaylorEnclosure = MixedIntervalPolynomial
 class IntermediateEnclosure:
     """Polynomial plus an optional independently propagated actual-value range.
 
-    The target belongs to P(z) intersect trust_region (AutoBound Definitions
+    The target belongs to P(z) intersect value_range (AutoBound Definitions
     4 and 10). The range need not contain every member of P's coefficient box.
     It is not an additive error remainder; fixed lower coefficients stay fixed.
     """
 
     enclosure: TaylorEnclosure
-    trust_region: IntervalRep | None = None
+    value_range: IntervalRep | None = None
 
-    def __init__(self, enclosure: TaylorEnclosure, trust_region: IntervalRep | None = None):
+    def __init__(self, enclosure: TaylorEnclosure, value_range: IntervalRep | None = None):
         self.enclosure = enclosure
-        self.trust_region = trust_region
+        self.value_range = value_range
 
     def is_constant(self) -> bool:
         """Returns whether self.enclosure represents a constant value."""
@@ -280,11 +280,11 @@ class IntermediateEnclosure:
             return self.enclosure[0]
 
     def tree_flatten(self):
-        children = (self.enclosure, self.trust_region)
+        children = (self.enclosure, self.value_range)
         aux_data = None
         return children, aux_data
 
     @classmethod
     def tree_unflatten(cls, aux_data: None, children: tuple[TaylorEnclosure, IntervalRep | None]):
-        enclosure, trust_region = children
-        return cls(enclosure=enclosure, trust_region=trust_region)
+        enclosure, value_range = children
+        return cls(enclosure=enclosure, value_range=value_range)

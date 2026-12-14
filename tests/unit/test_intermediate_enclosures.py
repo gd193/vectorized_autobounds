@@ -149,7 +149,7 @@ def test_affine_dot_coefficient_blocks(
 
     actual = Interval(variable - dtype(0.25), variable + dtype(0.25))
     value = (jax.jit(run) if compiled else run)(polynomial, point, actual)
-    assert value.trust_region.shape == out_shape
+    assert value.value_range.shape == out_shape
     # Correlated endpoint witnesses are independent native evaluations; interval
     # transport must enclose them even though it permits more combinations.
     samples = (
@@ -163,8 +163,8 @@ def test_affine_dot_coefficient_blocks(
             if reverse
             else jax.lax.dot_general(point, sample, **params)
         )
-        assert np.all(ia.lower(value.trust_region) <= truth)
-        assert np.all(truth <= ia.upper(value.trust_region))
+        assert np.all(ia.lower(value.value_range) <= truth)
+        assert np.all(truth <= ia.upper(value.value_range))
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)
@@ -373,9 +373,9 @@ def test_constant_intermediate_enclosure_structural(dtype, dim):
     inter = ie.constant_intermediate_enclosure(val, dim=dim)
 
     # Trust region is the degenerate point [val, val].
-    assert np.array_equal(np.asarray(inter.trust_region.lower), np.asarray(val))
-    assert np.array_equal(np.asarray(inter.trust_region.upper), np.asarray(val))
-    assert inter.trust_region.lower.dtype == dtype
+    assert np.array_equal(np.asarray(inter.value_range.lower), np.asarray(val))
+    assert np.array_equal(np.asarray(inter.value_range.upper), np.asarray(val))
+    assert inter.value_range.lower.dtype == dtype
 
     # Enclosure has 1 real coeff (the constant), 0 interval coeffs.
     enc = inter.enclosure
@@ -399,7 +399,7 @@ def test_constant_intermediate_enclosure_scalar_input(dtype):
     assert inter.enclosure.dim == 3
     assert inter.enclosure.real_coeffs.shape == (1,)
     assert float(inter.enclosure.real_coeffs[0]) == 0.5
-    assert inter.trust_region.lower.dtype == dtype
+    assert inter.value_range.lower.dtype == dtype
 
 
 # ─── 2. graph bindings ─────────────────────────────────────────────────
@@ -549,11 +549,11 @@ def test_pass_thru_pushforward_fun_squeeze_structural(dtype):
     executes."""
     enc = _enclosure_with_intervals((1, 3), dtype)
     tr = Interval(jnp.full(enc.data_shape, -100.0, dtype), jnp.full(enc.data_shape, 100.0, dtype))
-    inter = ie.IntermediateEnclosure(enclosure=enc, trust_region=tr)
+    inter = ie.IntermediateEnclosure(enclosure=enc, value_range=tr)
     fn = ie._pass_thru_pushforward_fun(jax.lax.squeeze_p)
     result = fn(inter, dimensions=(0,))[0]
-    np.testing.assert_array_equal(result.trust_region.lower, tr.lower[0])
-    np.testing.assert_array_equal(result.trust_region.upper, tr.upper[0])
+    np.testing.assert_array_equal(result.value_range.lower, tr.lower[0])
+    np.testing.assert_array_equal(result.value_range.upper, tr.upper[0])
     out = result.enclosure
     # Per-coeff shape (1, 3) → (3,) after squeeze on axis 0.
     assert out.real_coeffs.shape == (1, 3)
@@ -573,11 +573,11 @@ def test_pass_thru_pushforward_fun_transpose_structural(dtype):
     """Transpose permutes axes on each coeff (real + interval branches)."""
     enc = _enclosure_with_intervals((2, 3), dtype)
     tr = Interval(jnp.full(enc.data_shape, -100.0, dtype), jnp.full(enc.data_shape, 100.0, dtype))
-    inter = ie.IntermediateEnclosure(enclosure=enc, trust_region=tr)
+    inter = ie.IntermediateEnclosure(enclosure=enc, value_range=tr)
     fn = ie._pass_thru_pushforward_fun(jax.lax.transpose_p)
     result = fn(inter, permutation=(1, 0))[0]
-    np.testing.assert_array_equal(result.trust_region.lower, tr.lower.T)
-    np.testing.assert_array_equal(result.trust_region.upper, tr.upper.T)
+    np.testing.assert_array_equal(result.value_range.lower, tr.lower.T)
+    np.testing.assert_array_equal(result.value_range.upper, tr.upper.T)
     out = result.enclosure
     assert out.real_coeffs.shape == (1, 3, 2)
     assert out.interval_coeffs.upper.shape == (1, 3, 2)
@@ -638,7 +638,7 @@ def test_broadcast_in_dim_pushforward_applies_to_each_coeff(dtype):
         real_coeffs=real, interval_coeffs=Interval(empty, empty), dim=1
     )
     tr = Interval(jnp.asarray([0.0], dtype=dtype), jnp.asarray([1.0], dtype=dtype))
-    inter = ie.IntermediateEnclosure(enclosure=enc, trust_region=tr)
+    inter = ie.IntermediateEnclosure(enclosure=enc, value_range=tr)
     # Broadcast (1,) → (1, 4): broadcast_dimensions=(1,)
     out_enc = ie._broadcast_in_dim_pushforward_fun(inter, shape=(2, 4), broadcast_dimensions=(1,))[
         0
@@ -719,7 +719,7 @@ def test_elementwise_pushforward_fun_exp_bracket_holds_on_trust_region(dtype):
     real = jnp.asarray([[0.0], [1.0]], dtype=dtype)
     empty = jnp.empty((0, 1), dtype=dtype)
     enc_x = MixedIntervalPolynomial(real, Interval(empty, empty), dim=1)
-    inter = ie.IntermediateEnclosure(enclosure=enc_x, trust_region=tr)
+    inter = ie.IntermediateEnclosure(enclosure=enc_x, value_range=tr)
 
     fn = ie._elementwise_pushforward_fun(arithmetic, bindings.Binding("exp"))
     out_enc = fn(inter)[0].enclosure
@@ -974,9 +974,9 @@ def test_single_product_dots_use_four_corners(dtype, left_shape, right_shape, di
 
     left, right = varying(left_shape), varying(right_shape)
     dot = lambda x, y: jax.lax.dot_general(x, y, dims)
-    (eqn,) = jax.make_jaxpr(dot)(left.trust_region.lower, right.trust_region.lower).jaxpr.eqns
+    (eqn,) = jax.make_jaxpr(dot)(left.value_range.lower, right.value_range.lower).jaxpr.eqns
     region = Interval(-jnp.ones(1, dtype), jnp.ones(1, dtype))
     arithmetic = ea.TaylorEnclosureArithmetic(1, region, composition_algorithm="generic")
     (result,) = ie._dot_general_pushforward_fun(arithmetic)(left, right, eqn.outvars, **eqn.params)
-    np.testing.assert_array_equal(result.trust_region.lower, -1.0)
-    np.testing.assert_array_equal(result.trust_region.upper, 1.0)
+    np.testing.assert_array_equal(result.value_range.lower, -1.0)
+    np.testing.assert_array_equal(result.value_range.upper, 1.0)

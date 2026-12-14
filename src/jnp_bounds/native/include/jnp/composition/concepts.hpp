@@ -48,6 +48,7 @@ concept ConvexPathPrimitive =
 template <class P>
 concept SharpScalarPrimitive =
     Primitive<P, 2> && requires(const Prepared<typename P::Scalar, 1, 2> &p) {
+        { bool(P::sharp_affine_remainder) } -> same_as<bool>;
         { P::sharp_quadratic(p) } -> same_as<Interval<typename P::Scalar>>;
     };
 

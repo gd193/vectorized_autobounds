@@ -262,7 +262,7 @@ def launch_cluster(
         inputs.extend(arrays)
         ranks.extend((2,) * len(arrays))
         if inp.has_range:
-            value_range = intermediate.trust_region
+            value_range = intermediate.value_range
             assert value_range is not None
             inputs.extend(jnp.broadcast_to(x, shape).reshape(batch)
                           for x in _components(value_range, representation))

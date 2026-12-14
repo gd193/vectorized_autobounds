@@ -263,6 +263,8 @@ template <Scalar T> struct Exp {
         return {ratio<1>(dom.lo, dom.lo).lo, ratio<1>(dom.hi, dom.hi).hi};
     }
 
+    static constexpr bool sharp_affine_remainder = true;
+
     JNP_HD JNP_FORCEINLINE static Interval<T> sharp_quadratic(const Prepared<T, 1, 2> &p) {
         return comp::sharp::transfer<detail::ExpSharpPolicy<T>>(p);
     }

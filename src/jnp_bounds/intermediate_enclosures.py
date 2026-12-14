@@ -59,8 +59,8 @@ def _broadcast_in_dim_pushforward_fun(
         IntermediateEnclosure(
             enclosure_arithmetic.map_over_enclosure(enclosure, broadcast_ndarray),
             None
-            if not need_range or intermediate.trust_region is None
-            else interval_arithmetic.map_structure(broadcast_ndarray, intermediate.trust_region),
+            if not need_range or intermediate.value_range is None
+            else interval_arithmetic.map_structure(broadcast_ndarray, intermediate.value_range),
         ),
     )
 
@@ -75,7 +75,7 @@ def constant_intermediate_enclosure(
         enclosure=MixedIntervalPolynomial(
             jnp.expand_dims(val, axis=0), interval_arithmetic.from_point(empty, like=like), dim=dim
         ),
-        trust_region=interval_arithmetic.from_point(val, like=like),
+        value_range=interval_arithmetic.from_point(val, like=like),
     )
 
 
@@ -132,7 +132,7 @@ def _dot_general_pushforward_fun(
                 value_range = interval_arithmetic.from_point(
                     result.real_coeffs[0], like=result.interval_coeffs
                 )
-            elif need_range and varying.trust_region is not None:
+            elif need_range and varying.value_range is not None:
                 lhs_range = (
                     lhs.real_coeffs[0]
                     if lhs_is_point
@@ -143,8 +143,11 @@ def _dot_general_pushforward_fun(
                     if not lhs_is_point
                     else _value_range(rhs_intermediate, arithmetic)
                 )
-                value_range = interval_arithmetic.matrix_multiplication(
-                    lhs_range, rhs_range, point_weights=point_weights, **params
+                value_range = cast(
+                    IntervalRep,
+                    interval_arithmetic.matrix_multiplication(
+                        lhs_range, rhs_range, point_weights=point_weights, **params
+                    ),
                 )
             return (IntermediateEnclosure(arithmetic._truncate_if_necessary(result), value_range),)
 
@@ -165,7 +168,7 @@ def _dot_general_pushforward_fun(
 
 
 def _value_range(intermediate, arithmetic):
-    value = intermediate.trust_region
+    value = intermediate.value_range
     if value is None:
         return arithmetic.value_range(intermediate.enclosure)
     return value
@@ -182,7 +185,7 @@ def _elementwise_pushforward_fun(
     )
 
     def g(intermediate, **params):
-        result = f(intermediate.enclosure, intermediate.trust_region)
+        result = f(intermediate.enclosure, intermediate.value_range)
         return (result if need_range else IntermediateEnclosure(result),)
 
     return g
@@ -200,7 +203,7 @@ def _pass_thru_pushforward_fun(primitive, *, need_range=True):
                 fn=array_fun,
                 terms=math.prod(params["window_dimensions"]),
             )
-        value_range = intermediate.trust_region if need_range else None
+        value_range = intermediate.value_range if need_range else None
         if value_range is not None:
             value_range = (
                 interval_fun(value_range) if interval_fun is not None
@@ -242,7 +245,7 @@ def _pushforward_rule(primitive, arithmetic, *, need_range=True):
 
     def rule(*args, **params):
         poly = polynomial_fun(*(arg.enclosure for arg in args))
-        ranges = tuple(arg.trust_region for arg in args)
+        ranges = tuple(arg.value_range for arg in args)
         image = interval_fun(*ranges) if need_range and all(r is not None for r in ranges) else None
         return (IntermediateEnclosure(poly, image),)
 

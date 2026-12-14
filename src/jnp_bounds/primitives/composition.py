@@ -16,10 +16,6 @@ if TYPE_CHECKING:
 Params = tuple[tuple[str, Hashable], ...]
 
 
-def supports_register_degree(degree: int) -> bool:
-    return 1 <= degree <= 3
-
-
 def working_coefficient_layout(dim: int, degree: int) -> tuple[int, int]:
     """Fixed coefficients below degree d and interval coefficients at degree d."""
     fixed = dim_degree_to_coeff_len_cache[dim, degree - 1]

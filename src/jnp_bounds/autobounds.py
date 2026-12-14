@@ -30,7 +30,7 @@ from jnp_bounds import (
     tracing,
 )
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds.primitives import bindings, dispatch, registry
+from jnp_bounds.primitives import bindings, registry
 from jnp_bounds.types import (
     IntermediateEnclosure,
     Interval,
@@ -110,7 +110,7 @@ def taylor_bounds(
     f: Callable[..., Any],
     max_degree: int,
     *,
-    composition_algorithm: dispatch.Algorithm,
+    composition_algorithm: registry.Algorithm,
     precision_mode: str | None = None,
     trace_hook: Callable[..., None] | None = None,
     batched: bool = False,
@@ -187,10 +187,7 @@ def taylor_bounds(
       when comparing the two parameter-passing forms.
     """
     interval_type = _interval_type(interval_representation)
-    if max_degree < 1:
-        raise ValueError("max_degree must be positive")
-    if max_degree > 3:
-        raise NotImplementedError("Degrees above 3 are not supported")
+    registry.validate_degree(max_degree)
 
     selected_providers = registry.providers(providers)
     graph_registry = bindings.snapshot()

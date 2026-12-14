@@ -356,7 +356,7 @@ template <Scalar T, class C> struct PowSharpPolicy;
 
 } // namespace detail
 
-// runtime/pow_codegen.py emits the static Config policy. Scalar must match T.
+// primitives/power.py emits the static Config policy. Scalar must match T.
 // - Native: native_op, exponent, int_exponent, is_integer, has_image, power_scale_{0,1},
 //   p{0,1,2}_exp, third_{0,1}, and exponent_is_{zero,one,two,neg_one,gt_one,negative,
 //   even_pos_int,odd_pow_ge3}. IPow adds ipow_exp{1,2}. For any integer exponent field,
@@ -917,8 +917,7 @@ template <Scalar T, class Config> struct Pow {
 
     // Large integer powers use a derivative image in the standalone
     // rule. Their composition policy has the sharper divided differences.
-    template <int Deg>
-    static constexpr bool uses_derivative_image = Plan<Deg>::kind == PowKind::Derivative;
+    static constexpr bool sharp_affine_remainder = Config::sharp_affine_remainder;
 
     JNP_HD JNP_FORCEINLINE static I sharp_quadratic(const Prepared<T, 1, 2> &p)
         requires(Config::has_sharp)

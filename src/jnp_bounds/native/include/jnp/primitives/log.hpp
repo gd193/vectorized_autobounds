@@ -588,6 +588,8 @@ template <Scalar T> struct Log {
         return comp::centered_transfer<CenteredHooks>(p, curve, native_slope, out_fixed);
     }
 
+    static constexpr bool sharp_affine_remainder = true;
+
     JNP_HD JNP_FORCEINLINE static Interval<T> sharp_quadratic(const Prepared<T, 1, 2> &p) {
         return comp::sharp::transfer<detail::LogSharpPolicy<T>>(p);
     }

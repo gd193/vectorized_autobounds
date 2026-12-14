@@ -29,9 +29,9 @@ def arithmetic(mode, dtype):
         ("fp64", jnp.float64),
     ],
 )
-def test_compute_dtype(mode, storage):
+def test_validate_storage_dtype(mode, storage):
     actual = arithmetic(mode, storage)
-    assert actual.compute_dtype(storage) == storage
+    actual.validate_storage_dtype(storage)
 
 
 def test_unknown_precision_mode_is_rejected():
@@ -43,4 +43,4 @@ def test_unknown_precision_mode_is_rejected():
 def test_precision_mode_checks_actual_operand_dtype(mode, storage):
     arithmetic_dtype = jnp.float64 if mode == "fp64" else jnp.float32
     with pytest.raises(ValueError, match="storage"):
-        arithmetic(mode, arithmetic_dtype).compute_dtype(storage)
+        arithmetic(mode, arithmetic_dtype).validate_storage_dtype(storage)

@@ -495,6 +495,8 @@ template <Scalar T> struct Softplus {
         return result;
     }
 
+    static constexpr bool sharp_affine_remainder = true;
+
     JNP_HD JNP_FORCEINLINE static Interval<T> sharp_quadratic(const Prepared<T, 1, 2> &p) {
         return comp::sharp::transfer<detail::SoftplusSharpPolicy<T>>(p);
     }

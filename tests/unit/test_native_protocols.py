@@ -523,6 +523,7 @@ static_assert(promoted.top[0].lo == -2.f && promoted.top[1].hi == 3.f);
 
 // Instantiating the Taylor secant would trigger the assertion, even at -O0.
 struct Probe {
+    static constexpr bool sharp_affine_remainder = true;
     using Scalar = float;
     template<int D> static Jet<float, D> native_jet(float) { return {}; }
     template<int D> static Interval<float> top_coeff(float, Interval<float>) { return {}; }

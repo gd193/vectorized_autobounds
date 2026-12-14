@@ -72,6 +72,8 @@ template <Scalar T> struct Sigmoid {
         return rules::derivative_range(dom.lo, dom.hi, ratio_fn, turns, T(0), T(0.25));
     }
 
+    static constexpr bool sharp_affine_remainder = true;
+
     JNP_HD JNP_FORCEINLINE static Interval<T> sharp_quadratic(const Prepared<T, 1, 2> &p) {
         return comp::sharp::transfer<detail::SigmoidSharpPolicy<T>>(p);
     }

@@ -141,11 +141,6 @@ def reciprocal(x):
     return 1 / x
 
 
-def reciprocal_integer_power(x):
-    """Integer-power form used by x**-1 and jnp.reciprocal."""
-    return jax.lax.integer_pow(x, -1)
-
-
 def _integer_pow_binding(eqn, _operands):
     exponent = eqn.params["y"]
     if exponent == -1:
@@ -156,11 +151,6 @@ def _integer_pow_binding(eqn, _operands):
 register_primitive(jax.lax.integer_pow_p, _integer_pow_binding)
 register_primitive(jax.lax.pow_p, lambda eqn, operands: pow_binding(operands[1]))
 register_composite(jax.nn.silu, Binding("swish"))
-register_composite(jax.nn.sigmoid, Binding("sigmoid"))
 register_composite(jax.nn.softplus, Binding("softplus"))
 register_composite(gelu, Binding("gelu"))
 register_composite(reciprocal, Binding("pow", (("exponent", -1.0), ("native", "reciprocal"))))
-register_composite(
-    reciprocal_integer_power,
-    Binding("pow", (("exponent", -1.0), ("native", "reciprocal"))),
-)

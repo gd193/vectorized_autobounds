@@ -122,17 +122,17 @@ def _candidate(
             if epilogue is None:
                 return None
 
-        supplied_range = inner_value.intermediate.trust_region
+        supplied_range = inner_value.intermediate.value_range
         if bias is not None and supplied_range is not None:
             supplied_range = ia.add(supplied_range, bias)
         try:
+            arithmetic.validate_storage_dtype(inner.dtype)
             selected = dispatch.plan(
                 binding.primitive,
                 inner,
                 selection,
                 binding.params,
                 has_bias=bias is not None,
-                compute_dtype=arithmetic.compute_dtype(inner.dtype),
                 contraction=epilogue.contraction if epilogue is not None else None,
             )
         except NotImplementedError:
@@ -149,7 +149,7 @@ def _candidate(
             if image is not None:
                 contract_image = epilogue.contract_image
                 image = jax.vmap(contract_image)(image) if mapped else contract_image(image)
-        return (IntermediateEnclosure(enclosure=result, trust_region=image),)
+        return (IntermediateEnclosure(enclosure=result, value_range=image),)
 
     return Fusion(operation, stop, apply)
 

@@ -63,7 +63,7 @@ class TaylorEnclosureArithmetic:
         max_degree: int,
         trust_region: IntervalRep,
         *,
-        composition_algorithm: dispatch.Algorithm,
+        composition_algorithm: registry.Algorithm,
         precision_mode: str | None = None,
         providers: Mapping[str, str] | registry.Providers | None = None,
     ):
@@ -176,17 +176,16 @@ class TaylorEnclosureArithmetic:
         )
         return self._truncate_if_necessary(bil_result_polynomial)
 
-    def compute_dtype(self, storage_dtype):
-        """Resolve arithmetic precision for the operand being planned."""
+    def validate_storage_dtype(self, storage_dtype):
+        """Check that operand storage satisfies the requested precision."""
         if self.precision_mode is None:
-            return storage_dtype
+            return
         expected = _PRECISION_MODES[self.precision_mode]
         if storage_dtype != expected:
             raise ValueError(
                 f"precision_mode={self.precision_mode!r} requires {jnp.dtype(expected)} "
                 f"storage, got {storage_dtype}"
             )
-        return storage_dtype
 
     def value_range(self, enclosure):
         """Polynomial-derived value range when no independent interval is available."""
@@ -208,10 +207,10 @@ class TaylorEnclosureArithmetic:
         provider's value range from the composition kernel.
         """
 
-        def func(arg_enclosure: TaylorEnclosure, arg_trust_region: IntervalRep | None = None):
+        def func(arg_enclosure: TaylorEnclosure, supplied_range: IntervalRep | None = None):
             self._validate_taylor_enclosure(arg_enclosure)
             region = self.trust_region if query_region is None else query_region
-            for name, value in (("Region", region), ("Supplied value range", arg_trust_region)):
+            for name, value in (("Region", region), ("Supplied value range", supplied_range)):
                 if value is not None:
                     interval_arithmetic.validate(value)
                     if value.dtype != arg_enclosure.dtype:
@@ -219,22 +218,22 @@ class TaylorEnclosureArithmetic:
             if arg_enclosure.interval_coeffs.dtype != arg_enclosure.dtype:
                 raise TypeError("Fixed and interval coefficients must share a dtype")
             if (
-                arg_trust_region is not None
-                and jnp.broadcast_shapes(arg_trust_region.shape, arg_enclosure.data_shape)
+                supplied_range is not None
+                and jnp.broadcast_shapes(supplied_range.shape, arg_enclosure.data_shape)
                 != arg_enclosure.data_shape
             ):
                 raise ValueError("Supplied value range must broadcast to the polynomial data shape")
+            self.validate_storage_dtype(arg_enclosure.dtype)
             selected = dispatch.plan(
                 primitive,
                 arg_enclosure,
                 self.selection,
                 params,
-                compute_dtype=self.compute_dtype(arg_enclosure.dtype),
             )
             enclosure, image = selected.launch(
                 arg_enclosure,
                 region,
-                arg_trust_region,
+                supplied_range,
                 batched=query_region is not None,
                 return_value_range=return_intermediate,
             )
@@ -261,7 +260,7 @@ class TaylorEnclosureArithmetic:
                 and jnp.broadcast_shapes(point.data_shape, poly.data_shape) == poly.data_shape
             ):
                 return ipoly.scalar_multiply(poly, point.real_coeffs[0])
-        self.compute_dtype(a.dtype)
+        self.validate_storage_dtype(a.dtype)
         if stages.supported_product(a, b, self.max_degree):
             return stages.multiply_enclosures(a, b, self.trust_region, degree=self.max_degree)
         product = ipoly.multiply_interval_polynomials(a, b)

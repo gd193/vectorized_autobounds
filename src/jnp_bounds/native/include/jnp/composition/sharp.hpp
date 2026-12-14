@@ -234,9 +234,7 @@ struct SharpScalar {
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, 1, 2>
     compose(const Enclosure<T, 1, 2, F> &P, const Box<T, 1> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);
-        constexpr bool derivative_image =
-            requires { requires Prim::template uses_derivative_image<2>; };
-        if constexpr (F == Form::Affine && !derivative_image) {
+        if constexpr (F == Form::Affine && Prim::sharp_affine_remainder) {
             return comp::affine_quadratic<Prim>(p);
         } else {
             const auto jet = Prim::template native_jet<2>(p.r[0]);

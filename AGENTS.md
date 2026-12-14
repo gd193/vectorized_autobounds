@@ -66,8 +66,8 @@ register arguments, range-presence flags, and algorithm-specific fields in gener
 ## Specialization, I/O, and caching
 
 - Match structural `add_p` and `dot_general_p` operations. Derive primitive identity from the
-  bindings registry and eligibility from dispatch. Forward `supplied_range`, `return_value_range`,
-  and `compute_dtype` through the plan. Keep provider names and algorithm allowlists out of generic
+  bindings registry and eligibility from dispatch. Validate storage precision before dispatch and forward
+  `supplied_range` and `return_value_range` through the plan. Keep provider names and algorithm allowlists out of generic
   graph and runtime code.
 - Keep coefficient layout validation in planning, buffer I/O in views and codecs, and register
   math independent of codecs, shapes, and launch metadata. Reshape stored buffers and broadcast

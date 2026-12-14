@@ -544,6 +544,8 @@ template <Scalar T> struct Gelu {
 };
 
 struct GeluSharp : Gelu<float> {
+    static constexpr bool sharp_affine_remainder = true;
+
     JNP_HD JNP_FORCEINLINE static Interval<float> sharp_quadratic(const Prepared<float, 1, 2> &p) {
         const auto [lo, hi] = p.X[0];
         const auto [al, au] = p.a[0];

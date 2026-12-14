@@ -802,6 +802,8 @@ template <Scalar T> using Sin = Trig<T, false>;
 template <Scalar T> using Cos = Trig<T, true>;
 
 template <bool IsCos> struct TrigSharp : Trig<float, IsCos> {
+    static constexpr bool sharp_affine_remainder = true;
+
     JNP_HD JNP_FORCEINLINE static Interval<float> sharp_quadratic(const Prepared<float, 1, 2> &p) {
         const auto [lo, hi] = p.X[0];
         const auto [al, au] = p.a[0];

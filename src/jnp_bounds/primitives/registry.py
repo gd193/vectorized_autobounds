@@ -2,15 +2,14 @@
 
 from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
-from functools import cache
 from typing import Literal, cast
 
 import numpy as np
 from numpy.typing import DTypeLike
 
 from jnp_bounds.primitive_constants.pow import inverse_parameters
+from jnp_bounds.primitives import power
 from jnp_bounds.primitives.composition import Params as Params
-from jnp_bounds.runtime import pow_codegen
 
 Providers = tuple[tuple[str, str], ...]
 Algorithm = Literal["generic", "specialized"]
@@ -29,6 +28,7 @@ class NativeTarget:
     extra_cpp: str = ""
     cache_key: tuple[Hashable, ...] = ()
     heavy_registers: bool = False
+    allows_cluster: bool = True
 
 
 @dataclass(frozen=True)
@@ -52,7 +52,7 @@ class ProviderSpec:
     sharp_prim_cpp: str | None = None
     param_names: tuple[str, ...] = ()
     rules: tuple[RuleSpec, ...] = ()
-    is_pow: bool = False
+    specialize: Callable[[np.dtype, int, Params], tuple[Params, str]] | None = None
 
 
 _providers: dict[tuple[str, str], ProviderSpec] = {}
@@ -97,13 +97,16 @@ def select(primitive: str, selection: Providers) -> ProviderSpec:
     return get(primitive, dict(selection).get(primitive))
 
 
-def param_names(params: Params) -> frozenset[str]:
-    return frozenset(name for name, _ in params)
+def validate_degree(degree: int) -> None:
+    if degree > 3:
+        raise NotImplementedError(f"Degrees above 3 are not supported (got degree={degree})")
+    if degree not in (1, 2, 3):
+        raise ValueError(f"Native composition requires degrees one through three (got degree={degree})")
 
 
-@cache
-def _pow_config(dtype: np.dtype, degree: int, exponent: float | int, native: str) -> str:
-    return pow_codegen.emit_pow_config(dtype, degree, exponent, native)
+def validate_algorithm(algorithm: Algorithm) -> None:
+    if algorithm not in ALGORITHMS:
+        raise ValueError(f"Unknown composition algorithm {algorithm!r}")
 
 
 def select_target(
@@ -119,19 +122,14 @@ def select_target(
     """Resolve the native primitive and the first applicable specialized rule."""
     if dim not in (1, 2, 3):
         raise ValueError(f"Native composition requires dimensions one through three (got dim={dim})")
-    if degree > 3:
-        raise NotImplementedError(f"Degrees above 3 are not supported (got degree={degree})")
-    if degree not in (1, 2, 3):
-        raise ValueError(f"Native composition requires degrees one through three (got degree={degree})")
+    validate_degree(degree)
     dim, degree = int(dim), int(degree)
     dtype = np.dtype(dtype)
     if dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
         raise TypeError(f"Native composition requires float32 or float64 coefficients, got {dtype}")
-    if algorithm not in ALGORITHMS:
-        raise ValueError(f"Unknown composition algorithm {algorithm!r}")
-
+    validate_algorithm(algorithm)
     spec = get(primitive, provider)
-    names = param_names(params)
+    names = frozenset(name for name, _ in params)
     if names != frozenset(spec.param_names):
         raise NotImplementedError(
             f"{spec.id!r} requires parameters {sorted(spec.param_names)}, got {sorted(names)}"
@@ -139,17 +137,9 @@ def select_target(
     if len(names) != len(params):
         raise ValueError("Native composition parameters must have unique names")
     params = tuple(sorted(params))
-    param_key: tuple[Hashable, ...] = params
     extra_cpp = ""
-    if spec.is_pow:
-        values = dict(params)
-        exponent = cast("float | int", values["exponent"])
-        native = cast("str", values.get("native", "ipow"))
-        config_key = pow_codegen.pow_config_key(dtype, degree, exponent, native)
-        extra_cpp = _pow_config(*config_key)
-        param_key = config_key
-        values["exponent"] = config_key[2]
-        params = tuple(sorted(values.items()))
+    if spec.specialize is not None:
+        params, extra_cpp = spec.specialize(dtype, degree, params)
 
     algorithm_name, algo_header, algo_cpp = "Generic", "generic.hpp", "jnp::algo::Generic"
     prim_cpp = spec.prim_cpp
@@ -180,7 +170,8 @@ def select_target(
         spec.prim_header,
         prim_cpp,
         extra_cpp=extra_cpp,
-        cache_key=(primitive, spec.id, algorithm_name, dtype, dim, degree, param_key),
+        cache_key=(primitive, spec.id, algorithm_name, dtype, dim, degree, params),
+        allows_cluster=not (dim == degree == 3 and algorithm_name == "Generic"),
         heavy_registers=heavy_registers,
     )
 
@@ -291,7 +282,7 @@ register(
         "pow", "pow", "pow.hpp", "jnp::prim::Pow<T, PowCfg>",
         param_names=("exponent", "native"),
         rules=(_SHARP_SCALAR, _RECIPROCAL, _POSITIVE_POWER, _CENTERED),
-        is_pow=True,
+        specialize=power.specialize,
     ),
     default=True,
 )
@@ -300,7 +291,7 @@ register(
         "ipow", "ipow", "pow.hpp", "jnp::prim::Pow<T, PowCfg>",
         param_names=("exponent",),
         rules=(_SHARP_SCALAR, _RECIPROCAL, _CENTERED),
-        is_pow=True,
+        specialize=power.specialize,
     ),
     default=True,
 )

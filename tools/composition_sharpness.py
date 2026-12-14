@@ -424,7 +424,7 @@ def _repository_compose(outer, name):
             shifted = (
                 arithmetic.add(squared.enclosure, constant(tau**2)) if tau else squared.enclosure
             )
-            hint = ia.add(squared.trust_region, tau**2) if tau else squared.trust_region
+            hint = ia.add(squared.value_range, tau**2) if tau else squared.value_range
             root = element(activation("sqrt"), shifted, hint)
             poly = arithmetic.add(
                 arithmetic.multiply(constant(alpha), P),
@@ -432,7 +432,7 @@ def _repository_compose(outer, name):
             )
             arg_range = arithmetic.value_range(P) if Y is None else Y
             return IntermediateEnclosure(
-                poly, ia.add(ia.multiply(alpha, arg_range), ia.multiply(beta, root.trust_region))
+                poly, ia.add(ia.multiply(alpha, arg_range), ia.multiply(beta, root.value_range))
             )
         return arithmetic.get_elementwise_fun(
             ref.primitive, params=ref.params, return_intermediate=True

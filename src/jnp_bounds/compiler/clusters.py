@@ -141,7 +141,7 @@ def _bind_cluster(
         return None
     try:
         boundary = get_dot_boundary(representation)
-        compute_dtype = context.arithmetic.compute_dtype(dtype)
+        context.arithmetic.validate_storage_dtype(dtype)
     except (KeyError, ValueError):
         return None
 
@@ -149,7 +149,7 @@ def _bind_cluster(
     for index in data_indices:
         value = values[index]
         poly = value.intermediate.enclosure
-        image = value.intermediate.trust_region
+        image = value.intermediate.value_range
         stored = poly.num_real_coeffs, poly.num_interval_coeffs
         if (
             value.mapped != mapped or poly.data_shape != shape or poly.dtype != dtype
@@ -195,12 +195,11 @@ def _bind_cluster(
                     return None
                 target = dispatch.plan(
                     binding.primitive, first_poly, context.arithmetic.selection, binding.params,
-                    compute_dtype=compute_dtype,
                 ).target
             except (NotImplementedError, ValueError, TypeError):
                 return None
             if (
-                (dim == degree == 3 and target.algorithm_name == "Generic")
+                not target.allows_cluster
                 or heavy or (target.heavy_registers and (compositions or products))
             ):
                 return None
