@@ -1,4 +1,4 @@
-"""CPU, CUDA and offline PTX gates for the native composition vertical slice."""
+"""CPU, CUDA and offline PTX gates for the native composition composition boundary."""
 
 from itertools import product
 from math import prod
@@ -14,14 +14,19 @@ from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial, matmul_by_point
 from jnp_bounds.primitives.composition import working_coefficient_layout
 from jnp_bounds.primitives.registry import Algorithm, select_target
-from jnp_bounds.runtime import KernelSpec, assert_fp32_clean, audit_ptx, compile_cuda_ptx, invoke_kernel
+from jnp_bounds.runtime import (
+    KernelSpec,
+    assert_fp32_clean,
+    audit_ptx,
+    compile_cuda_ptx,
+    invoke_kernel,
+)
 from jnp_bounds.runtime.compose import (
     Representation,
-    compose_enclosure,
     emit_compose_kernel,
-    scalar_enclosure,
 )
 from jnp_bounds.types import Interval, IntervalRep, MidpointRadius, MixedIntervalPolynomial
+from tests._composition import compose_enclosure
 from tests._containment import ContainmentCheck
 from tests._polynomial_references import exact_evaluate
 from tests._primitive_references import EXP, SOFTPLUS, PrimitiveReference
@@ -60,43 +65,6 @@ def _poly_close(
         ia.endpoints(actual.interval_coeffs), ia.endpoints(expected.interval_coeffs), strict=True
     ):
         _close(a, b, dtype, budget=budget)
-
-
-@pytest.mark.parametrize("backend", _BACKENDS)
-@pytest.mark.parametrize("reference", _REFERENCES)
-@pytest.mark.parametrize("degree", (1, 2, 3))
-@pytest.mark.parametrize("dtype", _DTYPES)
-def test_scalar_enclosures_contain_reference(
-    backend: Platform, reference: PrimitiveReference, degree: int, dtype: type[np.floating]
-) -> None:
-    with jax.enable_x64(True), jax.default_device(_device(backend)):
-        # Short and long offsets exercise both ratio formulas. These intervals
-        # also straddle the quadratic peak and the cubic turning points.
-        center = jnp.asarray([-2.0, -0.5, 0.0, 0.625, 2.0], dtype)
-        region = Interval(
-            jnp.asarray([-3.5, -0.875, -1.5, -0.75, 1.5], dtype),
-            jnp.asarray([-1.5, 0.75, 1.5, 1.0, 3.125], dtype),
-        )
-        actual = scalar_enclosure(reference.name, center, region, degree=degree)
-
-        check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
-        real = np.asarray(actual.real_coeffs)
-        lower, upper = tuple(map(np.asarray, ia.endpoints(actual.interval_coeffs)))
-        with mp.workdps(80):
-            for lane, (c, l, u) in enumerate(
-                zip(np.asarray(center), np.asarray(region.lower), np.asarray(region.upper), strict=True)
-            ):
-                evaluated: list[tuple[Any, Any, Any]] = []
-                for x in np.linspace(l, u, 65, dtype=dtype):
-                    x_mp, c_mp = mp.mpf(float(x)), mp.mpf(float(c))
-                    lo, hi = exact_evaluate(
-                        real[:, lane], lower[:, lane], upper[:, lane],
-                        [(i,) for i in range(degree + 1)], (x_mp - c_mp,),
-                    )
-                    evaluated.append((lo, hi, reference.math(x_mp)))
-                ll, uu, truth = (np.asarray(v, dtype=object) for v in zip(*evaluated, strict=True))
-                check.observe(ll, uu, truth, msg=f"{reference.name}, center={c}, region=({l}, {u}), degree={degree}")
-        check.finish()
 
 
 def _case(
@@ -358,7 +326,7 @@ def test_prepared_dot_epilogue_trailing_and_nontrailing_axes(
 _EMBEDDED = """\
 #include "jnp/core/launch.hpp"
 #include "jnp/core/views.hpp"
-#include "jnp/composition/compose.hpp"
+#include "jnp/composition/sharp.hpp"
 #include "jnp/primitives/exp.hpp"
 #include "jnp/primitives/softplus.hpp"
 
@@ -371,8 +339,8 @@ JNP_HD JNP_FORCEINLINE void body(const LaunchArgs& args, i64 tid) {
     Box<float, 1> x{};
     x[0] = {-0.5f, 0.5f};
     const Interval<float> y{-0.25f, 0.75f};
-    const auto exp = compose<prim::Exp<float>, algo::SharpScalar>(p, x, y);
-    const auto softplus = compose<prim::Softplus<float>, algo::SharpScalar>(exp.enclosure, x, exp.range);
+    const auto exp = algo::SharpScalar::compose<prim::Exp<float>>(p, x, y);
+    const auto softplus = algo::SharpScalar::compose<prim::Softplus<float>>(exp.enclosure, x, exp.range);
     views::CoeffWriter<float, 1, 2, codecs::Endpoint>{
         args.output_ptr<float>(0), args.output_ptr<float>(1), args.output_ptr<float>(2), args.batch
     }.store(tid, softplus.enclosure);
@@ -422,7 +390,7 @@ def test_caller_owned_cpp_kernel_embeds_compose_directly(backend: Platform) -> N
         ("softplus", 2, 2, "specialized", MidpointRadius, True),
     ),
 )
-def test_vertical_slice_fp32_ptx_clean_and_register_budget(
+def test_composition_boundary_fp32_ptx_clean_and_register_budget(
     primitive: str, dim: int, degree: int, algorithm: Algorithm, codec: Representation, prepared: bool
 ) -> None:
     dtype = np.dtype(np.float32)
@@ -442,10 +410,10 @@ def test_vertical_slice_fp32_ptx_clean_and_register_budget(
     )
     ptx = compile_cuda_ptx(spec.source, compute_arch="compute_90")
     report = audit_ptx(ptx, arch="sm_90")
-    assert report.registers is not None, "ptxas register statistics required for the vertical-slice gate"
+    assert report.registers is not None, "ptxas register statistics required for the composition gate"
     assert report.spill_stores_bytes == report.spill_loads_bytes == 0
     # 3D cubic generic (30 scalars/enclosure) uses an out-of-line reduced_product call frame
-    # with zero register spills and zero FP64 instructions (same known limit as Warp).
+    # with zero register spills and zero FP64 instructions.
     assert_fp32_clean(
         report,
         allow_local_memory=(dim == 3 and degree == 3 and algorithm == "generic"),

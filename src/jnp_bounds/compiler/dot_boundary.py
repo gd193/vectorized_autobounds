@@ -5,14 +5,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import jax
-import jax.extend as jex
 import numpy as np
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.runtime.constants import hexfloat
-from jnp_bounds.tracing import Graph, Operation
 from jnp_bounds.types import Interval, MidpointRadius
-
 
 ENDPOINT_COMPONENTS = 3
 
@@ -46,10 +43,6 @@ def register_dot_boundary(spec: DotBoundarySpec) -> None:
 
 def get_dot_boundary(representation: type) -> DotBoundarySpec:
     return _boundaries[representation]
-
-
-def registered_dot_boundaries() -> tuple[DotBoundarySpec, ...]:
-    return tuple(_boundaries.values())
 
 
 def _endpoint_operand(
@@ -97,55 +90,3 @@ register_dot_boundary(DotBoundarySpec(
     MidpointRadius, "jnp/codecs/midpoint_radius.hpp",
     "jnp::codecs::MidpointRadius", 2, _midrad_constants, _midrad_operand,
 ))
-
-
-@dataclass(frozen=True)
-class AdjacentAffinePlan:
-    first_dot: Operation
-    second_dot: Operation
-    first_weight: jex.core.Var | jex.core.Literal
-    second_weight: jex.core.Var | jex.core.Literal
-    activation: Operation | None = None
-
-
-def inspect_adjacent_affine(graph: Graph) -> tuple[AdjacentAffinePlan, ...]:
-    """Find dependent dot pairs through optional static biases and one resolved activation."""
-    static = set(graph.closed.jaxpr.constvars)
-    chains: list[AdjacentAffinePlan] = []
-    first_dots: dict[
-        jex.core.Var, tuple[Operation, jex.core.Var | jex.core.Literal, Operation | None]
-    ] = {}
-
-    def is_static(var: jex.core.Var | jex.core.Literal) -> bool:
-        return isinstance(var, jex.core.Literal) or var in static
-
-    for operation in graph.operations:
-        if len(operation.outvars) != 1 or operation.body is not None:
-            continue
-        out = operation.outvars[0]
-        if isinstance(out, jex.core.DropVar):
-            continue
-        dynamic = tuple(var for var in operation.invars if not is_static(var))
-        if not dynamic:
-            static.add(out)
-            continue
-        if len(dynamic) != 1:
-            continue
-        (source,) = dynamic
-        assert isinstance(source, jex.core.Var)
-        previous = first_dots.get(source)
-        primitive = operation.eqns[0].primitive if len(operation.eqns) == 1 else None
-        if operation.binding is None and primitive is jax.lax.dot_general_p:
-            lhs, rhs = operation.invars
-            weight = rhs if source == lhs else lhs
-            if previous is not None:
-                dot, first_weight, activation = previous
-                chains.append(AdjacentAffinePlan(dot, operation, first_weight, weight, activation))
-            first_dots[out] = operation, weight, None
-        elif previous is not None:
-            dot, weight, activation = previous
-            if operation.binding is None and primitive is jax.lax.add_p:
-                first_dots[out] = previous
-            elif operation.binding is not None and activation is None and source == operation.invars[0]:
-                first_dots[out] = dot, weight, operation
-    return tuple(chains)

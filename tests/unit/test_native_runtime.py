@@ -23,8 +23,6 @@ from jnp_bounds.runtime import (
     compile_cuda_ptx,
     estimate_occupancy,
     invoke_kernel,
-    profile_ncu,
-    sweep_maxrregcount,
 )
 from jnp_bounds.runtime.cache import artifact_key, atomic_write_bytes, collect_header_closure
 
@@ -224,7 +222,6 @@ def test_atomic_write_and_disk_cache_hit(monkeypatch: pytest.MonkeyPatch, tmp_pa
 
 def test_nvrtc_compiles_freestanding_cpp23_cubin_and_ptx() -> None:
     artifact = compile_cuda(_CPP23, sm_arch="sm_90")
-    assert artifact.arch == "sm_90"
     assert artifact.path.suffix == ".cubin"
     assert artifact.path.read_bytes().startswith(b"\x7fELF")
     ptx = compile_cuda_ptx(_CPP23, compute_arch="compute_90")
@@ -232,7 +229,7 @@ def test_nvrtc_compiles_freestanding_cpp23_cubin_and_ptx() -> None:
     assert ".entry jnp_entry(" in ptx
     cached = compile_cuda(_CPP23, sm_arch="sm_90")
     assert cached.path == artifact.path
-    assert cached.ptx == ptx
+    assert compile_cuda_ptx(_CPP23, compute_arch="compute_90") == ptx
 
 
 def test_ptx_audit_passes_clean_fp32_and_catches_f64_leak() -> None:
@@ -322,27 +319,6 @@ def test_ptx_audit_instruction_mix_occupancy_and_sass() -> None:
     assert full.sass.peak_gpr_pc is not None and full.sass.peak_gpr_instruction is not None
     with pytest.raises(AssertionError, match="occupancy"):
         assert_fp32_clean(full, min_occupancy=1.1)
-
-    ptx_86 = compile_cuda_ptx(_SCALE.source, compute_arch="compute_86")
-    sweep = sweep_maxrregcount(ptx_86, arch="sm_86", caps=(32,))
-    assert len(sweep) == 2
-    assert sweep[0].cap is None and sweep[0].registers is not None
-    assert sweep[1].cap == 32 and sweep[1].registers is not None and sweep[1].registers <= 32
-    assert sweep[1].occupancy is not None
-
-
-def test_profile_ncu_handles_permission_denied(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_run(*args, **kwargs):
-        return subprocess.CompletedProcess(
-            args[0], 1, stdout="", stderr="==ERROR== ERR_NVGPUCTRPERM - The user does not have permission"
-        )
-
-    monkeypatch.setattr("jnp_bounds.runtime.ptx_audit._find_tool", lambda name: "/usr/bin/ncu")
-    monkeypatch.setattr("jnp_bounds.runtime.ptx_audit.subprocess.run", fake_run)
-    report = profile_ncu(["python", "-c", "pass"])
-    assert report.permission_denied is True
-    assert report.metrics == ()
-    assert report.error is not None and "ERR_NVGPUCTRPERM" in report.error
 
 
 def _check_mixed_io(device: jax.Device, platform: Backend) -> None:

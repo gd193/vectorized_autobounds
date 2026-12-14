@@ -57,6 +57,5 @@ template <auto Fn, class Ret, class... Params> struct Dispatch<Inline::No, Fn, R
     }
 };
 
-struct Absent {};
 
 } // namespace jnp

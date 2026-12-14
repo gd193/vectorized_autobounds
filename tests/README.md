@@ -2,8 +2,8 @@
 
 Run `make test-fast` for unit tests and `make test` to include integration.
 `make test-cpu`, `make test-cuda`, and `make test-mlp` select execution paths.
-`make test-all` includes the model tests in `e2e/`. Add
-`PYTEST_ARGS=--runslow` to any target to include expensive compilations.
+`make test-all` enables slow tests including the model tests in `e2e/`. Add
+`PYTEST_ARGS=--runslow` to other targets to include expensive compilations.
 
 ## Adding a primitive
 

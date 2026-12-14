@@ -17,7 +17,7 @@ from jnp_bounds.primitives.composition import (
     supports_coefficient_layout,
     working_coefficient_layout,
 )
-from jnp_bounds.primitives.registry import Algorithm, NativeTarget, Params
+from jnp_bounds.primitives.registry import NativeTarget, Params
 from jnp_bounds.types import Interval, IntervalRep, MidpointRadius, MixedIntervalPolynomial
 
 from .constants import hexfloat
@@ -297,43 +297,6 @@ def _traced_platform(inputs: list[jax.Array]) -> Literal["cpu", "cuda"] | None:
     if platform in ("gpu", "cuda"):
         return "cuda"
     raise ValueError(f"Native enclosure kernels cannot run on {platform}")
-
-
-def compose_enclosure(
-    primitive: str,
-    P: MixedIntervalPolynomial,
-    X: IntervalRep,
-    Y: IntervalRep | None = None,
-    *,
-    degree: int,
-    algorithm: Algorithm = "specialized",
-    provider: str | None = None,
-    params: Params = (),
-    batched: bool = False,
-    bias: jax.Array | None = None,
-    return_value_range: bool = False,
-    contraction: ia.ContractionSpec | None = None,
-) -> tuple[MixedIntervalPolynomial | PreparedMatmulPolynomial, IntervalRep | None]:
-    """Compose the inner enclosure P over offset box X with supplied value range Y."""
-    dim = P.dim
-    dtype = np.dtype(P.real_coeffs.dtype)
-    target = registry.select_target(
-        primitive, algorithm, params, dim=dim, degree=degree, dtype=dtype, provider=provider
-    )
-    stored = P.num_real_coeffs, P.num_interval_coeffs
-    plan = CompositionPlan(
-        target,
-        dim,
-        degree,
-        dtype,
-        stored,
-        _representation(P.interval_coeffs),
-        bias is not None,
-        contraction,
-    )
-    return compose_plan(
-        plan, P, X, Y, batched=batched, bias=bias, return_value_range=return_value_range
-    )
 
 
 def compose_plan(

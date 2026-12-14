@@ -25,8 +25,6 @@ class CompiledArtifact:
     key: str
     platform: Literal["cpu", "cuda"]
     path: Path
-    ptx: str | None = None
-    arch: str = ""
 
 
 @cache
@@ -91,7 +89,7 @@ def compile_cpu(source: str, *, extra_flags: tuple[str, ...] = ()) -> CompiledAr
             output = working / path.name
             _build_host_library(cpp, output, compiler, flags)
             os.replace(output, path)
-    return CompiledArtifact(key, "cpu", path, arch=arch)
+    return CompiledArtifact(key, "cpu", path)
 
 
 def build_ffi_library() -> Path:
@@ -296,11 +294,7 @@ def compile_cuda(
     path = directory / f"{key}.cubin"
     if not path.is_file():
         atomic_write_bytes(path, _compile_nvrtc(lib, source, flags, output="CUBIN"))
-    try:
-        ptx = (directory / f"{key}.ptx").read_text(encoding="utf-8")
-    except FileNotFoundError:
-        ptx = None
-    return CompiledArtifact(key, "cuda", path, ptx=ptx, arch=arch)
+    return CompiledArtifact(key, "cuda", path)
 
 
 def compile_cuda_ptx(

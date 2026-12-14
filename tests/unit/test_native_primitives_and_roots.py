@@ -17,10 +17,11 @@ from jnp_bounds.primitives import registry
 from jnp_bounds.primitives.composition import working_coefficient_layout
 from jnp_bounds.runtime import roots, stages
 from jnp_bounds.runtime.compiler import compile_cuda_ptx
-from jnp_bounds.runtime.compose import compose_enclosure, emit_compose_kernel, scalar_enclosure
+from jnp_bounds.runtime.compose import emit_compose_kernel, scalar_enclosure
 from jnp_bounds.runtime.ffi import KernelSpec
 from jnp_bounds.runtime.ptx_audit import audit_ptx
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
+from tests._composition import compose_enclosure
 from tests._containment import ContainmentCheck
 from tests._polynomial_references import exact_range, layouts, operand, region
 from tests._primitive_references import (

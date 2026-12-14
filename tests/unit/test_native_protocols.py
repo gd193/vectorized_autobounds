@@ -138,9 +138,6 @@ def test_uniform_compose_interface_across_algorithms() -> None:
         r"|\bbool\s+\w*(?:range|supplied)\w*",
         re.IGNORECASE,
     )
-    wrapper = _without_cpp_comments((_COMPOSITION / "compose.hpp").read_text(encoding="utf-8"))
-    assert contract.search(wrapper)
-    assert not range_presence.search(wrapper)
 
     algorithms = set()
     for filename in ("generic.hpp", "path.hpp", "sharp.hpp", "centered.hpp"):
@@ -240,7 +237,6 @@ def test_minimal_algorithm_header_inclusion() -> None:
             )
             header = f'#include "jnp/composition/{target.algo_header}"'
             assert header in kernel.source, (spec.id, target.algorithm_name, header)
-            assert '"jnp/composition/compose.hpp"' not in kernel.source, spec.id
         assert {"Generic", *(rule.algorithm_name for rule in spec.rules)} <= emitted, spec.id
         algorithms.update(emitted)
 
@@ -327,8 +323,9 @@ def test_fixed_only_and_optional_ffi_active_buffers(
         return tuple(jnp.zeros(result.shape, result.dtype) for result in result_shape_dtypes)
 
     monkeypatch.setattr(compose, "invoke_kernel", fake_invoke)
-    _, image = compose.compose_enclosure(
-        "exp", inner, region, supplied, degree=2, bias=bias, return_value_range=return_value_range
+    plan = dispatch.plan("exp", inner, dispatch.Selection(2, 1, "specialized"), has_bias=has_bias)
+    _, image = plan.launch(
+        inner, region, supplied, bias=bias, return_value_range=return_value_range
     )
     (kernel,) = calls
     assert ("Interval<T>::unconstrained()" in kernel.source) is (not has_range)

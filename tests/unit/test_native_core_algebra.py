@@ -20,7 +20,7 @@ from jnp_bounds.runtime import (
     compile_cuda_ptx,
     invoke_kernel,
 )
-from jnp_bounds.runtime.constants import constexpr_array, hexfloat, stored_neighbors_hex
+from jnp_bounds.runtime.constants import hexfloat, stored_neighbors_hex
 from jnp_bounds.types import Interval
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
 
@@ -423,7 +423,7 @@ JNP_HD void body(const jnp::LaunchArgs& args, i64 tid) {
     const BiasReader<float> feature_bias{a, features};
 
     auto enc = promoted.load(tid);
-    const auto supplied = load_range<float>(range, tid);
+    const auto supplied = range.load(tid);
     enc.top[2] = supplied;
     PackedEndpointWriter<float, 2, 2, @AXES@> writer{
         args.output_ptr<float>(0), args.output_ptr<float>(1), batch, args.scalars[0],
@@ -437,12 +437,11 @@ JNP_HD void body(const jnp::LaunchArgs& args, i64 tid) {
     const IntervalWriter<float, Endpoint> interval{
         args.output_ptr<float>(5), args.output_ptr<float>(6),
     };
-    store_interval(interval, tid, load_range<float>(direct, tid));
-    store_interval(jnp::Absent{}, tid, supplied);
+    interval.store(tid, direct.load(tid));
 
     auto* aux = args.output_ptr<float>(7) + tid;
     aux[0] = scalar.load(tid).lo;
-    aux[batch] = load_range<float>(jnp::Absent{}, tid).hi;
+    aux[batch] = jnp::Interval<float>::unconstrained().hi;
     aux[2 * batch] = bias.load(tid);
     aux[3 * batch] = feature_bias.load_for_query(tid, query);
     aux[4 * batch] = box[0].lo;
@@ -614,11 +613,11 @@ def test_hexfloat_roundtrip_preserves_exact_bits(dtype: FloatType) -> None:
     )
     payload = 0xFFC10001 if dtype is np.float32 else 0xFFF8000000000101
     values = np.append(values, np.asarray([payload], dtype=bits_type).view(dtype))
-    declaration = constexpr_array("values", list(values), dtype)
+    entries = ", ".join(hexfloat(value, dtype) for value in values)
     source = f"""
 #include "jnp/core/launch.hpp"
 
-{declaration}
+inline constexpr {cpp_type} values[] = {{{entries}}};
 
 JNP_HD void body(const jnp::LaunchArgs& args, jnp::i64) {{
     auto* out = args.output_ptr<{cpp_bits}>(0);

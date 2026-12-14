@@ -1,7 +1,6 @@
 """Exact binary32 and binary64 constants for freestanding C++23 sources."""
 
 import math
-from collections.abc import Sequence
 from fractions import Fraction
 from typing import Any
 
@@ -36,16 +35,6 @@ def hexfloat(value: FloatValue, dtype: DType) -> str:
         return f"__builtin_bit_cast(float, 0x{bits:08x}u)"
     bits = int(stored.view(np.uint64))
     return f"__builtin_bit_cast(double, 0x{bits:016x}ull)"
-
-
-def constexpr_array(name: str, values: Sequence[FloatValue], dtype: DType) -> str:
-    """Emit a C++ array declaration with each value rounded to the given dtype."""
-    if len(values) == 0:
-        raise ValueError("A C++ array must contain at least one element")
-    scalar = _float_type(dtype)
-    cpp_type = "float" if scalar is np.float32 else "double"
-    entries = ", ".join(hexfloat(value, scalar) for value in values)
-    return f"inline constexpr {cpp_type} {name}[{len(values)}] = {{{entries}}};"
 
 
 def stored_neighbors_hex(exact: Fraction | float, dtype: DType) -> tuple[str, str]:

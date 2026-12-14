@@ -127,15 +127,6 @@ template <Scalar T, class Codec> struct DirectRangeReader {
     JNP_HD JNP_FORCEINLINE Interval<T> load(i64 tid) const { return Codec::unpack(a[tid], b[tid]); }
 };
 
-template <Scalar T, class Reader>
-JNP_HD JNP_FORCEINLINE Interval<T> load_range(const Reader &reader, i64 tid) {
-    return reader.load(tid);
-}
-
-template <Scalar T> JNP_HD JNP_FORCEINLINE Interval<T> load_range(Absent, i64) {
-    return Interval<T>::unconstrained();
-}
-
 template <Scalar T, int Dim, int Deg, class Codec> struct CoeffWriter {
     T *JNP_RESTRICT real;
     T *JNP_RESTRICT a;
@@ -214,13 +205,5 @@ template <Scalar T, class Codec> struct IntervalWriter {
         b[col] = v[1];
     }
 };
-
-template <Scalar T, class Codec>
-JNP_HD JNP_FORCEINLINE void store_interval(const IntervalWriter<T, Codec> &writer, i64 col,
-                                           Interval<T> value) {
-    writer.store(col, value);
-}
-
-template <Scalar T> JNP_HD JNP_FORCEINLINE void store_interval(Absent, i64, Interval<T>) {}
 
 } // namespace jnp::views

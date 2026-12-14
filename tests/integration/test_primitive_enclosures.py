@@ -13,9 +13,10 @@ from mpmath import mp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.primitives import registry
-from jnp_bounds.runtime.compose import compose_enclosure, scalar_enclosure
+from jnp_bounds.runtime.compose import scalar_enclosure
 from jnp_bounds.runtime.ffi import KernelSpec, invoke_kernel
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
+from tests._composition import compose_enclosure
 from tests._containment import ContainmentCheck
 from tests._primitive_cases import ScalarGroup, scalar_groups, settings
 from tests._primitive_references import (

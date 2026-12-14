@@ -51,7 +51,7 @@ test-mlp:
 	$(PYTEST) tests/integration/test_taylor_bounds_mlp.py -m mlp $(PYTEST_ARGS)
 
 test-all:
-	$(PYTEST) tests $(PYTEST_ARGS)
+	$(PYTEST) tests --runslow $(PYTEST_ARGS)
 
 lint: lint-cpp
 	$(RUFF) check .

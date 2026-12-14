@@ -1,7 +1,5 @@
 """Inspect generated PTX, assembler resource diagnostics, occupancy, SASS, and optional NCU."""
 
-import csv
-import io
 import math
 import re
 import shutil
@@ -9,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -70,24 +68,6 @@ class SassStats:
 
 
 @dataclass(frozen=True)
-class MaxRegSweepEntry:
-    cap: int | None
-    registers: int | None
-    occupancy: OccupancyEstimate | None
-    stack_frame_bytes: int | None
-    spill_stores_bytes: int | None
-    spill_loads_bytes: int | None
-
-
-@dataclass(frozen=True)
-class NcuProfileReport:
-    kernel_name: str | None
-    metrics: tuple[tuple[str, float], ...]
-    permission_denied: bool = False
-    error: str | None = None
-
-
-@dataclass(frozen=True)
 class PtxAuditReport:
     arch: str
     f64_instructions: tuple[str, ...]
@@ -129,16 +109,6 @@ _ARCH_SPECS: dict[str, tuple[int, int, int, int, int]] = {
 }
 _WARP_SIZE = 32
 _MAX_REGS_PER_THREAD = 255
-
-_NCU_DEFAULT_METRICS = (
-    "sm__warps_active.avg.pct_of_peak_sustained_active",
-    "dram__throughput.avg.pct_of_peak_sustained_elapsed",
-    "lts__t_sector_hit_rate.pct",
-    "smsp__thread_inst_executed_per_inst_executed.ratio",
-    "smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio",
-    "smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio",
-    "smsp__average_warps_issue_stalled_math_pipe_throttle_per_issue_active.ratio",
-)
 
 
 def _find_tool(name: str) -> str | None:
@@ -335,7 +305,6 @@ def _assemble_verbose(
     arch: str,
     *,
     include_sass: bool = False,
-    maxrregcount: int | None = None,
 ) -> tuple[str, SassStats | None]:
     ptxas = _find_tool("ptxas")
     if ptxas is None:
@@ -346,8 +315,6 @@ def _assemble_verbose(
         path.write_text(ptx, encoding="utf-8")
         out_path = str(cubin) if include_sass else "/dev/null"
         cmd = [ptxas, "-v", f"-arch={arch}"]
-        if maxrregcount is not None:
-            cmd.append(f"--maxrregcount={maxrregcount}")
         cmd.extend((str(path), "-o", out_path))
         result = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if result.returncode:
@@ -382,120 +349,6 @@ def _assemble_verbose(
 
 def _parse_ptxas_peak(diagnostics: str, pattern: str) -> int | None:
     return max((int(value) for value in re.findall(pattern, diagnostics)), default=None)
-
-
-def sweep_maxrregcount(
-    ptx: str,
-    *,
-    arch: str = "sm_90",
-    caps: Sequence[int] | None = None,
-    block_size: int = DEFAULT_BLOCK_SIZE,
-    max_tiers: int = 3,
-) -> tuple[MaxRegSweepEntry, ...]:
-    """Sweep ptxas --maxrregcount across occupancy tier ceilings to check for spill-free wins."""
-    base_diag, _ = _assemble_verbose(ptx, arch)
-    if not base_diag:
-        return ()
-    base_regs = _parse_ptxas_peak(base_diag, r"Used (\d+) registers")
-    entries = [
-        MaxRegSweepEntry(
-            cap=None,
-            registers=base_regs,
-            occupancy=(
-                estimate_occupancy(arch, base_regs, block_size=block_size)
-                if base_regs is not None
-                else None
-            ),
-            stack_frame_bytes=_parse_ptxas_peak(base_diag, r"(\d+) bytes stack frame"),
-            spill_stores_bytes=_parse_ptxas_peak(base_diag, r"(\d+) bytes spill stores"),
-            spill_loads_bytes=_parse_ptxas_peak(base_diag, r"(\d+) bytes spill loads"),
-        )
-    ]
-    if caps is None:
-        tier_caps: list[int] = []
-        current = base_regs
-        while current is not None and len(tier_caps) < max_tiers:
-            occ = estimate_occupancy(arch, current, block_size=block_size)
-            if occ is None or occ.regs_to_next_tier is None:
-                break
-            next_cap = current - occ.regs_to_next_tier
-            tier_caps.append(next_cap)
-            current = next_cap
-        target_caps: Sequence[int] = tier_caps
-    else:
-        target_caps = caps
-
-    for cap in target_caps:
-        diag, _ = _assemble_verbose(ptx, arch, maxrregcount=cap)
-        regs = _parse_ptxas_peak(diag, r"Used (\d+) registers")
-        entries.append(
-            MaxRegSweepEntry(
-                cap=cap,
-                registers=regs,
-                occupancy=(
-                    estimate_occupancy(arch, regs, block_size=block_size)
-                    if regs is not None
-                    else None
-                ),
-                stack_frame_bytes=_parse_ptxas_peak(diag, r"(\d+) bytes stack frame"),
-                spill_stores_bytes=_parse_ptxas_peak(diag, r"(\d+) bytes spill stores"),
-                spill_loads_bytes=_parse_ptxas_peak(diag, r"(\d+) bytes spill loads"),
-            )
-        )
-    return tuple(entries)
-
-
-def profile_ncu(
-    command: Sequence[str],
-    *,
-    kernel_regex: str = "jnp_entry",
-    metrics: Sequence[str] = _NCU_DEFAULT_METRICS,
-    extra_args: Sequence[str] = (),
-) -> NcuProfileReport:
-    """Run Nsight Compute (ncu) on a command; reports admin counter restrictions gracefully."""
-    ncu = _find_tool("ncu")
-    if ncu is None:
-        return NcuProfileReport(None, (), error="ncu executable not found")
-    cmd = [
-        ncu,
-        "--csv",
-        "--kernel-name-base",
-        "demangled",
-        "--kernel-name",
-        f"regex:{kernel_regex}",
-        "--metrics",
-        ",".join(metrics),
-        *extra_args,
-        *command,
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    combined = f"{result.stdout}\n{result.stderr}"
-    if "ERR_NVGPUCTRPERM" in combined:
-        return NcuProfileReport(
-            None,
-            (),
-            permission_denied=True,
-            error="GPU performance counters disabled by administrator (ERR_NVGPUCTRPERM)",
-        )
-    if result.returncode:
-        return NcuProfileReport(None, (), error=result.stderr.strip() or f"ncu exited {result.returncode}")
-
-    lines = [line for line in result.stdout.splitlines() if line.startswith('"')]
-    if not lines:
-        return NcuProfileReport(None, (), error="No matching kernels captured by ncu")
-    reader = csv.DictReader(io.StringIO("\n".join(lines)))
-    captured: list[tuple[str, float]] = []
-    kernel_name: str | None = None
-    for row in reader:
-        kernel_name = kernel_name or row.get("Kernel Name")
-        name = row.get("Metric Name")
-        raw_val = row.get("Metric Value", "").replace(",", "")
-        if name and raw_val:
-            try:
-                captured.append((name, float(raw_val)))
-            except ValueError:
-                continue
-    return NcuProfileReport(kernel_name=kernel_name, metrics=tuple(captured))
 
 
 def audit_ptx(

@@ -15,16 +15,13 @@ import pytest
 from mpmath import mp
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds import tracing
 from jnp_bounds.autobounds import TaylorBounds, taylor_bounds
 from jnp_bounds.compiler.dot_boundary import (
     DotBoundarySpec,
     get_dot_boundary,
-    inspect_adjacent_affine,
-    registered_dot_boundaries,
 )
 from jnp_bounds.polynomial_layout import quadratic_layout
-from jnp_bounds.primitives import bindings, registry
+from jnp_bounds.primitives import registry
 from jnp_bounds.runtime import KernelSpec, assert_fp32_clean, audit_ptx, compile_cuda_ptx, ffi
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from tests._containment import ContainmentCheck
@@ -398,7 +395,6 @@ def test_prepared_residual_mlp_equivalence_and_containment(
 def test_dot_boundary_registered_codec_uses_a_freestanding_header(codec) -> None:
     spec = get_dot_boundary(codec)
     assert isinstance(spec, DotBoundarySpec)
-    assert spec in registered_dot_boundaries()
     assert spec.representation is codec
     assert spec.prepared_buffers == (1 if codec is Interval else 2)
     header = _PACKAGE / "native/include" / spec.header
@@ -406,32 +402,6 @@ def test_dot_boundary_registered_codec_uses_a_freestanding_header(codec) -> None
     assert source.splitlines()[0] == "#pragma once"
     for include in re.findall(r"^\s*#\s*include(?:_next)?\s+([^\n]+)", source, re.MULTILINE):
         assert re.fullmatch(r'"jnp/[^"]+"', include.strip()), (header, include)
-
-
-def test_adjacent_affine_inspection_requires_static_weights(cpu_device) -> None:
-    w1, w2 = _weights(np.float32)
-    center = _center(3)
-
-    def forward(first, second, x):
-        hidden = jax.lax.dot_general(first, x, _MATRIX_VECTOR_AXES) + np.float32(0.125)
-        return jax.lax.dot_general(second, jax.nn.softplus(hidden), _MATRIX_VECTOR_AXES)
-
-    registry = bindings.snapshot()
-    static = tracing.plan(jax.make_jaxpr(lambda x: forward(w1, w2, x))(center), registry)
-    dynamic = tracing.plan(jax.make_jaxpr(forward)(w1, w2, center), registry)
-    (pair,) = inspect_adjacent_affine(static)
-    constants = dict(zip(static.closed.jaxpr.constvars, static.closed.consts, strict=True))
-    for operation, weight, expected in (
-        (pair.first_dot, pair.first_weight, w1),
-        (pair.second_dot, pair.second_weight, w2),
-    ):
-        (equation,) = operation.eqns
-        assert equation.primitive is jax.lax.dot_general_p
-        assert weight in operation.invars
-        assert weight in constants
-        np.testing.assert_array_equal(constants[weight], expected)
-    assert pair.activation is not None
-    assert inspect_adjacent_affine(dynamic) == ()
 
 
 def test_register_cluster_compiler_remains_primitive_blind() -> None:
