@@ -506,7 +506,7 @@ def _emit_scalar_kernel(
     target: NativeTarget, dtype: np.dtype, degree: int, representation: Representation
 ) -> KernelSpec:
     cpp = _header(target, dtype, representation, composition=False)
-    center = "Prim::domain_center(center[tid], dom)" if target.has_domain_center else "center[tid]"
+    cpp += '#include "jnp/math/scalar_rules.hpp"\n'
     source = f"""{cpp}
 JNP_HD JNP_FORCEINLINE void body(const LaunchArgs& args, i64 index) {{
     const auto lane = args.decode_lane(index);
@@ -515,11 +515,7 @@ JNP_HD JNP_FORCEINLINE void body(const LaunchArgs& args, i64 index) {{
     const auto* upper = args.input_ptr<T>(2, args.input_vmap_offset(2, lane));
     const i64 tid = lane.tid;
     const auto dom = Codec::unpack(lower[tid], upper[tid]);
-    const T c = {center};
-    const auto jet = Prim::template native_jet<{degree}>(c);
-    Enclosure<T, 1, {degree}> result{{}};
-    result.fixed = jet.coeffs;
-    result.top[0] = Prim::template top_coeff<{degree}>(c, dom);
+    const auto result = rules::scalar_enclosure<Prim, {degree}>(center[tid], dom);
     const auto out_lane = args.decode_lane(index);
     const CoeffWriter<T, 1, {degree}, Codec> output{{
         args.output_ptr<T>(0, args.output_vmap_offset(0, out_lane)),

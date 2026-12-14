@@ -259,6 +259,7 @@ def test_minimal_algorithm_header_inclusion() -> None:
 @pytest.mark.parametrize(
     "emit, kwargs",
     (
+        (compose.emit_scalar_kernel, {"degree": 2}),
         (compose.emit_compose_kernel, {"dim": 1, "degree": 2, "stored": (2, 1)}),
         (
             stages.emit_product_kernel,
@@ -275,7 +276,7 @@ def test_kernel_cache_keys_are_canonical_and_batch_independent(emit, kwargs) -> 
     assert all("batch" not in name for name in parameters)
     kwargs = dict(kwargs)
     args = equivalent_args = ()
-    if emit is compose.emit_compose_kernel:
+    if emit in (compose.emit_compose_kernel, compose.emit_scalar_kernel):
         args = (registry.select_target("exp", "generic", (), dtype=np.float32, dim=1, degree=2),)
         equivalent_args = (
             registry.select_target("exp", "generic", (), dtype=jnp.float32, dim=1, degree=2),

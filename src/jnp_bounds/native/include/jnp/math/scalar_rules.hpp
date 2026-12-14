@@ -1,8 +1,26 @@
 #pragma once
 
+#include "jnp/core/enclosure.hpp"
 #include "jnp/math/interval.hpp"
 
 namespace jnp::rules {
+
+// A standalone interval is an absolute domain. Its center and remainder
+// hooks are properties of the primitive, independent of coefficient storage.
+template <class Prim, int Deg, Scalar T>
+JNP_HD JNP_FORCEINLINE Enclosure<T, 1, Deg> scalar_enclosure(T c, Interval<T> dom) {
+    if constexpr (requires { Prim::domain_center(c, dom); }) {
+        c = Prim::domain_center(c, dom);
+    }
+    const auto jet = Prim::template native_jet<Deg>(c);
+    Enclosure<T, 1, Deg> result{jet.coeffs, {}};
+    if constexpr (Deg == 2 && requires { Prim::scalar_quadratic(c, dom, jet); }) {
+        result.top[0] = Prim::scalar_quadratic(c, dom, jet);
+    } else {
+        result.top[0] = Prim::template top_coeff<Deg>(c, dom);
+    }
+    return result;
+}
 
 template <Scalar T> struct TurningPoint {
     T lo_arg, hi_arg, lo_val, hi_val;

@@ -28,7 +28,6 @@ class NativeTarget:
     prim_cpp: str
     extra_cpp: str = ""
     cache_key: tuple[Hashable, ...] = ()
-    has_domain_center: bool = False
     heavy_registers: bool = False
 
 
@@ -53,7 +52,6 @@ class ProviderSpec:
     sharp_prim_cpp: str | None = None
     param_names: tuple[str, ...] = ()
     rules: tuple[RuleSpec, ...] = ()
-    has_domain_center: bool = False
     is_pow: bool = False
 
 
@@ -183,7 +181,6 @@ def select_target(
         prim_cpp,
         extra_cpp=extra_cpp,
         cache_key=(primitive, spec.id, algorithm_name, dtype, dim, degree, param_key),
-        has_domain_center=spec.has_domain_center,
         heavy_registers=heavy_registers,
     )
 
@@ -286,7 +283,6 @@ register(
     ProviderSpec(
         "log", "log", "log.hpp", "jnp::prim::Log<T>",
         rules=(_SHARP_SCALAR, _rule(2, "LogPath", "centered.hpp")),
-        has_domain_center=True,
     ),
     default=True,
 )
