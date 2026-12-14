@@ -9,15 +9,13 @@ are reported two ways:
   * ``rem``   — max width of the degree-``max_degree`` interval coefficients,
     the part that survives into downstream matmuls.
 
-Tests three predictions about growth in a nonlinearity/matmul chain:
+Measures three relationships about growth in a nonlinearity/matmul chain:
 
-  P1  ``dot_general`` multiplies ``rem`` by the weight row L1 norm.
-      Measured ratio should track ``max_i sum_k |W_ki|``. Excess over the
-      L2 norm is what a zonotope remainder would recover.
-  P2  the softplus enclosure's output ``rem`` scales as ``w_in ** max_degree``.
-      Fitted exponent should approach ``max_degree``.
-  P3  the whole chain scales as ``r ** (max_degree + 1)`` in trust radius,
-      until P2's superlinear term takes over and the exponent collapses.
+  P1  A point matrix maps each incoming width row w to w @ abs(W)
+      in exact interval arithmetic. The L2 comparison is a scale statistic.
+  P2  Fit the softplus coefficient-width exponent against incoming width.
+  P3  Fit the total output-width exponent against the trust radius.
+      Total width includes variation of the fixed Taylor polynomial.
 
 Usage:
     python diagnostics/trace_interval_growth.py
@@ -53,7 +51,7 @@ from jnp_bounds.interval_arithmetic import Interval
 def init_params(layer_sizes: list[int], key: jax.Array) -> list[tuple]:
     """He-initialised (W, b) pairs for the given layer widths."""
     params = []
-    for fan_in, fan_out in zip(layer_sizes[:-1], layer_sizes[1:]):
+    for fan_in, fan_out in zip(layer_sizes[:-1], layer_sizes[1:], strict=True):
         key, wk = jax.random.split(key)
         w = jax.random.normal(wk, (fan_in, fan_out), jnp.float32)
         params.append((w * math.sqrt(2.0 / fan_in), jnp.zeros((fan_out,), jnp.float32)))
@@ -110,12 +108,9 @@ def _classify(name: str) -> str:
 
 
 def _gemm_predictions(invars: list) -> tuple[float, float]:
-    """Predicted max output remainder width of a gemm under two representations.
+    """Compare interval propagation with a root-sum-square scale.
 
-    ``l1`` is what the current per-coefficient interval remainder gives,
-    ``|W|^T w``. ``l2`` is what an affine/zonotope remainder would give,
-    ``sqrt((W*W)^T w^2)`` — correlated noise symbols cancel instead of summing.
-    Their ratio is the per-layer tightening a zonotope remainder would buy.
+    The latter is not a bound for dependent or independent box coordinates.
     """
     w = None
     widths = None
@@ -206,11 +201,10 @@ def run_case(
             max_degree=degree,
             trace_hook=make_hook(out, meta),
             optimize=False,
-            composition_implementation="jax",
             composition_algorithm="generic",
             interval_representation="endpoints",
         )
-        bound_fn(params, x0, trust_region_size=jnp.asarray(radius, jnp.float32))
+        bound_fn(params, x0, trust_region_size=jnp.asarray(2 * radius, jnp.float32))
     return out
 
 
@@ -230,12 +224,12 @@ def _fit_loglog(xs: list[float], ys: list[float]) -> float:
 
 
 def report_p1(recs: list[Record]) -> None:
-    """Measured gemm remainder width vs L1 and zonotope-L2 predictions."""
+    """Measured gemm remainder width vs L1 prediction and L2 scale."""
     print("\nP1  gemm remainder propagation")
     print(
         f"{'depth':>5} {'d_hid':>6} {'deg':>4} {'r':>7} "
         f"{'measured':>10} {'L1 pred':>10} {'meas/L1':>8} "
-        f"{'L2 pred':>10} {'L1/L2':>7}"
+        f"{'L2 scale':>10} {'L1/L2':>7}"
     )
     keys = sorted(
         {(r.depth, r.d_hidden, r.degree, r.radius) for r in recs if r.op == "gemm"}
@@ -258,14 +252,13 @@ def report_p1(recs: list[Record]) -> None:
             f"{meas:>10.3e} {l1:>10.3e} {meas / l1:>8.3f} "
             f"{l2:>10.3e} {l1 / l2:>7.2f}"
         )
-    print("  meas/L1 ≈ 1 confirms L1 propagation; L1/L2 is the per-layer")
-    print("  tightening an affine/zonotope remainder would buy.")
+    print("  L1/L2 compares scales. It does not measure signed cancellation.")
 
 
 def report_p2(recs: list[Record]) -> None:
     """softplus output remainder vs incoming total width, fitted exponent."""
     print("\nP2  softplus remainder exponent in incoming width")
-    print(f"{'d_hid':>6} {'deg':>4} {'points':>7} {'exponent':>9} {'expected':>9}")
+    print(f"{'d_hid':>6} {'deg':>4} {'points':>7} {'exponent':>9}")
     for dh, deg in sorted({(r.d_hidden, r.degree) for r in recs}):
         sel = [
             r
@@ -273,14 +266,13 @@ def report_p2(recs: list[Record]) -> None:
             if r.op == "softplus" and (r.d_hidden, r.degree) == (dh, deg)
         ]
         slope = _fit_loglog([r.w_in_total for r in sel], [r.w_out_rem for r in sel])
-        print(f"{dh:>6} {deg:>4} {len(sel):>7} {slope:>9.2f} {deg:>9}")
-    print("  exponent → max_degree means remainder is superlinear in incoming width.")
+        print(f"{dh:>6} {deg:>4} {len(sel):>7} {slope:>9.2f}")
 
 
 def report_p3(recs: list[Record]) -> None:
     """Final-node total width vs trust radius, fitted exponent."""
     print("\nP3  end-to-end width exponent in trust radius")
-    print(f"{'depth':>5} {'d_hid':>6} {'deg':>4} {'exponent':>9} {'expected':>9}")
+    print(f"{'depth':>5} {'d_hid':>6} {'deg':>4} {'exponent':>9}")
     for depth, dh, deg in sorted({(r.depth, r.d_hidden, r.degree) for r in recs}):
         by_r: dict[float, list[tuple[int, float]]] = {}
         for r in recs:
@@ -293,8 +285,7 @@ def report_p3(recs: list[Record]) -> None:
             finals = [w for o, w in pairs if o == last]
             xs.append(rad)
             ys.append(float(np.mean(finals)))
-        print(f"{depth:>5} {dh:>6} {deg:>4} {_fit_loglog(xs, ys):>9.2f} {deg + 1:>9}")
-    print("  exponent below max_degree+1 means the superlinear term dominates.")
+        print(f"{depth:>5} {dh:>6} {deg:>4} {_fit_loglog(xs, ys):>9.2f}")
 
 
 def report_chain(recs: list[Record]) -> None:

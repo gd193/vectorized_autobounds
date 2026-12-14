@@ -187,7 +187,7 @@ def _real_power(p, odd_root: bool):
     return lambda x: mp.power(x, p)
 
 
-def _pow_reference(name, exponent, native, native_function):
+def pow_reference(name, exponent, native, native_function):
     """Power references with Taylor coefficients binom(p, k) c**(p - k).
 
     The exponent is exact: mpmath reads the stored binary float, except the
@@ -240,16 +240,16 @@ def _jax_power(p):
     return lambda x: x**p
 
 
-SQRT = _pow_reference("sqrt", 0.5, "sqrt", jnp.sqrt)
-RSQRT = _pow_reference("rsqrt", -0.5, "rsqrt", jax.lax.rsqrt)
-CBRT = _pow_reference("cbrt", 1 / 3, "cbrt", jnp.cbrt)
-RECIPROCAL = _pow_reference("reciprocal", -1.0, "reciprocal", jnp.reciprocal)
+SQRT = pow_reference("sqrt", 0.5, "sqrt", jnp.sqrt)
+RSQRT = pow_reference("rsqrt", -0.5, "rsqrt", jax.lax.rsqrt)
+CBRT = pow_reference("cbrt", 1 / 3, "cbrt", jnp.cbrt)
+RECIPROCAL = pow_reference("reciprocal", -1.0, "reciprocal", jnp.reciprocal)
 NATIVE_POWERS = (SQRT, RSQRT, CBRT, RECIPROCAL)
 # Static pow_p exponents, each representable in float32: the sqrt identities
 # under pow's chain, a fractional power, the reciprocal, polynomial integer
 # powers (exact top coefficients from degree 2 and 3) and float32(1/3).
 POWERS = [
-    _pow_reference(name, p, "pow", _jax_power(p))
+    pow_reference(name, p, "pow", _jax_power(p))
     for name, p in [
         ("pow_half", 0.5),
         ("pow_5_2", 2.5),
@@ -263,7 +263,7 @@ POWERS = [
 
 
 INTEGER_POWERS = [
-    _pow_reference(
+    pow_reference(
         f"ipow_{name}", exponent, "ipow", lambda x, n=exponent: jax.lax.integer_pow(x, n)
     )
     for name, exponent in (("0", 0), ("1", 1), ("2", 2), ("4", 4), ("7", 7), ("m2", -2), ("m3", -3))

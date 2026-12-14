@@ -165,47 +165,30 @@ also remain research variants; their derivations are in the archive below.
 
 ## Implementation and validation
 
-JAX assembly lives in [composition/nodes.py](../src/jnp_bounds/jax_enclosures/composition/nodes.py).
-Warp mirrors the graph in [warp_kernels/composition](../src/jnp_bounds/warp_kernels/composition).
-Primitive modules supply scalar math; shared interval utilities and coefficient
-I/O handle arithmetic and storage. Range state adds two endpoints per output,
-propagated through input, affine, arithmetic and shape rules. Compositions
-without a primitive image rule evaluate the output enclosure over the box.
-Point-matrix range transport uses the existing interval matmul infrastructure.
+[Dispatch](../src/jnp_bounds/primitives/dispatch.py) selects the provider and
+algorithm for each composition. [Native composition](../src/jnp_bounds/native/include/jnp/composition/)
+runs the same register functions on CPU and CUDA. The inner polynomial uses
+offset coordinates. Its natural range intersects the supplied argument range
+once. Primitives with an image rule evaluate it on the admitted interval. Other
+configurations bound the output polynomial over the offset box. The
+launcher stores that image only when requested. Unrestricted transfers can
+omit unused range calculations.
 
-The shared range rule computes the polynomial range once, evaluates endpoint
-coefficient polynomials and relevant vertices for a univariate quadratic,
-and intersects that range with any supplied interval. The admitted range feeds
-the transfer and the image. The reciprocal extrema candidate also reuses the
-natural range for its unrestricted sign certificate.
+Generic composition reduces powers stepwise. For degree three, quadratic
+coefficients combine the scaled inner quadratic and products of gradients.
+Cross terms have multiplicity two. Compare cancellation errors against
+the magnitudes of both contributions as well as output ULPs.
 
-Each Warp composition is one register function that returns an enclosure and
-its range. The kernel writes the range when requested. Generic Warp reduces
-powers stepwise. Generic JAX composes the full polynomial before reducing it.
+The [tests](../tests/README.md) check mathematical quotients, fixed terms,
+restricted inputs, codecs, batching, and embedding in another native kernel.
+Sampling alone cannot certify containment.
 
-For a normalized polynomial, both backends return the fixed prefix from
-the same chain-rule formula regardless of transfer. In degree three, each
-quadratic coefficient is the sum of `s*h` and `(k*g_i)*g_j`, with the
-second term doubled for cross terms. Here `s` and `k` are the stored first
-and second scalar Taylor coefficients. JAX evaluates the native JVPs in
-one compiled hook even when the caller is eager. Warp mirrors the compiled
-scalar rule and uses separately rounded multiplication and addition for
-coefficient assembly. The previous stepwise accumulation rounded the
-products in a different order. Near
-cancellation, compare errors on the sum of the absolute term magnitudes.
+### Historical measurements
 
-The [shared test suite](../tests/README.md) covers mathematical quotient and
-native fixed-term checks, restricted witnesses, domains, representations,
-batches, deep chains and external Warp embedding. Graph checks verify two
-activations give two FFI calls with five outputs each and no intervening range
-math/packing kernel. The cleanup validation recorded 686 passes and 666 passing
-subtests, with three known f32 failures. These are sampled checks, not proofs.
-
-The retained cancellation regression uses `h(x)=.25-.25*exp(x)`, center zero,
-X=[-.1,.1], x=.1/128. JAX, Warp and fused Warp miss native f32 output
-`-0.00019538402557373047` by **2.2846506908535957e-9 (157 output ULPs)**;
-f64 passes. Policy remains: exact containment passes, misses up to four output
-ULPs xfail, larger misses fail. Integration did not repair this limitation.
+The degree-two cancellation witness `h(x)=.25-.25*exp(x)` used center zero,
+X=[-.1,.1] and x=.1/128. Earlier implementations missed the native f32 output
+`-0.00019538402557373047` by **2.2846506908535957e-9 (157 output ULPs)**.
+The f64 check passed.
 
 A matched production replay used degree two, D=3, initial `(z0-z1+z2)/3`,
 z in [-2,2]^3, and repeated `.5-.5*exp(u)`, with identical value ranges for both

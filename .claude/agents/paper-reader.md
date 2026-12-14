@@ -48,9 +48,7 @@ For each main theorem:
 - **Proof structure** — main steps in 3-7 bullet points. *Not the full proof* — the architecture: "Step 1: bound X by Y using Lemma 3.2. Step 2: apply triangle inequality. Step 3: use induction on degree." If a step relies on a non-obvious technique (e.g., "uses contraction mapping," "applies Faà di Bruno's formula"), name it.
 
 ### 5. Connection to this codebase (when applicable)
-The repo this agent runs in implements polynomial enclosures, interval arithmetic, and Taylor bounds for neural networks. When summarizing a paper, identify which paper concepts map to which code paths if the connection is obvious. Examples:
-- "Algorithm 2 in §4 is what `compose_polynomials` in `mixed_polynomials_arithmetic.py` implements."
-- "Theorem 3.1's monotonicity hypothesis is checked in `enclosure_softplus`'s `is_monotone` branch."
+The repo this agent runs in implements polynomial enclosures, interval arithmetic, and Taylor bounds for neural networks. When summarizing a paper, identify which paper concepts map to which code paths if the connection is obvious.
 Don't invent connections. Only map when the paper's notation/algorithm clearly corresponds.
 
 ### 6. What the paper does NOT cover

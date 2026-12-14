@@ -1,4 +1,4 @@
-"""Inspect generated PTX, assembler resource diagnostics, occupancy, SASS, and optional NCU."""
+"""Inspect generated PTX, assembler resource diagnostics, occupancy and SASS."""
 
 import math
 import re

@@ -27,7 +27,7 @@ from tests._polynomial_references import exact_range, layouts, operand, region
 from tests._primitive_references import (
     PRIMITIVES,
     PrimitiveReference,
-    _pow_reference,  # pyright: ignore[reportPrivateUsage]
+    pow_reference,
 )
 
 Backend = Literal["cpu", "cuda"]
@@ -45,7 +45,7 @@ for name, exponent, native in (
     ("ipow_3", 3, "ipow"),
     ("ipow_m1", -1, "ipow"),
 ):
-    _REFERENCES[name] = _pow_reference(
+    _REFERENCES[name] = pow_reference(
         name,
         exponent,
         native,

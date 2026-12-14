@@ -10,7 +10,7 @@ Python 3.14 environment. Pytest always runs through that interpreter.
 
 ```bash
 make test-fast
-make test-jax PY=/path/to/python3.14
+make test-cpu PY=/path/to/python3.14
 # Optional parallel tests after installing the test extra (includes pytest-xdist):
 make test-fast PYTEST_ARGS="-n 2"
 ```
@@ -39,7 +39,6 @@ build = jax.jit(ab.taylor_bounds(
     f, max_degree=2, batched=True,
     interval_representation="endpoints",
     composition_algorithm="specialized",
-    composition_implementation="jax",
 ))
 # params are shared runtime inputs; centers has shape [B, D].
 bounds = build(params, centers, trust_region_size=jnp.asarray(0.04, centers.dtype))
@@ -174,21 +173,20 @@ Convert to powers and normalize by `Q(0)` before rounding. Check the
 denominator over the entire transformed interval and verify the resulting
 enclosures against the independent stationary-point reference in the scalar suite.
 
-## Composition backends
+## Native composition
 
-`composition_implementation` selects `"jax"` (default) or `"warp"`.
+CPU and CUDA share C++23 kernels called through XLA FFI.
 `composition_algorithm` is required: `"generic"` uses generic
 composition for every primitive. `composition_algorithm="specialized"` opts into specialized
 Softplus composition and degree-two transfers for `exp`, `log`, powers, `tanh`,
-`sigmoid`, `sin`, `cos`, exact `gelu`, and `swish`. With Warp, scalar float32
+`sigmoid`, `sin`, `cos`, exact `gelu`, and `swish`. Scalar float32
 quadratics can select stationary-candidate providers through
 `providers={"swish": "swish/sharp", "gelu": "gelu/sharp", "sin": "sin/sharp", "cos": "cos/sharp"}`.
 Omit entries to keep their default providers. Other supported cases use the provider's
-generic composition. JAX and Warp resolve the same catalog of primitives;
-unsupported providers, degrees and layouts raise explicitly. See the architecture
+generic composition. Unsupported providers, degrees and layouts raise explicitly. See the architecture
 guide below for the lower-level enclosure and composition interfaces.
 
-These Warp paths support `batched=True` with the same
+These kernels support `batched=True` with the same
 coefficient-major layout. Ordinary outer `vmap` remains supported.
 
 ## Interval representation
@@ -198,7 +196,7 @@ Select storage at construction/trace time:
 ```python
 build = ab.taylor_bounds(
     f, 2, batched=True, interval_representation="midpoint_radius",
-    composition_algorithm="specialized", composition_implementation="warp",
+    composition_algorithm="specialized",
 )
 # bounds = build(params, centers, trust_region_size=...)
 from jnp_bounds import interval_arithmetic as ia
@@ -212,7 +210,7 @@ required and an explicit region must match it. Use
 
 Both affine paths use two JAX contractions. The endpoint path packs the
 lower and upper components with outward rounding padding. The midpoint/radius
-path contracts the midpoint and a corrected radius. Warp writes the prepared
+path contracts the midpoint and a corrected radius. The native kernel writes the prepared
 operands directly and carries supplied ranges and images in the active codec.
 
 Midpoint/radius addition, multiplication, padding, segment and window sums,
@@ -230,13 +228,13 @@ are outside their contract; these hot paths do not repair unusable bounds.
 The affine error bound assumes full-precision, finite normal arithmetic without
 underflow/overflow; backend flush-to-zero and existing nonlinear numerical
 limitations remain. An unbounded one-sided interval widens to the whole real
-line in symmetric storage. Separate Warp enclosure/composition calls store an
+line in symmetric storage. Separate native enclosure/composition calls store an
 intermediate interval, so their interval coefficient bits need not match fused
 execution. Fixed lower-degree coefficients are unchanged by the representation.
 
 ### Precision selection — `precision_mode`
 
-The optimized Warp kernels support native f32 and f64:
+The native kernels support native f32 and f64:
 
 | `precision_mode` | storage and compute |
 | --- | --- |
@@ -244,8 +242,7 @@ The optimized Warp kernels support native f32 and f64:
 | `"fp32"` | fp32; rejects fp64 storage |
 | `"fp64"` | fp64; rejects fp32 storage |
 
-For enclosure registration and Warp storage/composition protocols, see
-[src/jnp_bounds/warp_kernels/README.md](src/jnp_bounds/warp_kernels/README.md).
+For the registration and composition contracts see [Primitive providers](src/jnp_bounds/primitives/README.md).
 
 ### Design choices
 
