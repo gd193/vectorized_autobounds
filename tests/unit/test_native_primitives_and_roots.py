@@ -411,13 +411,23 @@ def _no_wider(actual, reference, dtype):
     assert np.all(hi <= ref_hi + slack)
 
 
-@pytest.mark.parametrize("dim,degree", tuple(product((1, 2), (1, 2, 3))))
+@pytest.mark.parametrize(
+    "dim,degree,left,right",
+    (
+        *((dim, degree, kind, kind) for dim, degree, kind in product((1, 2), (1, 2, 3), ("top", "fixed"))),
+        (2, 2, "affine", "top"),
+        (3, 2, "top", "affine"),
+        (3, 2, "affine", "affine"),
+        (2, 3, "affine", "affine"),
+        (1, 3, "affine", "top"),
+    ),
+)
 @pytest.mark.parametrize("codec", _CODECS)
-@pytest.mark.parametrize("layout", ("top", "fixed"))
-def test_native_product(backend, dim, degree, codec, layout):
+def test_native_product(backend, dim, degree, codec, left, right):
     dtype = np.float32
-    shape = layouts(dim, degree)[layout]
-    a, b = (operand(shape, dtype, codec, seed, (2,), dim=dim) for seed in range(2))
+    layout = layouts(dim, degree)
+    a = operand(layout[left], dtype, codec, 0, (2,), dim=dim)
+    b = operand(layout[right], dtype, codec, 1, (2,), dim=dim)
     box = region(dim, dtype, codec)
     assert stages.supported_product(a, b, degree)
     actual = stages.multiply_enclosures(a, b, box, degree=degree)
@@ -428,8 +438,30 @@ def test_native_product(backend, dim, degree, codec, layout):
     assert (actual.num_real_coeffs, actual.num_interval_coeffs) == working_coefficient_layout(
         dim, degree
     )
-    np.testing.assert_array_equal(actual.real_coeffs, reference.real_coeffs)
-    _no_wider(actual.interval_coeffs, reference.interval_coeffs, dtype)
+    if left == right == "affine":
+        # The exact dyadic product is quadratic. At degree three it has no remainder.
+        n = actual.num_real_coeffs
+        np.testing.assert_array_equal(actual.real_coeffs, reference.real_coeffs[:n])
+        lo, hi = ia.endpoints(actual.interval_coeffs)
+        if degree == 2:
+            # Even exact dyadic products step outward in host interval arithmetic.
+            exact = reference.real_coeffs[n:]
+            assert np.all(lo <= exact) and np.all(exact <= hi)
+            promoted = []
+            for poly in (a, b):
+                zeros = jnp.zeros_like(exact)
+                promoted.append(MixedIntervalPolynomial(
+                    poly.real_coeffs, ia.from_endpoints(zeros, zeros, like=codec), dim=dim
+                ))
+            expanded = stages.multiply_enclosures(promoted[0], promoted[1], box, degree=degree)
+            ref_lo, ref_hi = ia.endpoints(expanded.interval_coeffs)
+            np.testing.assert_array_equal(lo, ref_lo)
+            np.testing.assert_array_equal(hi, ref_hi)
+        else:
+            assert np.all(lo == 0) and np.all(hi == 0)
+    else:
+        np.testing.assert_array_equal(actual.real_coeffs, reference.real_coeffs)
+        _no_wider(actual.interval_coeffs, reference.interval_coeffs, dtype)
 
     check = ContainmentCheck(dtype=dtype, ulp_tolerance=4)
     points = _sample_points(*(np.asarray(x) for x in ia.endpoints(box)))

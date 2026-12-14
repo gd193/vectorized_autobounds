@@ -376,18 +376,20 @@ def _fp32_kernel(name: str) -> KernelSpec:
             name.removeprefix("scalar/"), "generic", (), dtype=_FP32, dim=1, degree=2
         )
         return compose.emit_scalar_kernel(target, dtype=_FP32, degree=2)
-    if name in {"multiply_enclosures", "polynomial_range", "ray_envelope_roots"}:
-        dim = 2 if name == "multiply_enclosures" else 3
+    if name.startswith("product/"):
+        dim, degree = (2, 3) if name == "product/taylor" else (3, 2)
+        stored = working_coefficient_layout(dim, degree)
+        return stages.emit_product_kernel(
+            dtype=_FP32,
+            dim=dim,
+            degree=degree,
+            stored_a=(dim + 1, 0) if name == "product/affine" else stored,
+            stored_b=stored if name == "product/taylor" else (dim + 1, 0),
+            representation=Interval,
+        )
+    if name in {"polynomial_range", "ray_envelope_roots"}:
+        dim = 3
         stored = working_coefficient_layout(dim, 3)
-        if name == "multiply_enclosures":
-            return stages.emit_product_kernel(
-                dtype=_FP32,
-                dim=dim,
-                degree=3,
-                stored_a=stored,
-                stored_b=stored,
-                representation=Interval,
-            )
         if name == "polynomial_range":
             return stages.emit_range_kernel(
                 dtype=_FP32, dim=dim, degree=3, stored=stored, representation=Interval
@@ -441,7 +443,9 @@ def _fp32_kernel(name: str) -> KernelSpec:
         "scalar/sigmoid",
         "log",
         "pow",
-        "multiply_enclosures",
+        "product/taylor",
+        "product/affine",
+        "product/mixed",
         "polynomial_range",
         "ray_envelope_roots",
     ),
@@ -454,6 +458,8 @@ def test_fp32_ptx_clean_and_zero_spills_contract(name: str) -> None:
     register_limits = {
         "convex/affine": 48,
         "convex/quadratic": 56,
+        "product/affine": 40,
+        "product/mixed": 48,
     }
     architectures = (86, 90) if name in register_limits or name.startswith("scalar/") else (90,)
     for arch in architectures:

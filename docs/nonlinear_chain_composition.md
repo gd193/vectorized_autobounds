@@ -54,6 +54,12 @@ For affine inputs, the linear range is the natural range. Path algorithms
 omit the inherited quadratic term and its secant at compile time. The
 supplied range still restricts the admitted image.
 
+The product plan uses the sum of the operand degrees as its maximum source
+degree. For example, at order two an affine times an affine has no terms to
+reduce. An affine times a quadratic needs cubic terms, and two quadratics
+need quartics. The plan retains the same summation order for every surviving
+term and pads higher requested output rows with zeros.
+
 Softplus has a scalar cubic transfer in D=1. Other supported degree-one and
 degree-three cases use generic composition. Approximate GELU follows its
 tanh graph.

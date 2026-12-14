@@ -27,7 +27,9 @@ struct Generic {
                 ((out.top[I] = interval::add(out.top[I], interval::mul(factor, power.top[I]))),
                  ...);
             }(make_index_sequence<MonomialBasis<Dim, Deg>::n_top>{});
-            if constexpr (K < Deg - 1) {
+            if constexpr (K == 0 && Deg > 1) {
+                power = algebra::reduced_product(delta, delta, X);
+            } else if constexpr (K < Deg - 1) {
                 power = algebra::reduced_product(power, delta, X);
             }
         };
