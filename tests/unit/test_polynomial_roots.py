@@ -1,21 +1,15 @@
-"""Root formulas, envelope semantics, domain masks and scalar bound equations."""
+"""Root formulas, domain masks and scalar bound equations."""
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds.polynomial_roots import (
-    RootResult,
     RootStatus,
-    envelope_roots,
-    first_root,
-    quadratic_distance_root,
     real_roots,
-    solve_3rd_order_bound,
 )
-from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
+from jnp_bounds.runtime.roots import quadratic_distance_root, solve_3rd_order_bound
 
 jax.config.update("jax_enable_x64", True)
 
@@ -68,12 +62,9 @@ def test_root_status_and_domain():
     assert real_roots(jnp.zeros(4)).status == RootStatus.IDENTICALLY_ZERO
     assert real_roots(jnp.array([jnp.nan, 1.0])).status == RootStatus.INVALID_INPUT
     assert real_roots(jnp.array([1.0, 1.0]), domain=(2.0, 1.0)).status == RootStatus.INVALID_INPUT
-    hit, root = first_root(
-        real_roots(jnp.array([0.0, -1.0, 1.0]), domain=(0.0, 2.0), lower_open=True)
-    )
-    assert hit and root == 1
-    hit, root = first_root(real_roots(jnp.array([-1.0, 0.0, 1.0]), domain=(0.0, 0.5)))
-    assert not hit and root == -jnp.inf
+    result = real_roots(jnp.array([0.0, -1.0, 1.0]), domain=(0.0, 2.0), lower_open=True)
+    assert result.valid[0] and result.roots[0] == 1
+    assert not real_roots(jnp.array([-1.0, 0.0, 1.0]), domain=(0.0, 0.5)).valid.any()
     assert (
         real_roots(jnp.array([1.0, 0.0, 0.0, 1e-30], jnp.float32)).status
         == RootStatus.NUMERICAL_FAILURE
@@ -108,8 +99,7 @@ def test_root_normalization_underflow(dtype, exponent):
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-@pytest.mark.parametrize("representation", [Interval, MidpointRadius])
-def test_cubic_deflation_recovers_small_roots(dtype, representation):
+def test_cubic_deflation_recovers_small_roots(dtype):
     from decimal import Decimal, localcontext
 
     # References solve the polynomial with the actual stored coefficients,
@@ -149,40 +139,11 @@ def test_cubic_deflation_recovers_small_roots(dtype, representation):
     np.testing.assert_array_equal(np.asarray(result.roots[:, 1]), 0.0)
     np.testing.assert_array_equal(np.asarray(result.roots[:2, 2]), [-1.0, 1.0])
     assert result.roots[0, 3] == 2
-    # Both actual interval envelopes retain a small positive root. The large
-    # negative root used for deflation lies outside the requested domain.
-    poly = MixedIntervalPolynomial(
-        c[:3], ia.from_endpoints(c[3:], 2 * c[3:], like=representation), dim=1
-    )
-    for side in (-1, 1):
-        result = jax.jit(lambda p: envelope_roots(p, side=side, domain=(0.0, 2.0)))(poly)
-        assert np.all(result.status == RootStatus.OK)
-        assert np.all(np.sum(result.valid, axis=0) == 1)
-        hit, root = first_root(result)
-        assert np.all(hit)
-        if side == -1:
-            np.testing.assert_array_max_ulp(np.asarray(root), expected[2], maxulp=4)
-        else:
-            # The upper envelope has larger cubic coefficients and earlier roots.
-            assert np.all(np.asarray(root) <= expected[2])
-            np.testing.assert_allclose(root, expected[2], rtol=2 * max(leading), atol=0)
-
-
-@pytest.mark.parametrize("representation", [Interval, MidpointRadius])
-def test_envelope_roots_and_batching(representation):
-    # Each column has -1+[1,4]*t^2; lower root=1, upper root=1/2.
-    interval = ia.from_endpoints(jnp.ones((1, 2)), jnp.full((1, 2), 4.0), like=representation)
-    poly = MixedIntervalPolynomial(jnp.array([[-1.0, -1.0], [0.0, 0.0]]), interval, dim=1)
-    result = jax.jit(lambda p: envelope_roots(p, side=jnp.array([-1, 1])))(poly)
-    np.testing.assert_allclose(first_root(result)[1], [1.0, 0.5])
-    assert np.all(envelope_roots(poly, side=0).status == RootStatus.INVALID_INPUT)
-    assert np.all(
-        envelope_roots(poly, side=1, domain=(-1.0, 1.0)).status == RootStatus.INVALID_INPUT
-    )
-    mapped = jax.vmap(real_roots, in_axes=1, out_axes=RootResult(1, 1, 0))(
-        jnp.array([[-1.0, -4.0], [0.0, 0.0], [1.0, 1.0]])
-    )
-    np.testing.assert_allclose(mapped.roots[:2], [[-1.0, -2.0], [1.0, 2.0]])
+    # The deflation root is outside the domain, but the small positive root survives.
+    positive = jax.jit(lambda coeffs: real_roots(coeffs, domain=(0.0, 2.0)))(c)
+    assert np.all(positive.status == RootStatus.OK)
+    assert np.all(np.sum(positive.valid, axis=0) == 1)
+    np.testing.assert_array_max_ulp(np.asarray(positive.roots[0]), expected[2], maxulp=4)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])

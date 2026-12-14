@@ -3,7 +3,7 @@
 Test strategy:
 
   - **Algebraic ops with real-only inputs** (add, scalar_multiply,
-    integer_power, compose_polynomials, multiply_interval_polynomials):
+    multiply_interval_polynomials):
     structural comparison vs sympy-computed exact truth. Coefficient-
     by-coefficient equality up to ulp tolerance. This catches bugs
     where the result polynomial happens to agree with truth at sampled
@@ -29,6 +29,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import sympy as sp
+
+from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
 
 # Enable x64 so fp64 dtype-axis tests can run alongside fp32. Must be set
 # before any jax computation; conftest GPU pin still applies.
@@ -453,126 +455,6 @@ def test_scalar_multiply_structural(dim, degree, scalar, kind, seed, dtype):
     )
 
 
-# ─── 4. integer_power — structural (sympy) ───────────────────────────
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("centered", [False, True])
-@pytest.mark.parametrize(
-    "dim,degree,power,kind,seed",
-    [
-        # Fixed coefficients.
-        (1, 1, 2, "real", 119),
-        (1, 1, 3, "real", 120),
-        (1, 2, 2, "real", 219),
-        (1, 2, 3, "real", 220),
-        (1, 3, 2, "real", 319),
-        (2, 1, 2, "real", 136),
-        (2, 1, 3, "real", 137),
-        (2, 2, 2, "real", 236),
-        (3, 1, 2, "real", 153),
-        # Degenerate interval polynomial.
-        (1, 1, 2, "interval_poly", 140),
-        (1, 2, 2, "interval_poly", 181),
-        (1, 3, 2, "interval_poly", 222),
-        (2, 1, 2, "interval_poly", 237),
-        (3, 1, 2, "interval_poly", 334),
-    ],
-)
-def test_integer_power_structural(dim, degree, power, kind, seed, dtype, centered):
-    """Independent SymPy coefficients across fixed/degenerate interval paths."""
-    rng = np.random.default_rng(seed)
-    factory = (
-        _degenerate_mixed_poly if kind in ("interval_poly", "interval_both") else _random_real_poly
-    )
-    p = factory(dim, degree, rng, scale=0.3, dtype=dtype)
-    if centered:
-        p = MixedIntervalPolynomial(p.real_coeffs.at[0].set(0), p.interval_coeffs, dim=dim)
-    result = ipoly.integer_power(p, power=power, centered=centered)
-    expr, _ = _mip_to_sympy(p, dim)
-    expected = sp.expand(expr**power)
-    result_degree = degree * power
-    n_ulp = (_num_coeffs(dim, min(result_degree, 3)) + 2) * (4 if kind == "real" else 8)
-    _assert_mip_equals_sympy(
-        result,
-        expected,
-        dim,
-        expected_degree=result_degree,
-        n_ulp=n_ulp,
-        dtype=dtype,
-        msg=f"integer_power[{kind}, dim={dim}, degree={degree}, power={power}, dtype={dtype}]: ",
-    )
-
-
-# ─── 5. compose_polynomials — structural (sympy) ─────────────────────
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize(
-    "dim_inner,outer_deg,inner_deg,kind,seed",
-    [
-        # Fixed coefficients.
-        (1, 2, 1, "real", 38),
-        (1, 3, 2, "real", 46),
-        (2, 2, 1, "real", 61),
-        (3, 2, 1, "real", 84),
-        (3, 2, 2, "real", 85),
-        # Degenerate interval outer polynomial.
-        (1, 2, 1, "interval_outer", 116),
-        (1, 3, 2, "interval_outer", 124),
-        (2, 2, 1, "interval_outer", 217),
-        # Degenerate interval inner polynomial.
-        (1, 2, 1, "interval_inner", 126),
-        (1, 3, 2, "interval_inner", 138),
-        (2, 2, 1, "interval_inner", 229),
-        # Both operands carry degenerate intervals.
-        (1, 2, 1, "interval_both", 178),
-        (1, 3, 2, "interval_both", 202),
-        (2, 2, 1, "interval_both", 309),
-    ],
-)
-def test_compose_structural(dim_inner, outer_deg, inner_deg, kind, seed, dtype):
-    """Independent SymPy coefficients across fixed/degenerate interval paths."""
-    rng = np.random.default_rng(seed)
-    outer_factory = (
-        _degenerate_mixed_poly if kind in ("interval_outer", "interval_both") else _random_real_poly
-    )
-    inner_factory = (
-        _degenerate_mixed_poly if kind in ("interval_inner", "interval_both") else _random_real_poly
-    )
-    outer = outer_factory(1, outer_deg, rng, scale=0.5, dtype=dtype)
-    inner = inner_factory(dim_inner, inner_deg, rng, scale=0.3, dtype=dtype)
-    result = ipoly.compose_polynomials(outer, inner)
-    outer_expr, outer_syms = _mip_to_sympy(outer, 1)
-    inner_expr, inner_syms = _mip_to_sympy(inner, dim_inner)
-    inner_zerod = inner_expr - inner_expr.subs(dict.fromkeys(inner_syms, 0))
-    expected = sp.expand(outer_expr.subs(outer_syms[0], inner_zerod))
-    result_degree = outer_deg * inner_deg
-    n_ulp = (result_degree + 5) * (4 if kind == "real" else 8)
-    _assert_mip_equals_sympy(
-        result,
-        expected,
-        dim_inner,
-        expected_degree=result_degree,
-        n_ulp=n_ulp,
-        dtype=dtype,
-        msg=f"compose[{kind}, dim={dim_inner}, outer={outer_deg}, inner={inner_deg}, dtype={dtype}]: ",
-    )
-
-
-def test_compose_rejects_non_univariate_outer():
-    """Equal coefficient counts do not make a multivariate outer polynomial univariate."""
-    empty = jnp.empty((0, 1), jnp.float32)
-    outer = MixedIntervalPolynomial(
-        jnp.asarray([[10.0], [20.0], [30.0]], jnp.float32), Interval(empty, empty), dim=2
-    )
-    inner = MixedIntervalPolynomial(
-        jnp.asarray([[0.0], [2.0]], jnp.float32), Interval(empty, empty), dim=1
-    )
-    with pytest.raises(ValueError, match="univariate"):
-        ipoly.compose_polynomials(outer, inner)
-
-
 @pytest.mark.parametrize(
     "operation",
     ["add", "add_real_coeffs_only", "multiply_interval_polynomials", "arbitrary_bilinear"],
@@ -593,7 +475,7 @@ def test_binary_operations_reject_different_dimensions(operation, constant):
 
 @pytest.mark.parametrize(
     "operation",
-    ["eval", "range_over_box", "enclose_in_trust_region", "restrict_to_line", "coefficient"],
+    ["eval", "enclose_in_trust_region"],
 )
 def test_polynomial_coordinates_match_stored_dimension(operation):
     empty = jnp.empty((0,), jnp.float32)
@@ -601,10 +483,7 @@ def test_polynomial_coordinates_match_stored_dimension(operation):
     wrong = jnp.ones(2, jnp.float32)
     args = {
         "eval": (wrong,),
-        "range_over_box": (-wrong, wrong),
         "enclose_in_trust_region": (Interval(-wrong, wrong), 1),
-        "restrict_to_line": (wrong,),
-        "coefficient": ((1, 0),),
     }[operation]
     with pytest.raises(ValueError, match="dimension"):
         getattr(ipoly, operation)(poly, *args)
@@ -992,111 +871,6 @@ def test_add_real_coeffs_only_returns_empty_interval_block():
     pb = _random_real_poly(2, 2, rng)
     pr = ipoly.add_real_coeffs_only(pa, pb)
     assert pr.num_interval_coeffs == 0
-
-
-# ─── 10. scalar_multiply_nonzero_coeffs ──────────────────────────────
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize(
-    "dim,degree,non_zero_degree,scalar,kind,seed",
-    [
-        # Fixed coefficients.
-        (1, 1, 0, 2.0, "real", 226),
-        (1, 3, 0, 2.5, "real", 290),
-        (1, 3, 1, -2.5, "real", 293),
-        (1, 2, 0, 3.0, "real", 333),
-        (2, 2, 0, -1.5, "real", 202),
-        (2, 2, 1, 2.0, "real", 255),
-        (3, 2, 0, -1.0, "real", 171),
-        # Degenerate interval polynomial.
-        (1, 1, 0, 2.5, "interval_poly", 380),
-        (1, 2, 0, 2.5, "interval_poly", 397),
-        (1, 2, 1, -1.5, "interval_poly", 302),
-        (1, 3, 0, 2.0, "interval_poly", 364),
-        (2, 2, 0, 3.0, "interval_poly", 560),
-        (3, 2, 0, 3.0, "interval_poly", 673),
-        # Degenerate interval scalar.
-        (1, 1, 0, 2.5, "interval_scalar", 396),
-        (1, 2, 0, 2.5, "interval_scalar", 415),
-        (1, 2, 1, -1.5, "interval_scalar", 322),
-        (1, 3, 0, 2.0, "interval_scalar", 384),
-        (2, 2, 0, 3.0, "interval_scalar", 592),
-        (3, 2, 0, 3.0, "interval_scalar", 719),
-        # Both operands carry degenerate intervals.
-        (1, 1, 0, 2.5, "interval_both", 410),
-        (1, 2, 0, 2.5, "interval_both", 433),
-        (1, 2, 1, -1.5, "interval_both", 340),
-        (1, 3, 0, 2.0, "interval_both", 406),
-        (2, 2, 0, 3.0, "interval_both", 620),
-        (3, 2, 0, 3.0, "interval_both", 757),
-    ],
-)
-def test_scalar_multiply_nonzero_coeffs_structural(
-    dim, degree, non_zero_degree, scalar, kind, seed, dtype
-):
-    """Independent SymPy coefficients across fixed/degenerate interval paths."""
-    rng = np.random.default_rng(seed)
-    factory = (
-        _degenerate_mixed_poly if kind in ("interval_poly", "interval_both") else _random_real_poly
-    )
-    p = factory(dim, degree, rng, scale=0.5, dtype=dtype)
-    real = np.asarray(p.real_coeffs).copy()
-    real[_exponents(dim, degree)[: p.num_real_coeffs].sum(axis=1) <= non_zero_degree] = 0
-    p = MixedIntervalPolynomial(jnp.asarray(real, dtype), p.interval_coeffs, dim=dim)
-    value = jnp.asarray(scalar, dtype)
-    factor = Interval(value, value) if kind in ("interval_scalar", "interval_both") else value
-    result = ipoly.scalar_multiply_nonzero_coeffs(p, factor, non_zero_degree=non_zero_degree)
-    expr, _ = _mip_to_sympy(p, dim)
-    expected = sp.expand(sp.nsimplify(scalar, rational=False) * expr)
-    _assert_mip_equals_sympy(
-        result,
-        expected,
-        dim,
-        expected_degree=degree,
-        n_ulp=4,
-        dtype=dtype,
-        msg=f"scalar_multiply_nonzero_coeffs[{kind}, dim={dim}, degree={degree}, scalar={scalar}, dtype={dtype}]: ",
-    )
-
-
-def test_scalar_multiply_nonzero_coeffs_negative_falls_through():
-    """non_zero_degree<0 must dispatch to plain `scalar_multiply` —
-    every coeff multiplied, including the constant term."""
-    rng = np.random.default_rng(101)
-    p = _random_real_poly(1, 2, rng)  # all coeffs nonzero
-    pr_optim = ipoly.scalar_multiply_nonzero_coeffs(
-        p, jnp.asarray(2.0, jnp.float32), non_zero_degree=-1
-    )
-    pr_plain = ipoly.scalar_multiply(p, jnp.asarray(2.0, jnp.float32))
-    assert_close(pr_optim.real_coeffs, np.asarray(pr_plain.real_coeffs), n_ulp=1)
-
-
-def test_scalar_multiply_nonzero_coeffs_above_degree_raises():
-    """non_zero_degree > polynomial degree is a caller error."""
-    rng = np.random.default_rng(202)
-    p = _random_real_poly(1, 2, rng)
-    with pytest.raises(ValueError, match="non_zero_degree"):
-        ipoly.scalar_multiply_nonzero_coeffs(p, jnp.asarray(2.0, jnp.float32), non_zero_degree=5)
-
-
-def test_scalar_multiply_nonzero_coeffs_skips_low_degree():
-    """Coeffs below `non_zero_degree` must NOT be touched. Set them to
-    a sentinel value and confirm they pass through unchanged (function
-    assumes-zero, but does not enforce — should not multiply them)."""
-    n = _num_coeffs(1, 2)  # = 3
-    real = np.array([[7.0], [9.0], [11.0]], np.float32)  # constant=7, x=9, x²=11
-    empty = jnp.asarray(np.empty((0, 1)), jnp.float32)
-    p = MixedIntervalPolynomial(
-        real_coeffs=jnp.asarray(real, jnp.float32),
-        interval_coeffs=Interval(empty, empty),
-        dim=1,
-    )
-    # non_zero_degree=0 means coeff at total_deg=0 (constant) is "assumed
-    # zero" → skipped. Constant must remain 7.0; x and x² must scale by 3.
-    pr = ipoly.scalar_multiply_nonzero_coeffs(p, jnp.asarray(3.0, jnp.float32), non_zero_degree=0)
-    actual = np.asarray(pr.real_coeffs).flatten()
-    assert_close(actual, np.array([7.0, 27.0, 33.0], np.float32), n_ulp=1)
 
 
 # ─── 11. arbitrary_bilinear (mixed-poly variant) ─────────────────────
@@ -1687,145 +1461,6 @@ def test_arbitrary_bilinear_nontrivial_output_shape_structural(
         )
 
 
-@pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize(
-    "dim,degree,power",
-    [
-        # power=0 → result is constant 1. power=1 → identity.
-        (1, 1, 0),
-        (1, 2, 0),
-        (2, 2, 0),
-        (1, 1, 1),
-        (1, 3, 1),
-        (2, 2, 1),
-        (3, 2, 0),
-        (3, 2, 1),  # dim=3 axis coverage
-    ],
-)
-def test_integer_power_edge_powers_structural(dim, degree, power, dtype):
-    """Edge powers: power=0 (result is constant 1) and power=1 (result
-    equals input). Structural sympy comparison."""
-    rng = np.random.default_rng(dim * 281 + degree * 11 + power)
-    p = _random_real_poly(dim, degree, rng, scale=0.4, dtype=dtype)
-    pr = ipoly.integer_power(p, power=power)
-    expr, _ = _mip_to_sympy(p, dim)
-    expected = sp.expand(expr**power)
-    result_degree = degree * power
-    n_ulp = _num_coeffs(dim, max(result_degree, 1)) * 4 + 4
-    _assert_mip_equals_sympy(
-        pr,
-        expected,
-        dim,
-        expected_degree=result_degree,
-        n_ulp=n_ulp,
-        dtype=dtype,
-        msg=f"integer_power[edge, dim={dim}, deg={degree}, k={power}, dtype={dtype}]: ",
-    )
-
-
-@pytest.mark.parametrize("dim", [1, 2, 3])
-@pytest.mark.parametrize("degree", [1, 2, 3])
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-@pytest.mark.parametrize("representation_name", ["endpoints", "midpoint_radius"])
-def test_line_restriction(dim, degree, dtype, representation_name):
-    """Check exact dyadic hulls, independently of evaluation order and rounding."""
-    from fractions import Fraction
-
-    from jnp_bounds import interval_arithmetic as ia
-    from jnp_bounds.types import MidpointRadius
-    from tests._containment import ContainmentCheck
-
-    representation = Interval if representation_name == "endpoints" else MidpointRadius
-    exponents = [tuple(e) for e in _exponents(dim, degree)]
-    fixed = sum(sum(e) < degree for e in exponents)
-    lo = jnp.arange(1, len(exponents) + 1, dtype=dtype) / 8
-    hi = lo + jnp.asarray(0.125, dtype)
-    poly = MixedIntervalPolynomial(
-        lo[:fixed], ia.from_endpoints(lo[fixed:], hi[fixed:], like=representation), dim=dim
-    )
-    direction = jnp.array([1.0, -0.5, 0.25][:dim], dtype)
-    line = jax.jit(ipoly.restrict_to_line)(poly, direction)
-    assert poly.dim == dim and line.dim == 1
-    assert type(line.interval_coeffs) is representation and line.dtype == dtype
-    check = ContainmentCheck(dtype=np.dtype(dtype), ulp_tolerance=4)
-    for t in [-0.5, 0.0, 0.5]:
-        truth_lo = Fraction(0)
-        truth_hi = Fraction(0)
-        for i, exponent in enumerate(exponents):
-            monomial = Fraction(1)
-            for axis, power in enumerate(exponent):
-                monomial *= Fraction(float(direction[axis]) * t) ** int(power)
-            l = Fraction(float(lo[i])) * monomial
-            h = Fraction(float(hi[i] if i >= fixed else lo[i])) * monomial
-            truth_lo += min(l, h)
-            truth_hi += max(l, h)
-        for result in (ipoly.eval(poly, direction * t), ipoly.eval(line, jnp.array([t], dtype))):
-            low, high = (np.asarray(x) for x in ia.endpoints(result))
-            check.observe(
-                np.repeat(low, 2), np.repeat(high, 2), np.array([float(truth_lo), float(truth_hi)])
-            )
-    check.finish()
-
-
-@pytest.mark.parametrize("dtype", _DTYPES)
-@pytest.mark.parametrize("representation_name", ["endpoints", "midpoint_radius"])
-@pytest.mark.parametrize("paired", [False, True])
-@pytest.mark.parametrize("interval_top", [False, True])
-def test_line_restriction_columns(dtype, representation_name, paired, interval_top):
-    """Shared/paired directions preserve independent exact dyadic coefficient hulls."""
-    from fractions import Fraction
-
-    from jnp_bounds import interval_arithmetic as ia
-    from jnp_bounds.types import MidpointRadius
-
-    representation = Interval if representation_name == "endpoints" else MidpointRadius
-    exponents = [tuple(e) for e in _exponents(3, 2)]
-    fixed = 4 if interval_top else len(exponents)
-    lo = (np.arange(20).reshape(10, 2) - 9) / 8
-    hi = lo.copy()
-    hi[fixed:] += 1 / 8
-    poly = MixedIntervalPolynomial(
-        jnp.asarray(lo[:fixed], dtype),
-        ia.from_endpoints(
-            jnp.asarray(lo[fixed:], dtype), jnp.asarray(hi[fixed:], dtype), like=representation
-        ),
-        dim=3,
-    )
-    direction = (
-        np.array([[1.0, -0.25], [-0.5, 0.0], [0.0, 1.0]]) if paired else np.array([1.0, -0.5, 0.0])
-    )
-    line = jax.jit(ipoly.restrict_to_line)(poly, jnp.asarray(direction, dtype))
-    assert poly.dim == 3 and line.dim == 1
-    assert type(line.interval_coeffs) is representation
-    assert line.data_shape == (2,) and line.dtype == dtype
-    for order in range(3):
-        lower, upper = map(np.asarray, ia.endpoints(ipoly.coefficient(line, (order,))))
-        for column in range(2):
-            expected_lo = expected_hi = Fraction(0)
-            for i, exponent in enumerate(exponents):
-                if sum(exponent) != order:
-                    continue
-                scale = Fraction(1)
-                for axis, power in enumerate(exponent):
-                    value = direction[axis, column] if paired else direction[axis]
-                    scale *= Fraction(float(value)) ** int(power)
-                ends = [Fraction(float(c[i, column])) * scale for c in (lo, hi)]
-                expected_lo += min(ends)
-                expected_hi += max(ends)
-            assert float(lower[column]) <= float(expected_lo)
-            assert float(upper[column]) >= float(expected_hi)
-
-
-def test_polynomial_layout_errors():
-    region = Interval(jnp.array([-1.0], jnp.float32), jnp.array([1.0], jnp.float32))
-    p = MixedIntervalPolynomial(jnp.zeros(2, jnp.float32), region, dim=1)
-    with pytest.raises(ValueError):
-        ipoly.coefficient(p, (3,))
-    unsupported = MixedIntervalPolynomial(jnp.zeros(1), Interval(jnp.zeros(2), jnp.ones(2)), dim=1)
-    with pytest.raises(NotImplementedError):
-        ipoly.restrict_to_line(unsupported, jnp.ones(1))
-
-
 @pytest.mark.no_required_axes
 def test_degree_zero_reduction_preserves_native_radius():
     midpoint = jnp.array([1.0], jnp.float32)
@@ -1842,7 +1477,7 @@ def test_degree_zero_reduction_preserves_native_radius():
 @pytest.mark.no_required_axes
 @pytest.mark.parametrize("representation", [Interval, MidpointRadius])
 @pytest.mark.parametrize("batched", [False, True])
-def test_range_over_box_uses_coefficient_representation(representation, batched):
+def test_value_range_uses_coefficient_representation(representation, batched):
     low_slope = jnp.array([1.0, -2.0], jnp.float32)
     high_slope = jnp.array([2.0, -1.0], jnp.float32)
     top = ia.from_endpoints(low_slope[None], high_slope[None], like=representation)
@@ -1853,7 +1488,10 @@ def test_range_over_box_uses_coefficient_representation(representation, batched)
     if not batched:
         lo, hi = lo[0], hi[0]
     region = ia.from_endpoints(lo, hi, like=representation)
-    actual = ipoly.range_over_box(poly, region, batched=batched)
+    def evaluate(box):
+        return TaylorEnclosureArithmetic(1, box, composition_algorithm="generic").value_range(poly)
+
+    actual = jax.vmap(evaluate)(region) if batched else evaluate(region)
     assert isinstance(actual, representation)
     lower, upper = ia.endpoints(actual)
     assert lower.shape == ((2, 2) if batched else (2,))

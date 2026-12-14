@@ -257,7 +257,6 @@ def test_minimal_algorithm_header_inclusion() -> None:
             stages.emit_product_kernel,
             {"dim": 1, "degree": 2, "stored_a": (2, 1), "stored_b": (2, 1)},
         ),
-        (stages.emit_range_kernel, {"dim": 1, "degree": 2, "stored": (2, 1)}),
         (roots.emit_cubic_bound_kernel, {"steps": 6}),
         (roots.emit_quadratic_distance_kernel, {"dim": 1, "steps": 24}),
     ),
@@ -394,14 +393,6 @@ def _fp32_kernel(name: str) -> KernelSpec:
             stored_b=stored if name == "product/taylor" else (dim + 1, 0),
             representation=Interval,
         )
-    if name == "polynomial_range":
-        return stages.emit_range_kernel(
-            dtype=_FP32,
-            dim=3,
-            degree=3,
-            stored=working_coefficient_layout(3, 3),
-            representation=Interval,
-        )
     primitive = name.partition("/")[0]
     dim = 2 if primitive == "pow" else 1
     target = registry.select_target(
@@ -454,7 +445,6 @@ def _fp32_kernel(name: str) -> KernelSpec:
         "product/taylor",
         "product/affine",
         "product/mixed",
-        "polynomial_range",
     ),
 )
 def test_fp32_ptx_clean_and_zero_spills_contract(name: str) -> None:

@@ -156,16 +156,14 @@ def test_finite_interval_product_keeps_derivatives(dtype, x, factor_lower):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_composition_interval_product_without_real_coefficient_error(dtype):
+def test_scaled_interval_product_without_real_coefficient_error(dtype):
     s = dtype(1 + 2 ** (-13 if dtype == np.float32 else -27))
 
     def compose(s):
         point = jnp.reshape(s, (1, 1))
-        zeros = jnp.zeros_like(point)
         p = MixedIntervalPolynomial(jnp.zeros((2, 1), dtype), Interval(point, point), dim=1)
-        q = MixedIntervalPolynomial(jnp.concatenate([zeros, point]), Interval(zeros, zeros), dim=1)
         return ipoly.enclose_in_trust_region(
-            ipoly.compose_polynomials(q, p),
+            ipoly.scalar_multiply(p, point[0]),
             Interval(jnp.asarray([-1.0], dtype), jnp.asarray([1.0], dtype)),
             2,
         )

@@ -206,7 +206,7 @@ def test_dim_degree_to_exponents_matches_sympy_grlex(dim, degree):
     Verifies both the **set** of exponent tuples (= all multi-indices of total
     degree ≤ ``degree`` in ``dim`` variables) and the **order** (graded-lex
     with reversed variable list). The order is load-bearing because
-    ``add()`` and ``compose_polynomials()`` rely on prefix-stability across
+    ``add()`` rely on prefix-stability across
     degrees (module docstring lines 11-15 of the production module).
     """
     prod = dim_degree_to_exponents((dim, degree))[0]
@@ -265,7 +265,7 @@ def test_dim_degree_to_exponents_total_degree_filter(dim, degree):
 def test_dim_degree_to_exponents_prefix_stable_across_degrees(dim, low, high):
     """The first ``coeff_len(dim, low)`` rows of the ``(dim, high)`` table
     must equal the entire ``(dim, low)`` table. This is the contract on
-    which ``add()`` and ``compose_polynomials()`` rely (mismatched-degree
+    which ``add()`` rely (mismatched-degree
     addition concatenates the higher-degree tail without re-indexing).
     """
     low_exps = dim_degree_to_exponents((dim, low))[0]

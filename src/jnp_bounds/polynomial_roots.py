@@ -1,7 +1,6 @@
-"""Fixed-degree real roots and interval-polynomial envelope roots in JAX.
+"""Fixed-degree real roots in JAX.
 
 These are floating-point approximations, not certified interval root isolation.
-Envelope roots need not be roots of the function enclosed by the polynomial.
 Coefficients and root candidates use axis zero; data columns are independent.
 """
 
@@ -10,10 +9,6 @@ from typing import NamedTuple
 
 import jax.numpy as jnp
 from jax import lax
-
-from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.mixed_polynomials_arithmetic import _top_degree_layout
-from jnp_bounds.types import MixedIntervalPolynomial
 
 
 class RootStatus(IntEnum):
@@ -205,83 +200,3 @@ def real_roots(
     roots = jnp.sort(jnp.where(valid, candidates, jnp.inf), axis=0)
     valid = jnp.isfinite(roots)
     return RootResult(jnp.where(valid, roots, jnp.nan), valid, status)
-
-
-def first_root(result: RootResult) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """First admissible root, with (hit, -inf) for no usable candidate."""
-    hit = jnp.any(result.valid, axis=0)
-    return hit, jnp.where(hit, result.roots[0], -jnp.inf)
-
-
-def envelope_roots(
-    poly: MixedIntervalPolynomial,
-    *,
-    side: jnp.ndarray,
-    domain: tuple = (0.0, jnp.inf),
-    lower_open: bool = True,
-    level: jnp.ndarray = 0.0,
-) -> RootResult:
-    """Roots of a selected envelope on t>=0 (side +1 upper, -1 lower).
-
-    Only fixed lower-degree coefficients and an interval top degree, or all-fixed
-    polynomials, are supported. Negative domains are rejected via INVALID_INPUT.
-    """
-    if poly.dim != 1:
-        raise ValueError("Envelope roots require a univariate polynomial")
-    _top_degree_layout(poly)
-    lower, upper = ia.endpoints(poly.interval_coeffs)
-    top = jnp.where(jnp.asarray(side) == 1, upper, lower)
-    coefficients = jnp.concatenate([poly.real_coeffs, top], axis=0)
-    coefficients = coefficients.at[0].add(-jnp.asarray(level, poly.dtype))
-    result = real_roots(coefficients, domain=domain, lower_open=lower_open)
-    allowed = (jnp.asarray(domain[0]) >= 0) & ((jnp.asarray(side) == 1) | (jnp.asarray(side) == -1))
-    return RootResult(
-        jnp.where(allowed, result.roots, jnp.nan),
-        result.valid & allowed,
-        jnp.where(allowed, result.status, RootStatus.INVALID_INPUT),
-    )
-
-
-def solve_3rd_order_bound(
-    K0: jnp.ndarray,
-    K1: jnp.ndarray,
-    K2: jnp.ndarray,
-    K3: jnp.ndarray,
-    steps: int = 6,
-) -> jnp.ndarray:
-    """Approximate nonnegative root of K1*r+K2*r^2+K3*r^3=K0, all K>=0.
-
-    Newton starts at an upper bound. Final residual scaling makes the returned
-    radius feasible in real arithmetic. Return 0 for K0=0, +inf for positive K0
-    with no nonconstant terms, and NaN for invalid coefficients. The iteration
-    count is static and nonnegative. Subnormals are outside the accuracy domain.
-    """
-    from jnp_bounds.runtime import roots
-
-    return roots.solve_3rd_order_bound(K0, K1, K2, K3, steps=steps)
-
-
-def quadratic_distance_root(
-    constant: jnp.ndarray,
-    projected_gradient: jnp.ndarray,
-    eigenvalues: jnp.ndarray,
-    error_radius: jnp.ndarray,
-    *,
-    steps: int = 24,
-) -> jnp.ndarray:
-    """Approximate the distance to c + v.x + sum((eigenvalues-error_radius)*x**2) = 0.
-
-    Gradient and eigenvalues have shape [D, *batch] for D from 1 to 3. Scalar
-    inputs broadcast over the batch. The solver returns zero at c=0, infinity
-    when the quadratic has no zero, and NaN for invalid inputs.
-
-    Safeguarded Newton searches the dual branch mu >= max(0, -min(a)), where
-    a = eigenvalues - error_radius. For positive mu on this branch the dual
-    objective gives a lower bound on squared distance in real arithmetic.
-    The fixed iteration budget and floating arithmetic do not certify accuracy.
-    """
-    from jnp_bounds.runtime import roots
-
-    return roots.quadratic_distance_root(
-        constant, projected_gradient, eigenvalues, error_radius, steps=steps
-    )

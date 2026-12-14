@@ -12,6 +12,7 @@ from mpmath import mp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+from jnp_bounds.enclosure_arithmetic import TaylorEnclosureArithmetic
 from jnp_bounds.primitives import registry
 from jnp_bounds.primitives.composition import working_coefficient_layout
 from jnp_bounds.runtime import roots, stages
@@ -483,7 +484,7 @@ def test_native_product(backend, dim, degree, codec, left, right):
 @pytest.mark.parametrize("dim,degree", tuple(product((1, 2, 3), repeat=2)))
 @pytest.mark.parametrize("codec", _CODECS)
 @pytest.mark.parametrize("batched", (False, True))
-def test_native_polynomial_range(backend, dim, degree, codec, batched):
+def test_polynomial_value_range(backend, dim, degree, codec, batched):
     dtype = np.float32
     shape = layouts(dim, degree)["top"]
     poly = operand(shape, dtype, codec, 2, (2,), dim=dim)
@@ -493,8 +494,10 @@ def test_native_polynomial_range(backend, dim, degree, codec, batched):
         second = ia.from_endpoints(lo / 2, hi * 2, like=codec)
         box = ia.stack((box, second))
 
-    assert stages.supported_range(poly)
-    actual = stages.polynomial_range(poly, box, batched=batched)
+    def evaluate(region):
+        return TaylorEnclosureArithmetic(degree, region, composition_algorithm="generic").value_range(poly)
+
+    actual = jax.vmap(evaluate)(box) if batched else evaluate(box)
     assert type(actual) is codec and actual.shape == ((2, 2) if batched else (2,))
     reference = jax.vmap(lambda box: ipoly.eval(poly, box))(box) if batched else ipoly.eval(poly, box)
     _no_wider(actual, reference, dtype)
@@ -610,7 +613,7 @@ def test_composition_fp32_ptx(name, provider, dim, degree):
     _assert_offline_fp32(spec)
 
 
-@pytest.mark.parametrize("stage", ("product", "range", "cubic_bound", "quadratic_distance"))
+@pytest.mark.parametrize("stage", ("product", "cubic_bound", "quadratic_distance"))
 def test_stages_and_roots_fp32_ptx(stage):
     dtype = np.dtype(np.float32)
     match stage:
@@ -622,14 +625,6 @@ def test_stages_and_roots_fp32_ptx(stage):
                 degree=3,
                 stored_a=stored,
                 stored_b=stored,
-                representation=Interval,
-            )
-        case "range":
-            spec = stages.emit_range_kernel(
-                dtype=dtype,
-                dim=3,
-                degree=3,
-                stored=working_coefficient_layout(3, 3),
                 representation=Interval,
             )
         case "cubic_bound":

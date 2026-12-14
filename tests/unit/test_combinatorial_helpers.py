@@ -8,7 +8,6 @@ file pins their small, reviewable contracts directly.
 
 from __future__ import annotations
 
-from math import comb
 from typing import Any, cast
 
 import numpy as np
@@ -20,11 +19,6 @@ from jnp_bounds.utils.degree_reduction import (
     reduce_multi_index,
 )
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents
-from jnp_bounds.utils.integer_power import (
-    get_n_real_coeffs,
-    integer_power_helper_cache,
-    precompute_integer_power_helpers,
-)
 from jnp_bounds.utils.numeric import get_indices_void_view
 
 
@@ -37,32 +31,6 @@ def test_get_indices_void_view_maps_rows_from_b_into_a(dtype, strided):
         a, b = a[:, ::-1], b[:, ::-1]
     idx = get_indices_void_view(a, b)
     np.testing.assert_array_equal(a[idx], b)
-
-
-def test_precompute_integer_power_helpers_maps_expanded_terms_to_basis():
-    key = (2, 1, 2)  # dim=2, square of a degree-1 polynomial.
-    k_vecs, unique_exponents, inverse_indices, multinomial = precompute_integer_power_helpers(key)
-    basis = dim_degree_to_exponents((2, 1))[0]
-    np.testing.assert_array_equal(
-        k_vecs, [[2, 0, 0], [1, 1, 0], [1, 0, 1], [0, 2, 0], [0, 1, 1], [0, 0, 2]]
-    )
-    assert k_vecs.dtype == np.int64
-    expanded = k_vecs @ basis
-    np.testing.assert_array_equal(unique_exponents[inverse_indices], expanded)
-    assert np.all(k_vecs.sum(axis=1) == 2)
-    # Multinomial coefficients for squaring sum to (number of coeffs)^2.
-    assert np.isclose(multinomial.sum(), basis.shape[0] ** 2)
-
-
-def test_fifth_power_uses_exact_binomial_multipliers():
-    counts, _, _, multipliers = precompute_integer_power_helpers((1, 1, 5))
-    np.testing.assert_array_equal(multipliers, [comb(5, int(k)) for k in counts[:, 0]])
-
-
-def test_get_n_real_coeffs_all_real_input_keeps_all_power_coeffs_real():
-    key = (1, 2, 2)
-    _, unique_exponents, _, _ = integer_power_helper_cache[key]
-    assert get_n_real_coeffs(poly_num_real_coeffs=3, key=key) == len(unique_exponents)
 
 
 def test_exponents_bilinear_form_numpy_coalesces_products_to_degree_sum_basis():
@@ -98,27 +66,3 @@ def test_compute_dim_degree_to_reduction_degree_matches_direct_reduction():
         assert int(got[0]) == int(expected[0])
         np.testing.assert_array_equal(got[1], expected[1])
         np.testing.assert_array_equal(got[2], expected[2])
-
-
-@pytest.mark.parametrize("dim", [1, 2, 3])
-@pytest.mark.parametrize("power", [0, 1, 2, 3])
-@pytest.mark.parametrize("centered", [False, True])
-def test_sparse_power_plan_preserves_order_and_layout(dim, power, centered):
-    from jnp_bounds.utils.integer_power import integer_power_plan_cache
-
-    key = (dim, 2, power)
-    vectors, exponents, destinations, multipliers = integer_power_helper_cache[key]
-    for num_real in (0, dim + 1, (dim + 1) * (dim + 2) // 2):
-        plan_key = (*key, num_real, centered)
-        plan = integer_power_plan_cache[plan_key]
-        assert integer_power_plan_cache[plan_key] is plan
-        n_real, groups = plan
-        assert n_real == get_n_real_coeffs(num_real, key)
-        assert len(groups) == len(exponents)
-        for destination, group in enumerate(groups):
-            expected = [
-                (float(m), tuple((j, int(e)) for j, e in enumerate(v) if e))
-                for v, d, m in zip(vectors, destinations, multipliers, strict=True)
-                if d == destination and not (centered and v[0])
-            ]
-            assert group == tuple(expected)

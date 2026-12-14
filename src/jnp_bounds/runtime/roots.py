@@ -6,6 +6,7 @@ from math import prod
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.typing import ArrayLike
 
 from .compose import _traced_platform
 from .ffi import KernelSpec, invoke_kernel
@@ -80,10 +81,10 @@ def _emit_quadratic_distance_kernel(dtype: np.dtype, dim: int, steps: int) -> Ke
 
 
 def quadratic_distance_root(
-    constant: jax.Array,
+    constant: ArrayLike,
     projected_gradient: jax.Array,
     eigenvalues: jax.Array,
-    error_radius: jax.Array,
+    error_radius: ArrayLike,
     *,
     steps: int = 24,
 ) -> jax.Array:

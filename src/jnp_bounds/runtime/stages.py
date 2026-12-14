@@ -1,4 +1,4 @@
-"""Native enclosure products and box ranges over stored coefficient buffers."""
+"""Native enclosure products over stored coefficient buffers."""
 
 from functools import cache
 from math import prod
@@ -62,15 +62,6 @@ def supported_product(a: MixedIntervalPolynomial, b: MixedIntervalPolynomial, de
     )
 
 
-def supported_range(poly: MixedIntervalPolynomial) -> bool:
-    """Whether the stored polynomial can be read at its own degree."""
-    try:
-        degree = poly.degree
-    except (KeyError, ValueError):
-        return False
-    return 1 <= poly.dim <= 3 and 1 <= degree <= 3 and _readable(poly, degree)
-
-
 def _input(slot: int, scalar: str = "T", *, lane: str = "lane") -> str:
     return f"args.input_ptr<{scalar}>({slot}, args.input_vmap_offset({slot}, {lane}))"
 
@@ -105,13 +96,13 @@ JNP_DEFINE_KERNEL(body)
 
 
 def _coefficient_reader(
-    name: str, dim: int, degree: int, stored: tuple[int, int], slot: int, stride: str = "args.batch"
+    name: str, dim: int, degree: int, stored: tuple[int, int], slot: int
 ) -> str:
     fixed, top = stored
     lower, upper = (_input(slot + 1), _input(slot + 2)) if top else ("nullptr", "nullptr")
     return (
         f"    const CoeffReader<T, {dim}, {degree}, {fixed}, {top}, Codec> {name}"
-        f"{{{_input(slot)}, {lower}, {upper}, {stride}}};"
+        f"{{{_input(slot)}, {lower}, {upper}, args.batch}};"
     )
 
 
@@ -165,39 +156,6 @@ def _emit_product_kernel(
     return _kernel("multiply_enclosures", dtype, "jnp/algebra/arithmetic.hpp", body, representation)
 
 
-def emit_range_kernel(
-    *,
-    dtype: np.dtype,
-    dim: int,
-    degree: int,
-    stored: tuple[int, int],
-    representation: Representation,
-) -> KernelSpec:
-    return _emit_range_kernel(
-        np.dtype(dtype), int(dim), int(degree), _canonical_layout(stored), representation
-    )
-
-
-@cache
-def _emit_range_kernel(
-    dtype: np.dtype, dim: int, degree: int, stored: tuple[int, int], representation: Representation
-) -> KernelSpec:
-    coefficients = _coefficient_reader("coefficients", dim, degree, stored, 2, stride="columns")
-    body = f"""{_region_reader(dim)}
-    const i64 columns = args.scalars[1];
-{coefficients}
-    const i64 poly_tid = columns == args.batch
-                             ? tid
-                             : ((tid | columns) <= 0x7fffffffLL ? i64(u32(tid) % u32(columns))
-                                                                : tid % columns);
-    const auto p = coefficients.load(poly_tid);
-    const auto range = jnp::comp::enclosure_range(p, X);
-    const auto out_lane = args.decode_lane(index);
-    const IntervalWriter<T, Codec> output{{{_output(0)}, {_output(1)}}};
-    output.store(out_lane.tid, range);"""
-    return _kernel("polynomial_range", dtype, "jnp/composition/ranges.hpp", body, representation)
-
-
 def _operand(
     poly: MixedIntervalPolynomial, representation: Representation, batch: int
 ) -> tuple[jax.Array, ...]:
@@ -216,12 +174,10 @@ def _box_storage(
     representation: Representation,
     shape: tuple[int, ...],
     dim: int,
-    *,
-    batched: bool = False,
 ) -> tuple[int, tuple[jax.Array, jax.Array]]:
     if type(region) is not representation:
         raise TypeError("Region must use the coefficient interval representation")
-    return _region_storage(_components(region, representation), shape, dim, batched=batched)
+    return _region_storage(_components(region, representation), shape, dim, batched=False)
 
 
 def multiply_enclosures(
@@ -269,50 +225,3 @@ def multiply_enclosures(
     )
     intervals = representation(lower.reshape(top, *shape), upper.reshape(top, *shape))
     return MixedIntervalPolynomial(real.reshape(fixed, *shape), intervals, dim=dim)
-
-
-def polynomial_range(
-    poly: MixedIntervalPolynomial, region: IntervalRep, *, batched: bool = False
-) -> IntervalRep:
-    """Bound each coefficient column over its offset box."""
-    ia.validate(region)
-    if region.ndim < 1 or (batched and region.ndim != 2):
-        raise ValueError("Boxes must be [B, D] when batched, or [D, ...] otherwise")
-    dim = poly.dim
-    if (region.shape[-1] if batched else region.shape[0]) != dim:
-        raise ValueError("Polynomial and box dimensions must match")
-    if not supported_range(poly):
-        raise ValueError("Unsupported native range polynomial; check supported_range first")
-    dtype = np.dtype(poly.dtype)
-    if region.dtype != dtype:
-        raise TypeError("Coefficients and box must share a dtype")
-
-    shape = poly.data_shape
-    columns = prod(shape)
-    out_shape = (region.shape[0], *shape) if batched else shape
-    batch = prod(out_shape)
-    representation = _representation(poly.interval_coeffs)
-    features, box = _box_storage(region, representation, out_shape, dim, batched=batched)
-    if not batch:
-        empty = jnp.empty(out_shape, dtype)
-        return representation(empty, empty)
-
-    inputs = [*box, *_operand(poly, representation, columns)]
-    spec = emit_range_kernel(
-        dtype=dtype,
-        dim=dim,
-        degree=poly.degree,
-        stored=_stored_layout(poly),
-        representation=representation,
-    )
-    lower, upper = invoke_kernel(
-        spec,
-        inputs,
-        [jax.ShapeDtypeStruct((batch,), dtype)] * 2,
-        batch=batch,
-        in_ranks=(2,) * len(inputs),
-        out_ranks=(1, 1),
-        scalars=(features, columns),
-        platform=_traced_platform(inputs),
-    )
-    return representation(lower.reshape(out_shape), upper.reshape(out_shape))

@@ -8,15 +8,12 @@ import jax.numpy as jnp
 from jax.sharding import NamedSharding
 
 from jnp_bounds import interval_arithmetic
-from jnp_bounds.polynomial_layout import layout_from_coeff_len
 from jnp_bounds.types import *
 from jnp_bounds.utils.bilinear import bilinear_exponents_cache
 from jnp_bounds.utils.degree_reduction import degree_reduction_cache
 from jnp_bounds.utils.dim_degree_coefficients import (
-    dim_degree_leq_degree_cache,
     dim_degree_to_exponents_cache,
 )
-from jnp_bounds.utils.integer_power import integer_power_plan_cache
 
 
 def eval(poly: MixedIntervalPolynomial, x: IntervalInput) -> IntervalInput:
@@ -49,107 +46,6 @@ def eval(poly: MixedIntervalPolynomial, x: IntervalInput) -> IntervalInput:
             interval_arithmetic.multiply(poly[i], x_to_the_exp),
         )
     return result
-
-
-def range_over_box(
-    poly: MixedIntervalPolynomial,
-    region: IntervalRep,
-    *,
-    batched: bool = False,
-) -> IntervalInput:
-    """Range of poly over its offset box ([D], or [B, D] batched)."""
-    from jnp_bounds.runtime import stages
-
-    if stages.supported_range(poly):
-        return stages.polynomial_range(poly, region, batched=batched)
-    interval_arithmetic.validate(region)
-    if type(region) is not type(poly.interval_coeffs):
-        raise TypeError("Region must use the coefficient interval representation")
-    if region.ndim < 1 or (batched and region.ndim != 2):
-        raise ValueError("Boxes must be [B, D] when batched, or [D, ...] otherwise")
-    dim = region.shape[-1] if batched else region.shape[0]
-    if dim != poly.dim:
-        raise ValueError("Range box must match the polynomial dimension")
-    return jax.vmap(lambda box: eval(poly, box))(region) if batched else eval(poly, region)
-
-
-@functools.cache
-def _coefficient_exponents(basis: str, dim: int, count: int) -> tuple[tuple[int, ...], ...]:
-    layout = layout_from_coeff_len(basis, dim, count)
-    return tuple(tuple(e) for e in layout.exponents_static[0])
-
-
-def coefficient(poly: MixedIntervalPolynomial, exponent: tuple[int, ...]) -> IntervalInput:
-    """Coefficient of a monomial; preserve its fixed/interval representation and shape."""
-    if len(exponent) != poly.dim:
-        raise ValueError("Monomial must match the polynomial dimension")
-    exponents = _coefficient_exponents(poly.basis, poly.dim, poly.num_coeffs)
-    try:
-        index = exponents.index(tuple(exponent))
-    except ValueError:
-        raise ValueError(f"Monomial {exponent} is outside the polynomial layout") from None
-    return poly[index]
-
-
-def _top_degree_layout(poly: MixedIntervalPolynomial):
-    exponents = _coefficient_exponents(poly.basis, poly.dim, poly.num_coeffs)
-    degree = poly.degree
-    fixed = sum(sum(e) < degree for e in exponents)
-    if poly.num_real_coeffs not in (fixed, poly.num_coeffs):
-        raise NotImplementedError("Operation requires fixed coefficients below the top degree")
-    return exponents, degree
-
-
-def _from_coefficient_list(values, fixed: int, like: MixedIntervalPolynomial, dim: int):
-    shape = like.data_shape
-    empty = jnp.empty((0, *shape), dtype=like.dtype)
-    real = jnp.stack(values[:fixed]) if fixed else empty
-    intervals = (
-        interval_arithmetic.stack(
-            [interval_arithmetic.from_point(v, like=like.interval_coeffs) for v in values[fixed:]]
-        )
-        if fixed < len(values)
-        else interval_arithmetic.from_endpoints(empty, empty, like=like.interval_coeffs)
-    )
-    return MixedIntervalPolynomial(real, intervals, dim=dim, basis=like.basis)
-
-
-def restrict_to_line(
-    poly: MixedIntervalPolynomial, direction: jax_NDArray
-) -> MixedIntervalPolynomial:
-    """Substitute z=t*direction, without shifting the center or normalizing direction.
-
-    Direction is [D], or [D, *data_shape] for paired coefficient columns. To
-    use a function enclosure, the caller must stay inside its original domain.
-    """
-    if direction.ndim < 1 or direction.dtype != poly.dtype:
-        raise TypeError("Direction must have axis zero for dimension and match coefficient dtype")
-    if direction.shape[0] != poly.dim:
-        raise ValueError("Direction must match the polynomial dimension")
-    exponents, degree = _top_degree_layout(poly)
-    values = [jnp.zeros(poly.data_shape, dtype=poly.dtype) for _ in range(degree + 1)]
-    interval_scales = []
-    for index, exponent in enumerate(exponents):
-        scale = jnp.asarray(1, poly.dtype)
-        for axis, power in enumerate(exponent):
-            if power:
-                scale = scale * direction[axis] ** power
-        if index < poly.num_real_coeffs:
-            order = sum(exponent)
-            values[order] = values[order] + poly.real_coeffs[index] * scale
-        else:
-            interval_scales.append(jnp.broadcast_to(scale, poly.data_shape))
-    if interval_scales:
-        # All interval coefficients have the same (top) degree. Apply the
-        # endpoint corrections once to the coefficient array, rather than
-        # tracing a separate generic interval product for every monomial.
-        terms = interval_arithmetic.multiply_interval_by_point(
-            poly.interval_coeffs, jnp.stack(interval_scales)
-        )
-        values[degree] = interval_arithmetic.sum(terms, axis=0)
-    return _from_coefficient_list(
-        values, degree if poly.num_interval_coeffs else degree + 1, poly, 1
-    )
 
 
 def _add_real_prefix(coeffs: jax_NDArray, prefix: jax_NDArray) -> jax_NDArray:
@@ -350,97 +246,6 @@ def scalar_multiply(
         dim=poly.dim,
         basis=poly.basis,
     )
-
-
-@functools.partial(jax.jit, static_argnames=("non_zero_degree",))
-def scalar_multiply_nonzero_coeffs(
-    poly: MixedIntervalPolynomial, scalar: IntervalInput, non_zero_degree: int
-) -> MixedIntervalPolynomial:
-    """
-    Multiplies a mixed interval polynomial by a scalar.
-    Coefficients with degree<=non_zero_degree are assumed to be zero,
-    hence skipping zero coeff multiplication.
-    if non_zero_degree < 0, no coefficients are skipped.
-    """
-    if non_zero_degree < 0:
-        return scalar_multiply(poly, scalar)
-    dim, degree = poly.dim, poly.degree
-    if non_zero_degree > degree:
-        raise ValueError("non_zero_degree cannot be greater than the polynomial degree.")
-    n_zero_indices = dim_degree_leq_degree_cache[(dim, degree, non_zero_degree)]
-    n_zero_real = min(n_zero_indices, poly.num_real_coeffs)
-    n_zero_intv = n_zero_indices - n_zero_real
-    if isinstance(scalar, jnp.ndarray):
-        new_real_coeffs = poly.real_coeffs.at[n_zero_real:].multiply(scalar)
-        if n_zero_intv > 0:
-            nonzero_intv = poly.interval_coeffs[n_zero_intv:]
-            scaled_intv = interval_arithmetic.multiply(nonzero_intv, scalar)
-            new_intv_coeffs = interval_arithmetic.concatenate(
-                [poly.interval_coeffs[:n_zero_intv], scaled_intv], axis=0
-            )
-        else:
-            new_intv_coeffs = interval_arithmetic.multiply(poly.interval_coeffs, scalar)
-    else:
-        new_real_coeffs = poly.real_coeffs[:n_zero_real]
-        remaining_real = poly.real_coeffs[n_zero_real:]
-        nonzero_intv = interval_arithmetic.concatenate(
-            [
-                interval_arithmetic.from_point(remaining_real, like=poly.interval_coeffs),
-                poly.interval_coeffs[n_zero_intv:],
-            ],
-            axis=0,
-        )
-        scaled_intv = interval_arithmetic.multiply(nonzero_intv, scalar)
-        if n_zero_intv > 0:
-            new_intv_coeffs = interval_arithmetic.concatenate(
-                [poly.interval_coeffs[:n_zero_intv], scaled_intv], axis=0
-            )
-        else:
-            new_intv_coeffs = scaled_intv
-
-    return MixedIntervalPolynomial(
-        new_real_coeffs, new_intv_coeffs, dim=dim, basis=poly.basis
-    )
-
-
-@functools.partial(jax.jit, static_argnames=("power", "centered"))
-def integer_power(
-    mixed_intv_poly: MixedIntervalPolynomial, power: int, *, centered: bool = False
-) -> MixedIntervalPolynomial:
-    """Polynomial power; centered=True requires an exactly zero constant."""
-    dim, degree = mixed_intv_poly.dim, mixed_intv_poly.degree
-    num_real, groups = integer_power_plan_cache[
-        (dim, degree, power, mixed_intv_poly.num_real_coeffs, centered)
-    ]
-    dtype = mixed_intv_poly.dtype
-    zero = jnp.zeros(mixed_intv_poly.data_shape, dtype=dtype)
-    real, intervals = [], []
-    for index, contributions in enumerate(groups):
-        is_interval = index >= num_real
-        total = (
-            interval_arithmetic.from_point(zero, like=mixed_intv_poly.interval_coeffs)
-            if is_interval
-            else zero
-        )
-        for multiplier, factors in contributions:
-            term = jnp.ones_like(zero)
-            for j, exponent in factors:
-                term = interval_arithmetic.multiply(
-                    term, interval_arithmetic.power(mixed_intv_poly[j], exponent)
-                )
-            # Zero-exponent interval factors previously promoted all-real
-            # contributions to interval outputs before the multiplier.
-            if is_interval and not interval_arithmetic.is_interval(term):
-                term = interval_arithmetic.from_point(term, like=mixed_intv_poly.interval_coeffs)
-            if multiplier != 1.0:
-                term = interval_arithmetic.multiply(term, jnp.asarray(multiplier, dtype=dtype))
-            total = interval_arithmetic.add(total, term)
-        if is_interval:
-            intervals.append(total)
-        else:
-            real.append(total)
-
-    return _from_coefficient_list([*real, *intervals], len(real), mixed_intv_poly, dim)
 
 
 @functools.partial(
@@ -780,42 +585,3 @@ def enclose_in_trust_region(
         dim=dim,
         basis=poly.basis,
     )
-
-
-def compose_polynomials(
-    outer_poly: MixedIntervalPolynomial, inner_poly: MixedIntervalPolynomial
-) -> MixedIntervalPolynomial:
-    """
-    Computes the composition of two mixed interval polynomials.
-    Args:
-        outer_poly: The univariate outer mixed interval polynomial.
-        inner_poly: The inner mixed interval polynomial.
-    """
-    if outer_poly.dim != 1:
-        raise ValueError("The outer polynomial must be univariate.")
-    dim_inner, degree_outer = inner_poly.dim, outer_poly.degree
-
-    real, intervals = inner_poly.real_coeffs, inner_poly.interval_coeffs
-    if inner_poly.num_real_coeffs:
-        real = real.at[0].set(0.0)
-    else:
-        intervals = interval_arithmetic.at_set(intervals, 0, 0.0)
-    inner_poly = MixedIntervalPolynomial(real, intervals, dim=dim_inner, basis=inner_poly.basis)
-
-    _cp_dtype = inner_poly.dtype
-    carry_poly = MixedIntervalPolynomial(
-        real_coeffs=jnp.zeros((1, *inner_poly.data_shape), dtype=_cp_dtype),
-        interval_coeffs=interval_arithmetic.from_point(
-            jnp.empty((0, *inner_poly.data_shape), dtype=_cp_dtype),
-            like=inner_poly.interval_coeffs,
-        ),
-        dim=dim_inner,
-        basis=inner_poly.basis,
-    )
-    for i in range(degree_outer + 1):
-        term = integer_power(inner_poly, i, centered=True)
-        ## Because we set the constant term of inner_poly to zero, the terms with degree less than i are zero.
-        term = scalar_multiply_nonzero_coeffs(term, outer_poly[i], non_zero_degree=i - 1)
-        carry_poly = add(carry_poly, term)
-
-    return carry_poly
