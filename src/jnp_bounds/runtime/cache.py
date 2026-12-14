@@ -50,7 +50,6 @@ def artifact_key(
     target: str,
     compiler_id: str,
     flags: tuple[str, ...],
-    abi_version: int = 1,
     include_dirs: tuple[Path, ...] = (INCLUDE_DIR,),
 ) -> str:
     """Hash length-prefixed fields to distinguish sources, flags, and headers."""
@@ -60,7 +59,7 @@ def artifact_key(
         digest.update(len(data).to_bytes(8, "big"))
         digest.update(data)
 
-    for value in (str(abi_version), target, compiler_id, str(len(flags)), *flags, source):
+    for value in (target, compiler_id, str(len(flags)), *flags, source):
         add(value.encode())
     for name, data in collect_header_closure(source, include_dirs):
         add(name.encode())

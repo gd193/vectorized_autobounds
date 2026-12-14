@@ -301,7 +301,6 @@ def taylor_bounds(
             make_arithmetic=make_arithmetic,
             region=trust_region,
             registry=graph_registry,
-            batched=batched,
             optimize=optimize,
             trace_hook=trace_hook,
         )

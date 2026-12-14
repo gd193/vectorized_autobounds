@@ -579,7 +579,7 @@ def test_native_quadratic_distance(backend, dim, dtype):
 
 
 def _assert_offline_fp32(spec: KernelSpec):
-    ptx = compile_cuda_ptx(spec.source, compute_arch="compute_90", fast_math=spec.fast_math)
+    ptx = compile_cuda_ptx(spec.source, compute_arch="compute_90")
     report = audit_ptx(ptx, arch="sm_90")
     assert report.registers is not None, f"{spec.name}: ptxas resource statistics required"
     assert not report.f64_instructions, f"{spec.name}: {report.f64_instructions}"

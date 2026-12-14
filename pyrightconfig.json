@@ -40,14 +40,6 @@
             "reportInvalidTypeForm": "none",
         },
         {
-            "root": "src/jnp_bounds/warp_kernels",
-
-            "reportUnknownMemberType": "none",
-            "reportUnknownVariableType": "none",
-            "reportUnknownArgumentType": "none",
-            "reportInvalidTypeForm": "none",
-        },
-        {
             "root": ".",
             
             "reportUnknownMemberType": "none",

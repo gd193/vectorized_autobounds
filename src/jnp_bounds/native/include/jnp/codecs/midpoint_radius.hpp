@@ -7,7 +7,6 @@
 namespace jnp::codecs {
 
 struct MidpointRadius {
-    static constexpr int stored_buffers = 2;
     static constexpr int prepared_components = 2;
     static constexpr bool packed_prepared = false;
 

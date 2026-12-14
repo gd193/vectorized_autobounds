@@ -782,69 +782,6 @@ def reciprocal(a: IntervalInput) -> IntervalInput:
     return Interval(jnp.where(invalid, jnp.nan, lo), jnp.where(invalid, jnp.nan, hi))
 
 
-def is_normal_or_zero(x: jax_NDArray) -> jax_NDArray:
-    """Finite normal floating values and exact zero; subnormals are unsupported."""
-    return jnp.isfinite(x) & ((x == 0) | (jnp.abs(x) >= jnp.finfo(x.dtype).tiny))
-
-
-def _finite_normal_result(result: IntervalRep, valid: jax_NDArray) -> IntervalRep:
-    lo, hi = endpoints(result)
-    return from_endpoints(jnp.where(valid, lo, jnp.nan), jnp.where(valid, hi, jnp.nan), like=result)
-
-
-def multiply_finite_normal(a: IntervalRep, b: IntervalRep) -> IntervalRep:
-    """Multiply, rejecting nonfinite/FTZ endpoint arithmetic with NaN.
-
-    Unlike general multiply, callers of this restricted operation require
-    every nonzero endpoint product to remain finite and normal. Check raw
-    products before exact-zero identities can conceal overflow/underflow.
-    """
-    valid = True
-    for x in endpoints(a):
-        for y in endpoints(b):
-            product = x * y
-            valid = (
-                valid
-                & is_normal_or_zero(x)
-                & is_normal_or_zero(y)
-                & jnp.isfinite(product)
-                & (((x == 0) | (y == 0)) | (jnp.abs(product) >= jnp.finfo(x.dtype).tiny))
-            )
-    return _finite_normal_result(multiply(a, b), valid)
-
-
-def add_finite_normal(a: IntervalRep, b: IntervalRep) -> IntervalRep:
-    """Add with NaN for subnormal/nonfinite results or a collapsed cancellation."""
-    result = add(a, b)
-    lo, hi = endpoints(result)
-    exact_zero = (lower(a) == upper(a)) & (lower(b) == upper(b)) & (lower(a) == -lower(b))
-    valid = is_normal_or_zero(lo) & is_normal_or_zero(hi) & (((lo != 0) | (hi != 0)) | exact_zero)
-    return _finite_normal_result(result, valid)
-
-
-def reciprocal_finite_normal(a: IntervalRep) -> IntervalRep:
-    """Reciprocate a finite sign-consistent interval; require normal nonzero results."""
-    result = reciprocal(a)
-    lo, hi = endpoints(result)
-    valid = (
-        is_normal_or_zero(lower(a))
-        & is_normal_or_zero(upper(a))
-        & ((lower(a) > 0) | (upper(a) < 0))
-        & jnp.isfinite(lo)
-        & jnp.isfinite(hi)
-        & (jnp.abs(lo) >= jnp.finfo(lo.dtype).tiny)
-        & (jnp.abs(hi) >= jnp.finfo(hi.dtype).tiny)
-    )
-    return _finite_normal_result(result, valid)
-
-
-def square_finite_normal(a: IntervalRep) -> IntervalRep:
-    """Square with corrected integer power after checking finite normal products."""
-    checked = multiply_finite_normal(a, a)
-    valid = jnp.isfinite(lower(checked)) & jnp.isfinite(upper(checked))
-    return _finite_normal_result(power(a, 2), valid)
-
-
 @_dispatch
 @unary_interval_operator(unary_op=jnp.power)
 def power(a: IntervalInput, exponent: int | jax_NDArray) -> IntervalInput:
@@ -991,7 +928,6 @@ class _EndpointBackend:
     """Interval arithmetic with explicit lower and upper storage."""
 
     prepare_point = staticmethod(_endpoint_point_weights)
-    prepared_operand_type = EndpointMatmulOperand
     prepared_matmul = staticmethod(_prepared_endpoint_matmul)
 
     from_endpoints = staticmethod(Interval)
@@ -1027,17 +963,6 @@ def _upper_scalar(value: Fraction, dtype: Any) -> np.floating[Any]:
     if Fraction(float(rounded)) < value:
         rounded = np.nextafter(rounded, dtype.type(np.inf))
     return rounded
-
-
-@functools.cache
-def rational_constant_bounds(numerator: int, denominator: int, dtype: Any) -> tuple[float, float]:
-    """Setup-only adjacent floating bounds on an exact rational constant.
-
-    Return host scalars so a cached result never captures JAX tracers. Callers
-    use interval multiplication to account for the subsequent rounded scaling.
-    """
-    value = Fraction(numerator, denominator)
-    return float(-_upper_scalar(-value, dtype)), float(_upper_scalar(value, dtype))
 
 
 def _midrad_point(x):
@@ -1269,7 +1194,6 @@ def _midrad_bilinear(a, b, bilinear, assume_product):
 class _MidpointRadiusBackend:
     prepare_point = staticmethod(jnp.abs)
 
-    prepared_operand_type = MidpointRadiusMatmulOperand
     prepared_matmul = staticmethod(_prepared_midrad_matmul)
 
     from_endpoints = staticmethod(_midrad_from_endpoints)

@@ -25,7 +25,6 @@ class CompiledArtifact:
     key: str
     platform: Literal["cpu", "cuda"]
     path: Path
-    entry_name: str = "jnp_entry"
     ptx: str | None = None
     arch: str = ""
 
@@ -268,7 +267,7 @@ def _active_sm_arch() -> str:
 
 
 def _cuda_flags(
-    arch: str, fast_math: bool, maxrregcount: int | None, extra_flags: tuple[str, ...]
+    arch: str, extra_flags: tuple[str, ...]
 ) -> tuple[str, ...]:
     flags = (
         "--std=c++23",
@@ -278,10 +277,6 @@ def _cuda_flags(
         "--extra-device-vectorization",
         "--restrict",
     )
-    if fast_math:
-        flags += ("--use_fast_math",)
-    if maxrregcount is not None:
-        flags += (f"--maxrregcount={maxrregcount}",)
     return (*flags, *extra_flags)
 
 
@@ -289,15 +284,13 @@ def compile_cuda(
     source: str,
     *,
     sm_arch: str | None = None,
-    fast_math: bool = False,
-    maxrregcount: int | None = None,
     extra_flags: tuple[str, ...] = (),
 ) -> CompiledArtifact:
     arch = _active_sm_arch() if sm_arch is None else sm_arch
     if re.fullmatch(r"sm_[0-9]+[af]?", arch) is None:
         raise ValueError(f"Expected a real CUDA SM architecture, got {arch!r}")
     lib, compiler_id = _nvrtc()
-    flags = _cuda_flags(arch, fast_math, maxrregcount, extra_flags)
+    flags = _cuda_flags(arch, extra_flags)
     key = artifact_key(source, target=f"cuda:{arch}", compiler_id=compiler_id, flags=flags)
     directory = cache_dir()
     path = directory / f"{key}.cubin"
@@ -314,8 +307,6 @@ def compile_cuda_ptx(
     source: str,
     *,
     compute_arch: str = "compute_90",
-    fast_math: bool = False,
-    maxrregcount: int | None = None,
     extra_flags: tuple[str, ...] = (),
 ) -> str:
     """Compile and cache PTX for the virtual counterpart of a cubin target."""
@@ -323,13 +314,13 @@ def compile_cuda_ptx(
         raise ValueError(f"Expected a virtual CUDA architecture, got {compute_arch!r}")
     lib, compiler_id = _nvrtc()
     sm_arch = f"sm_{compute_arch.removeprefix('compute_')}"
-    flags = _cuda_flags(sm_arch, fast_math, maxrregcount, extra_flags)
+    flags = _cuda_flags(sm_arch, extra_flags)
     key = artifact_key(source, target=f"cuda:{sm_arch}", compiler_id=compiler_id, flags=flags)
     path = cache_dir() / f"{key}.ptx"
     try:
         return path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        ptx_flags = _cuda_flags(compute_arch, fast_math, maxrregcount, extra_flags)
+        ptx_flags = _cuda_flags(compute_arch, extra_flags)
         data = _compile_nvrtc(lib, source, ptx_flags, output="PTX").rstrip(b"\0")
         atomic_write_bytes(path, data)
         return data.decode()

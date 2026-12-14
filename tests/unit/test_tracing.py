@@ -291,9 +291,6 @@ def test_static_provenance_passes_only_pure_shape_casts_and_never_tracers():
 
 def test_planning_static_provenance_requires_matching_input_arity():
     closed = capture(jnp.sin)
-    for known in ((), (None, None)):
-        with pytest.raises(ValueError, match="static input provenance arity"):
-            tracing.plan(closed, bindings.snapshot(), known_static_inputs=known)
     operation = tracing.plan(closed, bindings.snapshot()).operations[0]
     with pytest.raises(ValueError, match="static input provenance arity"):
         tracing.static_outputs(operation, ())
@@ -305,13 +302,17 @@ def test_planning_static_inputs_exclude_tracers_and_unmarked_runtime_values():
     registry = bindings.Registry({}, ((function, bindings.Binding("test")),))
     closed = capture(lambda scale, x: scale * x, X, X)
     assert tracing.plan(closed, registry).operations[0].binding is None
-    assert tracing.plan(closed, registry, known_static_inputs=(constant, None)).operations[
-        0
-    ].binding == bindings.Binding("test")
+    def nested_binding(scale):
+        # Rematerialization lifts the captured scale into a nested graph input.
+        outer = capture(jax.checkpoint(lambda x: scale * x))
+        body = tracing.plan(outer, registry).operations[0].body
+        assert body is not None
+        return body.operations[0].binding
+
+    assert nested_binding(constant) == bindings.Binding("test")
 
     def traced(scale):
-        graph = tracing.plan(closed, registry, known_static_inputs=(scale, None))
-        assert graph.operations[0].binding is None
+        assert nested_binding(scale) is None
         return scale
 
     with jax.checking_leaks():

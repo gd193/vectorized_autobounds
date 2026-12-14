@@ -482,14 +482,12 @@ def test_fp32_ptx_clean_and_zero_spills_contract(name: str) -> None:
             ptx = compile_cuda_ptx(
                 kernel.source,
                 compute_arch=f"compute_{arch}",
-                fast_math=kernel.fast_math,
-                maxrregcount=kernel.maxrregcount,
             )
         except RuntimeError as error:
             if str(error).startswith("Could not load CUDA NVRTC"):
                 pytest.skip(str(error))
             raise
-        report = audit_ptx(ptx, arch=f"sm_{arch}", block_size=kernel.block_size)
+        report = audit_ptx(ptx, arch=f"sm_{arch}")
         assert not report.f64_instructions, report.f64_instructions
         assert report.spill_stores_bytes == report.spill_loads_bytes == 0, report
         if name.startswith("quadratic/"):

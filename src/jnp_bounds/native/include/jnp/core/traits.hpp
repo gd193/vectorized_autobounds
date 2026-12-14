@@ -11,29 +11,6 @@ concept same_as = is_same_v<A, B>;
 
 namespace detail {
 
-template <class T> struct RemoveReference {
-    using type = T;
-};
-template <class T> struct RemoveReference<T &> {
-    using type = T;
-};
-template <class T> struct RemoveReference<T &&> {
-    using type = T;
-};
-
-template <class T> struct RemoveCv {
-    using type = T;
-};
-template <class T> struct RemoveCv<const T> {
-    using type = T;
-};
-template <class T> struct RemoveCv<volatile T> {
-    using type = T;
-};
-template <class T> struct RemoveCv<const volatile T> {
-    using type = T;
-};
-
 template <bool Cond, class T, class F> struct Conditional {
     using type = T;
 };
@@ -43,33 +20,11 @@ template <class T, class F> struct Conditional<false, T, F> {
 
 } // namespace detail
 
-template <class T> using remove_reference_t = typename detail::RemoveReference<T>::type;
-template <class T> using remove_cv_t = typename detail::RemoveCv<T>::type;
-template <class T> using remove_cvref_t = remove_cv_t<remove_reference_t<T>>;
 template <bool Cond, class T, class F>
 using conditional_t = typename detail::Conditional<Cond, T, F>::type;
 
 template <class T>
-inline constexpr bool is_floating_point_v =
-    same_as<remove_cv_t<T>, float> || same_as<remove_cv_t<T>, double>;
-template <class T>
 concept Scalar = same_as<T, float> || same_as<T, double>;
-
-template <class T>
-JNP_HD JNP_FORCEINLINE constexpr T &&forward(remove_reference_t<T> &value) noexcept {
-    return static_cast<T &&>(value);
-}
-
-template <class T>
-JNP_HD JNP_FORCEINLINE constexpr T &&forward(remove_reference_t<T> &&value) noexcept {
-    static_assert(!same_as<T, remove_reference_t<T> &>);
-    return static_cast<T &&>(value);
-}
-
-template <class T>
-JNP_HD JNP_FORCEINLINE constexpr remove_reference_t<T> &&move(T &&value) noexcept {
-    return static_cast<remove_reference_t<T> &&>(value);
-}
 
 template <usize... Indices> struct index_sequence {};
 

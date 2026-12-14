@@ -8,7 +8,6 @@ namespace jnp {
 enum class Form { Affine, Taylor };
 
 template <Scalar T, int Dim, int Deg, Form F = Form::Taylor> struct Enclosure {
-    using ScalarType = T;
     using Basis = MonomialBasis<Dim, Deg>;
     static constexpr int dim = Dim;
     static constexpr int deg = Deg;

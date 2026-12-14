@@ -181,7 +181,7 @@ def _emit_sharp(out: _Members, plan: source.PowPlan | None) -> None:
 
 
 def emit_pow_config(
-    dtype: DTypeLike, degree: int, exponent: float | int, native: str, struct_name: str = "PowCfg"
+    dtype: DTypeLike, degree: int, exponent: float | int, native: str
 ) -> str:
     """Emit a C++ policy after including jnp/primitives/pow.hpp."""
     dtype, degree, exponent, native = pow_config_key(dtype, degree, exponent, native)
@@ -233,4 +233,4 @@ def emit_pow_config(
         _emit_plan(out, d, plans.get(d))
     _emit_inverse(out, exponent, native, integer, degree)
     _emit_sharp(out, plans.get(2))
-    return "\n".join([f"struct {struct_name} {{", *(f"    {line}" for line in out.lines), "};"])
+    return "\n".join(["struct PowCfg {", *(f"    {line}" for line in out.lines), "};"])

@@ -435,7 +435,7 @@ JNP_HD void body(const jnp::LaunchArgs& args, i64 tid) {
     };
     zeros.store(tid, prefix.load(tid));
     const IntervalWriter<float, Endpoint> interval{
-        args.output_ptr<float>(5), args.output_ptr<float>(6), batch,
+        args.output_ptr<float>(5), args.output_ptr<float>(6),
     };
     store_interval(interval, tid, load_range<float>(direct, tid));
     store_interval(jnp::Absent{}, tid, supplied);

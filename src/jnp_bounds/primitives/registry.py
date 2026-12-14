@@ -103,7 +103,7 @@ def param_names(params: Params) -> frozenset[str]:
 
 @cache
 def _pow_config(dtype: np.dtype, degree: int, exponent: float | int, native: str) -> str:
-    return pow_codegen.emit_pow_config(dtype, degree, exponent, native, struct_name="PowCfg")
+    return pow_codegen.emit_pow_config(dtype, degree, exponent, native)
 
 
 def select_target(

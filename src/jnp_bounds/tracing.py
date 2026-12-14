@@ -230,14 +230,9 @@ def plan(
     registry: bindings.Registry,
     *,
     path=(),
-    known_static_inputs=None,
 ) -> Graph:
-    """Plan a pure graph; known inputs carry enclosing constant provenance.
-
-    Eager runtime arguments are not known static inputs. The provenance is
-    transient and is never attached to the returned execution plan.
-    """
-    graph, _ = _plan(closed, registry, path, known_static_inputs)
+    """Plan a pure graph. Only nested calls can inherit static input provenance."""
+    graph, _ = _plan(closed, registry, path, None)
     return graph
 
 

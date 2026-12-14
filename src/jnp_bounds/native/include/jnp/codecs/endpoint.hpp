@@ -6,7 +6,6 @@
 namespace jnp::codecs {
 
 struct Endpoint {
-    static constexpr int stored_buffers = 2;
     static constexpr int prepared_components = 3;
     static constexpr bool packed_prepared = true;
 

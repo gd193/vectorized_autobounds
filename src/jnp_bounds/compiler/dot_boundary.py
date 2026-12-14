@@ -14,9 +14,11 @@ from jnp_bounds.tracing import Graph, Operation
 from jnp_bounds.types import Interval, MidpointRadius
 
 
+ENDPOINT_COMPONENTS = 3
+
+
 @dataclass(frozen=True)
 class DotBoundarySpec:
-    name: str
     representation: type
     header: str
     cpp_codec: str
@@ -25,7 +27,6 @@ class DotBoundarySpec:
     build_prepared_operand: Callable[
         [tuple[jax.Array, ...], tuple[int, ...], tuple[int, ...], ia.ContractionSpec, int], Any
     ]
-    packed_components: int = 3
 
     @property
     def packed(self) -> bool:
@@ -40,8 +41,6 @@ def register_dot_boundary(spec: DotBoundarySpec) -> None:
         raise ValueError(f"A dot boundary is already registered for {spec.representation}")
     if spec.prepared_buffers not in (1, 2):
         raise ValueError("A dot boundary requires one packed or two separate prepared buffers")
-    if spec.packed and spec.packed_components < 1:
-        raise ValueError("A packed dot boundary requires at least one component")
     _boundaries[spec.representation] = spec
 
 
@@ -66,7 +65,7 @@ def _endpoint_operand(
         (top, *contraction.data_shape), tuple(axis + 1 for axis in contraction.axes)
     )
     return ia.EndpointMatmulOperand(
-        components.reshape(top, *queries, *contraction.outer_shape, 3 * contraction.size),
+        components.reshape(top, *queries, *contraction.outer_shape, ENDPOINT_COMPONENTS * contraction.size),
         coefficient_contraction,
     )
 
@@ -90,12 +89,12 @@ def _midrad_constants(size: int, dtype: np.dtype) -> str:
 
 
 register_dot_boundary(DotBoundarySpec(
-    "endpoint", Interval, "jnp/codecs/endpoint.hpp", "jnp::codecs::Endpoint", 1,
+    Interval, "jnp/codecs/endpoint.hpp", "jnp::codecs::Endpoint", 1,
     lambda size, dtype: hexfloat(ia.endpoint_matmul_padding(size, dtype), dtype),
     _endpoint_operand,
 ))
 register_dot_boundary(DotBoundarySpec(
-    "midpoint_radius", MidpointRadius, "jnp/codecs/midpoint_radius.hpp",
+    MidpointRadius, "jnp/codecs/midpoint_radius.hpp",
     "jnp::codecs::MidpointRadius", 2, _midrad_constants, _midrad_operand,
 ))
 

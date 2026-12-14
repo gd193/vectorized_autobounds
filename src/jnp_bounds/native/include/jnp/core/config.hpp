@@ -34,7 +34,6 @@ static_assert(sizeof(i32) == 4 && sizeof(u32) == 4);
 static_assert(sizeof(i64) == 8 && sizeof(u64) == 8 && sizeof(usize) == sizeof(void *));
 
 enum class Inline { Force, Auto, No };
-enum class Algo { Generic, Specialized };
 
 template <Inline Policy, auto Fn, class Sig = decltype(Fn)> struct Dispatch;
 

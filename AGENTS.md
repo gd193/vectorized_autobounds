@@ -147,7 +147,8 @@ or PTX register, spill, local-memory, or FP64 regressions.
 - Separate coefficient construction, composition, and evaluation; separate new vs. inherited errors;
   record dtype, backend, layout, and compilation context; report absolute, relative, and
   reference-value ULP errors (distinguishing containment misses, approximation error, and width).
-- Keep fast math enabled; add no new overflow, NaN, or subnormal guards/fallbacks (root kernels may
+- Keep FMA contraction and explicit approximate intrinsics enabled. Leave global CUDA
+  `--use_fast_math` disabled. Add no new overflow, NaN, or subnormal guards/fallbacks (root kernels may
   flush subnormals to zero; subnormals are outside the accuracy domain).
 - **Containment policy (sampled finite containment):** exact passes; misses `<= 4` reference-output
   ULPs xfail; larger misses fail. Width, exact coefficients, contracts, and root solvers need their

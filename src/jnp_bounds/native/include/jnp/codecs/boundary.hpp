@@ -16,11 +16,8 @@ concept DotBoundary = Scalar<T> && requires(T sample, Interval<T> value) {
 
 namespace detail {
 
-// A packed extension supplies its own prepared writer for its storage layout.
 template <Scalar T, int Dim, int Deg, class Codec, int PermAxes, bool Packed>
-struct PreparedBoundary {
-    using Writer = typename Codec::template PreparedWriter<T, Dim, Deg, PermAxes>;
-};
+struct PreparedBoundary;
 
 template <Scalar T, int Dim, int Deg, class Codec, int PermAxes>
 struct PreparedBoundary<T, Dim, Deg, Codec, PermAxes, false> {

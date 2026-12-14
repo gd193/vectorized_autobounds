@@ -389,7 +389,7 @@ def test_caller_owned_cpp_kernel_embeds_compose_directly(backend: Platform) -> N
         p = _case(1, 2, np.float32, Interval, shape)
         lower, upper = ia.endpoints(p.interval_coeffs)
         real, lo, hi = invoke_kernel(
-            KernelSpec("caller_owned_compose", _EMBEDDED, fast_math=True),
+            KernelSpec("caller_owned_compose", _EMBEDDED),
             (p.real_coeffs, lower, upper),
             tuple(jax.ShapeDtypeStruct((count, n), np.float32) for count in (2, 1, 1)),
             batch=n, in_ranks=(2, 2, 2), out_ranks=(2, 2, 2), platform=backend,
@@ -440,7 +440,7 @@ def test_vertical_slice_fp32_ptx_clean_and_register_budget(
         contraction_size=8 if prepared else None,
         perm_axes=2 if prepared and codec is Interval else 0,
     )
-    ptx = compile_cuda_ptx(spec.source, compute_arch="compute_90", fast_math=spec.fast_math)
+    ptx = compile_cuda_ptx(spec.source, compute_arch="compute_90")
     report = audit_ptx(ptx, arch="sm_90")
     assert report.registers is not None, "ptxas register statistics required for the vertical-slice gate"
     assert report.spill_stores_bytes == report.spill_loads_bytes == 0

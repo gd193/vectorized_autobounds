@@ -250,9 +250,6 @@ class MixedIntervalPolynomial:
             return self.interval_coeffs.dtype
 
 
-# Semantic annotation names for scalar and multivariate enclosures.
-# Construct both through MixedIntervalPolynomial.
-ElementwiseTaylorEnclosure = MixedIntervalPolynomial
 TaylorEnclosure = MixedIntervalPolynomial
 
 

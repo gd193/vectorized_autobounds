@@ -782,7 +782,6 @@ def _interpreter_context(dtype, *, batched=False, trace_hook=None):
         make_arithmetic,
         region,
         bindings.snapshot(),
-        batched=batched,
         trace_hook=trace_hook,
     )
 

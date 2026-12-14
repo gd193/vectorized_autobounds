@@ -579,7 +579,6 @@ expectation = "positive_infinity"
 [[invalid]]
 primitive = "ipow_m2"
 dtypes = ["float32", "float64"]
-backends = ["jax_jit", "warp"]
 degrees = [1, 2, 3]
 regions = [[0.5, -1.0, 1.0], [0.5, 0.0, 1.0], [-0.5, -1.0, 0.0]]
 valid = [[-0.75, -1.0, -0.5], [0.75, 0.5, 1.0]]
@@ -587,28 +586,24 @@ valid = [[-0.75, -1.0, -0.5], [0.75, 0.5, 1.0]]
 [[invalid]]
 primitive = "sqrt"
 dtypes = ["float32", "float64"]
-backends = ["jax", "jax_jit", "warp"]
 degrees = [1, 2, 3]
 regions = [[0.5, -0.5, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [-1.0, -2.0, -0.5]]
 
 [[invalid]]
 primitive = "pow_half"
 dtypes = ["float32", "float64"]
-backends = ["jax", "jax_jit", "warp"]
 degrees = [1, 2, 3]
 regions = [[0.5, -0.5, 1.0], [0.0, 0.0, 1.0]]
 
 [[invalid]]
 primitive = "rsqrt"
 dtypes = ["float32", "float64"]
-backends = ["jax", "jax_jit", "warp"]
 degrees = [1, 2, 3]
 regions = [[0.5, 0.0, 1.0], [0.5, -1.0, 1.0], [-1.0, -2.0, -0.5]]
 
 [[invalid]]
 primitive = "cbrt"
 dtypes = ["float32", "float64"]
-backends = ["jax", "jax_jit", "warp"]
 degrees = [1, 2, 3]
 # Crossings and zero endpoints, even away from the center; center zero.
 regions = [[0.5, -1.0, 1.0], [0.5, 0.0, 1.0], [-0.5, -1.0, 0.0], [0.0, 0.0, 0.0], [0.0, -1.0, 1.0]]
@@ -616,14 +611,12 @@ regions = [[0.5, -1.0, 1.0], [0.5, 0.0, 1.0], [-0.5, -1.0, 0.0], [0.0, 0.0, 0.0]
 [[invalid]]
 primitive = "pow_5_2"
 dtypes = ["float32", "float64"]
-backends = ["jax", "jax_jit", "warp"]
 degrees = [1, 2, 3]
 regions = [[1.0, 0.0, 2.0], [1.0, -1.0, 2.0], [-1.0, -2.0, -0.5]]
 
 [[invalid]]
 primitive = "pow_third"
 dtypes = ["float32", "float64"]
-backends = ["jax", "jax_jit", "warp"]
 degrees = [1, 2, 3]
 # pow_p, not the real cube root: negative arguments are outside its domain.
 regions = [[1.0, 0.0, 2.0], [-1.0, -2.0, -0.5]]
@@ -631,21 +624,18 @@ regions = [[1.0, 0.0, 2.0], [-1.0, -2.0, -0.5]]
 [[invalid]]
 primitive = "pow_m1"
 dtypes = ["float32", "float64"]
-backends = ["jax", "jax_jit", "warp"]
 degrees = [1, 2, 3]
 regions = [[1.0, -1.0, 2.0], [1.0, 0.0, 2.0], [-0.5, -1.0, 0.0]]
 
 [[invalid]]
 primitive = "reciprocal"
 dtypes = ["float32", "float64"]
-backends = ["jax", "jax_jit", "warp"]
 degrees = [1, 2, 3]
 regions = [[1.0, -1.0, 2.0], [1.0, 0.0, 2.0], [-0.5, -1.0, 0.0]]
 
 [[invalid]]
 primitive = "pow_3"
 dtypes = ["float32", "float64"]
-backends = ["jax", "jax_jit", "warp"]
 degrees = [1]
 # f'' = 6x changes sign at zero.
 regions = [[0.5, -1.0, 2.0], [-1.0, -2.0, 0.5]]
@@ -655,7 +645,6 @@ primitive = "log"
 all_coefficients = true
 dtypes = ["float32", "float64"]
 degrees = [1, 2, 3]
-backends = ["jax", "jax_jit", "warp"]
 regions = [[1.0, 0.0, 2.0], [1.0, -0.0, 2.0], [1.0, -1.0, 2.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [-1.0, -2.0, -0.5], [-1.0, -1.0, -1.0], [0.000001, -1e-30, 0.000002]]
 valid = [[1.0, 0.5, 2.0]]
 ratio_points = [[1.0, 0.0], [1.0, -1.0], [0.0, 1.0], [0.0, 0.0], [-1.0, -2.0], [-1.0, 1.0]]
@@ -663,7 +652,7 @@ ratio_points = [[1.0, 0.0], [1.0, -1.0], [0.0, 1.0], [0.0, 0.0], [-1.0, -2.0], [
 # Degree-2 composition quotients against the mathematical reference.
 # Compare explicit generic composition with the registered specializations.
 [quadratic_composition]
-warp_sharp_providers = ["swish/sharp", "gelu/sharp", "sin/sharp", "cos/sharp"]
+sharp_providers = ["swish/sharp", "gelu/sharp", "sin/sharp", "cos/sharp"]
 sharp_scalar = ["softplus", "exp", "sigmoid", "tanh", "log", "reciprocal", "pow_m1", "sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m5_2", "pow_third", "pow_2", "pow_3", "ipow_2", "ipow_7", "ipow_m2"]
 cases = ["softplus", "tanh", "sigmoid", "sin", "cos", "swish", "gelu", "exp", "log", "reciprocal", "pow_m1", "sqrt", "rsqrt", "cbrt", "pow_half", "pow_5_2", "pow_m5_2", "pow_third", "pow_2", "pow_3", "ipow_2", "ipow_7", "ipow_m2"]
 centers = [-120.0, -100.0, -40.0, -2.0, 0.0, 2.0, 40.0, 100.0, 120.0]
@@ -783,7 +772,6 @@ turning_levels = [0.0]
 # Direct ratio-helper checks; offsets reach far below eps**(1/3) to expose
 # cancellation; neighbors of +/-0.5 and +/-1 straddle the tanh and sin/cos switches.
 [ratio]
-backends = { softplus = ["jax", "warp"], tanh = ["jax", "warp"], sigmoid = ["jax", "warp"], exp = ["jax", "warp"], sin = ["jax", "warp"], cos = ["jax", "warp"], swish = ["jax", "warp"], log = ["jax", "warp"], gelu = ["jax", "warp"] }
 dtypes = ["float32", "float64"]
 degrees = { softplus = [1, 2, 3], tanh = [1, 2, 3], sigmoid = [1, 2, 3], exp = [1, 2, 3], sin = [1, 2, 3], cos = [1, 2, 3], swish = [1, 2, 3], log = [1, 2, 3], gelu = [1, 2, 3] }
 centers = [-1e30, -1000.0, -100.0, -40.0, -2.0, -1.3169578969248167, -0.6584789484624084, 0.0, 0.6584789484624084, 1.3169578969248167, 2.0, 40.0, 100.0, 1000.0, 1e30]
@@ -793,7 +781,6 @@ offsets = [-1000.0, -10.0, -2.0, -1.0000001, -1.0, -0.9999999, -0.5000001, -0.5,
 # relative offsets t, also at -c and -x for the negative-domain references.
 # +/-0.2499999, +/-0.2500001 straddle the series switch at |t| = 1/4.
 [relative_ratio]
-backends = { sqrt = ["jax", "warp"], rsqrt = ["jax", "warp"], cbrt = ["jax", "warp"], pow_half = ["jax", "warp"], pow_5_2 = ["jax", "warp"], pow_m1 = ["jax", "warp"], reciprocal = ["jax", "warp"], pow_m5_2 = ["jax", "warp"], pow_2 = ["jax", "warp"], pow_3 = ["jax", "warp"], pow_third = ["jax", "warp"] }
 dtypes = ["float32", "float64"]
 degrees = { sqrt = [1, 2, 3], rsqrt = [1, 2, 3], cbrt = [1, 2, 3], pow_half = [1, 2, 3], pow_5_2 = [1, 2, 3], pow_m1 = [1, 2, 3], reciprocal = [1, 2, 3], pow_m5_2 = [1, 2, 3], pow_2 = [1, 2, 3], pow_3 = [1, 2, 3], pow_third = [1, 2, 3] }
 negative = ["cbrt", "pow_m1", "reciprocal", "pow_2", "pow_3", "ipow_m2", "ipow_m3"]

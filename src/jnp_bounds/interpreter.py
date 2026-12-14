@@ -31,7 +31,6 @@ class Context:
     make_arithmetic: Callable
     region: IntervalRep
     registry: bindings.Registry
-    batched: bool = False
     optimize: bool = True
     trace_hook: Callable | None = None
 

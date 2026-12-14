@@ -13,7 +13,6 @@ from jnp_bounds.types import MixedIntervalPolynomial
 from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_coeff_len_cache
 
 LOW, HIGH = -0.5, 0.25
-OFFSETS = [LOW, -0.125, 0.0, 0.125, HIGH]
 
 
 def layouts(dim, degree):

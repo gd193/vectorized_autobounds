@@ -26,15 +26,6 @@ def working_coefficient_layout(dim: int, degree: int) -> tuple[int, int]:
     return fixed, dim_degree_to_coeff_len_cache[dim, degree] - fixed
 
 
-def range_rule(dim: int, degree: int) -> str:
-    """Range evaluator for the working monomial layout."""
-    if degree == 2:
-        return "quadratic_extrema" if dim == 1 else "quadratic_box"
-    if (degree, dim) == (3, 1):
-        return "scalar_cubic"
-    return "monomial_box"
-
-
 def supports_coefficient_layout(stored: tuple[int, int], target: tuple[int, int]) -> bool:
     """Whether fixed rows can be padded and promoted to the working layout."""
     num_real, num_intv = stored

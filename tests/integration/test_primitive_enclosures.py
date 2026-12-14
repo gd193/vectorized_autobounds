@@ -553,7 +553,7 @@ def test_invalid_domain_lanes_are_nan(case, dtype, degree, representation):
         pytest.param(
             jnp.float32, 1, storage, name, storage is not None, id=f"{name}-float32-1-{label}"
         )
-        for name in _COMPOSITION["sharp_scalar"] + _COMPOSITION["warp_sharp_providers"]
+        for name in _COMPOSITION["sharp_scalar"] + _COMPOSITION["sharp_providers"]
         for storage, label in ((None, "None"), (MidpointRadius, "MidpointRadius"))
     ],
 )

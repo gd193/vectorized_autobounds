@@ -193,7 +193,7 @@ def _emit_range_kernel(
     const auto p = coefficients.load(poly_tid);
     const auto range = jnp::comp::enclosure_range(p, X);
     const auto out_lane = args.decode_lane(index);
-    const IntervalWriter<T, Codec> output{{{_output(0)}, {_output(1)}, args.batch}};
+    const IntervalWriter<T, Codec> output{{{_output(0)}, {_output(1)}}};
     output.store(out_lane.tid, range);"""
     return _kernel("polynomial_range", dtype, "jnp/composition/ranges.hpp", body, representation)
 

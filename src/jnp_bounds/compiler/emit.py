@@ -25,7 +25,7 @@ from jnp_bounds.runtime.ffi import KernelSpec, invoke_kernel
 from jnp_bounds.runtime.stages import _coefficient_reader, _input, _operand, _output, _region_reader
 from jnp_bounds.types import IntermediateEnclosure, IntervalRep, MixedIntervalPolynomial
 
-from .dot_boundary import get_dot_boundary
+from .dot_boundary import ENDPOINT_COMPONENTS, get_dot_boundary
 from .ir import AddConstOp, AddOp, ClusterIR, ComposeOp, MulConstOp, MulOp, NegOp, SubOp
 
 
@@ -217,7 +217,7 @@ def _emit_cluster_kernel(key: tuple) -> KernelSpec:
         if want_range:
             body.extend((
                 f"const IntervalWriter<T, {boundary.cpp_codec}> image_{i}"
-                f"{{{_output(slot)}, {_output(slot + 1)}, args.batch}};",
+                f"{{{_output(slot)}, {_output(slot + 1)}}};",
                 f"image_{i}.store(out_lane.tid, r{node});",
             ))
             slot += 2
@@ -235,7 +235,7 @@ JNP_HD JNP_FORCEINLINE void body(const LaunchArgs& args, i64 index) {{
 }}
 JNP_DEFINE_KERNEL(body)
 """
-    return KernelSpec("register_cluster", source, fast_math=False)
+    return KernelSpec("register_cluster", source)
 
 
 def launch_cluster(
@@ -280,7 +280,7 @@ def launch_cluster(
         boundary = get_dot_boundary(output.representation)
         output_shapes.append((fixed, batch))
         if epilogue is not None and boundary.packed:
-            output_shapes.append((top, boundary.packed_components * batch))
+            output_shapes.append((top, ENDPOINT_COMPONENTS * batch))
             layouts.extend(permutation(epilogue.contraction, queries))
         else:
             output_shapes.extend(((top, batch), (top, batch)))

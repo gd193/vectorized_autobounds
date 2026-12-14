@@ -48,7 +48,6 @@ def _register() -> ctypes.CDLL:
         ctypes.c_char_p,
         ctypes.c_int,
         ctypes.c_char_p,
-        ctypes.c_char_p,
     )
     lib.jnp_register_artifact.restype = ctypes.c_int
 
@@ -89,7 +88,6 @@ def register_compiled_artifact(artifact: CompiledArtifact) -> None:
         artifact.key.encode(),
         int(artifact.platform == "cuda"),
         os.fsencode(artifact.path),
-        artifact.entry_name.encode(),
     )
     if status:
         raise RuntimeError(
@@ -104,9 +102,6 @@ DEFAULT_BLOCK_SIZE = 128
 class KernelSpec:
     name: str
     source: str
-    fast_math: bool = False
-    maxrregcount: int | None = None
-    block_size: int = DEFAULT_BLOCK_SIZE
 
 
 def invoke_kernel(
@@ -143,8 +138,8 @@ def invoke_kernel(
 
     if len(in_ranks) != len(inputs) or len(out_ranks) != len(result_shape_dtypes):
         raise ValueError("An intrinsic rank is required for every input and output")
-    if batch < 0 or len(scalars) > 8 or spec.block_size <= 0:
-        raise ValueError("Expected batch >= 0, at most eight scalars, and block_size > 0")
+    if batch < 0 or len(scalars) > 8:
+        raise ValueError("Expected batch >= 0 and at most eight scalars")
 
     ensure_registered()
     if platform == "cuda":
@@ -156,8 +151,6 @@ def invoke_kernel(
         artifact = compile_cuda(
             spec.source,
             sm_arch=next(iter(architectures), None),
-            fast_math=spec.fast_math,
-            maxrregcount=spec.maxrregcount,
         )
     else:
         artifact = compile_cpu(spec.source)
@@ -173,6 +166,6 @@ def invoke_kernel(
             out_ranks=np.asarray(out_ranks, dtype=np.int32),
             batch=np.int64(batch),
             scalars=np.asarray(scalars, dtype=np.int64),
-            block_size=np.int32(spec.block_size),
+            block_size=np.int32(DEFAULT_BLOCK_SIZE),
         )
     )

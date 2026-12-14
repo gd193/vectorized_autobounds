@@ -6,7 +6,6 @@ line-length = 100
 
 extend-exclude = [
     "diagnostics",
-    "testing_notebooks",
     "algo_papers",
 ]
 
@@ -38,7 +37,7 @@ ignore = [
     "RUF003",
     "PLW2901",   # loop-var overwrite is idiomatic in the enclosure pipelines
     "PLW0108",   # unnecessary-lambda: explicit lambdas keep jax tracing readable
-    "B008",      # function call in default arg (jax/warp decorators)
+    "B008",      # function call in default arg (JAX decorators)
     "SIM108",    # ternary-instead-of-if-else hurts readability in numeric code
     "NPY002",    # legacy np.random is fine in tests/benches
     # Keep explicit runtime type aliases and generics used by numerical tooling.
@@ -49,8 +48,6 @@ ignore = [
 # jaxtyping shape strings ("n_permutations", ...) read as undefined names to ruff.
 "src/jnp_bounds/types.py" = ["F821", "F722"]
 "src/jnp_bounds/utils/types.py" = ["F821", "F722"]
-# Warp kernels: jaxtyping/wp dtype strings, plus `wp.func` one-liner bodies.
-"src/jnp_bounds/warp_kernels/**" = ["F722", "E701", "E702"]
 # These numerical modules import shared names with `from jnp_bounds.types import *`.
 "src/jnp_bounds/interval_arithmetic.py" = ["F403", "F405"]
 "src/jnp_bounds/mixed_polynomials_arithmetic.py" = ["F403", "F405"]

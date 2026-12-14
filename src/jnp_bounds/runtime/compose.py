@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from jnp_bounds import interval_arithmetic as ia
+from jnp_bounds.compiler.dot_boundary import ENDPOINT_COMPONENTS
 from jnp_bounds.mixed_polynomials_arithmetic import PreparedMatmulPolynomial
 from jnp_bounds.primitives import registry
 from jnp_bounds.primitives.composition import (
@@ -97,7 +98,7 @@ def emit_compose_kernel(
         perm_axes,
         address_buffer,
     )
-    if target.cache_key and (kernel := _compose_kernels.get(key)) is not None:
+    if (kernel := _compose_kernels.get(key)) is not None:
         return kernel
 
     cpp = _header(target, dtype, representation, composition=True)
@@ -200,7 +201,7 @@ def emit_compose_kernel(
     if return_value_range:
         first = 2 if pack else 3
         body += [
-            f"const IntervalWriter<T, Codec> image{{{out(first)}, {out(first + 1)}, args.batch}};",
+            f"const IntervalWriter<T, Codec> image{{{out(first)}, {out(first + 1)}}};",
             "image.store(out_lane.tid, result.range);",
         ]
     code = "\n".join(f"    {line}" for line in body)
@@ -212,7 +213,7 @@ JNP_HD JNP_FORCEINLINE void body(const LaunchArgs& args, i64 index) {{
 JNP_DEFINE_KERNEL(body)
 """
     kernel = KernelSpec(f"compose_{target.primitive}", source)
-    return _compose_kernels.setdefault(key, kernel) if target.cache_key else kernel
+    return _compose_kernels.setdefault(key, kernel)
 
 
 def _components(value: IntervalRep, representation: Representation) -> tuple[jax.Array, jax.Array]:
@@ -439,7 +440,7 @@ def compose_plan(
             scalars.append(word if word < 1 << 63 else word - (1 << 64))
 
     output_shapes = [(fixed, batch)]
-    output_shapes.extend([(top, 3 * batch)] if packed else [(top, batch), (top, batch)])
+    output_shapes.extend([(top, ENDPOINT_COMPONENTS * batch)] if packed else [(top, batch), (top, batch)])
     if return_value_range:
         output_shapes.extend([(batch,), (batch,)])
     spec = emit_compose_kernel(
@@ -478,7 +479,7 @@ def compose_plan(
                 (top, *contraction.data_shape), tuple(axis + 1 for axis in contraction.axes)
             )
             components = result[1].reshape(
-                top, *query_shape, *contraction.outer_shape, 3 * contraction_size
+                top, *query_shape, *contraction.outer_shape, ENDPOINT_COMPONENTS * contraction_size
             )
             prepared = ia.EndpointMatmulOperand(components, coefficient_contraction)
         else:

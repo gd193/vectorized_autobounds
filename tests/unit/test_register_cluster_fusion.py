@@ -463,8 +463,6 @@ def _audit_fp32(kernel: KernelSpec) -> None:
         ptx = compile_cuda_ptx(
             kernel.source,
             compute_arch="compute_90",
-            fast_math=kernel.fast_math,
-            maxrregcount=kernel.maxrregcount,
         )
     except RuntimeError as error:
         if str(error).startswith("Could not load CUDA NVRTC"):

@@ -45,7 +45,6 @@ ffi::TypeId CudaKernelState::id{};
 
 struct Artifact {
     std::string path;
-    std::string entry;
 };
 
 struct CpuKernel {
@@ -83,10 +82,7 @@ Artifact resolve_artifact(const Registry &reg, const std::string &key, bool is_c
     if (const auto it = artifacts.find(key); it != artifacts.end()) {
         return it->second;
     }
-    const char *env = std::getenv("JNP_BOUNDS_CACHE_DIR");
-    const std::string dir =
-        reg.cache_dir.empty() ? (env && *env ? env : "/tmp/jnp_bounds_cache") : reg.cache_dir;
-    return {dir + "/" + key + (is_cuda ? ".cubin" : ".so"), "jnp_entry"};
+    return {reg.cache_dir + "/" + key + (is_cuda ? ".cubin" : ".so")};
 }
 
 struct CudaDriver {
@@ -197,9 +193,9 @@ ffi::ErrorOr<std::unique_ptr<CpuKernelState>> cpu_instantiate(ffi::Dictionary at
             return ffi::Error::Internal("Loading " + artifact.path + ": " + loader_error());
         }
         dlerror();
-        const auto fn = reinterpret_cast<CpuFn>(dlsym(handle, artifact.entry.c_str()));
+        const auto fn = reinterpret_cast<CpuFn>(dlsym(handle, "jnp_entry"));
         if (!fn) {
-            auto error = ffi::Error::Internal("Resolving " + artifact.entry + " in " +
+            auto error = ffi::Error::Internal("Resolving jnp_entry in " +
                                               artifact.path + ": " + loader_error());
             dlclose(handle);
             return error;
@@ -240,7 +236,7 @@ ffi::ErrorOr<CudaKernel> load_cuda_kernel(CudaDevice &device, int32_t ordinal,
     const auto load_result = cuda.module_load(&kernel.module, image.data());
     CUresult symbol_result = 0;
     if (load_result == 0) {
-        symbol_result = cuda.module_get_function(&kernel.fn, kernel.module, artifact.entry.c_str());
+        symbol_result = cuda.module_get_function(&kernel.fn, kernel.module, "jnp_entry");
         if (symbol_result != 0) {
             cuda.module_unload(kernel.module);
         }
@@ -479,16 +475,15 @@ template <class State, ffi::ExecutionStage StateStage, class Context> auto bind_
 } // namespace
 
 extern "C" int jnp_register_artifact(const char *artifact_key, int is_cuda,
-                                     const char *artifact_path, const char *entry_name) {
-    if (!artifact_key || !*artifact_key || !artifact_path || !*artifact_path || !entry_name ||
-        !*entry_name) {
+                                     const char *artifact_path) {
+    if (!artifact_key || !*artifact_key || !artifact_path || !*artifact_path) {
         return 1;
     }
     try {
         auto &reg = registry();
         const std::lock_guard lock(reg.mutex);
         auto &artifacts = is_cuda ? reg.cuda_artifacts : reg.cpu_artifacts;
-        artifacts.insert_or_assign(artifact_key, Artifact{artifact_path, entry_name});
+        artifacts.insert_or_assign(artifact_key, Artifact{artifact_path});
         return 0;
     } catch (...) {
         return 1;

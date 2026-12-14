@@ -207,7 +207,6 @@ template <Scalar T, int Dim, int Deg, int NumPermAxes> struct PackedEndpointWrit
 template <Scalar T, class Codec> struct IntervalWriter {
     T *JNP_RESTRICT a;
     T *JNP_RESTRICT b;
-    i64 batch;
 
     JNP_HD JNP_FORCEINLINE void store(i64 col, Interval<T> value) const {
         const auto v = Codec::pack(value);
