@@ -235,7 +235,7 @@ template <class Policy = PeriodicPolicy> struct PeriodicSearch {
         if (math::fabs(d) < 4.f) {
             __sincosf(d, &sn, &cs);
         } else {
-            auto v = Dispatch<Policy::trig, math::sincos_f32<false>>::call(d);
+            auto v = Dispatch<Policy::trig, math::sincos_f32>::call(d);
             sn = v[0];
             cs = v[1];
         }

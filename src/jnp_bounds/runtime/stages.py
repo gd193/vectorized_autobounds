@@ -75,8 +75,8 @@ def _input(slot: int, scalar: str = "T", *, lane: str = "lane") -> str:
     return f"args.input_ptr<{scalar}>({slot}, args.input_vmap_offset({slot}, {lane}))"
 
 
-def _output(slot: int, scalar: str = "T", *, lane: str = "out_lane") -> str:
-    return f"args.output_ptr<{scalar}>({slot}, args.output_vmap_offset({slot}, {lane}))"
+def _output(slot: int, *, lane: str = "out_lane") -> str:
+    return f"args.output_ptr<T>({slot}, args.output_vmap_offset({slot}, {lane}))"
 
 
 def _kernel(

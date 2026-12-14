@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from itertools import product
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
@@ -12,7 +12,6 @@ from mpmath import mp
 
 from jnp_bounds import interval_arithmetic as ia
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
-from jnp_bounds import polynomial_roots
 from jnp_bounds.primitives import registry
 from jnp_bounds.primitives.composition import working_coefficient_layout
 from jnp_bounds.runtime import roots, stages
@@ -520,100 +519,6 @@ def test_native_polynomial_range(backend, dim, degree, codec, batched):
     check.finish()
 
 
-def _roots_close(actual, expected, dtype):
-    np.testing.assert_array_equal(actual.status, expected.status)
-    np.testing.assert_array_equal(actual.valid, expected.valid)
-    np.testing.assert_allclose(
-        actual.roots,
-        expected.roots,
-        rtol=32 * np.finfo(dtype).eps,
-        atol=0,
-        equal_nan=True,
-    )
-
-
-class _RayQuery(TypedDict):
-    side: jax.Array
-    domain: tuple[jax.Array | float, float]
-    lower_open: NotRequired[bool]
-    level: jax.Array
-
-
-# Rotate layout and dtype through the full degree/dimension grid. The separate
-# boundary test exercises both codecs and layouts with both lower-bound policies.
-_RAY_CASES = (
-    (1, 1, np.float32, Interval, True),
-    (1, 2, np.float64, MidpointRadius, False),
-    (1, 3, np.float32, MidpointRadius, True),
-    (2, 1, np.float64, Interval, False),
-    (2, 2, np.float32, MidpointRadius, False),
-    (2, 3, np.float64, Interval, True),
-    (3, 1, np.float32, Interval, True),
-    (3, 2, np.float64, MidpointRadius, True),
-    (3, 3, np.float32, Interval, False),
-)
-
-
-@pytest.mark.parametrize("dim,degree,dtype,codec,fixed_only", _RAY_CASES)
-def test_native_ray_envelope_roots(backend, dim, degree, dtype, codec, fixed_only):
-    fixed, top = working_coefficient_layout(dim, degree)
-    shape = (fixed + top, 2)
-    coefficients = np.full(shape, 1 / 32, dtype=dtype)
-    coefficients[0] = (-1, -2)
-    # Opposite cross-term signs in two rays, with the first axis dominating.
-    directions = jnp.asarray(((1, 1), (-0.25, 0.125), (0.125, -0.5))[:dim], dtype)
-    split = fixed + top if fixed_only else fixed
-    lo = jnp.asarray(coefficients[split:])
-    poly = MixedIntervalPolynomial(
-        jnp.asarray(coefficients[:split]),
-        ia.from_endpoints(lo, lo + dtype(1 / 64), like=codec),
-        dim=dim,
-    )
-    query: _RayQuery = {
-        "side": jnp.asarray([-1, 1]),
-        "domain": (0.0, 256.0),
-        "level": jnp.asarray(0.25, dtype),
-    }
-    actual = roots.ray_envelope_roots(poly, directions, **query)
-    reference = polynomial_roots.envelope_roots(ipoly.restrict_to_line(poly, directions), **query)
-    _roots_close(actual, reference, dtype)
-    np.testing.assert_array_equal(actual.status, polynomial_roots.RootStatus.OK)
-    assert np.all(np.any(np.asarray(actual.valid), axis=0))
-
-
-@pytest.mark.parametrize("codec,fixed_only", ((Interval, False), (MidpointRadius, True)))
-@pytest.mark.parametrize("lower_open", (False, True))
-def test_native_ray_root_statuses(backend, codec, fixed_only, lower_open):
-    dtype = np.float32
-    # After subtracting level=1, lanes are t, zero, t with invalid side, t
-    # with a negative lower domain, and (t-1)^2 with a repeated root.
-    coefficients = jnp.asarray(((1, 1, 1, 1, 2), (1, 0, 1, 1, -2), (0, 0, 0, 0, 1)), dtype)
-    split = 3 if fixed_only else 2
-    tail = coefficients[split:]
-    poly = MixedIntervalPolynomial(
-        coefficients[:split],
-        ia.from_endpoints(tail, tail, like=codec),
-        dim=1,
-    )
-    direction = jnp.ones((1,), dtype)
-    query: _RayQuery = {
-        "side": jnp.asarray([1, -1, 0, 1, -1]),
-        "domain": (jnp.asarray([0, 0, 0, -1, 0], dtype), 2.0),
-        "lower_open": lower_open,
-        "level": jnp.asarray(1.0, dtype),
-    }
-    actual = roots.ray_envelope_roots(poly, direction, **query)
-    status = polynomial_roots.RootStatus
-    np.testing.assert_array_equal(
-        actual.status,
-        [status.OK, status.IDENTICALLY_ZERO, status.INVALID_INPUT, status.INVALID_INPUT, status.OK],
-    )
-    assert bool(np.any(np.asarray(actual.valid)[:, 0])) is (not lower_open)
-    assert float(polynomial_roots.first_root(actual)[1][-1]) == 1
-    reference = polynomial_roots.envelope_roots(ipoly.restrict_to_line(poly, direction), **query)
-    _roots_close(actual, reference, dtype)
-
-
 def _distance_close(actual, expected, dtype):
     actual, expected = np.asarray(actual), np.asarray(expected)
     assert actual.dtype == np.dtype(dtype)
@@ -705,7 +610,7 @@ def test_composition_fp32_ptx(name, provider, dim, degree):
     _assert_offline_fp32(spec)
 
 
-@pytest.mark.parametrize("stage", ("product", "range", "ray", "cubic_bound", "quadratic_distance"))
+@pytest.mark.parametrize("stage", ("product", "range", "cubic_bound", "quadratic_distance"))
 def test_stages_and_roots_fp32_ptx(stage):
     dtype = np.dtype(np.float32)
     match stage:
@@ -726,20 +631,6 @@ def test_stages_and_roots_fp32_ptx(stage):
                 degree=3,
                 stored=working_coefficient_layout(3, 3),
                 representation=Interval,
-            )
-        case "ray":
-            spec = roots.emit_ray_root_kernel(
-                dtype=dtype,
-                dim=3,
-                degree=3,
-                stored=working_coefficient_layout(3, 3),
-                representation=Interval,
-                lower_open=True,
-                broadcast_direction=False,
-                broadcast_side=False,
-                broadcast_lo=False,
-                broadcast_hi=False,
-                broadcast_level=False,
             )
         case "cubic_bound":
             spec = roots.emit_cubic_bound_kernel(dtype=dtype, steps=6)

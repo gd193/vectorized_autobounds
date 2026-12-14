@@ -4,11 +4,11 @@
 
 namespace jnp::math {
 
-template <bool SmallAngle = false> JNP_HD JNP_FORCEINLINE Vec<float, 2> sincos_f32(float x) {
+JNP_HD JNP_FORCEINLINE Vec<float, 2> sincos_f32(float x) {
 #ifdef __CUDA_ARCH__
     float r;
     int quadrant;
-    if (SmallAngle || math::fabs(x) < 105615.0f) {
+    if (math::fabs(x) < 105615.0f) {
         // Cody-Waite reduction with the three split pi/2 terms used by libdevice.
         quadrant = __float2int_rn(x * 0x1.45f306p-1f);
         float q = static_cast<float>(quadrant);
@@ -96,22 +96,6 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE Vec<T, 2> sincos(T x) {
         return sincos_f32(x);
     } else {
         return {{math::sin(x), math::cos(x)}};
-    }
-}
-
-template <Scalar T> JNP_HD JNP_FORCEINLINE T cos_small(T x) {
-    if constexpr (same_as<T, float>) {
-        return sincos_f32<true>(x)[1];
-    } else {
-        return math::cos(x);
-    }
-}
-
-template <Scalar T> JNP_HD JNP_FORCEINLINE T sin_small(T x) {
-    if constexpr (same_as<T, float>) {
-        return sincos_f32<true>(x)[0];
-    } else {
-        return math::sin(x);
     }
 }
 

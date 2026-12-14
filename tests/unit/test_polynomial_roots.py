@@ -6,14 +6,12 @@ import numpy as np
 import pytest
 
 from jnp_bounds import interval_arithmetic as ia
-from jnp_bounds.mixed_polynomials_arithmetic import restrict_to_line
 from jnp_bounds.polynomial_roots import (
     RootResult,
     RootStatus,
     envelope_roots,
     first_root,
     quadratic_distance_root,
-    ray_envelope_roots,
     real_roots,
     solve_3rd_order_bound,
 )
@@ -107,16 +105,6 @@ def _assert_normalization_failure(result):
 @pytest.mark.parametrize("dtype,exponent", [(jnp.float32, 80), (jnp.float64, 600)])
 def test_root_normalization_underflow(dtype, exponent):
     _assert_normalization_failure(jax.jit(real_roots)(_normalization_inputs(dtype, exponent)))
-
-
-@pytest.mark.parametrize("dtype,exponent", [(jnp.float32, 80), (jnp.float64, 600)])
-def test_ray_root_normalization_underflow(dtype, exponent, root_device):
-    coeffs = _normalization_inputs(dtype, exponent)
-    poly = MixedIntervalPolynomial(coeffs[:2], Interval(coeffs[2:], coeffs[2:]), dim=1)
-    result = jax.jit(
-        lambda p: ray_envelope_roots(p, jnp.ones(1, dtype), side=1, lower_open=False)
-    )(poly)
-    _assert_normalization_failure(result)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
@@ -437,172 +425,3 @@ def test_quadratic_distance_shared_inputs_and_scaling(dtype, root_device):
         jnp.broadcast_to(lam[:, None], (3, 5))
     )
     np.testing.assert_array_max_ulp(np.asarray(shared), np.full(5, expected, dtype=dtype), maxulp=4)
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-@pytest.mark.parametrize("representation", [Interval, MidpointRadius])
-@pytest.mark.parametrize("degree", [1, 2, 3])
-@pytest.mark.parametrize("dim", [1, 2, 3])
-def test_ray_roots(dtype, representation, degree, dim, root_device):
-    from jnp_bounds.utils.dim_degree_coefficients import dim_degree_to_exponents_cache
-
-    exponents = np.asarray(dim_degree_to_exponents_cache.static[dim, degree][0])
-    fixed = int(np.sum(exponents.sum(axis=1) < degree))
-    # Mixed signs and nontrivial cross terms, independent coefficient columns.
-    coefficients = np.arange(len(exponents) * 3).reshape(-1, 3) / 32 + 0.25
-    coefficients[0] = [-1, -2, -3]
-    lower = jnp.asarray(coefficients[fixed:], dtype)
-    poly = MixedIntervalPolynomial(
-        jnp.asarray(coefficients[:fixed], dtype),
-        ia.from_endpoints(lower, lower + dtype(0.125), like=representation),
-        dim=dim,
-    )
-    directions = jnp.asarray([[1, -0.5, 0.25], [-0.25, 1, 0], [0.5, 0.25, 1]][:dim], dtype)
-    sides = jnp.asarray([1, -1, 1])
-
-    def query(p, direction, side):
-        return ray_envelope_roots(p, direction, side=side, domain=(0.0, 20.0))
-
-    def reference(p, direction, side):
-        return envelope_roots(restrict_to_line(p, direction), side=side, domain=(0.0, 20.0))
-
-    actual = jax.jit(query)(poly, directions, sides)
-    expected = reference(poly, directions, sides)
-    np.testing.assert_array_equal(actual.status, expected.status)
-    np.testing.assert_array_equal(actual.valid, expected.valid)
-    np.testing.assert_allclose(
-        actual.roots, expected.roots, rtol=16 * np.finfo(dtype).eps, atol=0, equal_nan=True
-    )
-    # Exercise the FFI's outer vmap layout, including a direction shared across columns.
-    mapped = jax.jit(jax.vmap(lambda d: query(poly, d, sides)))(directions.T)
-    expected = jax.vmap(lambda d: reference(poly, d, sides))(directions.T)
-    np.testing.assert_array_equal(mapped.valid, expected.valid)
-    np.testing.assert_allclose(
-        mapped.roots, expected.roots, rtol=32 * np.finfo(dtype).eps, atol=0, equal_nan=True
-    )
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-@pytest.mark.parametrize("all_fixed", [False, True])
-@pytest.mark.parametrize("degree", [2, 3])
-def test_ray_root_statuses(dtype, all_fixed, degree, root_device):
-    # Repeated root, linear degeneration, zero/constant, invalid inputs, and no real roots.
-    coefficients = jnp.asarray(
-        [[1, -2, 0, 1, jnp.nan, 1, 0, -1], [-2, 1, 0, 0, 1, 0, -1, 0], [1, 0, 0, 0, 1, 1, 1, 1]],
-        dtype,
-    )
-    if degree == 3:
-        coefficients = jnp.asarray(
-            [
-                [-6, 2, 0, -8, 0, -1, 1, 1, -1, 0, 1, jnp.nan, -1],
-                [11, -3, 0, 12, -2, 0, 0, -2, 0, 0, 0, 1, 0],
-                [-6, 0, 0, -6, 1, 0, 0, 1, 1, 0, 0, 0, 0],
-                [1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1e-30],
-            ],
-            dtype,
-        )
-    split = degree + 1 if all_fixed else degree
-    poly = MixedIntervalPolynomial(
-        coefficients[:split], Interval(coefficients[split:], coefficients[split:]), dim=1
-    )
-    with pytest.raises(ValueError, match="dimension"):
-        ray_envelope_roots(
-            poly, jnp.ones(2, dtype), side=1, domain=(0.0, 2.0), lower_open=False, level=0.0
-        )
-    direction = jnp.ones(1, dtype)
-    line = restrict_to_line(poly, direction)
-    for lower_open in (False, True):
-        for side, domain in [
-            (1, (0.0, 2.0)),
-            (-1, (0.0, 0.5)),
-            (0, (0.0, 2.0)),
-            (1, (-1.0, 2.0)),
-            (1, (2.0, 1.0)),
-        ]:
-            query = dict(side=side, domain=domain, lower_open=lower_open)
-            actual = jax.jit(lambda p: ray_envelope_roots(p, direction, **query))(poly)
-            expected = envelope_roots(line, **query)
-            np.testing.assert_array_equal(actual.status, expected.status)
-            np.testing.assert_array_equal(actual.valid, expected.valid)
-            np.testing.assert_allclose(
-                actual.roots, expected.roots, rtol=8 * np.finfo(dtype).eps, atol=0, equal_nan=True
-            )
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-@pytest.mark.parametrize("representation", [Interval, MidpointRadius])
-def test_ray_cubic_deflation_and_known_roots(dtype, representation, root_device):
-    from decimal import Decimal, localcontext
-
-    leading = [1e-4, 1e-5, 1e-6] if dtype == jnp.float32 else [1e-7, 1e-9, 1e-10]
-    c = jnp.asarray([[-1.0] * 3, [0.0] * 3, [1.0] * 3, leading], dtype)
-    expected = []
-    # Exact arithmetic on the stored coefficients, using 80-digit Decimal Newton
-    # from a known simple positive root; the GPU solver deflates a distant root.
-    with localcontext() as context:
-        context.prec = 80
-        for d, e, b, a in np.asarray(c).T:
-            d, e, b, a = (Decimal(float(v)) for v in (d, e, b, a))
-            x = Decimal(1)
-            for _ in range(20):
-                x -= (((a * x + b) * x + e) * x + d) / ((3 * a * x + 2 * b) * x + e)
-            expected.append(float(x))
-    poly = MixedIntervalPolynomial(
-        c[:3], ia.from_endpoints(c[3:], c[3:], like=representation), dim=1
-    )
-    result = jax.jit(
-        lambda p: ray_envelope_roots(
-            p, jnp.ones(1, dtype), side=1, domain=(0.0, 2.0)
-        )
-    )(poly)
-    np.testing.assert_array_equal(result.status, RootStatus.OK)
-    np.testing.assert_array_equal(np.sum(result.valid, axis=0), 1)
-    np.testing.assert_array_max_ulp(
-        np.asarray(result.roots[0]), np.asarray(expected, dtype), maxulp=4
-    )
-    # Three exact, distinct positive roots. Domain endpoints must survive sorting
-    # and the open lower endpoint must exclude just its own root.
-    known = jnp.asarray([-6, 11, -6, 1], dtype)
-    poly = MixedIntervalPolynomial(
-        known[:3], ia.from_endpoints(known[3:], known[3:], like=representation), dim=1
-    )
-    for lower_open in (False, True):
-        result = jax.jit(
-            lambda p: ray_envelope_roots(
-                p,
-                jnp.ones(1, dtype),
-                side=1,
-                domain=(1.0, 3.0),
-                lower_open=lower_open,
-            )
-        )(poly)
-        expected = np.asarray([2, 3] if lower_open else [1, 2, 3], dtype)
-        np.testing.assert_array_equal(result.status, RootStatus.OK)
-        np.testing.assert_array_max_ulp(
-            np.asarray(result.roots)[np.asarray(result.valid)], expected, maxulp=4
-        )
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
-@pytest.mark.parametrize("degree", [2, 3])
-def test_ray_roots_fixed_polynomial(dtype, degree, root_device):
-    coefficients = jnp.asarray([-1.0, 0.2, -0.4, 0.3, 0.5, -0.2, 0.7, 0.1, -0.1, 0.9], dtype)
-    if degree == 3:
-        coefficients = jnp.concatenate(
-            [
-                coefficients,
-                jnp.asarray([0.1, -0.2, 0.4, 0.3, -0.5, 0.2, 0.7, 0.1, -0.3, 0.8], dtype),
-            ]
-        )
-    poly = MixedIntervalPolynomial(
-        coefficients, Interval(jnp.empty(0, dtype), jnp.empty(0, dtype)), dim=3
-    )
-
-    direction = jnp.asarray([0.7, -0.3, 0.2], dtype)
-    actual = jax.jit(lambda p: ray_envelope_roots(p, direction, side=1, level=0.125))(poly)
-    expected = envelope_roots(restrict_to_line(poly, direction), side=1, level=0.125)
-    np.testing.assert_array_equal(actual.status, expected.status)
-    np.testing.assert_array_equal(actual.valid, expected.valid)
-    np.testing.assert_allclose(
-        actual.roots, expected.roots, rtol=8 * np.finfo(dtype).eps, atol=0, equal_nan=True
-    )

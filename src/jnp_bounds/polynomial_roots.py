@@ -285,25 +285,3 @@ def quadratic_distance_root(
     return roots.quadratic_distance_root(
         constant, projected_gradient, eigenvalues, error_radius, steps=steps
     )
-
-
-def ray_envelope_roots(
-    poly: MixedIntervalPolynomial,
-    direction: jnp.ndarray,
-    *,
-    side: jnp.ndarray,
-    domain: tuple = (0.0, jnp.inf),
-    lower_open: bool = True,
-    level: jnp.ndarray = 0.0,
-) -> RootResult:
-    """Find envelope root candidates after restricting to z=t*direction.
-
-    Degree 1, 2, and 3 monomial polynomials use one native launch.
-    Domain parameters broadcast over the coefficient data shape. Direction
-    uses [D] or [D, *data_shape].
-    """
-    from jnp_bounds.runtime import roots
-
-    return roots.ray_envelope_roots(
-        poly, direction, side=side, domain=domain, lower_open=lower_open, level=level
-    )

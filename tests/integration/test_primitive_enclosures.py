@@ -645,8 +645,8 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, storage, supplied
         lows, highs, truths = [], [], []
         with mp.workdps(140):
             for direction in directions:
-                # Signed rays only fit the symmetric box; asymmetric boxes retain
-                # the positive ray. All terms (including mixed ones) participate.
+                # Mixed-sign diagonals stay inside the box for the full grid
+                # only when the box is symmetric.
                 if np.any(direction < 0) and zl != -zh:
                     continue
                 linear_weights = np.prod(direction ** exponents[1 : dim + 1], axis=1)
@@ -717,7 +717,7 @@ def test_quadratic_composition_quotient(primitive, dtype, dim, storage, supplied
                     highs,
                     truths,
                     msg=f"{provider_case} quotient dim={dim} {dtype} Z=({zl},{zh}); "
-                    f"index=(ray*states+state)*{2 * _COMPOSITION['samples']}+a_endpoint*{_COMPOSITION['samples']}+z_index",
+                    f"index=(direction*states+state)*{2 * _COMPOSITION['samples']}+a_endpoint*{_COMPOSITION['samples']}+z_index",
                 )
             except AssertionError as exc:
                 failures.append(str(exc))

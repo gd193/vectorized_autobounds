@@ -1,8 +1,8 @@
 # Intent and architecture
 
 `vectorized_autobounds` (`jnp_bounds`) computes Taylor polynomial enclosures and interval-aware roots
-for massively batched queries, including neural networks, implicit surfaces, and ray and distance
-queries. The native implementation uses one set of freestanding C++23 kernel headers for CPU and
+for massively batched queries, including neural networks, implicit surfaces, and distance queries.
+The native implementation uses one set of freestanding C++23 kernel headers for CPU and
 CUDA and binds the resulting kernels directly through typed XLA FFI.
 
 ## Tracing, specialization, and execution

@@ -24,12 +24,8 @@ from jnp_bounds.compiler.dot_boundary import (
     registered_dot_boundaries,
 )
 from jnp_bounds.polynomial_layout import quadratic_layout
-from jnp_bounds.polynomial_roots import RootStatus
 from jnp_bounds.primitives import bindings, registry
-from jnp_bounds.primitives.composition import working_coefficient_layout
 from jnp_bounds.runtime import KernelSpec, assert_fp32_clean, audit_ptx, compile_cuda_ptx, ffi
-from jnp_bounds.runtime.compose import compose_enclosure
-from jnp_bounds.runtime.roots import fused_compose_ray_roots, ray_envelope_roots
 from jnp_bounds.types import Interval, MidpointRadius, MixedIntervalPolynomial
 from tests._containment import ContainmentCheck
 from tests._polynomial_references import exact_range
@@ -398,133 +394,6 @@ def test_prepared_residual_mlp_equivalence_and_containment(
         check.finish()
 
 
-def _ray_inputs(dim, degree, dtype, codec):
-    fixed, top = working_coefficient_layout(dim, degree)
-    center = jnp.asarray([0.25, 0.375, 0.5], dtype=dtype)
-    real = jnp.zeros((fixed, center.size), dtype=dtype).at[0].set(center)
-    real = real.at[1 : dim + 1].set(0.5)
-    lower = jnp.full((top, center.size), -1 / 64, dtype=dtype)
-    upper = jnp.full((top, center.size), 1 / 32, dtype=dtype)
-    poly = MixedIntervalPolynomial(real, ia.from_endpoints(lower, upper, like=codec), dim=dim)
-    half = jnp.full((dim,), 0.5, dtype=dtype)
-    box = ia.from_endpoints(-half, half, like=codec)
-    direction = jnp.asarray([1.0, -0.25, 0.125][:dim], dtype=dtype)
-    return poly, box, direction
-
-
-_TERMINAL_ROOT_PRIMITIVES = (
-    ("softplus", None, jax.nn.softplus),
-    ("exp", None, jnp.exp),
-    ("tanh", None, jnp.tanh),
-    ("swish", "swish/sharp", jax.nn.swish),
-)
-
-_TERMINAL_ROOT_CASES = (
-    # Full primitive x dtype x codec matrix across (1,2), (1,3), (3,2) + targeted (3,3) witnesses
-    # so cold NVRTC/Clang compilation stays practical while covering every axis.
-    *(
-        pytest.param(
-            prim, prov, fwd, dtype, codec, dim, deg, bias, rng, open_lo,
-            id=f"{prim}-{dtype.__name__}-{'ep' if codec is Interval else 'mr'}-d{dim}g{deg}",
-        )
-        for (dim, deg, bias, rng, open_lo) in (
-            (1, 2, False, False, False),
-            (1, 3, True, False, True),
-            (3, 2, False, True, True),
-        )
-        for i, (prim, prov, fwd) in enumerate(_TERMINAL_ROOT_PRIMITIVES)
-        for dtype, codec in (
-            (_DTYPES[i % 2], Interval),
-            (_DTYPES[(i + 1) % 2], MidpointRadius),
-        )
-    ),
-    pytest.param(
-        "softplus", None, jax.nn.softplus, np.float32, Interval, 3, 3, True, True, False,
-        id="softplus-float32-ep-d3g3",
-    ),
-    pytest.param(
-        "exp", None, jnp.exp, np.float64, MidpointRadius, 3, 3, True, True, False,
-        id="exp-float64-mr-d3g3",
-    ),
-)
-
-
-@pytest.mark.parametrize("backend", _BACKENDS)
-@pytest.mark.parametrize(
-    "primitive, provider, forward, dtype, codec, dim, degree, has_bias, has_range, lower_open",
-    _TERMINAL_ROOT_CASES,
-)
-def test_terminal_compose_roots_match_unfused_exactly(
-    backend,
-    primitive,
-    provider,
-    forward,
-    dtype,
-    codec,
-    dim,
-    degree,
-    has_bias,
-    has_range,
-    lower_open,
-    monkeypatch,
-) -> None:
-    with jax.enable_x64(True), jax.default_device(_device(backend)):
-        poly, box, direction = _ray_inputs(dim, degree, dtype, codec)
-        bias = jnp.asarray(0.0625, dtype=dtype) if has_bias else None
-        supplied_range = (
-            ia.from_endpoints(
-                jnp.asarray(-0.1875, dtype=dtype), jnp.asarray(0.9375, dtype=dtype), like=codec
-            )
-            if has_range
-            else None
-        )
-        composed, _ = compose_enclosure(
-            primitive, poly, box, supplied_range, degree=degree, provider=provider, bias=bias
-        )
-        assert isinstance(composed, MixedIntervalPolynomial)
-        level = forward(poly.real_coeffs[0] + (0 if bias is None else bias) + 0.125)
-        level = level.at[-1].set(composed.real_coeffs[0, -1])
-        opts = dict(
-            side=jnp.asarray([-1, 1, 1], dtype=jnp.int32),
-            domain=(0.0, 0.5),
-            lower_open=lower_open,
-            level=level,
-        )
-        expected = ray_envelope_roots(composed, direction, **opts)
-        calls = _record_launches(monkeypatch, execute=True)
-        actual = fused_compose_ray_roots(
-            primitive,
-            poly,
-            box,
-            direction,
-            degree=degree,
-            provider=provider,
-            bias=bias,
-            supplied_range=supplied_range,
-            **opts,
-        )
-        (kernel,) = calls
-        assert "ray_envelope_roots" in kernel.source
-        for field in ("roots", "valid", "status"):
-            np.testing.assert_array_equal(getattr(actual, field), getattr(expected, field))
-        assert np.all(np.asarray(actual.status) == RootStatus.OK)
-        assert np.all(np.any(np.asarray(actual.valid)[:, :2], axis=0))
-        assert bool(np.any(np.asarray(actual.roots)[:, -1] == 0)) == (not lower_open)
-
-
-@pytest.mark.parametrize("backend", _BACKENDS)
-@pytest.mark.parametrize(("side", "domain"), ((0, (0.0, 0.5)), (1, (-0.125, 0.5))))
-def test_terminal_compose_roots_reports_invalid_input(backend, side, domain) -> None:
-    with jax.default_device(_device(backend)):
-        poly, box, direction = _ray_inputs(1, 2, np.float32, Interval)
-        actual = fused_compose_ray_roots(
-            "softplus", poly, box, direction, side=side, domain=domain, degree=2, level=0.875
-        )
-    assert np.all(np.asarray(actual.status) == RootStatus.INVALID_INPUT)
-    assert not np.any(np.asarray(actual.valid))
-    assert np.all(np.isnan(np.asarray(actual.roots)))
-
-
 @pytest.mark.parametrize("codec", _CODECS)
 def test_dot_boundary_registered_codec_uses_a_freestanding_header(codec) -> None:
     spec = get_dot_boundary(codec)
@@ -629,17 +498,4 @@ def test_register_cluster_fp32_ptx(cpu_device, monkeypatch, case, dim, represent
         spec = get_dot_boundary(codec)
         assert spec.cpp_codec in kernel.source
         assert "::store_prepared(" in kernel.source
-    _audit_fp32(kernel)
-
-
-@pytest.mark.parametrize(
-    ("primitive", "dim", "degree"),
-    (("softplus", 3, 2), ("softplus", 1, 3), ("exp", 3, 2)),
-)
-def test_terminal_compose_roots_fp32_ptx(cpu_device, monkeypatch, primitive, dim, degree) -> None:
-    poly, box, direction = _ray_inputs(dim, degree, np.float32, Interval)
-    calls = _record_launches(monkeypatch)
-    fused_compose_ray_roots(primitive, poly, box, direction, side=1, degree=degree, level=0.875)
-    (kernel,) = calls
-    assert "ray_envelope_roots" in kernel.source
     _audit_fp32(kernel)
