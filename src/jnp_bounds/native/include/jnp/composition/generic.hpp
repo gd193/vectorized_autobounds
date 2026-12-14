@@ -6,10 +6,10 @@
 namespace jnp::algo {
 
 struct Generic {
-    template <class Prim, Scalar T, int Dim, int Deg>
+    template <class Prim, Scalar T, int Dim, int Deg, Form F>
         requires concepts::Primitive<Prim, Deg> && same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, Deg>
-    compose(const Enclosure<T, Dim, Deg> &P, const Box<T, Dim> &X, Interval<T> Y) {
+    compose(const Enclosure<T, Dim, Deg, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);
         const auto jet = Prim::template native_jet<Deg>(p.r[0]);
         const auto curve = Prim::template top_coeff<Deg>(p.r[0], p.U);
@@ -17,7 +17,7 @@ struct Generic {
 
         auto delta = P;
         delta.fixed[0] = T(0);
-        auto power = delta;
+        Enclosure<T, Dim, Deg> power = delta;
         const auto accumulate = [&]<usize K>() {
             auto factor = curve;
             if constexpr (K < Deg - 1) {

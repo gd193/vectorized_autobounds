@@ -4,9 +4,13 @@
 
 namespace jnp::comp::detail {
 
-template <auto Point, auto Product, auto Add, Scalar T, int Dim>
+template <Form F, auto Point, auto Product, auto Add, Scalar T, int Dim, class Slope>
 JNP_HD JNP_FORCEINLINE Vec<Interval<T>, MonomialBasis<Dim, 2>::n_top>
-path_coefficients(const Prepared<T, Dim, 2> &p, Interval<T> curve, Interval<T> secant) {
+path_coefficients(const Prepared<T, Dim, 2> &p, Interval<T> curve, Slope slope) {
+    Interval<T> secant{};
+    if constexpr (F == Form::Taylor) {
+        secant = slope(p);
+    }
     static constexpr QuadraticLayout<Dim> layout{};
     Vec<Interval<T>, MonomialBasis<Dim, 2>::n_top> result{};
     Interval<T> first{};
@@ -20,7 +24,10 @@ path_coefficients(const Prepared<T, Dim, 2> &p, Interval<T> curve, Interval<T> s
         if constexpr (i != j) {
             term = Point(term, T(2));
         }
-        result[K] = Add(term, Product(secant, p.a[K]));
+        if constexpr (F == Form::Taylor) {
+            term = Add(term, Product(secant, p.a[K]));
+        }
+        result[K] = term;
     };
     [&]<usize... K>(index_sequence<K...>) {
         (coefficient.template operator()<K>(), ...);
@@ -28,7 +35,7 @@ path_coefficients(const Prepared<T, Dim, 2> &p, Interval<T> curve, Interval<T> s
     return result;
 }
 
-template <class Prim, Scalar T, int Dim>
+template <class Prim, Form F, Scalar T, int Dim>
 JNP_HD JNP_FORCEINLINE void monotone_finish(const Prepared<T, Dim, 2> &p, T slope,
                                             Enclosure<T, Dim, 2> &out) {
     using I = Interval<T>;
@@ -59,11 +66,13 @@ JNP_HD JNP_FORCEINLINE void monotone_finish(const Prepared<T, Dim, 2> &p, T slop
         [&]<usize... K>(index_sequence<K...>) {
             ((out.top[K] = I::nan()), ...);
         }(make_index_sequence<MonomialBasis<Dim, 2>::n_top>{});
-    } else if (zero_gradient) {
-        const auto center_slope = Prim::template top_coeff<1>(p.r[0], admitted);
-        [&]<usize... K>(index_sequence<K...>) {
-            ((out.top[K] = interval::normal::mul(center_slope, p.a[K])), ...);
-        }(make_index_sequence<MonomialBasis<Dim, 2>::n_top>{});
+    } else if constexpr (F == Form::Taylor) {
+        if (zero_gradient) {
+            const auto center_slope = Prim::template top_coeff<1>(p.r[0], admitted);
+            [&]<usize... K>(index_sequence<K...>) {
+                ((out.top[K] = interval::normal::mul(center_slope, p.a[K])), ...);
+            }(make_index_sequence<MonomialBasis<Dim, 2>::n_top>{});
+        }
     }
 }
 
@@ -72,70 +81,88 @@ JNP_HD JNP_FORCEINLINE void monotone_finish(const Prepared<T, Dim, 2> &p, T slop
 namespace jnp::algo {
 
 struct Path {
-    template <class Prim, Scalar T, int Dim>
+    template <class Prim, Scalar T, int Dim, Form F>
         requires concepts::PathPrimitive<Prim> && same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
-    compose(const Enclosure<T, Dim, 2> &P, const Box<T, Dim> &X, Interval<T> Y) {
+    compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);
-        const auto curve = Prim::template top_coeff<2>(p.r[0], comp::include_center(p.r[0], p.V));
-        const auto jet = Prim::template native_jet<2>(p.r[0]);
-        const auto secant = Prim::path_slope(p.V, p.U);
-        const auto top = comp::detail::path_coefficients<interval::mul_point<T>, interval::mul<T>,
-                                                         interval::add<T>>(p, curve, secant);
-        const Enclosure<T, Dim, 2> out{comp::assemble_fixed<T, Dim>(p.r, jet), top};
+        const auto curvature = [&] {
+            return Prim::template top_coeff<2>(p.r[0], comp::include_center(p.r[0], p.V));
+        };
+        const auto top = [&](Interval<T> q) {
+            return comp::detail::path_coefficients<F, interval::mul_point<T>, interval::mul<T>,
+                                                   interval::add<T>>(
+                p, q, [](const auto &parts) { return Prim::path_slope(parts.V, parts.U); });
+        };
+        // Keep the fixed rows out of the Taylor secant's live set. For the
+        // shorter affine path, finish them before evaluating curvature.
+        Enclosure<T, Dim, 2> out{};
+        if constexpr (F == Form::Affine) {
+            out.fixed = comp::assemble_fixed<T, Dim>(p.r, Prim::template native_jet<2>(p.r[0]));
+            out.top = top(curvature());
+        } else {
+            const auto q = curvature();
+            const auto jet = Prim::template native_jet<2>(p.r[0]);
+            out.top = top(q);
+            out.fixed = comp::assemble_fixed<T, Dim>(p.r, jet);
+        }
         return {out, comp::output_range<Prim>(out, X, p.U)};
     }
 };
 
 struct MonotonePath {
-    template <class Prim, Scalar T, int Dim>
+    template <class Prim, Scalar T, int Dim, Form F>
         requires concepts::MonotonePathPrimitive<Prim> && same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
-    compose(const Enclosure<T, Dim, 2> &P, const Box<T, Dim> &X, Interval<T> Y) {
+    compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);
         const auto curve = Prim::template top_coeff<2>(p.r[0], comp::include_center(p.r[0], p.V));
         const auto jet = Prim::template native_jet<2>(p.r[0]);
-        const auto left = Prim::template ratio<1>(p.V.lo, p.U.lo);
-        const auto right = Prim::template ratio<1>(p.V.hi, p.U.hi);
-        constexpr bool increasing = Prim::secant_is_increasing;
-        const Interval<T> secant{increasing ? left.lo : right.lo, increasing ? right.hi : left.hi};
         const auto top =
-            comp::detail::path_coefficients<interval::normal::mul_point<T>,
+            comp::detail::path_coefficients<F, interval::normal::mul_point<T>,
                                             interval::normal::mul<T>, interval::normal::add<T>>(
-                p, curve, secant);
+                p, curve, [](const auto &parts) {
+                    const auto left = Prim::template ratio<1>(parts.V.lo, parts.U.lo);
+                    const auto right = Prim::template ratio<1>(parts.V.hi, parts.U.hi);
+                    constexpr bool increasing = Prim::secant_is_increasing;
+                    return Interval<T>{increasing ? left.lo : right.lo,
+                                       increasing ? right.hi : left.hi};
+                });
         Enclosure<T, Dim, 2> out{comp::assemble_fixed<T, Dim>(p.r, jet), top};
-        comp::detail::monotone_finish<Prim>(p, jet.coeffs[1], out);
+        comp::detail::monotone_finish<Prim, F>(p, jet.coeffs[1], out);
         return {out, comp::output_range<Prim>(out, X, p.U)};
     }
 };
 
 struct PathConvex {
-    template <class Prim, Scalar T, int Dim>
+    template <class Prim, Scalar T, int Dim, Form F>
         requires(Dim == 2 || Dim == 3) && concepts::ConvexPathPrimitive<Prim, Dim> &&
                 same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
-    compose(const Enclosure<T, Dim, 2> &P, const Box<T, Dim> &X, Interval<T> Y) {
+    compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);
         const auto elemental =
             Prim::template top_coeff<2>(p.r[0], comp::include_center(p.r[0], p.V));
         const auto curve = Prim::path_convex_curve(elemental);
         const auto jet = Prim::template native_jet<2>(p.r[0]);
-        const auto secant = Prim::path_slope(p.V, p.U);
-        const auto base = comp::detail::path_coefficients<interval::mul_point<T>, interval::nonneg_mul<T>,
-                                                          interval::add<T>>(p, curve, secant);
-        const auto candidate = Prim::template convex_candidate<Dim>(p.a, base, jet.coeffs[1]);
-        const auto top =
-            comp::select_narrower<T, Dim, 2>(base, candidate, comp::extents<T, Dim, 2>(X));
+        auto top = comp::detail::path_coefficients<F, interval::mul_point<T>,
+                                                   interval::nonneg_mul<T>, interval::add<T>>(
+            p, curve, [](const auto &parts) { return Prim::path_slope(parts.V, parts.U); });
+        // With no inherited quadratic the zero anchor can only widen the result.
+        if constexpr (F == Form::Taylor) {
+            const auto candidate = Prim::template convex_candidate<Dim>(p.a, top, jet.coeffs[1]);
+            top = comp::select_narrower<T, Dim, 2>(top, candidate, comp::extents<T, Dim, 2>(X));
+        }
         const Enclosure<T, Dim, 2> out{comp::assemble_fixed<T, Dim>(p.r, jet), top};
         return {out, comp::output_range<Prim>(out, X, p.U)};
     }
 };
 
 struct Cubic {
-    template <class Prim, Scalar T>
+    template <class Prim, Scalar T, Form F>
         requires concepts::Primitive<Prim, 3> && same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, 1, 3>
-    compose(const Enclosure<T, 1, 3> &P, const Box<T, 1> &X, Interval<T> Y) {
+    compose(const Enclosure<T, 1, 3, F> &P, const Box<T, 1> &X, Interval<T> Y) {
         using I = Interval<T>;
         const auto p = comp::prepare_parts(P, X, Y);
         const auto curve = Prim::template top_coeff<3>(p.r[0], comp::include_center(p.r[0], p.U));

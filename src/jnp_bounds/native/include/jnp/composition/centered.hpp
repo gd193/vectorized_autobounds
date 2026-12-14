@@ -61,9 +61,8 @@ centered_transfer(const Prepared<T, Dim, 2> &p, Interval<T> curve, T native_slop
 namespace detail {
 
 template <class Prim, Scalar T, int Dim>
-JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, 2> centered_enclosure(const Prepared<T, Dim, 2> &p,
-                                                                Interval<T> curve,
-                                                                const Jet<T, 2> &jet) {
+JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, 2>
+centered_enclosure(const Prepared<T, Dim, 2> &p, Interval<T> curve, const Jet<T, 2> &jet) {
     const auto fixed = assemble_fixed<T, Dim>(p.r, jet);
     return {fixed, Prim::template centered_top<Dim>(p, curve, jet.coeffs[1], fixed)};
 }
@@ -75,10 +74,10 @@ JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, 2> centered_enclosure(const Prepared<T,
 namespace jnp::algo {
 
 struct Centered {
-    template <class Prim, Scalar T, int Dim>
+    template <class Prim, Scalar T, int Dim, Form F>
         requires concepts::Primitive<Prim, 2> && same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
-    compose(const Enclosure<T, Dim, 2> &P, const Box<T, Dim> &X, Interval<T> Y) {
+    compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);
         const auto curve = Prim::template top_coeff<2>(p.r[0], comp::include_center(p.r[0], p.U));
         const auto jet = Prim::template native_jet<2>(p.r[0]);
@@ -88,23 +87,24 @@ struct Centered {
 };
 
 struct LogPath {
-    template <class Prim, Scalar T, int Dim>
+    template <class Prim, Scalar T, int Dim, Form F>
         requires concepts::MonotonePathPrimitive<Prim> && same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
-    compose(const Enclosure<T, Dim, 2> &P, const Box<T, Dim> &X, Interval<T> Y) {
+    compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);
         const auto curve_v = Prim::template top_coeff<2>(p.r[0], comp::include_center(p.r[0], p.V));
         const auto curve_u = Prim::template top_coeff<2>(p.r[0], comp::include_center(p.r[0], p.U));
         const auto jet = Prim::template native_jet<2>(p.r[0]);
-        const auto left = Prim::template ratio<1>(p.V.lo, p.U.lo);
-        const auto right = Prim::template ratio<1>(p.V.hi, p.U.hi);
-        const auto secant = rules::endpoint_rule(left, right, Prim::secant_is_increasing);
         const auto base =
-            comp::detail::path_coefficients<interval::normal::mul_point<T>,
+            comp::detail::path_coefficients<F, interval::normal::mul_point<T>,
                                             interval::normal::mul<T>, interval::normal::add<T>>(
-                p, curve_v, secant);
+                p, curve_v, [](const auto &parts) {
+                    const auto left = Prim::template ratio<1>(parts.V.lo, parts.U.lo);
+                    const auto right = Prim::template ratio<1>(parts.V.hi, parts.U.hi);
+                    return rules::endpoint_rule(left, right, Prim::secant_is_increasing);
+                });
         Enclosure<T, Dim, 2> out{comp::assemble_fixed<T, Dim>(p.r, jet), base};
-        comp::detail::monotone_finish<Prim>(p, jet.coeffs[1], out);
+        comp::detail::monotone_finish<Prim, F>(p, jet.coeffs[1], out);
         const auto centered =
             Prim::template centered_top<Dim>(p, curve_u, jet.coeffs[1], out.fixed);
         out.top = comp::select_narrower<T, Dim, 2>(out.top, centered, comp::extents<T, Dim, 2>(X));
@@ -113,10 +113,10 @@ struct LogPath {
 };
 
 struct Reciprocal {
-    template <class Prim, Scalar T, int Dim>
+    template <class Prim, Scalar T, int Dim, Form F>
         requires concepts::Primitive<Prim, 2> && same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
-    compose(const Enclosure<T, Dim, 2> &P, const Box<T, Dim> &X, Interval<T> Y) {
+    compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
         using I = Interval<T>;
         namespace normal = interval::normal;
         const auto p = comp::prepare_parts(P, X, Y);
@@ -124,15 +124,15 @@ struct Reciprocal {
         const auto jet = Prim::template native_jet<2>(c);
         Enclosure<T, Dim, 2> out{comp::assemble_fixed<T, Dim>(p.r, jet), {}};
         const bool same_sign = (c > T(0) && p.U.lo > T(0)) || (c < T(0) && p.U.hi < T(0));
-        const bool good = Prim::template reciprocal_valid<Dim>(p, jet.coeffs[1], out.fixed) &&
-                          same_sign;
+        const bool good =
+            Prim::template reciprocal_valid<Dim>(p, jet.coeffs[1], out.fixed) && same_sign;
         if (good) {
             const auto inv_c = normal::reciprocal(I::point(c));
             const auto inv_u = normal::reciprocal(p.U);
             bool zero_gradient = true;
             [&]<usize... Axes>(index_sequence<Axes...>) {
-                ((zero_gradient = zero_gradient && p.r[comp::detail::gradient_row<Dim, Axes>()] ==
-                                                      T(0)),
+                ((zero_gradient =
+                      zero_gradient && p.r[comp::detail::gradient_row<Dim, Axes>()] == T(0)),
                  ...);
             }(make_index_sequence<Dim>{});
             const auto linear_minus_c = zero_gradient ? I{} : normal::add(p.offset, I::point(-c));
@@ -170,10 +170,10 @@ struct Reciprocal {
 };
 
 struct PositivePower {
-    template <class Prim, Scalar T, int Dim>
+    template <class Prim, Scalar T, int Dim, Form F>
         requires concepts::Primitive<Prim, 2> && same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
-    compose(const Enclosure<T, Dim, 2> &P, const Box<T, Dim> &X, Interval<T> Y) {
+    compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);
         const auto curve = Prim::template top_coeff<2>(p.r[0], comp::include_center(p.r[0], p.U));
         const auto jet = Prim::template native_jet<2>(p.r[0]);

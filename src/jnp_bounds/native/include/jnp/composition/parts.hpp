@@ -10,13 +10,20 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE Interval<T> include_center(T c, Inter
     return interval::hull(Interval<T>::point(c), dom);
 }
 
-template <Scalar T, int Dim, int Deg>
-JNP_HD JNP_FORCEINLINE Prepared<T, Dim, Deg> prepare_parts(const Enclosure<T, Dim, Deg> &P,
+template <Scalar T, int Dim, int Deg, Form F>
+JNP_HD JNP_FORCEINLINE Prepared<T, Dim, Deg> prepare_parts(const Enclosure<T, Dim, Deg, F> &P,
                                                            const Box<T, Dim> &X, Interval<T> Y) {
     static_assert(Deg >= 1);
-    const auto offset = detail::linear_offset(P.fixed, X);
-    const auto linear = interval::add(Interval<T>::point(P.fixed[0]), offset);
-    const auto natural = enclosure_range(P, X);
+    const Enclosure<T, Dim, Deg> &coeffs = P;
+    const auto offset = detail::linear_offset(coeffs.fixed, X);
+    const auto linear = interval::add(Interval<T>::point(coeffs.fixed[0]), offset);
+    const auto natural = [&] {
+        if constexpr (F == Form::Affine && Deg >= 2) {
+            return linear;
+        } else {
+            return enclosure_range(coeffs, X);
+        }
+    }();
     auto admitted = natural;
     auto restriction = Interval<T>::unconstrained();
     if (!Y.is_unconstrained()) {
@@ -24,7 +31,7 @@ JNP_HD JNP_FORCEINLINE Prepared<T, Dim, Deg> prepare_parts(const Enclosure<T, Di
         restriction = {admitted.lo <= natural.lo ? -pos_inf<T>() : admitted.lo,
                        admitted.hi >= natural.hi ? pos_inf<T>() : admitted.hi};
     }
-    return {P.fixed, P.top, X, offset, linear, admitted, restriction};
+    return {coeffs.fixed, coeffs.top, X, offset, linear, admitted, restriction};
 }
 
 template <Scalar T, int Dim, int Deg>

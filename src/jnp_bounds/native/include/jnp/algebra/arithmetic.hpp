@@ -4,52 +4,60 @@
 
 namespace jnp::algebra {
 
-template <Scalar T, int Dim, int Deg>
-JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> add(const Enclosure<T, Dim, Deg> &a,
-                                                  const Enclosure<T, Dim, Deg> &b) {
-    Enclosure<T, Dim, Deg> result{};
+// Arithmetic on degree-one slopes needs outward interval rounding. For higher
+// orders the linear rows stay fixed until a product or composition introduces curvature.
+template <int Deg, Form... Forms>
+inline constexpr Form linear_result =
+    Deg > 1 && ((Forms == Form::Affine) && ...) ? Form::Affine : Form::Taylor;
+
+namespace detail {
+
+template <Scalar T, int Dim, int Deg, Form A, Form B, class Fixed, class Top>
+JNP_HD JNP_FORCEINLINE auto combine(const Enclosure<T, Dim, Deg, A> &lhs,
+                                    const Enclosure<T, Dim, Deg, B> &rhs, Fixed fixed, Top top) {
+    using Result = Enclosure<T, Dim, Deg, linear_result<Deg, A, B>>;
+    const Result &a = lhs;
+    const Result &b = rhs;
+    Result result{};
     [&]<usize... I>(index_sequence<I...>) {
-        ((result.fixed[I] = a.fixed[I] + b.fixed[I]), ...);
-    }(make_index_sequence<Enclosure<T, Dim, Deg>::n_fixed>{});
-    [&]<usize... I>(index_sequence<I...>) {
-        ((result.top[I] = interval::add(a.top[I], b.top[I])), ...);
-    }(make_index_sequence<Enclosure<T, Dim, Deg>::n_top>{});
+        ((result.fixed[I] = fixed(a.fixed[I], b.fixed[I])), ...);
+    }(make_index_sequence<Result::n_fixed>{});
+    if constexpr (requires { result.top; }) {
+        [&]<usize... I>(index_sequence<I...>) {
+            ((result.top[I] = top(a.top[I], b.top[I])), ...);
+        }(make_index_sequence<Result::n_top>{});
+    }
     return result;
 }
 
-template <Scalar T, int Dim, int Deg>
-JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> sub(const Enclosure<T, Dim, Deg> &a,
-                                                  const Enclosure<T, Dim, Deg> &b) {
-    Enclosure<T, Dim, Deg> result{};
-    [&]<usize... I>(index_sequence<I...>) {
-        ((result.fixed[I] = a.fixed[I] - b.fixed[I]), ...);
-    }(make_index_sequence<Enclosure<T, Dim, Deg>::n_fixed>{});
-    [&]<usize... I>(index_sequence<I...>) {
-        ((result.top[I] = interval::sub(a.top[I], b.top[I])), ...);
-    }(make_index_sequence<Enclosure<T, Dim, Deg>::n_top>{});
-    return result;
+} // namespace detail
+
+template <Scalar T, int Dim, int Deg, Form A, Form B>
+JNP_HD JNP_FORCEINLINE auto add(const Enclosure<T, Dim, Deg, A> &a,
+                                const Enclosure<T, Dim, Deg, B> &b) {
+    return detail::combine(a, b, [](T x, T y) { return x + y; }, interval::add<T>);
 }
 
-template <Scalar T, int Dim, int Deg>
-JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> scale(const Enclosure<T, Dim, Deg> &a, T factor) {
-    Enclosure<T, Dim, Deg> result{};
+template <Scalar T, int Dim, int Deg, Form A, Form B>
+JNP_HD JNP_FORCEINLINE auto sub(const Enclosure<T, Dim, Deg, A> &a,
+                                const Enclosure<T, Dim, Deg, B> &b) {
+    return detail::combine(a, b, [](T x, T y) { return x - y; }, interval::sub<T>);
+}
+
+template <Scalar T, int Dim, int Deg, Form F>
+JNP_HD JNP_FORCEINLINE auto scale(const Enclosure<T, Dim, Deg, F> &input, T factor) {
+    using Result = Enclosure<T, Dim, Deg, linear_result<Deg, F>>;
+    const Result &a = input;
+    Result result{};
     [&]<usize... I>(index_sequence<I...>) {
         ((result.fixed[I] = a.fixed[I] * factor), ...);
-    }(make_index_sequence<Enclosure<T, Dim, Deg>::n_fixed>{});
-    [&]<usize... I>(index_sequence<I...>) {
-        ((result.top[I] = interval::mul_point(a.top[I], factor)), ...);
-    }(make_index_sequence<Enclosure<T, Dim, Deg>::n_top>{});
-    return result;
-}
-
-template <Scalar T, int Dim, int Deg>
-JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> add_bias(Enclosure<T, Dim, Deg> a, T bias) {
-    if constexpr (Deg == 0) {
-        a.top[0] = interval::add(a.top[0], Interval<T>::point(bias));
-    } else {
-        a.fixed[0] += bias;
+    }(make_index_sequence<Result::n_fixed>{});
+    if constexpr (requires { result.top; }) {
+        [&]<usize... I>(index_sequence<I...>) {
+            ((result.top[I] = interval::mul_point(a.top[I], factor)), ...);
+        }(make_index_sequence<Result::n_top>{});
     }
-    return a;
+    return result;
 }
 
 namespace detail {
@@ -185,10 +193,12 @@ template <int Dim, int Deg> struct ProductPlan {
 
 } // namespace detail
 
-template <Scalar T, int Dim, int Deg>
-JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> reduced_product(const Enclosure<T, Dim, Deg> &a,
-                                                              const Enclosure<T, Dim, Deg> &b,
+template <Scalar T, int Dim, int Deg, Form A, Form B>
+JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> reduced_product(const Enclosure<T, Dim, Deg, A> &lhs,
+                                                              const Enclosure<T, Dim, Deg, B> &rhs,
                                                               const Box<T, Dim> &X) {
+    const Enclosure<T, Dim, Deg> &a = lhs;
+    const Enclosure<T, Dim, Deg> &b = rhs;
     using Product = detail::ProductPlan<Dim, Deg>;
     using Reduction = typename Product::Reduction;
     Vec<Interval<T>, Product::table.n_factors> factors{};
@@ -197,10 +207,6 @@ JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> reduced_product(const Enclosure<T,
     }(make_index_sequence<Product::table.n_factors>{});
 
     Enclosure<T, Dim, Deg> result{};
-    [&]<usize... I>(index_sequence<I...>) {
-        ((result.fixed[I] = Product::template product_coefficient<I>(a, b)), ...);
-    }(make_index_sequence<Reduction::dst_fixed>{});
-
     const auto accumulate = [&]<usize I>() {
         constexpr auto row = Reduction::plan.rows[I];
         constexpr int factor = Product::table.factors[I];
@@ -213,6 +219,11 @@ JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> reduced_product(const Enclosure<T,
     [&]<usize... I>(index_sequence<I...>) {
         (accumulate.template operator()<I>(), ...);
     }(make_index_sequence<Reduction::n_rows>{});
+    // Finish fixed rows last to shorten their live range across degree reduction.
+    [&]<usize... I>(index_sequence<I...>) {
+        ((result.fixed[I] = Product::template product_coefficient<I>(a, b)), ...);
+    }(make_index_sequence<Reduction::dst_fixed>{});
+
     return result;
 }
 

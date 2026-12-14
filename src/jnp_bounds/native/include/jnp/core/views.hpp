@@ -21,7 +21,7 @@ JNP_HD JNP_FORCEINLINE i64 remap_col(i64 tid, const i64 *strides, const i64 *siz
 
 template <Scalar T, int Dim, int Deg>
 JNP_HD JNP_FORCEINLINE void store_fixed(T *JNP_RESTRICT real, i64 batch, i64 col,
-                                       const Enclosure<T, Dim, Deg> &enc) {
+                                        const Enclosure<T, Dim, Deg> &enc) {
     for (int row = 0; row < Enclosure<T, Dim, Deg>::n_fixed; ++row) {
         real[row * batch + col] = enc.fixed[row];
     }
@@ -41,9 +41,13 @@ struct CoeffReader {
     static_assert(StoredIntv == 0 || StoredIntv == Basis::n_top);
     static_assert(StoredFixed > 0 && StoredFixed <= Basis::n_total);
 
-    JNP_HD JNP_FORCEINLINE Enclosure<T, Dim, Deg> load(i64 col) const {
-        Enclosure<T, Dim, Deg> out{};
-        constexpr int fixed = StoredFixed < Basis::n_fixed ? StoredFixed : Basis::n_fixed;
+    static constexpr Form form =
+        StoredIntv == 0 && StoredFixed <= Dim + 1 ? Form::Affine : Form::Taylor;
+    using Input = Enclosure<T, Dim, Deg, form>;
+
+    JNP_HD JNP_FORCEINLINE Input load(i64 col) const {
+        Input out{};
+        constexpr int fixed = StoredFixed < Input::n_fixed ? StoredFixed : Input::n_fixed;
         for (int row = 0; row < fixed; ++row) {
             out.fixed[row] = real[row * batch + col];
         }
@@ -52,7 +56,7 @@ struct CoeffReader {
                 const i64 idx = row * batch + col;
                 out.top[row] = Codec::unpack(a[idx], b[idx]);
             }
-        } else if constexpr (StoredFixed > Basis::n_fixed) {
+        } else if constexpr (StoredFixed > Input::n_fixed) {
             for (int row = Basis::n_fixed; row < StoredFixed; ++row) {
                 out.top[row - Basis::n_fixed] = Interval<T>::point(real[row * batch + col]);
             }
@@ -150,7 +154,7 @@ template <Scalar T, int Dim, int Deg, class Codec> struct CoeffWriter {
     }
 
     JNP_HD JNP_FORCEINLINE void store_prepared_midrad(i64 col, const Enclosure<T, Dim, Deg> &enc,
-                                                     T alpha, T beta) const {
+                                                      T alpha, T beta) const {
         detail::store_fixed(real, batch, col, enc);
         for (int row = 0; row < Enclosure<T, Dim, Deg>::n_top; ++row) {
             const auto v = Codec::pack_prepared(enc.top[row], alpha, beta);

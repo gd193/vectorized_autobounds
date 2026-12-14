@@ -339,6 +339,41 @@ def test_composition_enclosure(backend, name, provider, dim, degree, algorithm, 
     check.finish()
 
 
+@pytest.mark.parametrize(
+    "name,degree",
+    (("tanh", 1), ("tanh", 2), ("exp", 2), ("log", 2), ("softplus", 2), ("softplus", 3)),
+)
+def test_affine_composition(backend, name, degree, subtests):
+    # The same affine function in compact and working storage. Exactly
+    # representable offsets keep the reference independent of range summation order.
+    dim = 1 if degree == 3 else 2
+    fixed = jnp.array([[1.0, 1.5], [0.5, 0.0], [-0.25, 0.0]], jnp.float32)[: dim + 1]
+    empty = fixed[:0]
+    affine = MixedIntervalPolynomial(fixed, Interval(empty, empty), dim=dim)
+    n_fixed, n_top = working_coefficient_layout(dim, degree)
+    expanded = jnp.zeros((n_fixed + n_top, 2), fixed.dtype).at[: dim + 1].set(fixed)
+    top = expanded[n_fixed:]
+    full = MixedIntervalPolynomial(expanded[:n_fixed], Interval(top, top), dim=dim)
+    radius = jnp.full((dim,), 0.25, fixed.dtype)
+    box = Interval(-radius, radius)
+    supplied = Interval(fixed[0] - 0.0625, fixed[0] + 0.0625)
+
+    def evaluate(inner):
+        return compose_enclosure(
+            name, inner, box, supplied, degree=degree, return_value_range=True
+        )
+
+    actual, image = evaluate(affine)
+    with subtests.test(check="explicit zero remainder"):
+        expected = evaluate(full)
+        for a, b in zip(jax.tree.leaves((actual, image)), jax.tree.leaves(expected), strict=True):
+            np.testing.assert_array_equal(a, b)
+    with subtests.test(check="sampled mathematical containment"):
+        check = ContainmentCheck(dtype=np.float32, ulp_tolerance=4)
+        _composition_truth(check, name, affine, actual, box, supplied, image)
+        check.finish()
+
+
 @pytest.mark.parametrize("dtype", (np.float32, np.float64))
 def test_convex_path_affine_and_quadratic_lanes(backend, dtype):
     # On [-1, 1]^2 the two inner functions are z and z - 4 z².

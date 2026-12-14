@@ -28,14 +28,31 @@ For multivariate composition, positive noninteger powers also bound the inverse-
 remainders at the two endpoint curvatures of the inner quadratic. Each
 candidate replaces the current box when it is finite and its extent-weighted
 width is strictly smaller. Ties keep the current box. A finite candidate can
-also replace a non-finite current box. Fused Warp evaluates the requested
+also replace a non-finite current box. The fused kernel evaluates the requested
 image and all applicable candidates in one launch.
 
-Shared layout eligibility accepts stored fixed coefficients through degree
-`d` or a full mixed layout. Normalization pads missing rows with zero and
-promotes stored fixed top terms to point intervals. Warp normalizes in its
-device reader. JAX normalizes in `parts`. Final interval storage follows the
-input type.
+### Compile-time input specialization
+
+The standalone scalar kernel takes a center and an absolute `Interval<T>`.
+The primitive may provide `domain_center` and `scalar_quadratic` hooks,
+selected by C++ `requires` expressions. The resulting coefficients are in
+powers of the offset from the center.
+
+For composition, `CoeffReader` deduces the inner form from the stored rows.
+The requested output degree is independent of that form.
+
+| Stored input | Register form | Consequence |
+| --- | --- | --- |
+| Fixed constant or affine prefix, no interval rows | `Form::Affine` | Store the center and gradient. Missing gradient entries are zero. |
+| Higher fixed terms or any interval rows | `Form::Taylor` | Preserve all coefficients, promoting fixed terms at the output degree to point intervals. |
+
+Bias preserves the form. Above degree one, scaling and sums or differences
+of affine inputs stay affine. At degree one the slopes themselves require
+outward interval arithmetic. Products and nonlinear compositions return the
+working Taylor layout. No lane inspects coefficient values to choose a form.
+For affine inputs, the linear range is the natural range. Path algorithms
+omit the inherited quadratic term and its secant at compile time. The
+supplied range still restricts the admitted image.
 
 Softplus has a scalar cubic transfer in D=1. Other supported degree-one and
 degree-three cases use generic composition. Approximate GELU follows its
@@ -69,7 +86,10 @@ it does not require a single fixed quadratic witness across the domain.
 For multivariate Softplus, both candidates use the same B. The secant is
 nonnegative, so each product with A needs just the two sign-selected endpoints.
 The convex candidate uses the anchor `f'(c) A` to replace the diagonal lower
-bounds and takes the hull with that anchor off the diagonal.
+bounds and takes the hull with that anchor off the diagonal. When every A is
+zero, the anchor is zero and each diagonal of B is nonnegative. The candidate
+can only widen B. Affine inputs therefore omit candidate selection. A Taylor
+buffer containing zeros still uses the general formula.
 
 Multivariate exp/log use existing scalar remainder/secant routines. Exp secants increase in
 both arguments, so use the lower/lower and upper/upper endpoint pairs; log

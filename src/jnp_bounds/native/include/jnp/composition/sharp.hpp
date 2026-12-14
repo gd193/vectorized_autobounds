@@ -229,10 +229,10 @@ JNP_HD JNP_FORCEINLINE Interval<T> transfer(const Prepared<T, 1, 2> &p) {
 namespace jnp::algo {
 
 struct SharpScalar {
-    template <class Prim, Scalar T>
+    template <class Prim, Scalar T, Form F>
         requires concepts::SharpScalarPrimitive<Prim> && same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, 1, 2>
-    compose(const Enclosure<T, 1, 2> &P, const Box<T, 1> &X, Interval<T> Y) {
+    compose(const Enclosure<T, 1, 2, F> &P, const Box<T, 1> &X, Interval<T> Y) {
         const auto p = comp::prepare_parts(P, X, Y);
         const auto jet = Prim::template native_jet<2>(p.r[0]);
         const Enclosure<T, 1, 2> out{comp::assemble_fixed<T, 1>(p.r, jet),

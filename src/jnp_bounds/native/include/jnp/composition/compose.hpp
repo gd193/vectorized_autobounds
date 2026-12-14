@@ -9,8 +9,8 @@
 
 namespace jnp {
 
-template <class Prim, class Algo, Scalar T, int Dim, int Deg>
-JNP_HD JNP_FORCEINLINE ComposeResult<T, Dim, Deg> compose(const Enclosure<T, Dim, Deg> &P,
+template <class Prim, class Algo, Scalar T, int Dim, int Deg, Form F>
+JNP_HD JNP_FORCEINLINE ComposeResult<T, Dim, Deg> compose(const Enclosure<T, Dim, Deg, F> &P,
                                                           const Box<T, Dim> &X, Interval<T> Y) {
     return Algo::template compose<Prim>(P, X, Y);
 }

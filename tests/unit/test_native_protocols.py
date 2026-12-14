@@ -137,7 +137,7 @@ def test_uniform_compose_interface_across_algorithms() -> None:
     # Algorithms may specialize Dim or Deg, but every occurrence must agree.
     contract = re.compile(
         r"\bComposeResult\s*<\s*T\s*,\s*(?P<dim>Dim|[123])\s*,\s*(?P<deg>Deg|[123])\s*>"
-        r"\s+compose\s*\(\s*const\s+Enclosure\s*<\s*T\s*,\s*(?P=dim)\s*,\s*(?P=deg)\s*>"
+        r"\s+compose\s*\(\s*const\s+Enclosure\s*<\s*T\s*,\s*(?P=dim)\s*,\s*(?P=deg)\s*,\s*F\s*>"
         r"\s*&\s*P\s*,\s*const\s+Box\s*<\s*T\s*,\s*(?P=dim)\s*>\s*&\s*X"
         r"\s*,\s*Interval\s*<\s*T\s*>\s+Y\s*\)"
     )
@@ -359,6 +359,18 @@ def test_selection_and_plan_retire_degree_above_three(cpu_device: None) -> None:
 
 
 def _fp32_kernel(name: str) -> KernelSpec:
+    if name.startswith("convex/"):
+        target = registry.select_target("softplus", "specialized", (), dtype=_FP32, dim=3, degree=2)
+        return compose.emit_compose_kernel(
+            target,
+            dtype=_FP32,
+            dim=3,
+            degree=2,
+            stored=(4, 0) if name == "convex/affine" else working_coefficient_layout(3, 2),
+            has_bias=True,
+            range_axes=-1,
+            return_value_range=True,
+        )
     if name.startswith("scalar/"):
         target = registry.select_target(
             name.removeprefix("scalar/"), "generic", (), dtype=_FP32, dim=1, degree=2
@@ -417,6 +429,8 @@ def _fp32_kernel(name: str) -> KernelSpec:
     (
         "exp",
         "softplus",
+        "convex/affine",
+        "convex/quadratic",
         "swish/sharp",
         "sin/sharp",
         "scalar/sin",
@@ -437,7 +451,11 @@ def test_fp32_ptx_clean_and_zero_spills_contract(name: str) -> None:
     if not local_ptxas.is_file() and shutil.which("ptxas") is None:
         pytest.skip("Offline spill audit requires ptxas")
     kernel = _fp32_kernel(name)
-    architectures = (86, 90) if name.startswith("scalar/") else (90,)
+    register_limits = {
+        "convex/affine": 48,
+        "convex/quadratic": 56,
+    }
+    architectures = (86, 90) if name in register_limits or name.startswith("scalar/") else (90,)
     for arch in architectures:
         try:
             ptx = compile_cuda_ptx(
@@ -453,12 +471,66 @@ def test_fp32_ptx_clean_and_zero_spills_contract(name: str) -> None:
         report = audit_ptx(ptx, arch=f"sm_{arch}", block_size=kernel.block_size)
         assert not report.f64_instructions, report.f64_instructions
         assert report.spill_stores_bytes == report.spill_loads_bytes == 0, report
+        if arch == 86 and name in register_limits:
+            assert report.registers is not None and report.registers <= register_limits[name], report
+            assert report.stack_frame_bytes == 0 and not report.local_memory_ops, report
         if arch == 86 and name.startswith("scalar/"):
             # At 128 threads per block the RTX 3090 loses two blocks above 40 registers.
             assert report.occupancy and report.occupancy.occupancy == 1, report
             assert report.stack_frame_bytes == 0 and not report.local_memory_ops, report
             assert re.search(r"\b(?:div|rcp)\.approx(?:\.ftz)?\.f32\b", ptx)
             assert not re.search(r"\b(?:div|rcp)\.(?:rn|full)(?:\.ftz)?\.f32\b", ptx)
+
+
+@pytest.mark.no_required_axes
+def test_input_forms_specialize_before_codegen() -> None:
+    if shutil.which("clang++") is None:
+        pytest.skip("Static input checks require clang++")
+    source = r"""
+#include "jnp/core/views.hpp"
+#include "jnp/algebra/arithmetic.hpp"
+#include "jnp/composition/path.hpp"
+#include "jnp/math/scalar_rules.hpp"
+
+using namespace jnp;
+using namespace jnp::algebra;
+template<int Fixed, int Top, int Deg = 2>
+using Input = views::CoeffReader<float, 2, Deg, Fixed, Top, codecs::Endpoint>::Input;
+using A = Enclosure<float, 2, 2, Form::Affine>;
+using P = Enclosure<float, 2, 2>;
+static_assert(sizeof(A) == 3 * sizeof(float));
+static_assert(same_as<Input<1, 0>, A> && same_as<Input<3, 0>, A>);
+static_assert(same_as<Input<3, 3>, P> && same_as<Input<6, 0>, P>);
+static_assert(same_as<Input<6, 0, 3>, Enclosure<float, 2, 3>>);
+static_assert(same_as<decltype(scale(sub(A{}, add(A{}, A{})), 2.f)), A>);
+static_assert(same_as<decltype(add(A{}, P{})), P> && same_as<decltype(sub(P{}, A{})), P>);
+static_assert(same_as<decltype(reduced_product(A{}, A{}, Box<float, 2>{})), P>);
+using Linear = Input<3, 0, 1>;
+static_assert(same_as<decltype(scale(Linear{}, 2.f)), Enclosure<float, 2, 1>>);
+constexpr Enclosure<float, 2, 1> promoted = Linear{{{1.f, -2.f, 3.f}}};
+static_assert(promoted.top[0].lo == -2.f && promoted.top[1].hi == 3.f);
+
+// Instantiating the Taylor secant would trigger the assertion, even at -O0.
+struct Probe {
+    using Scalar = float;
+    template<int D> static Jet<float, D> native_jet(float) { return {}; }
+    template<int D> static Interval<float> top_coeff(float, Interval<float>) { return {}; }
+    template<class T> static Interval<T> path_slope(Interval<T>, Interval<T>) {
+        static_assert(!same_as<T, float>);
+        return {};
+    }
+};
+auto interval_probe(float c, Interval<float> absolute) {
+    return rules::scalar_enclosure<Probe, 2>(c, absolute);
+}
+auto affine_probe(A a, Box<float, 2> x, Interval<float> y) {
+    return algo::Path::compose<Probe>(a, x, y);
+}
+"""
+    subprocess.run(
+        ["clang++", "-std=c++23", "-nostdinc++", "-fsyntax-only", "-I", _INCLUDE, "-x", "c++", "-"],
+        input=source, text=True, check=True,
+    )
 
 
 @pytest.mark.no_required_axes

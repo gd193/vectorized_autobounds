@@ -107,10 +107,12 @@ quadratic_range(const Vec<T, MonomialBasis<Dim, 2>::n_fixed> &r,
     }
 }
 
-template <Scalar T, int Dim, int Deg>
-JNP_HD JNP_FORCEINLINE Interval<T> enclosure_range(const Enclosure<T, Dim, Deg> &enc,
+template <Scalar T, int Dim, int Deg, Form F>
+JNP_HD JNP_FORCEINLINE Interval<T> enclosure_range(const Enclosure<T, Dim, Deg, F> &enc,
                                                    const Box<T, Dim> &X) {
-    if constexpr (Deg == 2) {
+    if constexpr (F == Form::Affine) {
+        return interval::add(Interval<T>::point(enc.fixed[0]), detail::linear_offset(enc.fixed, X));
+    } else if constexpr (Deg == 2) {
         return quadratic_range(enc.fixed, enc.top, X);
     } else if constexpr (Dim == 1 && Deg == 3) {
         const auto z = X[0];
