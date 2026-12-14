@@ -66,6 +66,11 @@ range `U=range(P) intersect Y`. Packing `l^2` gives the output interval quadrati
 coefficients B. This proof applies pointwise to admitted coefficient witnesses;
 it does not require a single fixed quadratic witness across the domain.
 
+For multivariate Softplus, both candidates use the same B. The secant is
+nonnegative, so each product with A needs just the two sign-selected endpoints.
+The convex candidate uses the anchor `f'(c) A` to replace the diagonal lower
+bounds and takes the hull with that anchor off the diagonal.
+
 Multivariate exp/log use existing scalar remainder/secant routines. Exp secants increase in
 both arguments, so use the lower/lower and upper/upper endpoint pairs; log
 secants decrease, reversing the bounds. At zero gradient only the

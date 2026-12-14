@@ -28,19 +28,6 @@ path_coefficients(const Prepared<T, Dim, 2> &p, Interval<T> curve, Interval<T> s
     return result;
 }
 
-template <class Prim, Scalar T>
-JNP_HD JNP_FORCEINLINE Interval<T> convex_path_curve(Interval<T> curve) {
-    return curve;
-}
-
-template <class Prim, Scalar T>
-    requires requires(Interval<T> curve) {
-        { Prim::path_convex_curve(curve) } -> same_as<Interval<T>>;
-    }
-JNP_HD JNP_FORCEINLINE Interval<T> convex_path_curve(Interval<T> curve) {
-    return Prim::path_convex_curve(curve);
-}
-
 template <class Prim, Scalar T, int Dim>
 JNP_HD JNP_FORCEINLINE void monotone_finish(const Prepared<T, Dim, 2> &p, T slope,
                                             Enclosure<T, Dim, 2> &out) {
@@ -131,12 +118,12 @@ struct PathConvex {
         const auto p = comp::prepare_parts(P, X, Y);
         const auto elemental =
             Prim::template top_coeff<2>(p.r[0], comp::include_center(p.r[0], p.V));
-        const auto curve = comp::detail::convex_path_curve<Prim>(elemental);
+        const auto curve = Prim::path_convex_curve(elemental);
         const auto jet = Prim::template native_jet<2>(p.r[0]);
         const auto secant = Prim::path_slope(p.V, p.U);
-        const auto base = comp::detail::path_coefficients<interval::mul_point<T>, interval::mul<T>,
+        const auto base = comp::detail::path_coefficients<interval::mul_point<T>, interval::nonneg_mul<T>,
                                                           interval::add<T>>(p, curve, secant);
-        const auto candidate = Prim::template convex_candidate<Dim>(p, curve, jet.coeffs[1]);
+        const auto candidate = Prim::template convex_candidate<Dim>(p.a, base, jet.coeffs[1]);
         const auto top =
             comp::select_narrower<T, Dim, 2>(base, candidate, comp::extents<T, Dim, 2>(X));
         const Enclosure<T, Dim, 2> out{comp::assemble_fixed<T, Dim>(p.r, jet), top};

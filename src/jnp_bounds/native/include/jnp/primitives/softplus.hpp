@@ -1,6 +1,5 @@
 #pragma once
 
-#include "jnp/composition/path.hpp"
 #include "jnp/composition/sharp.hpp"
 #include "jnp/math/interval.hpp"
 #include "jnp/math/native_jax.hpp"
@@ -457,16 +456,13 @@ template <Scalar T> struct Softplus {
 
     template <int Dim>
     JNP_HD JNP_FORCEINLINE static Vec<Interval<T>, MonomialBasis<Dim, 2>::n_top>
-    convex_candidate(const Prepared<T, Dim, 2> &p, Interval<T> curve, T s) {
+    convex_candidate(const Vec<Interval<T>, MonomialBasis<Dim, 2>::n_top> &quadratic,
+                     const Vec<Interval<T>, MonomialBasis<Dim, 2>::n_top> &base, T slope) {
         static constexpr QuadraticLayout<Dim> layout{};
         Vec<Interval<T>, MonomialBasis<Dim, 2>::n_top> result{};
-        const auto base = comp::detail::path_coefficients<interval::mul_point<T>,
-                                                         interval::nonneg_mul<T>,
-                                                         interval::add<T>>(
-            p, curve, path_slope(p.V, p.U));
         const auto coefficient = [&]<usize K>() {
             const auto value = base[K];
-            const auto anchor = interval::point_nonneg(p.a[K], s);
+            const auto anchor = interval::point_nonneg(quadratic[K], slope);
             if (math::isnan(anchor.lo + anchor.hi) || math::isnan(value.lo + value.hi)) {
                 result[K] = Interval<T>::nan();
             } else if constexpr (layout.pair_a[K] == layout.pair_b[K]) {

@@ -339,6 +339,35 @@ def test_composition_enclosure(backend, name, provider, dim, degree, algorithm, 
     check.finish()
 
 
+@pytest.mark.parametrize("dtype", (np.float32, np.float64))
+def test_convex_path_affine_and_quadratic_lanes(backend, dtype):
+    # On [-1, 1]^2 the two inner functions are z and z - 4 z².
+    # Only the latter benefits from the tangent anchor at z = 0.
+    fixed = jnp.array([[0, 0], [1, 1], [0, 0]], dtype=dtype)
+    top = jnp.zeros((3, 2), dtype=dtype).at[0, 1].set(-4)
+    box = Interval(-jnp.ones(2, dtype), jnp.ones(2, dtype))
+
+    def compose(coefficients):
+        inner = MixedIntervalPolynomial(fixed, Interval(coefficients, coefficients), dim=2)
+        actual, _ = compose_enclosure("softplus", inner, box, degree=2)
+        assert isinstance(actual, MixedIntervalPolynomial)
+        return tuple(map(np.asarray, ia.endpoints(actual.interval_coeffs)))
+
+    lo, hi = compose(top)
+    affine_lo, affine_hi = compose(top[:0])
+    np.testing.assert_array_equal(lo[:, 0], affine_lo[:, 0])
+    np.testing.assert_array_equal(hi[:, 0], affine_hi[:, 0])
+    assert 0 < lo[0, 0] <= np.log(np.cosh(0.5))
+    assert hi[0, 0] == 0.125
+    # For A=-4 the base lower bound is Q.lo - 4 sigmoid(1) < -2.
+    # The convex candidate replaces it with f'(0) A and keeps the upper bound.
+    # Host interval products step outward even for this exact product.
+    anchor = np.nextafter(dtype(-2), dtype(-np.inf)) if backend == "cpu" else dtype(-2)
+    assert lo[0, 1] == anchor
+    assert -2 < hi[0, 1] < 0
+    assert np.all(lo[1:] == 0) and np.all(hi[1:] == 0)
+
+
 def _no_wider(actual, reference, dtype):
     lo, hi = map(np.asarray, ia.endpoints(actual))
     ref_lo, ref_hi = map(np.asarray, ia.endpoints(reference))

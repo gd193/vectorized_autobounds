@@ -32,12 +32,16 @@ concept MonotonePathPrimitive =
         { P::path_domain_valid(v, u) } -> same_as<bool>;
     };
 
+// Increasing convex primitives supply nonnegative path slopes and curvature.
 template <class P, int Dim>
 concept ConvexPathPrimitive =
-    PathPrimitive<P> && requires(const Prepared<typename P::Scalar, Dim, 2> &p,
-                                 Interval<typename P::Scalar> curve, typename P::Scalar slope) {
+    PathPrimitive<P> &&
+    requires(const Vec<Interval<typename P::Scalar>, MonomialBasis<Dim, 2>::n_top> &quadratic,
+             const Vec<Interval<typename P::Scalar>, MonomialBasis<Dim, 2>::n_top> &base,
+             Interval<typename P::Scalar> curve, typename P::Scalar slope) {
+        { P::path_convex_curve(curve) } -> same_as<Interval<typename P::Scalar>>;
         {
-            P::template convex_candidate<Dim>(p, curve, slope)
+            P::template convex_candidate<Dim>(quadratic, base, slope)
         } -> same_as<Vec<Interval<typename P::Scalar>, MonomialBasis<Dim, 2>::n_top>>;
     };
 
