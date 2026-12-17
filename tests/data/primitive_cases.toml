@@ -809,6 +809,12 @@ degrees = { softplus = [1, 2, 3], tanh = [1, 2, 3], sigmoid = [1, 2, 3], exp = [
 output_ulps = 4
 width_fraction = 0.001
 
+# c + s + alpha*s², s = (x-y)/2. Include both reflected parabolas,
+# the first return to the center, and progressively smaller boxes.
+[quadratic_composition.shared_path]
+centers = [-1.0986122886681098, 1.0986122886681098, -5.0, 5.0]
+half_widths = [0.125, 0.25, 0.5, 8.0]
+
 [quadratic_composition.affine]
 # Exponents for an even reflection and an odd power beyond the scalar series.
 integer_exponents = [4, 17]

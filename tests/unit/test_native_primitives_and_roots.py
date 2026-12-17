@@ -120,7 +120,8 @@ _RULES = (
     ("exp", 1, 2, "specialized", "sharp", "SharpScalar"),
     *((name, 1, 2, "specialized", "sharp", "SharpScalar") for name in _SCALAR_SHARP),
     ("exp", 3, 2, "specialized", "path", "MonotonePath"),
-    ("softplus", 2, 2, "specialized", "path", "PathConvex"),
+    ("softplus", 2, 2, "specialized", "shared_path", "SharedPath"),
+    ("softplus", 3, 2, "specialized", "path", "PathConvex"),
     *((name, 2, 2, "specialized", "path", "Path") for name in _PATH),
     ("softplus", 1, 3, "specialized", "path", "Cubic"),
     ("log", 2, 2, "specialized", "centered", "LogPath"),
@@ -226,6 +227,7 @@ _COMPOSITIONS = (
     *((name, None, 2, 2, "specialized", False) for name in (*_PATH, *_CENTERED_PATH)),
     ("exp", None, 3, 2, "specialized", False),
     ("softplus", None, 2, 2, "specialized", False),
+    ("softplus", None, 2, 2, "specialized", True),
     ("softplus", None, 1, 3, "specialized", False),
     ("tanh", None, 3, 1, "specialized", False),
     *(
@@ -374,7 +376,7 @@ def test_affine_composition(backend, name, degree, subtests):
 
 
 @pytest.mark.parametrize("dtype", (np.float32, np.float64))
-def test_convex_path_affine_and_quadratic_lanes(backend, dtype):
+def test_shared_path_affine_and_quadratic_lanes(backend, dtype):
     # On [-1, 1]^2 the two inner functions are z and z - 4 z².
     # Only the latter benefits from the tangent anchor at z = 0.
     fixed = jnp.array([[0, 0], [1, 1], [0, 0]], dtype=dtype)
@@ -393,13 +395,36 @@ def test_convex_path_affine_and_quadratic_lanes(backend, dtype):
     np.testing.assert_array_equal(hi[:, 0], affine_hi[:, 0])
     assert 0 < lo[0, 0] <= np.log(np.cosh(0.5))
     assert hi[0, 0] == 0.125
-    # For A=-4 the base lower bound is Q.lo - 4 sigmoid(1) < -2.
-    # The convex candidate replaces it with f'(0) A and keeps the upper bound.
-    # Host interval products step outward even for this exact product.
+    # The minimizing lower blend is the tangent. The host steps outward
+    # even for the exact product p*A = -2.
     anchor = np.nextafter(dtype(-2), dtype(-np.inf)) if backend == "cpu" else dtype(-2)
     assert lo[0, 1] == anchor
     assert -2 < hi[0, 1] < 0
     assert np.all(lo[1:] == 0) and np.all(hi[1:] == 0)
+
+
+@pytest.mark.parametrize("dtype", (np.float32, np.float64))
+def test_shared_path_mixed_uncertainty(backend, dtype):
+    # For q=(1±r)xy and hx*hy=1 the two upper secant slopes are
+    # 1/2±d. Centering their mixed products gives 1/2+r*d.
+    fixed = jnp.zeros((3, 2), dtype)
+    mixed = jnp.zeros((3, 2), dtype).at[1].set(1)
+    radius = jnp.zeros_like(mixed).at[1, 1].set(0.5)
+    inner = MixedIntervalPolynomial(fixed, Interval(mixed - radius, mixed + radius), dim=2)
+    h = jnp.array([2, 0.5], dtype=dtype)
+    out, _ = compose_enclosure("softplus", inner, Interval(-h, h), degree=2)
+    assert isinstance(out, MixedIntervalPolynomial)
+    lo, hi = map(np.asarray, ia.endpoints(out.interval_coeffs))
+    np.testing.assert_array_equal(lo[1], hi[1])
+    r = np.array([0, 0.5])
+    d = np.log(np.cosh((1 + r) / 2)) / (1 + r)
+    np.testing.assert_allclose(lo[1], 0.5 + r * d, rtol=4 * np.finfo(dtype).eps)
+    # Split the upper discrepancy and lower tangent discrepancy equally
+    # in scaled coordinates. Native rows are y², xy, x².
+    lower, upper = -r * (0.5 + d), r / 2 + d
+    for row, scale in ((0, 0.25), (2, 4)):
+        np.testing.assert_allclose(lo[row] * scale, lower / 2, rtol=0, atol=2 * np.finfo(dtype).eps)
+        np.testing.assert_allclose(hi[row] * scale, upper / 2, rtol=0, atol=2 * np.finfo(dtype).eps)
 
 
 def _no_wider(actual, reference, dtype):

@@ -12,7 +12,7 @@ Here `d` is polynomial degree and `D` is input dimension. The table describes de
 | Degree-two family | Dimension 1 | Dimension 2 and higher |
 | --- | --- | --- |
 | exp, sigmoid, tanh | Sharp scalar | Path |
-| Softplus | Sharp scalar | Path with the convex rule in D=2–3 |
+| Softplus | Sharp scalar | Shared path in D=2, convex path in D=3 |
 | sin, cos, exact GELU, swish | Path by default for Taylor inputs. Native f32 also supports `sin/sharp`, `cos/sharp`, `gelu/sharp`, and `swish/sharp` for their respective primitives. | Path |
 | log | Sharp scalar | Path with the centered candidate |
 | Reciprocal (native pow, reciprocal and integer power) | Sharp scalar | Rational |
@@ -103,7 +103,38 @@ range `U=range(P) intersect Y`. Packing `l^2` gives the output interval quadrati
 coefficients B. This proof applies pointwise to admitted coefficient witnesses;
 it does not require a single fixed quadratic witness across the domain.
 
-For multivariate Softplus, both candidates use the same B. The secant is
+For 2D Softplus, `SharedPath` scales each axis by its maximum absolute
+offset and fits one common mixed coefficient with interval diagonals.
+In these coordinates write the quadratic as `xᵀ A x ± |x|ᵀ S |x|`, with
+half the mixed monomial coefficients in the symmetric matrices.
+For `p=f′(c)`, `s=gᵀx` and `alpha=(2p-1)/6`, the cubic term of the
+midpoint composition is `p(1-p) s xᵀ(A-alpha ggᵀ)x`.
+
+The scalar stage selects either `w=s` or `w=s+alpha s²` before evaluating
+the two endpoint ratios. With `K(w)=f(c+w)-f(c)-p w`, the exact identity is
+
+```
+f(u) - f(c) - p s = p (w-s) + K(w) + S(c+w,u) (u-c-w).
+```
+
+The parabolic reference keeps the cubic cancellation in the residual.
+Its ratio `K(w)/s²` has maximum `p(1-p)/2` at the center and minimum
+at an endpoint or the first return to zero. The selector uses a sufficient
+width test against both convex path candidates, assuming every input slice
+meets the supplied range. The image uses the admitted range U in either case.
+
+The fit transfers mixed uncertainty to both diagonals using
+`2|xy| <= x²+y²`. Ten correlation bisections project the shared mixed
+entry, then a scalar crossing determines the lower tangent weight.
+Each side uses the minimum-trace diagonal dominating both slope endpoints.
+For affine inputs the support functions are linear, so the kernel computes
+the result directly. Coefficients on zero-extent axes contribute zero.
+For point inputs with `A=alpha ggᵀ` on centered rectangles, restriction to the
+signed gradient corner direction attains the width of the fit in real arithmetic.
+General inputs can have excess width. Floating-point rounding can cause
+containment misses, particularly when large terms cancel.
+
+For 3D Softplus, both candidates use the same B. The secant is
 nonnegative, so each product with A needs just the two sign-selected endpoints.
 The convex candidate uses the anchor `f'(c) A` to replace the diagonal lower
 bounds and takes the hull with that anchor off the diagonal. When every A is

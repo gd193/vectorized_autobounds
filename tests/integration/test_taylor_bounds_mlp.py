@@ -1,4 +1,4 @@
-"""Dedicated MLP containment tests for the generic TaylorBounds path."""
+"""Dedicated MLP containment tests for generic and specialized TaylorBounds."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import pytest
 
 from jnp_bounds import autobounds as ab
 from jnp_bounds import mixed_polynomials_arithmetic as ipoly
+from jnp_bounds.primitives.registry import Algorithm
 from jnp_bounds.types import Interval
 from tests._containment import ContainmentCheck
 
@@ -47,10 +48,15 @@ def _make_mlp(depth: int, seed: int, dtype: Any) -> Callable[[jax.Array], jax.Ar
 
 
 @pytest.mark.parametrize(
-    "dtype,depth,seed,degree", [(jnp.float32, 2, 0, 1), (jnp.float64, 4, 1, 2)]
+    "dtype,depth,seed,degree,algorithm",
+    [
+        (jnp.float32, 2, 0, 1, "generic"),
+        (jnp.float64, 4, 1, 2, "generic"),
+        (jnp.float64, 4, 1, 2, "specialized"),
+    ],
 )
 def test_taylor_bounds_mlp_sampled_containment(
-    dtype: Any, depth: int, seed: int, degree: int
+    dtype: Any, depth: int, seed: int, degree: int, algorithm: Algorithm
 ) -> None:
     """Check containment of native JAX outputs at corners and interior samples."""
     mlp = _make_mlp(depth, seed, dtype)
@@ -59,7 +65,7 @@ def test_taylor_bounds_mlp_sampled_containment(
     bounds = ab.taylor_bounds(
         mlp,
         degree,
-        composition_algorithm="generic",
+        composition_algorithm=algorithm,
         interval_representation="endpoints",
     )(x0, trust_region_size=jnp.asarray(2, dtype=dtype) * radius)
 

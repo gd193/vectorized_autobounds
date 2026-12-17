@@ -1,6 +1,7 @@
 #pragma once
 
 #include "jnp/composition/sharp.hpp"
+#include "jnp/composition/shared_bounds.hpp"
 #include "jnp/math/interval.hpp"
 #include "jnp/math/native_jax.hpp"
 #include "jnp/math/root_finding.hpp"
@@ -311,6 +312,32 @@ template <Scalar T> struct SoftplusSharpPolicy : comp::sharp::DefaultSharpPolicy
     }
 };
 
+// Reflect the negative arm so G, H and the secant increment are nonnegative.
+// M and m bound K(s)/s^2. Endpoints of the same ratio at G are blo and bhi.
+template <Scalar T>
+JNP_HD JNP_FORCEINLINE comp::shared::Rates<T> softplus_rates(T G, T H, T sec, T blo, T bhi, T M,
+                                                             T m, T center) {
+    const T d = math::fmax(sec, T(0));
+    // Reuse K(H) = K(G)+(H-G)*d. An upper estimate of the numerator
+    // uses the upper endpoint ratio when forming the stationary point.
+    T u = d;
+    if (H == 0)
+        u = 0;
+    else if (G > 0 && M > 0) {
+        const T k = math::fmax(T(0), bhi * G * G + (H - G) * d);
+        if (H > G && k > M * G * (2 * H - G)) {
+            u = math::fmin(d, math::fmax(T(0), d - (M - bhi) * G * G / (H - G)));
+        } else {
+            const T disc = math::fmax(T(0), H * H - k / M);
+            u = math::fmin(d, 2 * k / (H + math::sqrt(disc)));
+        }
+    }
+    const T side = math::fmin(center, blo);
+    const T l =
+        side > 0 ? math::fmin(d, 2 * m * G / (1 + math::sqrt(math::fmax(T(0), 1 - m / side)))) : d;
+    return {u, l};
+}
+
 } // namespace detail
 
 template <Scalar T> struct Softplus {
@@ -332,6 +359,12 @@ template <Scalar T> struct Softplus {
         constexpr T budget = same_as<T, float> ? T(4) : T(3);
         const T hi = value + (budget * machine_eps<T>()) * value;
         return math::fmin(T(0.125), math::fmax(tiny_normal<T>(), hi));
+    }
+
+    JNP_HD JNP_FORCEINLINE static Interval<T> quadratic_curve(T c, Interval<T> dom,
+                                                              Interval<T> left, Interval<T> right) {
+        const T hi = -c >= dom.hi ? right.hi : -c > dom.lo ? peak_upper(c) : left.hi;
+        return {math::fmin(left.lo, right.lo), hi};
     }
 
     JNP_HD JNP_FORCEINLINE static T derivative_ratio(T x) {
@@ -418,8 +451,7 @@ template <Scalar T> struct Softplus {
         if constexpr (Deg == 1) {
             return {left.lo, right.hi};
         } else if constexpr (Deg == 2) {
-            const T hi = -c >= dom.hi ? right.hi : -c > dom.lo ? peak_upper(c) : left.hi;
-            return {math::fmin(left.lo, right.lo), hi};
+            return quadratic_curve(c, dom, left, right);
         } else {
             constexpr auto alpha = detail::softplus_turn<T>();
             if (dom.lo >= -alpha.lo && dom.hi <= alpha.lo) {
@@ -456,6 +488,47 @@ template <Scalar T> struct Softplus {
             return Interval<T>::nan();
         }
         return {math::fmax(T(0), curve.lo), math::fmin(T(0.125), curve.hi)};
+    }
+
+    // Factor the cubic as p(1-p) s (q - alpha*s^2). Select the parabola
+    // only when its scalar width bound beats both convex path candidates.
+    JNP_HD JNP_FORCEINLINE static comp::shared::Bounds<T>
+    shared_bounds(T c, T p, Interval<T> v, Interval<T> u, const comp::shared::Input<T> &input) {
+        const auto secant = path_slope(v, u);
+        const T dl = math::fmax(T(0), p - secant.lo), dr = math::fmax(T(0), secant.hi - p);
+        const T gl = c - v.lo, gr = v.hi - c;
+        const T alpha = (2 * p - 1) / 6, curvature = p * (1 - p);
+        const T extent = math::fabs(input.gx) + math::fabs(input.gy);
+        const T square = extent * extent, shift = math::fabs(alpha) * square;
+        // Taylor lower bound on the unshifted peak above the center,
+        // from the fourth derivative bound 1/8 on the arm opposite the bias.
+        const T k = curvature * math::fabs(alpha);
+        const T t = math::fmin(alpha > 0 ? gl : gr, 96 * k);
+        const T credit = t * (k - t / 192);
+        const T same = alpha > 0 ? dr : dl;
+        const bool use_parabola = (2 * (dl + dr) + shift * T(.5)) * input.residual_cost(alpha) <=
+                                  same * shift + credit * square;
+        const T a = use_parabola ? alpha : T(0);
+        const auto left = ratio<2>(c, v.lo + a * gl * gl);
+        const auto right = ratio<2>(c, v.hi + a * gr * gr);
+        const T center = curvature * T(.5);
+        if (a != 0) {
+            // The center maximizes K(s+a*s^2)/s^2. The minimum occurs
+            // at an endpoint or the first return to zero.
+            const T l = math::fmax(T(0), 1 - a * gl), r = math::fmax(T(0), 1 + a * gr);
+            const T low = math::fmin(center, math::fmin(left.lo * l * l, right.lo * r * r));
+            // A Softplus secant is 1/8-Lipschitz in either argument.
+            const T step = a * square * T(.125);
+            const T minus = math::fmin(p, dl - math::fmin(T(0), step));
+            const T plus = math::fmin(1 - p, dr + math::fmax(T(0), step));
+            return {a, {low, center}, {minus, minus}, {plus, plus}};
+        }
+        const auto curve = path_convex_curve(quadratic_curve(c, v, left, right));
+        const auto arm = [&](T g, T h, T d, Interval<T> endpoint) {
+            return detail::softplus_rates(g, h, d, endpoint.lo, math::fmin(endpoint.hi, curve.hi),
+                                          curve.hi, curve.lo, center);
+        };
+        return {T(0), curve, arm(gl, c - u.lo, dl, left), arm(gr, u.hi - c, dr, right)};
     }
 
     template <int Dim>

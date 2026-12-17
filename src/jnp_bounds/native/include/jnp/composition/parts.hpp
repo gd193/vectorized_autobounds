@@ -82,13 +82,17 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE T inverse_extent_scale(T scale) {
 
 } // namespace detail
 
+template <Scalar T> JNP_HD JNP_FORCEINLINE T axis_extent(Interval<T> axis) {
+    return math::fmax(math::fabs(axis.lo), math::fabs(axis.hi));
+}
+
 template <Scalar T, int Dim, int Deg>
 JNP_HD JNP_FORCEINLINE Vec<T, MonomialBasis<Dim, Deg>::n_top> extents(const Box<T, Dim> &X) {
     static_assert(Deg == 2 || (Dim == 1 && Deg == 3));
     Vec<T, Dim> extent{};
     T scale = T(0);
     const auto measure_axis = [&]<usize I>() {
-        extent[I] = math::fmax(math::fabs(X[I].lo), math::fabs(X[I].hi));
+        extent[I] = axis_extent(X[I]);
         scale = math::fmax(scale, extent[I]);
     };
     [&]<usize... I>(index_sequence<I...>) {

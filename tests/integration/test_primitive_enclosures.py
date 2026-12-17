@@ -751,6 +751,69 @@ def test_sharp_quadratic_reference():
         assert mp.almosteq(hi, 2 * mp.sin(1))
 
 
+@pytest.mark.parametrize("backend", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_shared_path_indefinite_projection(backend, dtype):
+    """For x+y+x²-y² the search moves the initial mixed coefficient 1/4 to zero."""
+    with jax.default_device(_device(backend)):
+        fixed = jnp.array([[0], [1], [1]], dtype=dtype)
+        top = jnp.array([[-1], [0], [1]], dtype=dtype)
+        inner = MixedIntervalPolynomial(fixed, Interval(top, top), dim=2)
+        h = jnp.ones(2, dtype)
+        out, _ = compose_enclosure("softplus", inner, Interval(-h, h), degree=2)
+        assert isinstance(out, MixedIntervalPolynomial)
+        lo, hi = map(np.asarray, ia.endpoints(out.interval_coeffs))
+        assert lo[1, 0] == hi[1, 0] == 0
+        np.testing.assert_array_equal(lo[:, 0], [-0.5, 0, 0.5])
+
+        # K(3) = log cosh(3/2). At zero mixed entry the upper correction
+        # dominates both matrices [[M±u,M],[M,M∓u]]. Their common largest
+        # eigenvalue is the optimal correction on each diagonal by symmetry.
+        k = np.log(np.cosh(1.5))
+        u = 2 * k / (3 + np.sqrt(9 - 8 * k))
+        correction = 0.125 + np.hypot(0.125, u)
+        np.testing.assert_allclose(
+            (hi - lo)[[0, 2], 0], correction, rtol=settings()["sharpness"]["width_fraction"]
+        )
+
+
+@pytest.mark.parametrize("backend", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_shared_path_cancellation_width(backend, dtype):
+    """The diagonal (x,y)=(s,-s) forces the optimal maximum width on a square."""
+    config = _COMPOSITION["shared_path"]
+    spec = PRIMITIVES["softplus"]
+    with jax.default_device(_device(backend)), mp.workdps(90):
+        centers = np.array(config["centers"], dtype=dtype)
+        alpha = np.array(
+            [(2 * spec.coefficients(mp.mpf(float(c)))[1] - 1) / 6 for c in centers], dtype=dtype
+        )
+        # Native rows are 1,y,x and y²,xy,x².
+        grad = np.full_like(centers, 0.5)
+        fixed = jnp.asarray(np.stack([centers, -grad, grad]))
+        top = jnp.asarray(np.stack([alpha / 4, -alpha / 2, alpha / 4]))
+        inner = MixedIntervalPolynomial(fixed, Interval(top, top), dim=2)
+        for h in config["half_widths"]:
+            radius = jnp.full((2,), h, dtype)
+            out, _ = compose_enclosure("softplus", inner, Interval(-radius, radius), degree=2)
+            assert isinstance(out, MixedIntervalPolynomial)
+            lo, hi = map(np.asarray, ia.endpoints(out.interval_coeffs))
+            np.testing.assert_array_equal(lo[1], hi[1])
+            assert np.all(lo <= hi)
+            for i, (c, a) in enumerate(zip(centers, alpha, strict=True)):
+                # Independent 1D stationary-point solver on the stored coefficients.
+                low, high = quadratic_composition_reference(
+                    spec, float(c), 1, (float(a), float(a)), (-h, h)
+                )
+                width = sum(float(y) - float(x) for x, y in zip(lo[:, i], hi[:, i], strict=True))
+                assert abs(width - float(high - low)) <= 16 * np.finfo(dtype).eps, (
+                    c,
+                    h,
+                    width,
+                    high - low,
+                )
+
+
 _AFFINE = _COMPOSITION["affine"]
 
 

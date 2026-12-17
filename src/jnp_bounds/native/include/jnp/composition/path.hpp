@@ -139,7 +139,7 @@ struct MonotonePath {
 
 struct PathConvex {
     template <class Prim, Scalar T, int Dim, Form F>
-        requires(Dim == 2 || Dim == 3) && concepts::ConvexPathPrimitive<Prim, Dim> &&
+        requires(Dim == 3) && concepts::ConvexPathPrimitive<Prim, Dim> &&
                 same_as<T, typename Prim::Scalar>
     JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
     compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {

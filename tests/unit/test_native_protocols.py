@@ -35,6 +35,7 @@ _ALGORITHMS = {
     "Path",
     "MonotonePath",
     "PathConvex",
+    "SharedPath",
     "Cubic",
     "SharpScalar",
     "Centered",
@@ -143,7 +144,7 @@ def test_uniform_compose_interface_across_algorithms() -> None:
     )
 
     algorithms = set()
-    for filename in ("generic.hpp", "path.hpp", "sharp.hpp", "centered.hpp"):
+    for filename in ("generic.hpp", "path.hpp", "sharp.hpp", "centered.hpp", "shared_path.hpp"):
         source = _without_cpp_comments((_COMPOSITION / filename).read_text(encoding="utf-8"))
         assert not range_presence.search(source), filename
         _, namespace, body = source.partition("namespace jnp::algo {")
@@ -402,14 +403,17 @@ def _fp32_kernel(name: str) -> KernelSpec:
             range_axes=1 if affine else None,
             return_value_range=affine,
         )
-    if name.startswith("convex/"):
-        target = registry.select_target("softplus", "specialized", (), dtype=_FP32, dim=3, degree=2)
+    if name.startswith(("convex/", "shared/")):
+        dim = 2 if name.startswith("shared/") else 3
+        target = registry.select_target(
+            "softplus", "specialized", (), dtype=_FP32, dim=dim, degree=2
+        )
         return composition_witness(
             target,
             dtype=_FP32,
-            dim=3,
+            dim=dim,
             degree=2,
-            stored=(4, 0) if name == "convex/affine" else working_coefficient_layout(3, 2),
+            stored=(dim + 1, 0) if name.endswith("/affine") else working_coefficient_layout(dim, 2),
             has_bias=True,
             range_axes="direct",
             return_value_range=True,
@@ -469,6 +473,8 @@ def _fp32_kernel(name: str) -> KernelSpec:
         "quadratic/sigmoid",
         "convex/affine",
         "convex/quadratic",
+        "shared/affine",
+        "shared/quadratic",
         "swish/sharp",
         "sin/sharp",
         "scalar/sin",
@@ -500,6 +506,8 @@ def test_fp32_ptx_clean_and_zero_spills_contract(name: str) -> None:
         "quadratic/sigmoid": 64,
         "convex/affine": 48,
         "convex/quadratic": 56,
+        "shared/affine": 40,
+        "shared/quadratic": 48,
         "product/affine": 40,
         "product/mixed": 48,
     }
