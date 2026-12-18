@@ -137,30 +137,6 @@ struct MonotonePath {
     }
 };
 
-struct PathConvex {
-    template <class Prim, Scalar T, int Dim, Form F>
-        requires(Dim == 3) && concepts::ConvexPathPrimitive<Prim, Dim> &&
-                same_as<T, typename Prim::Scalar>
-    JNP_HD JNP_FORCEINLINE static ComposeResult<T, Dim, 2>
-    compose(const Enclosure<T, Dim, 2, F> &P, const Box<T, Dim> &X, Interval<T> Y) {
-        const auto p = comp::prepare_parts(P, X, Y);
-        const auto elemental =
-            Prim::template top_coeff<2>(p.r[0], comp::include_center(p.r[0], p.V));
-        const auto curve = Prim::path_convex_curve(elemental);
-        const auto jet = Prim::template native_jet<2>(p.r[0]);
-        auto top = comp::detail::path_coefficients<F, interval::mul_point<T>,
-                                                   interval::mul_nonneg<T>, interval::add<T>>(
-            p, curve, [](const auto &parts) { return Prim::path_slope(parts.V, parts.U); });
-        // With no inherited quadratic the zero anchor can only widen the result.
-        if constexpr (F == Form::Taylor) {
-            const auto candidate = Prim::template convex_candidate<Dim>(p.a, top, jet.coeffs[1]);
-            top = comp::select_narrower<T, Dim, 2>(top, candidate, comp::extents<T, Dim, 2>(X));
-        }
-        const Enclosure<T, Dim, 2> out{comp::assemble_fixed<T, Dim>(p.r, jet), top};
-        return {out, comp::output_range<Prim>(out, X, p.U)};
-    }
-};
-
 struct Cubic {
     template <class Prim, Scalar T, Form F>
         requires concepts::Primitive<Prim, 3> && same_as<T, typename Prim::Scalar>

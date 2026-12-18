@@ -209,11 +209,6 @@ template <Scalar T> JNP_HD JNP_FORCEINLINE Interval<T> mul_nonneg(Interval<T> a,
     return detail::has_nan(value) ? mul(a, m) : value;
 }
 
-template <Scalar T> JNP_HD JNP_FORCEINLINE Interval<T> point_nonneg(Interval<T> a, T b) {
-    const Interval<T> value{mul_raw<false>(a.lo, b), mul_raw<true>(a.hi, b)};
-    return detail::has_nan(value) ? mul_point(a, b) : value;
-}
-
 template <Scalar T> JNP_HD JNP_FORCEINLINE Interval<T> reciprocal(Interval<T> value) {
     if (detail::has_nan(value) || value.lo > value.hi) {
         return Interval<T>::nan();

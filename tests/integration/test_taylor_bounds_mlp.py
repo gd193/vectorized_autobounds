@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from itertools import product
 from typing import Any
 
 import jax
@@ -21,9 +22,9 @@ jax.config.update("jax_enable_x64", True)
 pytestmark = pytest.mark.mlp
 
 
-def _make_mlp(depth: int, seed: int, dtype: Any) -> Callable[[jax.Array], jax.Array]:
+def _make_mlp(dim: int, depth: int, seed: int, dtype: Any) -> Callable[[jax.Array], jax.Array]:
     rng = np.random.default_rng(seed)
-    sizes = [2] + [1] * (depth - 1) + [1]
+    sizes = [dim] + [1] * depth
     np_dtype = np.float64 if dtype == jnp.float64 else np.float32
     params = []
     for layer in range(depth):
@@ -48,19 +49,20 @@ def _make_mlp(depth: int, seed: int, dtype: Any) -> Callable[[jax.Array], jax.Ar
 
 
 @pytest.mark.parametrize(
-    "dtype,depth,seed,degree,algorithm",
+    "dim,dtype,depth,seed,degree,algorithm",
     [
-        (jnp.float32, 2, 0, 1, "generic"),
-        (jnp.float64, 4, 1, 2, "generic"),
-        (jnp.float64, 4, 1, 2, "specialized"),
+        (2, jnp.float32, 2, 0, 1, "generic"),
+        (2, jnp.float64, 4, 1, 2, "generic"),
+        (2, jnp.float64, 4, 1, 2, "specialized"),
+        (3, jnp.float64, 4, 1, 2, "specialized"),
     ],
 )
 def test_taylor_bounds_mlp_sampled_containment(
-    dtype: Any, depth: int, seed: int, degree: int, algorithm: Algorithm
+    dim: int, dtype: Any, depth: int, seed: int, degree: int, algorithm: Algorithm
 ) -> None:
     """Check containment of native JAX outputs at corners and interior samples."""
-    mlp = _make_mlp(depth, seed, dtype)
-    x0 = jnp.asarray([0.2, -0.3], dtype=dtype)
+    mlp = _make_mlp(dim, depth, seed, dtype)
+    x0 = jnp.asarray([0.2, -0.3, 0.1][:dim], dtype=dtype)
     radius = dtype(0.03)
     bounds = ab.taylor_bounds(
         mlp,
@@ -71,10 +73,12 @@ def test_taylor_bounds_mlp_sampled_containment(
 
     np_dtype = np.float64 if dtype == jnp.float64 else np.float32
     fixed = np.asarray(
-        [[-0.03, -0.03], [-0.03, 0.03], [0.03, -0.03], [0.03, 0.03], [0.0, 0.0]],
+        [*product((-0.03, 0.03), repeat=dim), (0.0,) * dim],
         dtype=np_dtype,
     )
-    interior = np.random.default_rng(100 + seed).uniform(-0.03, 0.03, size=(32, 2)).astype(np_dtype)
+    interior = (
+        np.random.default_rng(100 + seed).uniform(-0.03, 0.03, size=(32, dim)).astype(np_dtype)
+    )
     deltas = jnp.asarray(np.concatenate([fixed, interior]), dtype=dtype)
 
     def evaluate_delta(delta: jax.Array) -> Interval:

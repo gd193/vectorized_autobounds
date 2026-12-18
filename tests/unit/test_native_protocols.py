@@ -34,7 +34,6 @@ _ALGORITHMS = {
     "Generic",
     "Path",
     "MonotonePath",
-    "PathConvex",
     "SharedPath",
     "Cubic",
     "SharpScalar",
@@ -403,7 +402,7 @@ def _fp32_kernel(name: str) -> KernelSpec:
             range_axes=1 if affine else None,
             return_value_range=affine,
         )
-    if name.startswith(("convex/", "shared/")):
+    if name.startswith(("shared3/", "shared/")):
         dim = 2 if name.startswith("shared/") else 3
         target = registry.select_target(
             "softplus", "specialized", (), dtype=_FP32, dim=dim, degree=2
@@ -471,8 +470,8 @@ def _fp32_kernel(name: str) -> KernelSpec:
         "quadratic/softplus",
         "quadratic/tanh",
         "quadratic/sigmoid",
-        "convex/affine",
-        "convex/quadratic",
+        "shared3/affine",
+        "shared3/quadratic",
         "shared/affine",
         "shared/quadratic",
         "swish/sharp",
@@ -504,8 +503,8 @@ def test_fp32_ptx_clean_and_zero_spills_contract(name: str) -> None:
         "quadratic/softplus": 40,
         "quadratic/tanh": 56,
         "quadratic/sigmoid": 64,
-        "convex/affine": 48,
-        "convex/quadratic": 56,
+        "shared3/affine": 48,
+        "shared3/quadratic": 72,
         "shared/affine": 40,
         "shared/quadratic": 48,
         "product/affine": 40,

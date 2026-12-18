@@ -257,8 +257,7 @@ register(
         "jnp::prim::Softplus<T>",
         rules=(
             _SHARP_SCALAR,
-            _rule(2, "SharedPath", "shared_path.hpp", (2,)),
-            _rule(2, "PathConvex", "path.hpp", (3,)),
+            _rule(2, "SharedPath", "shared_path.hpp", (2, 3)),
             _rule(3, "Cubic", "path.hpp", (1,)),
         ),
     ),

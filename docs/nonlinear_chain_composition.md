@@ -12,7 +12,7 @@ Here `d` is polynomial degree and `D` is input dimension. The table describes de
 | Degree-two family | Dimension 1 | Dimension 2 and higher |
 | --- | --- | --- |
 | exp, sigmoid, tanh | Sharp scalar | Path |
-| Softplus | Sharp scalar | Shared path in D=2, convex path in D=3 |
+| Softplus | Sharp scalar | Shared path in D=2 and D=3 |
 | sin, cos, exact GELU, swish | Path by default for Taylor inputs. Native f32 also supports `sin/sharp`, `cos/sharp`, `gelu/sharp`, and `swish/sharp` for their respective primitives. | Path |
 | log | Sharp scalar | Path with the centered candidate |
 | Reciprocal (native pow, reciprocal and integer power) | Sharp scalar | Rational |
@@ -103,8 +103,8 @@ range `U=range(P) intersect Y`. Packing `l^2` gives the output interval quadrati
 coefficients B. This proof applies pointwise to admitted coefficient witnesses;
 it does not require a single fixed quadratic witness across the domain.
 
-For 2D Softplus, `SharedPath` scales each axis by its maximum absolute
-offset and fits one common mixed coefficient with interval diagonals.
+For 2D and 3D Softplus, `SharedPath` scales each axis by its maximum absolute
+offset and fits one shared coefficient per mixed monomial with interval diagonals.
 In these coordinates write the quadratic as `xᵀ A x ± |x|ᵀ S |x|`, with
 half the mixed monomial coefficients in the symmetric matrices.
 For `p=f′(c)`, `s=gᵀx` and `alpha=(2p-1)/6`, the cubic term of the
@@ -124,23 +124,23 @@ width test against both convex path candidates, assuming every input slice
 meets the supplied range. The image uses the admitted range U in either case.
 
 The fit transfers mixed uncertainty to both diagonals using
-`2|xy| <= x²+y²`. Ten correlation bisections project the shared mixed
+`2|xy| <= x²+y²`. In 2D, ten correlation bisections project the shared mixed
 entry, then a scalar crossing determines the lower tangent weight.
 Each side uses the minimum-trace diagonal dominating both slope endpoints.
-For affine inputs the support functions are linear, so the kernel computes
-the result directly. Coefficients on zero-extent axes contribute zero.
+In 3D, the seed fit minimizes a piecewise linear width bound in the lower
+tangent weight. Each mixed monomial contributes one breakpoint. The fit
+takes the midpoint of the two mixed centers after weighting the lower one.
+For each side it evaluates both endpoint slopes, charging the absolute
+mixed residuals to the corresponding diagonal rows. When the three
+residual signs multiply to −1, subtracting the smallest residual magnitude
+from each row preserves the bound by splitting off a rank-one positive
+semidefinite matrix. The kernel stops at this fit without Newton iterations.
+
+Affine inputs use the closed form at unit weight. Coefficients on zero-extent axes contribute zero.
 For point inputs with `A=alpha ggᵀ` on centered rectangles, restriction to the
 signed gradient corner direction attains the width of the fit in real arithmetic.
 General inputs can have excess width. Floating-point rounding can cause
 containment misses, particularly when large terms cancel.
-
-For 3D Softplus, both candidates use the same B. The secant is
-nonnegative, so each product with A needs just the two sign-selected endpoints.
-The convex candidate uses the anchor `f'(c) A` to replace the diagonal lower
-bounds and takes the hull with that anchor off the diagonal. When every A is
-zero, the anchor is zero and each diagonal of B is nonnegative. The candidate
-can only widen B. Affine inputs therefore omit candidate selection. A Taylor
-buffer containing zeros still uses the general formula.
 
 Multivariate exp/log use existing scalar remainder/secant routines. Exp secants increase in
 both arguments, so use the lower/lower and upper/upper endpoint pairs; log
@@ -260,7 +260,7 @@ highest p90. The maximum is across cells.
 | Ablation | Median | p90 | Max | Decision |
 |---|---:|---:|---:|---|
 | 1D Softplus, T1 alone | 1 | 1.0270 | 3.3760 | Keep scalar formula |
-| Multivariate Softplus, T1 alone | 1 | 1.1747 | 4.5115 | Keep convex alternative |
+| Multivariate Softplus, T1 alone | 1 | 1.1747 | 4.5115 | Historical comparison before SharedPath |
 | Power without inverse map | 1 | 1.1602 | 1.9437 | Keep inverse map |
 | Power without endpoint curvature | 1.0129 | 1.4343 | 8.3119 | Keep endpoint curvature |
 | Power without either alternative | 1.0039 | 1.6069 | 8.3119 | Keep both |

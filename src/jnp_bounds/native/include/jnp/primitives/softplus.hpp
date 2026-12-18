@@ -492,13 +492,15 @@ template <Scalar T> struct Softplus {
 
     // Factor the cubic as p(1-p) s (q - alpha*s^2). Select the parabola
     // only when its scalar width bound beats both convex path candidates.
+    template <int Dim>
     JNP_HD JNP_FORCEINLINE static comp::shared::Bounds<T>
-    shared_bounds(T c, T p, Interval<T> v, Interval<T> u, const comp::shared::Input<T> &input) {
+    shared_bounds(T c, T p, Interval<T> v, Interval<T> u,
+                  const comp::shared::Input<T, Dim> &input) {
         const auto secant = path_slope(v, u);
         const T dl = math::fmax(T(0), p - secant.lo), dr = math::fmax(T(0), secant.hi - p);
         const T gl = c - v.lo, gr = v.hi - c;
         const T alpha = (2 * p - 1) / 6, curvature = p * (1 - p);
-        const T extent = math::fabs(input.gx) + math::fabs(input.gy);
+        const T extent = input.extent();
         const T square = extent * extent, shift = math::fabs(alpha) * square;
         // Taylor lower bound on the unshifted peak above the center,
         // from the fourth derivative bound 1/8 on the arm opposite the bias.
@@ -529,29 +531,6 @@ template <Scalar T> struct Softplus {
                                           curve.hi, curve.lo, center);
         };
         return {T(0), curve, arm(gl, c - u.lo, dl, left), arm(gr, u.hi - c, dr, right)};
-    }
-
-    template <int Dim>
-    JNP_HD JNP_FORCEINLINE static Vec<Interval<T>, MonomialBasis<Dim, 2>::n_top>
-    convex_candidate(const Vec<Interval<T>, MonomialBasis<Dim, 2>::n_top> &quadratic,
-                     const Vec<Interval<T>, MonomialBasis<Dim, 2>::n_top> &base, T slope) {
-        static constexpr QuadraticLayout<Dim> layout{};
-        Vec<Interval<T>, MonomialBasis<Dim, 2>::n_top> result{};
-        const auto coefficient = [&]<usize K>() {
-            const auto value = base[K];
-            const auto anchor = interval::point_nonneg(quadratic[K], slope);
-            if (math::isnan(anchor.lo + anchor.hi) || math::isnan(value.lo + value.hi)) {
-                result[K] = Interval<T>::nan();
-            } else if constexpr (layout.pair_a[K] == layout.pair_b[K]) {
-                result[K] = {math::fmin(anchor.lo, value.hi), value.hi};
-            } else {
-                result[K] = {math::fmin(anchor.lo, value.lo), math::fmax(anchor.hi, value.hi)};
-            }
-        };
-        [&]<usize... K>(index_sequence<K...>) {
-            (coefficient.template operator()<K>(), ...);
-        }(make_index_sequence<MonomialBasis<Dim, 2>::n_top>{});
-        return result;
     }
 
     static constexpr bool sharp_affine_remainder = true;

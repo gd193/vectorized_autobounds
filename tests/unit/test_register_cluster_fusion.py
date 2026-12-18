@@ -316,7 +316,7 @@ def _check_sampled_containment(forward, bound: TaylorBounds, check: ContainmentC
 _ELEMENTWISE_CASES = (
     *(
         pytest.param(_chain, dim, dtype, rep, False, id=f"chain-d{dim}-{dtype.__name__}-{rep}")
-        for dim, dtype, rep in product((1, 2), _DTYPES, _REPRESENTATIONS)
+        for dim, dtype, rep in product((1, 2, 3), _DTYPES, _REPRESENTATIONS)
     ),
     *(
         pytest.param(

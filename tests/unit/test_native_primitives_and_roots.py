@@ -121,7 +121,7 @@ _RULES = (
     *((name, 1, 2, "specialized", "sharp", "SharpScalar") for name in _SCALAR_SHARP),
     ("exp", 3, 2, "specialized", "path", "MonotonePath"),
     ("softplus", 2, 2, "specialized", "shared_path", "SharedPath"),
-    ("softplus", 3, 2, "specialized", "path", "PathConvex"),
+    ("softplus", 3, 2, "specialized", "shared_path", "SharedPath"),
     *((name, 2, 2, "specialized", "path", "Path") for name in _PATH),
     ("softplus", 1, 3, "specialized", "path", "Cubic"),
     ("log", 2, 2, "specialized", "centered", "LogPath"),
@@ -228,6 +228,8 @@ _COMPOSITIONS = (
     ("exp", None, 3, 2, "specialized", False),
     ("softplus", None, 2, 2, "specialized", False),
     ("softplus", None, 2, 2, "specialized", True),
+    ("softplus", None, 3, 2, "specialized", False),
+    ("softplus", None, 3, 2, "specialized", True),
     ("softplus", None, 1, 3, "specialized", False),
     ("tanh", None, 3, 1, "specialized", False),
     *(
@@ -425,6 +427,27 @@ def test_shared_path_mixed_uncertainty(backend, dtype):
     for row, scale in ((0, 0.25), (2, 4)):
         np.testing.assert_allclose(lo[row] * scale, lower / 2, rtol=0, atol=2 * np.finfo(dtype).eps)
         np.testing.assert_allclose(hi[row] * scale, upper / 2, rtol=0, atol=2 * np.finfo(dtype).eps)
+
+
+@pytest.mark.parametrize("dtype", (np.float32, np.float64))
+def test_shared_path_triangle(backend, dtype):
+    # q=(x-y)²+(y-z)²+(z-x)² on the unit cube has exact range [0,8].
+    # Each mixed entry is negative, so both covers save one edge per row.
+    fixed = jnp.zeros((4, 1), dtype)
+    top = jnp.array([[2], [-2], [2], [-2], [-2], [2]], dtype)
+    inner = MixedIntervalPolynomial(fixed, Interval(top, top), dim=3)
+    h = jnp.ones(3, dtype)
+    supplied = Interval(jnp.zeros(1, dtype), jnp.full((1,), 8, dtype))
+    out, _ = compose_enclosure("softplus", inner, Interval(-h, h), supplied, degree=2)
+    assert isinstance(out, MixedIntervalPolynomial)
+    lo, hi = map(np.asarray, ia.endpoints(out.interval_coeffs))
+    d = np.log(np.cosh(4)) / 8
+    # The upper mixed center is -d/2, the lower one is zero.
+    mixed = [1, 3, 4]
+    np.testing.assert_array_equal(lo[mixed], hi[mixed])
+    np.testing.assert_allclose(lo[mixed], -1 - d / 2, rtol=8 * np.finfo(dtype).eps)
+    np.testing.assert_allclose(lo[[0, 2, 5]], 1 - d / 4, rtol=8 * np.finfo(dtype).eps)
+    np.testing.assert_allclose(hi[[0, 2, 5]], 1 + 11 * d / 4, rtol=8 * np.finfo(dtype).eps)
 
 
 def _no_wider(actual, reference, dtype):

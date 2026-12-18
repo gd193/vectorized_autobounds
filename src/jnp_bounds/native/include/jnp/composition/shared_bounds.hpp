@@ -14,13 +14,35 @@ template <Scalar T> struct Entry {
     }
 };
 
-template <Scalar T> struct Input {
-    T gx, gy;
-    Entry<T> xx, xy, yy;
+// Mixed rows are xy in 2D and xy, xz, yz in 3D. Each axis is
+// incident to the same two edge indices as the endpoints of its row.
+struct Pair {
+    int i, j;
+};
+JNP_HD JNP_FORCEINLINE constexpr Pair pair(int k) { return {k == 2 ? 1 : 0, k == 0 ? 1 : 2}; }
+template <Scalar T, int Dim> struct Input {
+    static_assert(Dim == 2 || Dim == 3);
+    static constexpr int pairs = Dim * (Dim - 1) / 2;
+    Vec<T, Dim> g;
+    Vec<Entry<T>, Dim> diag;
+    Vec<Entry<T>, pairs> mixed;
+
+    JNP_HD JNP_FORCEINLINE T extent() const {
+        T sum = math::fabs(g[0]);
+        for (int i = 1; i < Dim; ++i)
+            sum += math::fabs(g[i]);
+        return sum;
+    }
 
     JNP_HD JNP_FORCEINLINE T residual_cost(T alpha) const {
-        return xx.residual_cost(alpha * (gx * gx)) + yy.residual_cost(alpha * (gy * gy)) +
-               2 * xy.residual_cost(alpha * (gx * gy));
+        T sum = diag[0].residual_cost(alpha * (g[0] * g[0]));
+        for (int i = 1; i < Dim; ++i)
+            sum += diag[i].residual_cost(alpha * (g[i] * g[i]));
+        for (int k = 0; k < pairs; ++k) {
+            const auto [i, j] = pair(k);
+            sum += 2 * mixed[k].residual_cost(alpha * (g[i] * g[j]));
+        }
+        return sum;
     }
 };
 

@@ -779,8 +779,9 @@ def test_shared_path_indefinite_projection(backend, dtype):
 
 @pytest.mark.parametrize("backend", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_shared_path_cancellation_width(backend, dtype):
-    """The diagonal (x,y)=(s,-s) forces the optimal maximum width on a square."""
+@pytest.mark.parametrize("dim", [2, 3])
+def test_shared_path_cancellation_width(backend, dtype, dim):
+    """The signed gradient corner forces the optimal maximum width on a cube."""
     config = _COMPOSITION["shared_path"]
     spec = PRIMITIVES["softplus"]
     with jax.default_device(_device(backend)), mp.workdps(90):
@@ -788,17 +789,19 @@ def test_shared_path_cancellation_width(backend, dtype):
         alpha = np.array(
             [(2 * spec.coefficients(mp.mpf(float(c)))[1] - 1) / 6 for c in centers], dtype=dtype
         )
-        # Native rows are 1,y,x and y²,xy,x².
-        grad = np.full_like(centers, 0.5)
-        fixed = jnp.asarray(np.stack([centers, -grad, grad]))
-        top = jnp.asarray(np.stack([alpha / 4, -alpha / 2, alpha / 4]))
-        inner = MixedIntervalPolynomial(fixed, Interval(top, top), dim=2)
+        # Gradient in native (reversed axis) order, with unit L1 norm.
+        g = np.array([-0.5, 0.5] if dim == 2 else [0.25, -0.5, 0.25], dtype=dtype)
+        fixed = jnp.asarray(np.vstack([centers, g[:, None] * np.ones_like(centers)]))
+        pairs = [(i, j) for i in range(dim) for j in range(i + 1)]
+        top = jnp.asarray(np.stack([alpha * g[i] * g[j] * (1 if i == j else 2) for i, j in pairs]))
+        inner = MixedIntervalPolynomial(fixed, Interval(top, top), dim=dim)
         for h in config["half_widths"]:
-            radius = jnp.full((2,), h, dtype)
+            radius = jnp.full((dim,), h, dtype)
             out, _ = compose_enclosure("softplus", inner, Interval(-radius, radius), degree=2)
             assert isinstance(out, MixedIntervalPolynomial)
             lo, hi = map(np.asarray, ia.endpoints(out.interval_coeffs))
-            np.testing.assert_array_equal(lo[1], hi[1])
+            mixed = [k for k, (i, j) in enumerate(pairs) if i != j]
+            np.testing.assert_array_equal(lo[mixed], hi[mixed])
             assert np.all(lo <= hi)
             for i, (c, a) in enumerate(zip(centers, alpha, strict=True)):
                 # Independent 1D stationary-point solver on the stored coefficients.
