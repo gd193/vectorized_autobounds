@@ -479,6 +479,23 @@ def arbitrary_product_bilinear(
         raise TypeError("Invalid types for arbitrary_product_bilinear.")
 
 
+_DEFAULT_PRECISIONS = (None, jax.lax.Precision.DEFAULT)
+
+
+def full_precision(params: dict[str, Any]) -> dict[str, Any]:
+    """Resolve an unset or DEFAULT contraction precision to HIGHEST.
+
+    The gamma_n rounding bounds assume full-precision products. JAX's default
+    lets recent GPUs run fp32 dots as TF32, so the framework requests full
+    precision itself. An explicit precision or dot algorithm is kept.
+    """
+    precision = params.get("precision")
+    entries = precision if isinstance(precision, tuple) else (precision,)
+    if all(entry in _DEFAULT_PRECISIONS for entry in entries):
+        return params | {"precision": jax.lax.Precision.HIGHEST}
+    return params
+
+
 @_dispatch
 def matrix_multiplication(
     a: IntervalInput,
@@ -489,7 +506,7 @@ def matrix_multiplication(
 ) -> IntervalInput:
     """Contract point operands or use a native interval affine step."""
     if not isinstance(a, Interval) and not isinstance(b, Interval):
-        return jax.lax.dot_general(a, b, **params)
+        return jax.lax.dot_general(a, b, **full_precision(params))
     if isinstance(a, Interval) and isinstance(b, Interval):
         raise TypeError("matrix_multiplication requires at least one point operand")
     left = isinstance(a, Interval)
@@ -603,7 +620,9 @@ def _prepared_endpoint_matmul(operand, point, *, prepared_on_left, point_weights
     axes = [0, 0]
     axes[i] = operand.components.ndim - 1
     axes[j] = plus.ndim - 1
-    params = dict(params, dimension_numbers=((tuple(axes[:1]), tuple(axes[1:])), batch_axes))
+    params = full_precision(
+        dict(params, dimension_numbers=((tuple(axes[:1]), tuple(axes[1:])), batch_axes))
+    )
 
     def dot(first, second, padding):
         weights = jnp.concatenate((first, second, padding), axis=-1)
@@ -1140,6 +1159,7 @@ def _prepared_midrad_matmul(
     Assumes full-precision RN, finite arithmetic without underflow/overflow.
     FMA may remove roundings. It does not certify a rounded network evaluation.
     """
+    params = full_precision(params)
     axes = params["dimension_numbers"][0][0 if prepared_on_left else 1]
     if math.prod(a.midpoint.shape[d] for d in axes) != a.contraction_size:
         raise ValueError("Prepared operand contraction length does not match consumer")
@@ -1204,6 +1224,7 @@ def _midrad_interval_dot(a, b, **params):
     axes = params["dimension_numbers"][0][0]
     n = math.prod(a.shape[axis] for axis in axes)
     alpha, beta = reduction_factors(n + 1, a.dtype, operand_roundings=2)
+    params = full_precision(params)
 
     def dot(x, y):
         return jax.lax.dot_general(x, y, **params)

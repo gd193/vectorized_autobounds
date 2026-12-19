@@ -6,6 +6,7 @@ check. Underflow/overflow and reduced precision are outside this guarantee.
 """
 
 from fractions import Fraction as F
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -19,13 +20,6 @@ jax.config.update("jax_enable_x64", True)
 pytestmark = pytest.mark.required_axes(dtype={"float32", "float64"})
 _DTYPES = [np.float32, np.float64]
 _DIMS = (((1,), (0,)), ((), ()))
-
-
-@pytest.fixture(autouse=True)
-def full_precision_matmul():
-    # The gamma_n bound assumes full mantissa products, not TF32/default GPU dots.
-    with jax.default_matmul_precision("highest"):
-        yield
 
 
 def _assert_exact(out, lo, hi, b, axes=(1, 0), source=None):
@@ -105,7 +99,8 @@ def test_matmul_containment(dtype, compiled, reverse, representation, n, radius,
 
     # Native rounded endpoint evaluations, independently of exact-real tests.
     def witness(x):
-        return jax.vmap(jax.vmap(jnp.dot, in_axes=(1, 1)), in_axes=(0, None))(x, jnp.asarray(b))
+        dot = partial(jnp.dot, precision=jax.lax.Precision.HIGHEST)
+        return jax.vmap(jax.vmap(dot, in_axes=(1, 1)), in_axes=(0, None))(x, jnp.asarray(b))
 
     l = jnp.where(b[None] >= 0, lo[:, :, None], hi[:, :, None])
     u = jnp.where(b[None] >= 0, hi[:, :, None], lo[:, :, None])
@@ -162,10 +157,45 @@ def test_matmul_plain_array_passthrough(dtype):
     rng = np.random.default_rng(42)
     a, b = jnp.asarray(rng.normal(size=(3, 8)), dtype), jnp.asarray(rng.normal(size=(8, 2)), dtype)
     fn = jax.jit(lambda a, b: ia.matrix_multiplication(a, b, dimension_numbers=_DIMS))
-    expected = jax.jit(lambda a, b: jax.lax.dot_general(a, b, _DIMS))(a, b)
+    expected = jax.jit(
+        lambda a, b: jax.lax.dot_general(a, b, _DIMS, precision=jax.lax.Precision.HIGHEST)
+    )(a, b)
     out = fn(a, b)
     assert not ia.is_interval(out)
     np.testing.assert_array_equal(out, expected)
+
+
+_HIGHEST = (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
+_EXPLICIT = (jax.lax.Precision.HIGH, jax.lax.Precision.HIGHEST)
+
+
+@pytest.mark.parametrize(
+    "precision,expected",
+    [
+        (None, _HIGHEST),
+        (jax.lax.Precision.DEFAULT, _HIGHEST),
+        ((jax.lax.Precision.DEFAULT, None), _HIGHEST),
+        (_EXPLICIT, _EXPLICIT),
+    ],
+)
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_matmul_full_precision_default(dtype, representation, prepared, precision, expected):
+    """Unset or DEFAULT precision ignores a TF32 global default; explicit precision is kept."""
+    a = ia.from_endpoints(jnp.ones((2, 8), dtype), jnp.full((2, 8), 2, dtype), like=representation)
+    b = jnp.ones((8, 3), dtype)
+    weights = ia.get_matmul_backend(representation).prepare_point(b) if prepared else None
+
+    def contract(a, b):
+        params = {"dimension_numbers": _DIMS, "precision": precision}
+        point = ia.matrix_multiplication(a.lower if isinstance(a, ia.Interval) else a.midpoint, b, **params)
+        return point, ia.matrix_multiplication(a, b, point_weights=weights, **params)
+
+    with jax.default_matmul_precision("tensorfloat32"):
+        eqns = jax.make_jaxpr(contract)(a, b).jaxpr.eqns
+    dots = [eqn for eqn in eqns if eqn.primitive is jax.lax.dot_general_p]
+    assert len(dots) == 3
+    assert all(eqn.params["precision"] == expected for eqn in dots)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)

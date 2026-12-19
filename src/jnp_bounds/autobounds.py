@@ -179,14 +179,14 @@ def taylor_bounds(
       replaced by a ``TaylorBounds``. A single array output produces one bound.
       Each leaf encloses the corresponding output over the trust region.
 
-    Note on numerical equivalence:
-      With params closed-over (``f(x)``), JAX const-folds matmuls against
-      them. With params lifted (``f(p, x)``), matmuls happen at runtime —
-      on Ampere+/Blackwell GPUs JAX defaults to TF32 for fp32 dot_general,
-      which differs from the const-folded fp32 path by ~1e-3 relative.
-      For bit-equivalent bounds, set
-      ``jax.config.update('jax_default_matmul_precision', 'highest')``
-      when comparing the two parameter-passing forms.
+    Note on contraction precision:
+      Enclosure contractions run at ``Precision.HIGHEST`` when the traced
+      dot leaves its precision unset or DEFAULT, independently of
+      ``jax_default_matmul_precision``; the affine rounding bounds assume
+      full-precision products, which TF32 does not provide. An explicit
+      precision or dot algorithm in ``f`` is kept, including a global
+      ``jax_default_matmul_precision`` active while tracing, which JAX
+      records in the traced dots.
     """
     interval_type = _interval_type(interval_representation)
     registry.validate_degree(max_degree)

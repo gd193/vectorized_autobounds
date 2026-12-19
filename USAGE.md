@@ -30,8 +30,6 @@ import jax
 import jax.numpy as jnp
 from jnp_bounds import autobounds as ab
 
-jax.config.update("jax_default_matmul_precision", "highest")
-
 
 def f(params, x):
     return jax.nn.softplus(x @ params["weight"] + params["bias"])
@@ -251,7 +249,11 @@ intermediates, including rounding corrections. Infinity and overflow recovery
 are outside their contract; these hot paths do not repair unusable bounds.
 
 The affine error bound assumes full-precision, finite normal arithmetic without
-underflow/overflow; backend flush-to-zero and existing nonlinear numerical
+underflow/overflow. Enclosure contractions therefore request `Precision.HIGHEST`
+when the traced dot leaves its precision unset or DEFAULT, so GPUs do not run
+them as TF32. An explicit precision or dot algorithm is kept, including a
+global `jax_default_matmul_precision` active while tracing, which JAX records
+in the traced dots. Backend flush-to-zero and existing nonlinear numerical
 limitations remain. An unbounded one-sided interval widens to the whole real
 line in symmetric storage. Separate native enclosure/composition calls store an
 intermediate interval, so their interval coefficient bits need not match fused

@@ -496,3 +496,37 @@ def test_runtime_updates_reuse_compilation_without_leaking_tracers(batched, prep
                 np.testing.assert_array_equal(endpoint, reference)
     assert len(traces) == 1
     assert compiled._cache_size() == 1
+
+
+@pytest.mark.parametrize("interval_representation", ["endpoints", "midpoint_radius"])
+@pytest.mark.parametrize("optimize", [False, True])
+def test_runtime_weight_contractions_use_full_precision(
+    interval_representation: str, optimize: bool
+) -> None:
+    """With JAX's default precision, lifted weights reach the backend as HIGHEST dots."""
+    rng = np.random.default_rng(0)
+    params = {
+        "w1": jnp.asarray(rng.normal(size=(2, 8)), jnp.float32),
+        "w2": jnp.asarray(rng.normal(size=(8, 1)), jnp.float32),
+    }
+
+    def f(p, x):
+        return jax.nn.softplus(x @ p["w1"]) @ p["w2"]
+
+    bound = taylor_bounds(
+        f,
+        2,
+        composition_algorithm="specialized",
+        batched=True,
+        interval_representation=interval_representation,
+        optimize=optimize,
+    )
+    centers = jnp.zeros((4, 2), jnp.float32)
+    text = (
+        jax.jit(lambda p, x: bound(p, x, trust_region_size=jnp.asarray(0.1, jnp.float32)))
+        .lower(params, centers)
+        .as_text()
+    )
+    dots = [line for line in text.splitlines() if "stablehlo.dot_general" in line]
+    assert dots
+    assert all("precision = [HIGHEST, HIGHEST]" in line for line in dots), dots

@@ -83,7 +83,9 @@ def constant_intermediate_enclosure(
 def _dot_bilinear(assume_product, params):
     return functools.partial(
         interval_arithmetic.arbitrary_bilinear,
-        bilinear=functools.partial(jax.lax.dot_general, **dict(params)),
+        bilinear=functools.partial(
+            jax.lax.dot_general, **interval_arithmetic.full_precision(dict(params))
+        ),
         assume_product=assume_product,
     )
 
