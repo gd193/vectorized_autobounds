@@ -239,7 +239,7 @@ def _bind_cluster(
                 return None
             heavy = target.heavy_registers
             compositions += 1
-            op = ComposeOp(src, target, ranges[src])
+            op = ComposeOp(src, target, context.supplied_ranges and ranges[src])
             has_range = True
         else:
             structural = _structural(operation)

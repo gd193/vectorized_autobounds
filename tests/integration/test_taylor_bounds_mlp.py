@@ -48,6 +48,7 @@ def _make_mlp(dim: int, depth: int, seed: int, dtype: Any) -> Callable[[jax.Arra
     return mlp
 
 
+@pytest.mark.parametrize("supplied_ranges", [True, False])
 @pytest.mark.parametrize(
     "dim,dtype,depth,seed,degree,algorithm",
     [
@@ -58,7 +59,13 @@ def _make_mlp(dim: int, depth: int, seed: int, dtype: Any) -> Callable[[jax.Arra
     ],
 )
 def test_taylor_bounds_mlp_sampled_containment(
-    dim: int, dtype: Any, depth: int, seed: int, degree: int, algorithm: Algorithm
+    dim: int,
+    dtype: Any,
+    depth: int,
+    seed: int,
+    degree: int,
+    algorithm: Algorithm,
+    supplied_ranges: bool,
 ) -> None:
     """Check containment of native JAX outputs at corners and interior samples."""
     mlp = _make_mlp(dim, depth, seed, dtype)
@@ -68,6 +75,7 @@ def test_taylor_bounds_mlp_sampled_containment(
         mlp,
         degree,
         composition_algorithm=algorithm,
+        supplied_ranges=supplied_ranges,
         interval_representation="endpoints",
     )(x0, trust_region_size=jnp.asarray(2, dtype=dtype) * radius)
 

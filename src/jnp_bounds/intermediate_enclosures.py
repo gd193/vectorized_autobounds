@@ -177,7 +177,12 @@ def _value_range(intermediate, arithmetic):
 
 
 def _elementwise_pushforward_fun(
-    arithmetic, binding: bindings.Binding, *, query_region=None, return_value_range: bool = True
+    arithmetic,
+    binding: bindings.Binding,
+    *,
+    supplied_ranges: bool = True,
+    query_region=None,
+    return_value_range: bool = True,
 ):
     f = arithmetic.get_elementwise_fun(
         binding.primitive,
@@ -187,7 +192,7 @@ def _elementwise_pushforward_fun(
     )
 
     def g(intermediate, **params):
-        result = f(intermediate.enclosure, intermediate.value_range)
+        result = f(intermediate.enclosure, intermediate.value_range if supplied_ranges else None)
         return (result if return_value_range else IntermediateEnclosure(result),)
 
     return g
@@ -267,6 +272,7 @@ def apply(
     arithmetic: enclosure_arithmetic.TaylorEnclosureArithmetic,
     binding: bindings.Binding | None,
     *,
+    supplied_ranges: bool,
     query_region: IntervalRep | None = None,
     return_value_range: bool = True,
 ) -> tuple[IntermediateEnclosure, ...]:
@@ -279,7 +285,11 @@ def apply(
     inputs = tuple(value.intermediate for value in values)
     if binding is not None:
         return _elementwise_pushforward_fun(
-            arithmetic, binding, query_region=query_region, return_value_range=return_value_range
+            arithmetic,
+            binding,
+            supplied_ranges=supplied_ranges,
+            query_region=query_region,
+            return_value_range=return_value_range,
         )(inputs[0])
     if len(operation.eqns) != 1:
         raise NotImplementedError("An unbound multi-equation operation has no transfer rule")

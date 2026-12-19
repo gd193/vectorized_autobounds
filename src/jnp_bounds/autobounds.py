@@ -119,6 +119,7 @@ def taylor_bounds(
     interval_representation: Literal["endpoints", "midpoint_radius"],
     providers: Mapping[str, str] | None = None,
     optimize: bool = True,
+    supplied_ranges: bool = True,
 ) -> Callable[..., Any]:
     """Returns version of f that returns a TaylorBounds object.
 
@@ -171,6 +172,13 @@ def taylor_bounds(
       providers: primitive -> provider id for every primitive in this bound;
         primitives left out use their default provider (``primitives.registry``).
       optimize: enable graph fusion independently of diagnostic observation.
+      supplied_ranges: intersect each composition's natural input range with
+        the propagated value range (default). False skips range propagation
+        needed only for composition, including range matrix products. A trace
+        hook still observes ranges, but compositions ignore them. Enclosures
+        may widen, and log, sqrt, reciprocal or power may produce NaN or wider
+        coefficients if the natural range crosses a domain boundary. Each
+        setting traces and compiles separately under JIT.
 
     Returns:
       A function ``bound_fn`` whose positional args mirror those of ``f``
@@ -304,6 +312,7 @@ def taylor_bounds(
             region=trust_region,
             registry=graph_registry,
             optimize=optimize,
+            supplied_ranges=supplied_ranges,
             trace_hook=trace_hook,
         )
         results = interpreter.evaluate(

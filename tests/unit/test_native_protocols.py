@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 from jnp_bounds.autobounds import taylor_bounds
+from jnp_bounds.compiler import emit
 from jnp_bounds.primitives import dispatch, registry
 from jnp_bounds.primitives.composition import Params, working_coefficient_layout
 from jnp_bounds.runtime import compose, roots, stages
@@ -332,6 +333,90 @@ def test_fixed_only_and_optional_ffi_active_buffers(
     (kernel,) = calls
     assert ("Interval<T>::unconstrained()" in kernel.source) is (not has_range)
     assert (image is not None) is return_value_range
+
+
+@pytest.fixture
+def cluster_calls(monkeypatch):
+    calls = []
+    invoke = emit.invoke_kernel
+
+    def record_call(spec, inputs, outputs, **kwargs):
+        calls.append((spec.source, len(inputs), len(outputs)))
+        return invoke(spec, inputs, outputs, **kwargs)
+
+    monkeypatch.setattr(emit, "invoke_kernel", record_call)
+    return calls
+
+
+@pytest.mark.parametrize("optimize", [True, False])
+def test_supplied_ranges_kernel_contract(monkeypatch, cpu_device, cluster_calls, optimize):
+    """The first composition feeds a dot whose result feeds another composition."""
+    keys = []
+    emit_kernel = emit.emit_cluster_kernel
+
+    def record_key(ir, axes, wide):
+        keys.append(ir.cache_key())
+        return emit_kernel(ir, axes, wide)
+
+    monkeypatch.setattr(emit, "emit_cluster_kernel", record_key)
+    weight = jnp.array([[0.5]], dtype=jnp.float32)
+
+    def run(**options):
+        keys.clear()
+        cluster_calls.clear()
+        bound = taylor_bounds(
+            lambda x: jnp.exp(jnp.exp(x) @ weight),
+            2,
+            composition_algorithm="generic",
+            interval_representation="endpoints",
+            optimize=optimize,
+            **options,
+        )
+        result = bound(jnp.zeros(1, weight.dtype), trust_region_size=jnp.float32(0.1))
+        return tuple(keys), tuple(cluster_calls), result.polynomial_enclosure
+
+    default_keys, default_calls, default = run()
+    on_keys, on_calls, on = run(supplied_ranges=True)
+    assert (default_keys, default_calls) == (on_keys, on_calls)
+    for a, b in zip(jax.tree.leaves(default), jax.tree.leaves(on), strict=True):
+        np.testing.assert_array_equal(a, b)
+
+    off_keys, off_calls, _ = run(supplied_ranges=False)
+    assert len(off_keys) == len(on_keys) == 2
+    assert all(a != b for a, b in zip(on_keys, off_keys, strict=True))
+    # Region endpoints plus fixed coefficients, then also top-degree endpoints.
+    # A fused dot packs its interval coefficients in one output buffer.
+    first_outputs = 2 if optimize else 3
+    assert [(n, m) for _, n, m in off_calls] == [(3, first_outputs), (5, 3)]
+    assert [(n, m) for _, n, m in on_calls] == [(5, first_outputs + 2), (7, 3)]
+    for source, _, _ in off_calls:
+        assert "Interval<T>::unconstrained()" in source
+        assert ".range;" not in source
+    for source, _, _ in on_calls:
+        assert "Interval<T>::unconstrained()" not in source
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_trace_hook_observes_but_does_not_supply_ranges(cpu_device, cluster_calls, batched):
+    def hook(operation, inputs, outputs, region):
+        assert inputs[0].value_range is not None
+        assert outputs[0].value_range is not None
+
+    bound = taylor_bounds(
+        lambda x: jnp.exp(jnp.exp(x)),
+        2,
+        composition_algorithm="generic",
+        interval_representation="endpoints",
+        trace_hook=hook,
+        supplied_ranges=False,
+        batched=batched,
+    )
+    center = jnp.zeros((2, 1) if batched else (1,), jnp.float32)
+    bound(center, trust_region_size=jnp.float32(0.1))
+    assert len(cluster_calls) == 2
+    for source, _, _ in cluster_calls:
+        assert "Interval<T>::unconstrained()" in source
+        assert ".range;" in source
 
 
 @pytest.mark.no_required_axes

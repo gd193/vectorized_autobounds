@@ -33,6 +33,7 @@ class Context:
     region: IntervalRep
     registry: bindings.Registry
     optimize: bool = True
+    supplied_ranges: bool = True
     trace_hook: Callable | None = None
 
 
@@ -117,8 +118,7 @@ def evaluate(
                 inputs = zip(op.invars, child.invars, strict=True)
                 operands = (arg for arg, v in inputs if v in inner)
             elif op.is_elementwise(context.registry):
-                # Composition always consumes its input range to refine the enclosure.
-                operands = op.invars[:1]
+                operands = op.invars[:1] if context.supplied_ranges else ()
             elif any(var in needed for var in op.outvars):
                 operands = op.invars
             else:
@@ -262,6 +262,7 @@ def _evaluate(
                         local_values,
                         arithmetic,
                         binding,
+                        supplied_ranges=context.supplied_ranges,
                         return_value_range=return_value_range,
                     )
 
@@ -277,6 +278,7 @@ def _evaluate(
                         context.arithmetic,
                         binding,
                         query_region=context.region,
+                        supplied_ranges=context.supplied_ranges,
                         return_value_range=return_value_range,
                     )
                 elif mapped:
